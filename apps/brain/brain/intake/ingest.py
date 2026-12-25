@@ -221,6 +221,8 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
     2. chunk text and extraction payloads have each credential replaced;
     3. the intake row becomes ``drop_reason='secret'`` with text and raw blanked.
     Reads in pages and blanks at most one page of intake rows per run.
+    A thread file that cannot be read or cleaned stops the run before step 2:
+    the rows are the only pointer to it. Only a file that is gone is skipped.
     Returns blanked intake rows.
     """
     hits = []
@@ -262,16 +264,23 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
     for _, origin, key, _, _ in hits:
         sources.update(thread_source_ids(conn, origin, key))
     paths = conn.execute(
-        "SELECT storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+        "SELECT id::text, storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
         "AND storage_path LIKE 'cmap/%%/thread.json'",
         (sorted(sources),),
     ).fetchall()
     store = storage or storage_mod.get_storage()
-    for (path,) in paths:
+    for source_id, path in paths:
         try:
-            turns = json.loads(store.download(path))
-        except Exception:  # noqa: BLE001 - a missing file holds nothing to redact
-            continue
+            stored = store.download(path)
+        except storage_mod.StorageError as exc:
+            if exc.status == 404:
+                continue  # a missing file holds nothing to redact
+            raise
+        try:
+            turns = json.loads(stored)
+        except ValueError:
+            # The decode error holds the file's text; name the source only.
+            raise ValueError(f"stored thread file of source {source_id} is not valid JSON") from None
         clean = _redact(turns)
         if clean != turns:
             store.upload(

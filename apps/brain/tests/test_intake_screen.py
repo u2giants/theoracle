@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from brain.intake import clickup, gate, graph_chats, graph_mail
@@ -280,3 +281,105 @@ def test_derived_text_redaction_keeps_other_bytes() -> None:
     turns = [{"speaker": "A", "text": "Hi\n" + cred}]
     assert "hunter22" not in str(_redact(turns)) and _redact(turns)[0]["speaker"] == "A"
     assert _redact_text("Ship PO 4471.") == "Ship PO 4471."
+
+
+class _OneFile:
+    """Storage holding one thread file; ``error`` is raised on download."""
+
+    def __init__(self, data: bytes = b"[]", error: Exception | None = None) -> None:
+        self.data, self.error = data, error
+
+    def download(self, _key: str) -> bytes:
+        if self.error:
+            raise self.error
+        return self.data
+
+    def upload(self, _key: str, data: bytes, _content_type: str) -> None:
+        self.data = data
+
+
+def _legacy_chunk(db: Any) -> tuple[str, str]:
+    """A stored thread file's source and one passage that still holds a password."""
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) VALUES "
+        "('text', 'synthetic', 'cmap/' || gen_random_uuid() || '/thread.json', md5('s'), 1) "
+        "RETURNING id::text"
+    ).fetchone()[0]
+    chunk_id = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, %s, 5) RETURNING id::text",
+        (source_id, FAKE_PW),
+    ).fetchone()[0]
+    db.commit()
+    return source_id, chunk_id
+
+
+def _chunk_text(db: Any, chunk_id: str) -> str:
+    db.rollback()
+    return db.execute("SELECT text FROM cmap.chunk WHERE id = %s", (chunk_id,)).fetchone()[0]
+
+
+def test_missing_file_is_skipped(db: Any) -> None:
+    from brain.intake.ingest import screen_legacy_rows
+    from brain.storage import StorageError
+
+    _, chunk_id = _legacy_chunk(db)
+    screen_legacy_rows(db, storage=_OneFile(error=StorageError("gone", 404)))
+    assert "hunter" not in _chunk_text(db, chunk_id)
+
+
+@pytest.mark.parametrize("status", [500, 400, None, "timeout"])
+def test_storage_failure_blanks_nothing(db: Any, status: Any) -> None:
+    from brain.intake.ingest import screen_legacy_rows
+    from brain.storage import StorageError
+
+    error = httpx.ReadTimeout("slow") if status == "timeout" else StorageError("down", status)
+    _, chunk_id = _legacy_chunk(db)
+    store = _OneFile(f'[{{"text": "{FAKE_PW}"}}]'.encode(), error)
+    with pytest.raises(type(error)):
+        screen_legacy_rows(db, storage=store)
+    assert _chunk_text(db, chunk_id) == FAKE_PW
+    # Once storage answers again, the same run finds and cleans both.
+    store.error = None
+    screen_legacy_rows(db, storage=store)
+    assert b"hunter" not in store.data
+    assert "hunter" not in _chunk_text(db, chunk_id)
+
+
+@pytest.mark.parametrize("data", [FAKE_PW.encode(), b"\xff" + FAKE_PW.encode()])
+def test_unreadable_file_blanks_nothing(db: Any, data: bytes) -> None:
+    from brain.intake.ingest import screen_legacy_rows
+
+    source_id, chunk_id = _legacy_chunk(db)
+    with pytest.raises(ValueError, match=source_id) as error:
+        screen_legacy_rows(db, storage=_OneFile(data))
+    assert "hunter" not in str(error.value) and error.value.__suppress_context__
+    assert _chunk_text(db, chunk_id) == FAKE_PW
+
+
+@pytest.mark.parametrize(
+    ("code", "body", "status"),
+    [
+        (404, {}, 404),
+        (400, {"statusCode": "404", "message": "Object not found"}, 404),
+        (400, {"statusCode": "404", "message": "Bucket not found"}, None),
+        (400, {"statusCode": "400", "message": "bad"}, 400),
+        (503, None, 503),
+    ],
+)
+def test_storage_error_says_whether_the_file_is_missing(
+    code: int, body: dict[str, str] | None, status: int | None
+) -> None:
+    from brain.storage import StorageError, SupabaseStorage
+
+    store = SupabaseStorage("https://storage.example.test", "synthetic", "b")
+    store._client = httpx.Client(
+        base_url="https://storage.example.test",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(code, text="busy") if body is None
+            else httpx.Response(code, json=body)
+        ),
+    )
+    with pytest.raises(StorageError) as error:
+        store.download("cmap/x/thread.json")
+    assert error.value.status == status
