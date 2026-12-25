@@ -227,13 +227,11 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
     # Luna vision runs through Straitly (no batch tier, owner ruling 2026-12-11);
     # a batch already submitted before the switch is still collected.
     is_attachment = provider_item_type == "attachment"
-    if is_attachment and retracted_at is not None:
+    if (is_attachment and retracted_at is not None) or email_files.skip_unless_allowed(source_id):
         if payload.get(CHECKPOINT) is None:
             return None
         batch = AttachmentBatch(job, get_settings())
         return None if batch.abandon() else AttachmentReadDeferred()
-    if payload.get(CHECKPOINT) is None and email_files.skip_unless_allowed(source_id):
-        return None
     batch = AttachmentBatch(job, get_settings(), collect_only=True) if is_attachment else None
     # Finish collecting already-authorized work before reevaluating design context.
     if batch is not None and payload.get(CHECKPOINT) is not None:

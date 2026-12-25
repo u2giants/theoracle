@@ -13,7 +13,9 @@ from brain import decisions
 from brain.intake import email_files, message_files
 
 
-def _answer(monkeypatch: pytest.MonkeyPatch, choice: str | Exception) -> list[str]:
+def _answer(
+    monkeypatch: pytest.MonkeyPatch, choice: str | Exception | dict[str, str]
+) -> list[str]:
     """Stand in for the cheap model; returns the texts it was shown."""
     seen: list[str] = []
 
@@ -22,7 +24,10 @@ def _answer(monkeypatch: pytest.MonkeyPatch, choice: str | Exception) -> list[st
         assert set(questions["attachment"]["criteria"]) == set(email_files.CRITERIA)
         if isinstance(choice, Exception):
             raise choice
-        return {"answers": {"attachment": {"choice": choice}}}
+        result = choice
+        if isinstance(choice, dict):
+            result = next(value for name, value in choice.items() if repr(name) in state)
+        return {"answers": {"attachment": {"choice": result}}}
 
     monkeypatch.setattr(decisions, "decisions_available", lambda settings: True)
     monkeypatch.setattr(decisions, "post_decision", post)
@@ -64,14 +69,15 @@ def test_the_question_uses_the_owners_condition() -> None:
 def test_a_text_that_explains_the_work_lets_the_file_be_read(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen = _answer(monkeypatch, email_files.READ)
+    seen = _answer(monkeypatch, {"guide.xlsx": email_files.READ, "personal.xlsx": "not_operations"})
     graph = FakeGraph()
     item, row = _message(db, "g-yes", "conv-yes", T0)
     _body(db, item, "Attached is the new booking guide, please follow pages 4 to 6.")
-    graph.files["g-yes"] = [("a1", "x.xlsx", _sheet(1)), ("a2", "y.xlsx", _sheet(2))]
-    assert _capture(db, graph, row)["ready"] == 2
-    assert len(seen) == 1 and "booking guide" in seen[0]  # one question per email
-    assert "x.xlsx" not in seen[0]  # the name is not evidence
+    graph.files["g-yes"] = [("a1", "guide.xlsx", _sheet(1)), ("a2", "personal.xlsx", _sheet(2))]
+    assert _capture(db, graph, row)["ready"] == 1
+    assert len(seen) == 2 and all("booking guide" in state for state in seen)
+    assert _downloads(graph) == 1
+    assert _rows(db) == [("a1", "ready", None), ("a2", "gap", "not_relevant:not_operations")]
 
 
 @pytest.mark.parametrize("reason", ["routine_item", "no_indication", "not_operations"])
@@ -120,9 +126,10 @@ def test_without_an_answer_nothing_is_read_and_the_sweep_stops(
         _message(db, f"g-{n}", f"conv-{n}", T0 + timedelta(hours=n))
         graph.files[f"g-{n}"] = [(f"a{n}", "x.xlsx", _sheet(n))]
     with graph.client() as client:
-        report = message_files.sweep(db, client)
-    assert report["deferred"] == "JudgeUnavailableError"
-    assert len(seen) == 1 and _downloads(graph) == 0
+        for _ in range(4):
+            report = message_files.sweep(db, client)
+            assert report["deferred"] == "JudgeUnavailableError"
+    assert len(seen) == 4 and _downloads(graph) == 0
     # Both emails still wait: nothing is lost.
     assert db.execute(
         "SELECT count(*) FROM cmap.intake_item WHERE files_scanned_at IS NULL"
@@ -140,9 +147,14 @@ def test_a_file_already_read_stays_read(
     _, row = _message(db, "g-old", "conv-old", T0)
     graph.files["g-old"] = [("a1", "x.xlsx", _sheet(1))]
     _capture(db, graph, row)
+    _answer(monkeypatch, httpx.ConnectError("down"))
+    with pytest.raises(email_files.JudgeUnavailableError):
+        _capture(db, graph, row)
+    assert _downloads(graph) == 1
     _answer(monkeypatch, "routine_item")
     graph.files["g-old"].append(("a2", "y.xlsx", _sheet(2)))
     _capture(db, graph, row)
+    assert _downloads(graph) == 1
     assert _rows(db) == [
         ("a1", "ready", None),
         ("a2", "gap", "not_relevant:routine_item"),
@@ -203,7 +215,7 @@ def test_a_waiting_file_is_checked_before_every_reading_step(
         "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
     ).fetchone() == ("skipped", email_files.SKIPPED)
     assert db.execute(
-        "SELECT locator->>'email_text' FROM cmap.source_parent_link WHERE source_id = %s",
+        "SELECT locator->>'email_file_text' FROM cmap.source_parent_link WHERE source_id = %s",
         (source_id,),
     ).fetchone() == ("routine_item",)
 
@@ -248,7 +260,7 @@ def test_one_passing_email_or_a_teams_message_is_enough(
     monkeypatch.setattr(
         email_files,
         "judge",
-        lambda t: (
+        lambda t, **kw: (
             (t.endswith("p-2"), "explains_operations")
             if t.endswith("p-2")
             else (False, "routine_item")
@@ -257,7 +269,7 @@ def test_one_passing_email_or_a_teams_message_is_enough(
     assert email_files.may_read(source_id)
 
     db.execute(
-        'UPDATE cmap.source_parent_link SET locator = \'{"email_text": "no_text"}\''
+        'UPDATE cmap.source_parent_link SET locator = \'{"email_file_text": "no_text"}\''
     )
     db.commit()
     assert not email_files.may_read(source_id)
@@ -301,3 +313,19 @@ def test_other_sources_never_ask(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
         db.commit()
         assert email_files.may_read(source_id)
     assert seen == []
+
+
+def test_resumed_read_checks_before_collection(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain.read import pipeline
+
+    source_id = _stored(db, monkeypatch, "resume")
+    db.execute("""UPDATE cmap.source_parent_link SET locator =
+        locator || '{"email_text": "explains_operations"}'::jsonb""")
+    db.commit()
+    seen = _answer(monkeypatch, "not_operations")
+    monkeypatch.setattr(pipeline.AttachmentBatch, "collect", lambda *a: pytest.fail("collected"))
+    monkeypatch.setattr(type(storage), "download", lambda *a: pytest.fail("downloaded"))
+    pipeline.handle_read_source({"payload": {"source_id": source_id, pipeline.CHECKPOINT: {}}})
+    assert len(seen) == 1
