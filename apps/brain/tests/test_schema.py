@@ -66,6 +66,8 @@ EXPECTED_TABLES = {
     "correction",  # added by repair step G1 (sql/026_corrections.sql)
     "correction_note",  # added by sql/042_employee_corrections.sql
     "source_version",  # added by repair step D2 (sql/028_source_versions.sql)
+    "relation_fact",  # added by #1920 (sql/113_relation_fact.sql)
+    "relation_fact_dirty",  # added by #1920 (sql/113_relation_fact.sql)
     "chunk_kind",  # added by #1920 (sql/105_chunk_kind.sql)
     "process_flow",  # added by repair step E2 (sql/033_process_flows.sql)
     "flow_step",  # added by repair step E2 (sql/033_process_flows.sql)
