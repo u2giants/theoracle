@@ -47,6 +47,7 @@ from brain.corrections import (
     apply_renames,
     entity_key,
     entity_key_sets,
+    invalidate_function_counts,
     load_corrections,
     mention_key,
     record_correction,
@@ -409,6 +410,7 @@ def merge_entity(
             (into, key),
         )
         _repoint_references(conn, key, into)
+        invalidate_function_counts(conn, key)
         conn.execute(
             "DELETE FROM cmap.translation WHERE kind = 'entity' AND ref_id = %s", (key,)
         )

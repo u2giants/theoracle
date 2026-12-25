@@ -95,6 +95,7 @@ def _restore_session(conn: psycopg.Connection) -> None:
     """Undo a session limit a borrower set, before the next one gets it (#1921)."""
     if getattr(conn, "limits_set", False):
         conn.execute("RESET idle_in_transaction_session_timeout")
+        conn.execute("RESET statement_timeout")
         conn.commit()
         conn.limits_set = False
 

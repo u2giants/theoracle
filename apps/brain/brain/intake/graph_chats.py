@@ -31,6 +31,7 @@ from psycopg.types.json import Json
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, graph_pages, graph_token
 from brain.intake.clean import html_to_text
+from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import THREAD_GAP, resolve_people
@@ -189,6 +190,7 @@ def collect(
                 key = f"{chat.get('chatType') or 'unknown'}:{reason}"
                 stats.refused_by[key] = stats.refused_by.get(key, 0) + 1
                 continue
+            strip_passwords(msgs)
             stats.chats_read += 1
             chat_threads = split_threads(chat, msgs)
             stats.threads += len(chat_threads)
@@ -198,7 +200,14 @@ def collect(
     return threads
 
 
-_ITEM_SQL = """
+# The same message again, with a password already taken out of the stored copy.
+# The model may answer differently this time; an unchanged chat must not change.
+_KEEP = (
+    "COALESCE(cmap.intake_item.raw->>'etag' = EXCLUDED.raw->>'etag' "
+    f"AND strpos(cmap.intake_item.body_text, '{PASSWORD_REMOVED}') > 0, false)"
+)
+
+_ITEM_SQL = f"""
 INSERT INTO cmap.intake_item
   (origin, external_id, thread_key, author_ref, sent_at, body_text, raw, content_hash,
    drop_reason)
@@ -208,14 +217,15 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
   thread_key = EXCLUDED.thread_key,
   author_ref = EXCLUDED.author_ref,
   sent_at = EXCLUDED.sent_at,
-  body_text = EXCLUDED.body_text,
+  body_text = CASE WHEN {_KEEP} THEN cmap.intake_item.body_text ELSE EXCLUDED.body_text END,
   -- An edit can add or remove files (#1545); a reaction cannot.
   files_scanned_at = CASE
     WHEN cmap.intake_item.raw->'body' IS DISTINCT FROM EXCLUDED.raw->'body'
       OR cmap.intake_item.raw->'attachments' IS DISTINCT FROM EXCLUDED.raw->'attachments'
     THEN NULL ELSE cmap.intake_item.files_scanned_at END,
-  raw = EXCLUDED.raw,
-  content_hash = EXCLUDED.content_hash,
+  raw = CASE WHEN {_KEEP} THEN cmap.intake_item.raw ELSE EXCLUDED.raw END,
+  content_hash = CASE WHEN {_KEEP} THEN cmap.intake_item.content_hash
+    ELSE EXCLUDED.content_hash END,
   drop_reason = COALESCE(EXCLUDED.drop_reason, cmap.intake_item.drop_reason),
   collected_at = now()
 -- A row blanked by the secret rule (step 1.4) is never written back.
