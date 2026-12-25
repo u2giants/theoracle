@@ -260,6 +260,18 @@ def test_a_department_card_keeps_its_newest_text_after_a_newer_build(
     db.commit()
     assert cards() == before
 
+    # Not once something it rests on is closed to the company.
+    db.execute(
+        "UPDATE cmap.community SET source_ids = ARRAY[%s::uuid] WHERE level = 1",
+        (seeded["transcript_id"],),
+    )
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s",
+        (seeded["transcript_id"],),
+    )
+    db.commit()
+    assert cards() == {}
+
 
 def test_function_cards_read_the_stored_name_counts(
     seeded_with_issues: dict[str, Any],
