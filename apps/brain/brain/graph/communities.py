@@ -1733,7 +1733,10 @@ def _render_report_block(
             seen_display.add(key)
             extra = repeat_counts[key] - 1
             suffix = f" (+{extra} similar)" if extra > 0 else ""
-            lines.append(f"- [{kind}] {raw_text}{suffix}")
+            # #2448: with only the report's pooled list below, the writer of a
+            # parent report had to guess which id stands behind which finding.
+            cited = f" (source_ids: {', '.join(deduped[key])})" if deduped[key] else ""
+            lines.append(f"- [{kind}] {raw_text}{suffix}{cited}")
         aliases = sorted(
             {
                 uuid_to_alias.get(str(sid), str(sid))
