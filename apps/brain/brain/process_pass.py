@@ -43,7 +43,11 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, bulk_read, get_pool, insert_job
 from brain.extract.normalize import normalize_name
-from brain.flow_words import follow_rebuilt_conversations, still_shared
+from brain.flow_words import (
+    follow_rebuilt_conversations,
+    forget_flow_words,
+    still_shared,
+)
 from brain.llm import is_billing_refusal, message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -173,13 +177,12 @@ def parse_process_json(content: str) -> dict[str, Any]:
 
 @dataclass
 class EntityInfo:
-    """One extracted entity with its verbatim quotes from this source."""
+    """One extracted entity of this source."""
 
     key: str
     entity_id: str
     entity_type: str
     name: str
-    quotes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -308,12 +311,10 @@ def _load_context(conn: Any, source_id: str) -> SourceContext:
         (source_id, list(INVENTORY_TYPES)),
     ).fetchall()
     groups: dict[str, dict[str, Any]] = {}
-    for _mention_id, entity_type, surface, quote, entity_id, _chunk_id in mentions:
-        group = groups.setdefault(
-            str(entity_id),
-            {"entity_type": str(entity_type), "name": str(surface), "quotes": []},
+    for _mention_id, entity_type, surface, _quote, entity_id, _chunk_id in mentions:
+        groups.setdefault(
+            str(entity_id), {"entity_type": str(entity_type), "name": str(surface)}
         )
-        group["quotes"].append(str(quote))
     # Deterministic key order: reading order of each entity's first quote.
     first_seen: dict[str, tuple[int, int, str, str]] = {}
     for _mention_id, entity_type, surface, quote, entity_id, chunk_id in mentions:
@@ -336,7 +337,6 @@ def _load_context(conn: Any, source_id: str) -> SourceContext:
                 entity_id=entity_id,
                 entity_type=str(group["entity_type"]),
                 name=str(group["name"]),
-                quotes=list(dict.fromkeys(group["quotes"])),
             )
         )
 
@@ -535,8 +535,8 @@ def _call_model(context: SourceContext, settings: Settings) -> dict[str, Any]:
             {
                 "key": item.key,
                 "type": item.entity_type,
+                # Its quotes stand in the evidence, once.
                 "name": item.name,
-                "quotes": item.quotes,
             }
             for item in context.entities
         ],
@@ -557,18 +557,16 @@ def _attribute_process(
     """The Process entity this flow belongs to (never invented).
 
     1. a cited ``process_key`` that resolves to a Process entity;
-    2. the source's single Process entity;
-    3. the Process entity with the name closest to the title: the same name, or
+    2. the Process entity with the name closest to the title: the same name, or
        one of the two holds all words of the other, in order and at least two.
        A single word such as "update" or "request" says too little.
+
+    Not the source's only Process entity: a document can name one in passing (#520).
     """
     key = _text(payload.get("process_key"))
     info = context.entity_by_key.get(key)
     if info is not None and info.entity_type == PROCESS_TYPE:
         return info.entity_id
-    processes = [item for item in context.entities if item.entity_type == PROCESS_TYPE]
-    if len(processes) == 1:
-        return processes[0].entity_id
     title = normalize_name(_text(payload.get("title")) or context.title, PROCESS_TYPE)
     if not title:
         return None
@@ -1105,6 +1103,16 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
     )
 
 
+def _leave_former_flow(conn: Any, source_id: str, process_entity_id: str | None) -> None:
+    """Take a source read before out of the flow it no longer belongs to."""
+    if conn.execute(
+        "SELECT 1 FROM cmap.process_flow WHERE %s::uuid = ANY(sources) "
+        "AND process_entity_id IS DISTINCT FROM %s::uuid LIMIT 1",
+        (source_id, process_entity_id),
+    ).fetchone():
+        forget_flow_words(conn, [source_id])
+
+
 # --------------------------------------------------------------------- runs
 
 
@@ -1257,25 +1265,35 @@ def run_process_pass(
             if not still_shared(conn, target):
                 stats["skipped"] += 1  # withdrawn or closed during the model call
                 continue
-            process_entity_id = _attribute_process(payload, context, conn)
+            about_work = payload.get("about") != "other"
+            process_entity_id = (
+                _attribute_process(payload, context, conn) if about_work else None
+            )
+            # Work whose name was not found keeps the place it had.
+            if process_entity_id or not about_work:
+                _leave_former_flow(conn, target, process_entity_id)
             if process_entity_id is None:
                 _record_process_notes(
                     conn,
                     target,
                     {
                         "prompt_hash": prompt_hash,
-                        "status": "skipped",
-                        "reason": "no_process_entity",
-                        "steps": 0,
+                        # "unnamed": it shows how work is done, but no known process
+                        # fits. Kept out of answers and found again by this status;
+                        # its words stay out, as nothing clears them here (#520).
+                        "status": "unnamed" if about_work else "skipped",
+                        "reason": "no_process_entity" if about_work else "not_a_way_of_working",
+                        "steps": len(steps) if about_work else 0,
                         "drop_reasons": drops,
                     },
                 )
                 conn.commit()
                 stats["skipped"] += 1
                 stats["dropped"] += sum(drops.values())
-                logger.warning(
-                    "process_pass source=%s skipped: no Process entity (drops=%s)",
+                logger.info(
+                    "process_pass source=%s skipped: about_work=%s drops=%s",
                     target,
+                    about_work,
                     drops,
                 )
                 continue
@@ -1323,7 +1341,10 @@ def handle_process_pass(job: dict[str, Any]) -> None:
     source_id = str(payload.get("source_id") or "") or None
     repointed = 0 if source_id else follow_rebuilt_conversations()
     limit = int(payload.get("limit") or MAX_SOURCES_PER_RUN)
-    stats = {**run_process_pass(source_id=source_id, limit=limit), "steps_repointed": repointed}
+    stats = {
+        **run_process_pass(source_id=source_id, limit=limit),
+        "steps_repointed": repointed,
+    }
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

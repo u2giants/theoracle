@@ -911,6 +911,7 @@ def test_the_sweep_takes_flowcharts_and_texts_that_name_a_process_and_steps(db: 
 
     assert titles() == {"flows whole", "flows chart"}
     # A file sent with a message is read only once it passed the private-paper check.
+    db.execute("UPDATE cmap.source SET kind = 'pdf' WHERE id = %s", (chart,))
     for check in (None, "private", "passed"):
         db.execute(
             "UPDATE cmap.source SET origin = 'email', provider_item_type = 'attachment', "
@@ -965,6 +966,70 @@ def test_a_sweep_that_leaves_documents_queues_the_next(
     assert run({}) == 0
     assert run({"runs_per_day": 7}) == 1
     assert run({"runs_per_day": 7}) == 0
+
+
+def test_what_says_nothing_about_how_work_is_done_leaves_the_flows(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#520: the status of one order had become steps of a process."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
+    get_settings.cache_clear()
+    names = ["Check order", "Enter order"]
+    first = _seed_flow_source(db, "rules", "Order entry", names)
+    ids = first["entity_ids"]
+    status = _seed_flow_source(db, "status", "Order entry", [*names, "Ship"], ids)["source_id"]
+    db.commit()
+    other: set[str] = set()
+
+    def builder(entities: list[dict], evidence: list[dict], prompt: str) -> dict[str, Any]:
+        if any(f"SOURCE: flows {tag}" in prompt for tag in other):
+            return {"about": "other"}
+        steps = [item for item in entities if item["type"] == "Step"]
+        return {
+            "about": "way_of_working", "title": "Order entry", "trigger": "", "outcome": "",
+            "process_key": next(i["key"] for i in entities if i["type"] == "Process"),
+            "steps": [_grounded_step(s, evidence, n) for n, s in enumerate(steps, start=1)],
+        }
+
+    def flow() -> tuple[set[str], set[str]]:
+        steps = {str(name) for _ordinal, name, _branch in _flow_rows(db)}
+        row = db.execute("SELECT sources::text[] FROM cmap.process_flow").fetchone()
+        db.commit()
+        return steps, set(row[0])
+
+    fake = fake_process_pass(monkeypatch, builder)
+    handle_process_pass({"payload": {}})
+    assert flow() == ({*names, "Ship"}, {first["source_id"], status})
+
+    # Read again with new instructions, the status is no way of working.
+    db.execute(
+        "UPDATE cmap.source SET read_notes = "
+        "jsonb_set(read_notes, '{process_pass,prompt_hash}', '\"old\"')"
+    )
+    db.commit()
+    other.add("status")
+    asked = len(fake.prompts)
+    handle_process_pass({"payload": {}})
+    assert len(fake.prompts) - asked == 2
+    assert flow() == (set(names), {first["source_id"]})
+    marks = dict(
+        db.execute(
+            "SELECT id::text, read_notes->'process_pass'->>'reason' FROM cmap.source "
+            "WHERE read_notes ? 'process_pass'"
+        ).fetchall()
+    )
+    db.commit()
+    assert marks == {first["source_id"]: None, status: "not_a_way_of_working"}
+
+    # Work that fits no known process is kept apart, not lost, and is in no flow.
+    unnamed = _seed_flow_source(db, "unnamed", "Glue lids", ["Heat glue", "Press lid"])["source_id"]
+    monkeypatch.setattr(process_pass_mod, "_attribute_process", lambda *_: None)
+    handle_process_pass({"payload": {"source_id": unnamed}})
+    mark = db.execute(
+        "SELECT read_notes->'process_pass' FROM cmap.source WHERE id = %s", (unnamed,)
+    ).fetchone()[0]
+    assert (mark["status"], mark["steps"]) == ("unnamed", 2)
+    assert flow() == (set(names), {first["source_id"]})
 
 
 def test_a_flow_without_its_own_process_goes_to_the_closest_name(db: Any) -> None:

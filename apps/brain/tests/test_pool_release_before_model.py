@@ -133,7 +133,7 @@ def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
     )
     good = [name for name in names if name != "s1"]
     assert pairs == [(name, name) for name in good]  # each answer with its own document
-    assert notes == [(name, "failed" if name == "s1" else "skipped") for name in names]
+    assert notes == [(name, "failed" if name == "s1" else "unnamed") for name in names]
     assert (stats["skipped"], stats["failed"]) == (len(good), 1)
     assert set(held) == {0}
 
@@ -152,7 +152,7 @@ def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
     with pytest.raises(process_pass.ProcessPassError) as refused:
         process_pass.run_process_pass(settings=SimpleNamespace(brain_process_pass_parallel=4))
     assert refused.value is refusal
-    assert notes == [("s1", "skipped"), ("s2", "skipped"), ("s3", "skipped")]
+    assert notes == [("s1", "unnamed"), ("s2", "unnamed"), ("s3", "unnamed")]
 
 
 def test_pending_chunks_is_bounded_with_timeout(monkeypatch: Any):

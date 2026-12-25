@@ -86,6 +86,7 @@ def _flow_builder(person_surface: str):  # type: ignore[no-untyped-def]
         del prompt
         return {
             "title": PROCESS,
+            "process_key": _pick(entities, PROCESS)["key"],
             "trigger": "artwork is final",
             "outcome": "licensor has the artwork",
             "steps": [
