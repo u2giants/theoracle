@@ -177,3 +177,41 @@ def test_refused_calls_do_not_use_up_the_job_limit(monkeypatch: pytest.MonkeyPat
     flat._frontier_flat("text", counters)
     with pytest.raises(flat.FlatCapReached):
         flat._frontier_flat("text", counters)
+
+
+def test_the_model_never_sees_columns_that_say_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """60 cells with three filled in made the model think until it had no room to answer (#2324)."""
+    header, first, second = ([""] * 60 for _ in range(3))
+    header[0], header[1] = "Vendor Name:", "OAK PRINTS"
+    first[20], first[21], first[40] = "0", "#DIV/0!", "Wall \\| Art"
+    second[1], second[21] = "#N/A", "#DIV/0!"
+    text = "Sheet: Quote\n" + _table(header, first, second)
+    assert tables.without_blank_columns(text) == (
+        "Sheet: Quote\n| Vendor Name: | OAK PRINTS |  |  |\n| --- | --- | --- | --- |\n"
+        "|  |  | 0 | Wall \\| Art |\n|  | #N/A |  |  |"
+    ), "every other cell keeps its column and its exact text"
+
+    sent: list[str] = []
+
+    def answer(messages: list[dict[str, Any]], _settings: Any) -> dict[str, Any]:
+        sent.append(messages[0]["content"])
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    monkeypatch.setattr(flat, "_post_chat", answer)
+    flat._frontier_flat(text, flat._CallCounters(get_settings()))
+    assert "|  |  | 0 | Wall \\| Art |" in sent[0] and "#DIV/0!" not in sent[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "no table here",
+        _table(["Name", "Role"], ["Ann", ""]),
+        _table(["", ""], ["", "#N/A"]),
+        "| a |  |\n| --- | --- |\n| b |",
+        "| a |  |\n| --- | --- |\n| b | first line\nsecond line |",
+    ],
+    ids=["prose", "nothing blank", "all blank", "other width", "broken row"],
+)
+def test_text_that_cannot_be_lined_up_is_sent_as_it_is(text: str) -> None:
+    assert tables.without_blank_columns(text) == text

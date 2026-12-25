@@ -40,7 +40,7 @@ from brain.extract.structured import (
     map_tabular_source,
     parse_clickup_header,
 )
-from brain.extract.tables import save_plan, source_plan
+from brain.extract.tables import save_plan, source_plan, without_blank_columns
 from brain.intake import email_files
 from brain.job_usage import record_job_usage
 from brain.llm import (
@@ -460,7 +460,7 @@ def _call_decision_classify(
 def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
     """Run the frontier fallback prompt over one chunk."""
     counters.frontier_allowed()
-    prompt = load_flat_prompt().replace("{{chunk_text}}", text)
+    prompt = load_flat_prompt().replace("{{chunk_text}}", without_blank_columns(text))
     messages = [{"role": "user", "content": prompt}]
     try:
         body = _post_chat(messages, counters.settings)
