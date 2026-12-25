@@ -589,6 +589,21 @@ def test_reference_attachment_checks_permission(db: Any, storage: Any) -> None:
     assert _capture(db, "r5", named, reference=True)["ready"] == 1
 
 
+@pytest.mark.parametrize("reference", [False, True])
+def test_q65_files_open_to_the_sender_or_the_company_are_read(
+    db: Any, storage: Any, reference: bool
+) -> None:
+    """Owner decision Q65 (2026-12-24): never narrow this to company-wide files.
+
+    Answers may use both; ``test_teams_privacy.py`` proves nobody reads them.
+    The message holds the plain file address, not the sharing link.
+    """
+    only_sender = FakeShares(owner="emp-1")
+    company = FakeShares(grants=[ORG_LINK], owner="emp-3")
+    assert _capture(db, "q1", only_sender, reference=reference)["ready"] == 1
+    assert _capture(db, "q2", company, reference=reference)["ready"] == 1
+
+
 def test_company_wide_link_is_stored(db: Any, storage: Any) -> None:
     shares = FakeShares(grants=[ORG_LINK], owner="emp-3")
     assert _capture(db, "r6", shares)["ready"] == 1

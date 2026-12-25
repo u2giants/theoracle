@@ -89,7 +89,6 @@ module = [
   "brain.extract.events",
   "brain.extract.flat",
   "brain.extract.order_history",
-  "brain.extract.relations",
   "brain.extract.structured",
   "brain.extract.tables",
   "brain.function_assign",
