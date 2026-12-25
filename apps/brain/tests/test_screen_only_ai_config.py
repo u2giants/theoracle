@@ -250,7 +250,7 @@ def test_missing_routes_function_is_quiet(
     assert seats.shared_model_routes(settings) == {}
     assert _warnings(caplog) == []
     assert state["violations"] == []
-    assert 3500 < seats._shared_next_attempt_at - time.monotonic() <= 3600
+    assert seats._SHARED_CACHE_SECONDS - 100 < seats._shared_next_attempt_at - time.monotonic() <= 3600
 
 
 @pytest.mark.parametrize("path", ["database", "web"])
