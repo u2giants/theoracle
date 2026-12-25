@@ -55,3 +55,13 @@ export function LoadState({ error, loading }: { error: string | null; loading: b
   if (loading) return <p className="text-sm text-muted-foreground">Loading…</p>;
   return null;
 }
+
+/** A report kept while it waits to be rewritten from a replaced file (#1921). */
+export function RewritingNotice({ show }: { show?: boolean }) {
+  if (!show) return null;
+  return (
+    <p className="text-sm text-muted-foreground" data-testid="report-rewriting">
+      Being rewritten: a source file was replaced.
+    </p>
+  );
+}

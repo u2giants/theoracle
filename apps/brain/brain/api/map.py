@@ -207,7 +207,8 @@ def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
         if version is None:
             return {"company": None, "graph_version": None}
         row = conn.execute(
-            "SELECT id, title, report_md, findings FROM cmap.community "
+            "SELECT id, title, report_md, findings, rewrite_sources IS NOT NULL "
+            "FROM cmap.community "
             "WHERE level = 2 AND graph_version = %s ORDER BY created_at DESC LIMIT 1",
             (version,),
         ).fetchone()
@@ -221,6 +222,7 @@ def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
             "title": str(row[1] or title),
             "summary": summary,
             "report_md": str(row[2] or ""),
+            "rewriting": bool(row[4]),
             "issues": issues,
         },
         "graph_version": version,
@@ -408,7 +410,8 @@ def get_function_detail(
     with get_pool().connection() as conn:
         function = _function_by_ref(conn, ref.strip())
         row = conn.execute(
-            "SELECT id, title, report_md, findings, graph_version FROM cmap.community "
+            "SELECT id, title, report_md, findings, graph_version, "
+            "rewrite_sources IS NOT NULL FROM cmap.community "
             "WHERE function_id = %s AND level = 1 ORDER BY graph_version DESC LIMIT 1",
             (function["id"],),
         ).fetchone()
@@ -422,6 +425,7 @@ def get_function_detail(
                 "title": str(row[1] or function["name"]),
                 "summary": summary,
                 "report_md": str(row[2] or ""),
+                "rewriting": bool(row[5]),
                 "findings": _with_sources(conn, _findings(row[3]), user.employee_id),
             }
             for sub in conn.execute(
@@ -561,7 +565,8 @@ def get_community(
     with get_pool().connection() as conn:
         row = conn.execute(
             "SELECT id, level, parent_id, title, report_md, findings, entity_ids, "
-            "graph_version FROM cmap.community WHERE id = %s",
+            "graph_version, rewrite_sources IS NOT NULL "
+            "FROM cmap.community WHERE id = %s",
             (key,),
         ).fetchone()
         if row is None:
@@ -582,6 +587,7 @@ def get_community(
         "title": str(row[3] or "Untitled area"),
         "summary": summary,
         "report_md": str(row[4] or ""),
+        "rewriting": bool(row[8]),
         "findings": findings,
         "graph": graph,
         "graph_version": int(row[7]),
