@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-25 | Finding private talk in email and chats | Muse Ember 1.1, GLM-5.3 Flash | Ship the rule on Muse Ember only; GLM cut too much business from Teams chats. On email both did well: all 18 private conversations caught in every run, none of 4 business ones marked. | [Results and archive](2026-12-25-private-messages.md) |
 | 2026-12-25 | Checking that an answer's sentence is supported | Muse Ember 1.1; GLM-5.3 Flash at default and low effort | Keep Ember: 2 overreaching sentences accepted against 11 and 28, no empty replies | [Record](2026-12-25-answer-sentence-check.md) |
 | 2026-12-25 | Reading wide, almost blank table rows | Muse Ember 1.1 at low and minimal effort, with and without blank columns; GLM-5.3 Flash | Leave out the blank columns: 25 of 27 rows answered, against none. Minimal effort only for the second try. | [Results and archive](2026-12-25-blank-table-rows.md) |
 | 2026-12-25 | Deciding whether practice differs from a written rule | Old and new prompt wording on GPT-6 Luna | Ship the new wording: 0 of 31 false gaps against 12, and all 8 real gaps found. A second wording the same day also drops pairs about two different acts. | [Results and archive](2026-12-25-rule-against-practice.md) |

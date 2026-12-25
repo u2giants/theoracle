@@ -54,7 +54,12 @@ from brain.intake.business_rules import (
     maybe_queue_business_rules_sync,
 )
 from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
-from brain.intake.ingest import handle_intake_ingest, maybe_queue_intake
+from brain.intake.ingest import (
+    handle_cut_private_messages,
+    handle_intake_ingest,
+    maybe_queue_intake,
+)
+from brain.intake.private_talk import handle_check_private_messages
 from brain.intake.retract import handle_entity_orphans
 from brain.interview import conversation as conversation_mod
 from brain.interview.converse import handle_interview_reply
@@ -132,6 +137,8 @@ HANDLERS: dict[str, Handler] = {
     "consultant_refresh": handle_consultant_refresh,
     "eval_draft": handle_eval_draft,
     "count_private_descriptions": handle_count_private_descriptions,
+    "check_private_messages": handle_check_private_messages,
+    "cut_private_messages": handle_cut_private_messages,
 }
 
 # Kinds whose permanent failure must still get the employee a reply (#604).
@@ -289,6 +296,8 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "consultant_refresh",
     # A count in 10-minute runs; each would wait behind the same backlog (#520).
     "count_private_descriptions",
+    "check_private_messages",
+    "cut_private_messages",
 )
 
 

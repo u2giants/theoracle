@@ -164,10 +164,11 @@ def _clean_cmap() -> None:
             "cmap.entity_recount, cmap.ai_cost_daily CASCADE"
         )
         conn.execute(
-            "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "
-            "VALUES (true, false, NULL, NULL) "
+            "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by, private_talk_since) "
+            "VALUES (true, false, NULL, NULL, 'infinity') "
             "ON CONFLICT (id) DO UPDATE SET draining = false, reason = NULL, "
-            "updated_by = NULL, updated_at = now(), known_names_after = NULL"
+            "updated_by = NULL, updated_at = now(), known_names_after = NULL, "
+            "private_talk_since = 'infinity'"  # test_private_talk.py moves it
         )
         conn.commit()
     clear_seat_cache()
