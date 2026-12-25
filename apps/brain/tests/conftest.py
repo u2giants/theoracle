@@ -136,8 +136,8 @@ def _brain_env() -> None:
 @pytest.fixture(autouse=True)
 def _clean_cmap() -> None:
     """Empty the intake tables so every test starts from zero sources."""
-    from brain.answer.answer import flush_traces
     from brain import versions
+    from brain.answer.answer import flush_traces
 
     flush_traces()
     versions._recomputed_at = None

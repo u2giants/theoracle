@@ -19,9 +19,9 @@ from conftest import fake_embeddings
 from fastapi.testclient import TestClient
 from psycopg.types.json import Json
 
+from brain import migrate, versions
 from brain.answer import answer as answer_mod
 from brain.answer.answer import answer_question
-from brain import migrate, versions
 from brain.config import get_settings
 from brain.embed import vector_literal
 from brain.graph import project as graph_project
