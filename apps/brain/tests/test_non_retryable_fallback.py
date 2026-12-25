@@ -469,3 +469,48 @@ def test_json_repair_doubles_the_budget_really_sent(monkeypatch: pytest.MonkeyPa
         settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", parse=parse,
     )
     assert budgets == [llm._META_EMBER_MIN_TOKENS, 2 * llm._META_EMBER_MIN_TOKENS]
+
+
+def _empty_then(monkeypatch: pytest.MonkeyPatch, fallback_reply: str | None) -> list[str]:
+    sent: list[str] = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        model = kwargs["json"]["model"]
+        sent.append(model)
+        content = None if "muse-ember" in model else fallback_reply
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "length", "message": {"content": content}}],
+            "usage": {"completion_tokens": 900, "completion_tokens_details": {"reasoning_tokens": 900}},
+        })
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    return sent
+
+
+def _ask_ember() -> dict[str, Any]:
+    return llm.post_chat_with_rescue(
+        {"model": "meta-direct/muse-ember-1.1", "messages": []}, settings=_settings(),
+        timeout=1, error_cls=RuntimeError, label="test", stage="resolve",
+    )
+
+
+def test_second_empty_reply_goes_once_to_the_fallback_model(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="brain.llm")
+    sent = _empty_then(monkeypatch, "ok")
+    assert llm.message_content(_ask_ember()) == "ok"
+    assert sent == ["muse-ember-1.1", "muse-ember-1.1", "gpt-5-nano"]
+    # The next passage still tries its own model first: an empty reply is not an outage.
+    assert not llm.model_route_breaker_open(llm.META_BASE_URL, "muse-ember-1.1")
+    record = json.loads(caplog.messages[0].split(" ", 1)[1])
+    assert (record["finish_reason"], record["completion_tokens"], record["reasoning_tokens"]) == (
+        "length", 900, 900,
+    )
+
+
+def test_fallback_model_that_is_also_empty_still_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _empty_then(monkeypatch, None)
+    with pytest.raises(RuntimeError, match="no message content"):
+        _ask_ember()
+    assert len(sent) == 4
