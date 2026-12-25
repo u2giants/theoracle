@@ -207,3 +207,16 @@ def test_the_disagreements_page_reads_all_names_at_once(
     rows = cx.list_rows(conn)
     assert rows and rows[0]["entities"]
     assert conn.execute.call_count == 2
+
+
+def test_the_real_conflicts_can_be_read_without_the_history(
+    teams: dict[str, str], db: Any
+) -> None:
+    """#1920: the page shows the few conflicts before the long history is read."""
+    everything = cx.list_rows(db)
+    conflicts = cx.list_rows(db, timeline=False)
+    history = cx.list_rows(db, timeline=True)
+    assert {r["kind"] for r in history} == {"changed_over_time"}
+    assert conflicts and "changed_over_time" not in {r["kind"] for r in conflicts}
+    assert {r["id"] for r in everything} == {r["id"] for r in [*conflicts, *history]}
+    assert len(everything) == len(conflicts) + len(history)
