@@ -145,7 +145,7 @@ _TRACE_COLUMNS = (
     "id::text, created_at, surface, employee_id::text, mode_used, lens, "
     "functions_consulted, strategies_fired, candidates_retrieved, "
     "items_kept_in_budget, items_dropped_by_budget, context_tokens, "
-    "supported_share, latency_ms"
+    "supported_share, latency_ms, text_cleared_at"
 )
 
 
@@ -166,6 +166,8 @@ def _trace_row(row: Any, full: bool) -> dict[str, Any]:
         "context_tokens": row[11],
         "supported_share": row[12],
         "latency_ms": row[13],
+        # Set once a document it names was withdrawn: ids stay, titles are gone.
+        "text_cleared_at": row[14].isoformat() if row[14] else None,
     }
     if full:
         out.update(

@@ -646,9 +646,14 @@ def test_global_map_reduce_over_many_reports(
     assert {str(source_id) for source_id in ids} == set(sources)
     assert "Point 0 about the flow" not in str(candidates)
     retract_or_delete_source_data(db, [sources[0]])
-    assert db.execute(
-        "SELECT id FROM cmap.answer_trace WHERE id = %s", (trace_id,)
-    ).fetchone() is None
+    kept, items, cleared = db.execute(
+        "SELECT source_ids, candidates_retrieved, text_cleared_at IS NOT NULL "
+        "FROM cmap.answer_trace WHERE id = %s",
+        (trace_id,),
+    ).fetchone()
+    assert cleared and kept == ids
+    assert [item["id"] for item in items] == [item["id"] for item in candidates]
+    assert not any("title" in item for item in items)
 
 
 def test_graph_timeout_degrades_local_answer(

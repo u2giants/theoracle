@@ -380,7 +380,13 @@ def remove_occurrence(
 
 
 def _withdraw(
-    conn: Any, item_id: str, reason: str, origin: str, evidence: dict[str, Any]
+    conn: Any,
+    item_id: str,
+    reason: str,
+    origin: str,
+    evidence: dict[str, Any],
+    *,
+    identical: bool = True,
 ) -> None:
     row = conn.execute(
         "UPDATE cmap.intake_item SET withdrawal_reason = %s, withdrawal_scope = 'message', "
@@ -400,15 +406,20 @@ def _withdraw(
             (item_id,),
         )
     retract_intake_item(conn, ORIGIN, row[0])
-    if reason == "mandatory_erasure":
-        _erase_identical(conn, item_id, origin, evidence)
+    if reason == "mandatory_erasure" and identical:
+        waiting = [item_id]
+        while waiting:
+            waiting += _erase_identical(conn, waiting.pop(), origin, evidence)
 
 
-def _erase_identical(conn: Any, item_id: str, origin: str, evidence: dict[str, Any]) -> None:
+def _erase_identical(
+    conn: Any, item_id: str, origin: str, evidence: dict[str, Any]
+) -> list[str]:
     """Erase the same message in conversations that ever shared a source with this one.
 
     Their own copy repeats the erased text, so it must not stay, come back or
-    return beside a later reply. Their other messages are kept (#2330, #2371).
+    return beside a later reply. Their other messages are kept (#2330, #2371),
+    the same words sent at another time too. Returns the ids it erased.
     """
     thread_key = conn.execute(
         "SELECT thread_key FROM cmap.intake_item WHERE id = %s", (item_id,)
@@ -416,6 +427,7 @@ def _erase_identical(conn: Any, item_id: str, origin: str, evidence: dict[str, A
     twins = conn.execute(
         "SELECT i.id::text FROM cmap.intake_item e JOIN cmap.intake_item i "
         "ON i.origin = e.origin AND i.thread_key <> e.thread_key "
+        "AND COALESCE(i.sent_at = e.sent_at, true) "
         # Imported mail has no sender address.
         "AND COALESCE(i.author_ref = e.author_ref, true) AND (i.body_text = e.body_text "
         "OR i.raw->'uniqueBody'->>'content' = e.raw->'uniqueBody'->>'content') "
@@ -431,7 +443,8 @@ def _erase_identical(conn: Any, item_id: str, origin: str, evidence: dict[str, A
     ).fetchall()
     for (twin,) in twins:
         _invalidate_item_sources(conn, twin, explicit_revocation=True)
-        _withdraw(conn, twin, "mandatory_erasure", origin, evidence)
+        _withdraw(conn, twin, "mandatory_erasure", origin, evidence, identical=False)
+    return [twin for (twin,) in twins]
 
 
 def _clear_reports(conn: Any, where: str, params: tuple[Any, ...] = ()) -> int:

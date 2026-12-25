@@ -19,17 +19,19 @@ def test_trace_sources_include_rows_and_evidence_once() -> None:
     )
 
 
-def test_delayed_trace_skips_forgotten_source(monkeypatch) -> None:
+def test_delayed_trace_skips_erased_source(monkeypatch) -> None:
+    """A source gone for good leaves no record; a withdrawn one does (#2428)."""
     pool = MagicMock()
     monkeypatch.setattr(answer_mod, "get_pool", lambda: pool)
     conn = pool.connection.return_value.__enter__.return_value
     ids = [str(UUID(int=1)), str(UUID(int=2))]
     conn.execute.return_value.fetchall.return_value = [(ids[0],)]
+    conn.execute.return_value.fetchone.return_value = (True,)
 
     answer_mod._write_trace({"source_ids": ids})
 
-    conn.execute.assert_called_once()
-    query, params = conn.execute.call_args.args
+    (query, params), (_erased, asked) = (call.args for call in conn.execute.call_args_list)
     assert "retracted_at IS NULL" in query and "FOR SHARE" in query
     assert params == (ids,)
+    assert asked["ids"] == [ids[1]]
     conn.commit.assert_not_called()

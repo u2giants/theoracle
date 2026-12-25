@@ -124,10 +124,14 @@ def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
             raise httpx.ConnectError("secret-host box-broken@example.test")
         if "box-hook@" in path and world.get("hook"):
             world["hook"]()
-        text = "zebra <https://t9.co/z>"
+        text = "zebra <https://t9.co/z>" if "othersite" in path else "zebra <https://t1.co/z>"
         if "words" in path:
-            text = "zebra changed <https://t9.co/z>"
-        full = "zebra other" if "longer" in path else "zebra <https://t9.co/z> history"
+            text = "zebra changed <https://t1.co/z>"
+        full = "zebra other" if "longer" in path else "zebra <https://t1.co/z> history"
+        if "othertail" in path:
+            full = "zebra <https://t9.co/z> history"
+        if "plain" in path:
+            full = text
         who = "Priya.new@example.test" if "renamed" in path else "PRIYA@example.test"
         mark = "2" if "secretly" in path else "0"
         return httpx.Response(
@@ -205,6 +209,12 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         _held(db, "half2", ["a", "b"]): ["deleted_by_someone"],
         _held(db, "marked", ["a", "secretly"]): ["marked_private"],
         _held(db, "nomark", ["a", "unmarked"]): ["mark_unknown"],
+        _held(db, "histories", ["a", "longer"]): ["full:copies_words_50"],
+        _held(db, "site", ["a", "othersite"]): ["links_other_site"],
+        _held(db, "tails", ["a", "othertail"]): ["links_other_site"],
+        _held(db, "tail", ["a", "othertail"], "zebra <https://t1.co/a> history"): [
+            "links_other_site"
+        ],
     }
     withdrawn = _held(db, "withdrawn", ["a"])
     db.execute(
@@ -322,7 +332,7 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
     assert not _usable_thread(db, "w")
     _run(mode=mode)
     assert _saved(db, mode)["would_release"] == [item]
-    assert _saved(db, mode)["held"] == {lost: ["deleted_by_someone"]}
+    assert _saved(db, mode)["held"] == {lost: ["deleted_by_someone", "source_deleted"]}
     assert _still_held(db) == {item, erased, lost}
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
     with pytest.raises(ValueError):
@@ -480,6 +490,11 @@ def test_undo_takes_a_restored_email_out_of_search_answers_and_pages(
     mode = "withdrawn_copy_release" if withdrawn else "held_copy_release"
     if withdrawn:
         db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+            "external_ref, retracted_at) "
+            "VALUES ('transcript', 't', 'old', 'old', 1, 'email', 'u', now())"
+        )
+        db.execute(
             "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
             "withdrawal_reason = 'unknown_legacy' WHERE id = %s",
             (item,),
@@ -599,3 +614,19 @@ def test_marked_mail_is_counted_without_reading_it(
         assert "subject" not in request.url.params["$select"]
     for shown in (json.dumps(report), caplog.text):
         assert not [word for word in PRIVATE if word.lower() in shown.lower()]
+
+
+def test_a_changed_copy_during_the_check_stops_the_release(
+    db: Any, boxes: dict[str, Any]
+) -> None:
+    """#2395: the same copy is recorded again, with other text, after it was read."""
+    item = _held(db, "swap", ["hook"])
+
+    def hook() -> None:
+        _copy(db, "swap", "hook", "zebra other words")
+        db.commit()
+
+    boxes["hook"] = hook
+    _run(act=True)
+    assert _saved(db)["held"] == {item: ["changed_meanwhile"]}
+    assert _still_held(db) == {item}

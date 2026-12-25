@@ -42,7 +42,12 @@ def _reset_jobs(db: Any) -> None:
         "UPDATE cmap.proactive_job SET enabled = false, last_run_at = NULL, "
         "max_usd_per_run = CASE WHEN key = 'doctor_remediate' THEN 1.0 ELSE 0.25 END"
     )
-    db.execute("UPDATE cmap.connector_state SET status = 'healthy', last_error = NULL")
+    # Seeded connectors never succeeded, so one with a roster entry left by another
+    # test file would be reported as stalled.
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'healthy', last_error = NULL, "
+        "last_success_at = now()"
+    )
     db.commit()
 
 
@@ -230,6 +235,36 @@ def test_daily_stream_anomalies_records_feed_without_teams(on, db, monkeypatch) 
         "SELECT invalidated_at IS NOT NULL FROM cmap.proactive_run "
         "WHERE job_key = 'daily_stream_anomalies'"
     ).fetchone()[0]
+
+
+def test_the_daily_digest_leaves_out_closed_documents(on, db, monkeypatch) -> None:
+    """A decision or term from a closed file is not listed, even while it is stored."""
+    monkeypatch.setattr(llm, "post_chat_with_rescue", FakeSummary())
+    closed, shared = _source(db, "doc-closed"), _source(db, "doc-open")
+    for name, sid in (("Closed", closed), ("Open", shared)):
+        chunk = _chunk(db, sid, name, embed=False)
+        db.execute(
+            "INSERT INTO cmap.decision_record (kind, title, summary, confidence, source_id, chunk_id, "
+            "quote) "
+            "VALUES ('decision', %s, 's', 0.9, %s, %s, 'q')",
+            (f"{name} decision", sid, chunk),
+        )
+        db.execute(
+            "INSERT INTO cmap.business_term (term, normalized_term, definition, "
+            "evidence_source_ids) VALUES (%s, %s, 'd', ARRAY[%s::uuid])",
+            (f"{name} term", name.lower(), sid),
+        )
+    db.execute("UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (closed,))
+    db.commit()
+    _enable(db, "daily_stream_anomalies")
+    assert pro.run_job("daily_stream_anomalies")["status"] == "done"
+    findings, sources = db.execute(
+        "SELECT findings, source_ids::text[] FROM cmap.proactive_run"
+    ).fetchone()
+    assert {f["text"] for f in findings if f["type"] in ("new_precedent", "glossary_drift")} == {
+        "Open decision", "Open term",
+    }
+    assert sources == [shared]
 
 
 def test_role_change_queues_open_question_only(on, db, monkeypatch) -> None:

@@ -516,9 +516,10 @@ def test_revocation_removes_derived_evidence(db: Any) -> None:
     ).fetchone() == ("quarantined", "quarantined")
     assert (
         db.execute(
-            "SELECT count(*) FROM cmap.answer_trace WHERE question_hash = 'h_rev'"
+            "SELECT text_cleared_at IS NOT NULL FROM cmap.answer_trace "
+            "WHERE question_hash = 'h_rev'"
         ).fetchone()[0]
-        == 0
+        is True
     )
 
     # Sibling source and its derived records stay intact.
@@ -532,9 +533,10 @@ def test_revocation_removes_derived_evidence(db: Any) -> None:
     )
     assert (
         db.execute(
-            "SELECT count(*) FROM cmap.answer_trace WHERE question_hash = 'h_keep'"
+            "SELECT text_cleared_at IS NULL FROM cmap.answer_trace "
+            "WHERE question_hash = 'h_keep'"
         ).fetchone()[0]
-        == 1
+        is True
     )
 
 

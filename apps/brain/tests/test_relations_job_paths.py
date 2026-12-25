@@ -12,6 +12,7 @@ import json
 import re
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from conftest import fake_embeddings
@@ -573,6 +574,25 @@ def test_limit_on_the_single_retry_fails_nothing(
 
 
 # --- siblings ---
+
+
+def test_blocked_email_sibling_is_closed_before_reopening(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rel, "_load_chunks", lambda _: ("pdf", [("first", "private", None)]))
+    check = Mock(return_value=True)
+    reopen = Mock(side_effect=AssertionError("blocked attachment reopened"))
+    finish = Mock()
+    monkeypatch.setattr(rel.email_files, "skip_unless_allowed", check)
+    monkeypatch.setattr(rel, "reopen_failed_source", reopen)
+    monkeypatch.setattr(rel, "_finish_sibling_job", finish)
+    bundle = rel._Bundle([], {}, {})
+    unsettled = {"job": "job"}
+
+    rel._add_siblings(Mock(), bundle, [("job", "attachment", "first")], unsettled, None)
+
+    check.assert_called_once_with("attachment")
+    finish.assert_called_once_with("job", requeue=False)
+    assert not unsettled
+    assert not bundle.windows and not bundle.siblings
 
 
 def test_sibling_is_read_with_the_job(job: Job) -> None:
