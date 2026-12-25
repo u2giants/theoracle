@@ -134,6 +134,12 @@ def test_names_numbers_and_codes_are_not_a_copy() -> None:
     assert not answer_mod._copies(line + " [1]", withheld, "")
 
 
+def test_folding_matches_fold_key() -> None:
+    text = "".join(map(chr, range(128))) + " Don't  hold QX-4417, please. Café’s 請保留蓝色QX样品，谢谢。\n"
+    slow = " ".join(answer_mod._words(answer_mod.fold_key(text)))
+    assert answer_mod._folded(text) == f" {slow} "
+
+
 def test_chinese_copies_are_found() -> None:
     raw = "请在买家确认新的纸箱尺寸之前保留蓝色样品"
     withheld = answer_mod._folded(raw)

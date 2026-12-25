@@ -115,7 +115,7 @@ from brain.scoring import (
 )
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.text_util import count_units, fold_key, sentence_slices
+from brain.text_util import count_units, fold_key, sentence_slices, simplified_fold
 from brain.versions import superseded_source_ids
 from brain.visibility import source_visible_sql
 
@@ -805,6 +805,8 @@ def _check_calculations(
 
 # This many ordinary words in a row shared with a withheld source is a copy.
 COPIED_WORDS = 6
+_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+_FOLD_BREAK = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
 LEFT_OUT = "A detail was left out: it could only be given in a private message's own words."
 
 
@@ -814,7 +816,9 @@ def _words(text: str) -> list[str]:
 
 
 def _folded(text: str) -> str:
-    return f" {' '.join(_words(fold_key(text)))} "
+    """``fold_key`` split into words, fast enough for a 9 MB spreadsheet."""
+    plain = simplified_fold(text.casefold().replace("'", "").replace("’", ""))
+    return f" {_FOLD_BREAK.sub(' ', _CJK_CHAR.sub(' \\g<0> ', plain)).strip()} "
 
 
 def _ordinary(word: str) -> float:
