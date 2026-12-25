@@ -41,6 +41,9 @@ REPORTS = {
 }
 
 
+MESSAGES = ("email", "teams_chat")
+
+
 @pytest.fixture
 def seen(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Stand in for the cheap model: it knows the made-up papers above."""
@@ -57,7 +60,8 @@ def seen(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def _read(
-    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, text: str, *, origin: str = "email"
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, text: str, *,
+    origin: str = "email", sha: str = "paper-sha",
 ) -> str:
     monkeypatch.setattr(email_files, "may_read", lambda source_id: True)
     monkeypatch.setattr(pipeline, "embed_and_store", lambda *a, **k: None)
@@ -69,10 +73,10 @@ def _read(
     sid = db.execute(
         "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, "
         "bytes, read_state, origin, provider_item_type) VALUES ('text', 'x', 'x.txt', "
-        "'p/paper.txt', 'paper-sha', 1, 'queued', %s, 'attachment') RETURNING id::text",
-        (origin,),
+        "'p/paper.txt', %s, 1, 'queued', %s, 'attachment') RETURNING id::text",
+        (sha, origin),
     ).fetchone()[0]
-    if origin in private_papers.CHECKED_ORIGINS:
+    if origin in MESSAGES:
         db.execute(
             "INSERT INTO cmap.message_file (origin, message_ref, thread_key, file_ref, surface, "
             "name_key, sha256, status, source_id) VALUES (%s, 'm1', 't1', 'f1', 'attachment', "
@@ -98,7 +102,7 @@ def _count(db: Any, table: str, column: str, sid: str) -> int:
     ).fetchone()[0]
 
 
-@pytest.mark.parametrize("origin", private_papers.CHECKED_ORIGINS)
+@pytest.mark.parametrize("origin", MESSAGES)
 @pytest.mark.parametrize("kind", PAPERS)
 def test_a_private_paper_is_not_stored(
     db: Any,
@@ -152,10 +156,21 @@ def test_without_an_answer_nothing_is_stored(
     assert db.execute("SELECT count(*) FROM cmap.chunk").fetchone() == (0,)
 
 
+def test_a_private_clickup_file_is_closed_without_its_text(
+    db: Any, storage: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It stays, closed, so ClickUp is not asked for the same file again."""
+    sid = _read(db, storage, monkeypatch, PAPERS["person_pay"], origin="clickup")
+    assert len(seen) == 1 and _scope(db, sid) == CLOSED
+    assert _count(db, "chunk", "source_id", sid) == 0
+    report = _read(db, storage, monkeypatch, REPORTS["sales"], origin="clickup", sha="other")
+    assert _check_of(db, report) == ("passed", private_papers.VERSION, True)
+
+
 def test_other_sources_are_not_asked(
     db: Any, storage: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sid = _read(db, storage, monkeypatch, PAPERS["person_pay"], origin="clickup")
+    sid = _read(db, storage, monkeypatch, PAPERS["person_pay"], origin="upload")
     assert seen == [] and _count(db, "chunk", "source_id", sid) == 1
 
 
@@ -248,8 +263,10 @@ def test_stored_files_are_counted_first_and_marked_only_when_asked(
     sales = _stored(db, REPORTS["sales"], 2, origin="teams_chat")
     broken = _stored(db, "! # $", 3)
     empty = _stored(db, None, 4)
-    task_file = _stored(db, PAPERS["person_pay"], 5, origin="clickup")
-    counts = {"person_pay": 1, "passed": 1, "unreadable": 1}
+    upload = _stored(db, PAPERS["person_pay"], 5, origin="upload")
+    task_file = _stored(db, REPORTS["audit"], 6, origin="clickup")
+    counts = {"person_pay": 1, "passed": 2, "unreadable": 1}
+    assert check_stored(10, origin="clickup") == {"passed": 1}
     assert check_stored(10) == counts
     assert _scope(db, pay) == ("workspace", True, None, None)
     db.commit()
@@ -258,7 +275,8 @@ def test_stored_files_are_counted_first_and_marked_only_when_asked(
     assert _count(db, "chunk", "source_id", pay) == 1  # so it can be opened again
     assert _check_of(db, sales) == ("passed", private_papers.VERSION, True)
     assert _scope(db, broken)[3] == "unreadable"
-    assert _scope(db, empty)[3] is None and _scope(db, task_file)[3] is None
+    assert _scope(db, empty)[3] is None and _scope(db, upload)[3] is None
+    assert _scope(db, task_file)[3] == "passed"
     db.commit()
     assert check_stored(10, write=True) == {}
 

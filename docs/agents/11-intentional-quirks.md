@@ -335,7 +335,7 @@ wording so that they fail. Test reports, expense reports, price quotes and other
 - On 560 emails the wording was not tuned on, about 5% passed. A very low pass rate is expected.
 - `cmap.relation_fact` holds each relation's fact key and source so the status recompute does not read the mention and passage tables. Only the recompute writes it. Writers just note changes in `cmap.relation_fact_dirty` (`sql/113`). Do not make a trigger lock or update existing rows: a relation writer and resolve could deadlock that way (#1920).
 
-## Private papers in email and chat files are refused or closed (#2047, 2026-12-25)
+## Private papers in email, chat and ClickUp files are refused or closed (#2047, 2026-12-25)
 
 Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked_file_sql`, `close_private_paper`, `hide_unchecked_files`, `apps/brain/brain/intake/check_stored_files.py`
 
@@ -343,7 +343,8 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   stored: pay, personal tax, medical, retirement, employment, identity and personal bank papers, passwords and
   other login details, and any social security number. Unsure means refuse. With no answer from the model nothing
   is stored. Business royalty, sales and audit reports must still pass (Q111).
-- A new file is removed and leaves the gap `private_paper:<kind>`. A file that already has passages is closed
+- A new email or chat file is removed and leaves the gap `private_paper:<kind>`. A ClickUp file, or any file
+  that already has passages, is closed
   instead: `restricted`, nobody allowed, `quarantine_reason = 'private_paper'`, `file_check = 'private'`. The same
   bytes in another message never open it. To open a wrongly closed file, set `file_check = 'passed'` and
   `file_check_version = 'hand'` with the scope, or it is closed again. A pass given by hand always wins.

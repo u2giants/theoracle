@@ -1,4 +1,4 @@
-"""Refuse an email or Teams file that is one person's private paper (#2047).
+"""Refuse an email, Teams or ClickUp file that is one person's private paper (#2047).
 
 The email's text cannot tell: "attached are your estimates" reads like a
 business forecast and carried a personal tax paper. So the file's own content is
@@ -23,7 +23,7 @@ BUSINESS = "business"
 NOTHING_PERSONAL = "nothing_personal"
 KEEP = (BUSINESS, NOTHING_PERSONAL)
 IDENTITY = "person_identity"
-CHECKED_ORIGINS = ("email", "teams_chat")
+CHECKED_ORIGINS = ("email", "teams_chat", "clickup")
 PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
