@@ -39,6 +39,22 @@ def test_greetings_go_and_a_casual_decision_stays() -> None:
     assert clean.drop_fluff(RAW, _ask()) == CLEANED
 
 
+def test_an_agreement_stays_but_an_empty_okay_goes() -> None:
+    def ask(state: str, questions: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: {"probabilities": {"fluff": 0.0 if "delete the old code" in line else 0.99}}
+            for key in questions
+            for line in state.split("\n")
+            if line.startswith(f"[{key[1:]}] ")
+        }
+
+    raw = "Ann: Please delete the old code. Um.\nBob: Okay.\nAnn: Please delete the old code.\nBob: Okay. Okay."
+    # The first "Okay." follows filler; the second accepts the request; the third repeats it.
+    assert clean.drop_fluff(raw, ask) == (
+        "Ann: Please delete the old code.\nAnn: Please delete the old code.\nBob: Okay."
+    )
+
+
 def test_kept_sentences_are_word_for_word() -> None:
     for turn in clean.drop_fluff(RAW, _ask()).split("\n"):
         assert turn.split(": ", 1)[1] in RAW

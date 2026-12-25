@@ -38,21 +38,35 @@ CRITERIA = {
     "fluff": "Deleting the line loses nothing about the work.",
 }
 _NO = re.compile(r"\W*no\b", re.I)
+_AGREED = re.compile(
+    r"\W*(yes|yeah|yep|ok|okay|sure|all ?right|right|correct|exactly|perfect|got it|"
+    r"sounds good|agreed|i agree|i totally agree|definitely|absolutely|of course|fine|"
+    r"will do|i will)\b",
+    re.I,
+)
 _SPEAKER = re.compile(r"^([^:]{2,60}: )(.*)$", re.S)
 
 # Takes the shown lines and one question per judged line; returns the answers.
 Ask = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
-def _always_kept(lines: list[str], i: int) -> bool:
-    """Lines the model may not delete: numbers, a "no", and whatever follows a question.
+def _always_kept(lines: list[str], speakers: list[str], fluff: set[int], i: int) -> bool:
+    """Lines the model may not delete: numbers, a "no", an answer, and an agreement.
 
-    A bare number can be an item or a date, and "Yes." can be the answer that
-    settles something.
+    A bare number can be an item or a date. "Okay." after another person's
+    sentence can be the promise: "Yeah, delete it." "Okay."
     """
     after_question = i > 0 and lines[i - 1].rstrip().endswith(("?", "？"))
+    agreed = (
+        i > 0
+        and speakers[i] != speakers[i - 1]
+        and i - 1 not in fluff
+        and len(lines[i - 1].split()) >= 3
+        and _AGREED.match(lines[i]) is not None
+    )
     return (
         after_question
+        or agreed
         or _NO.match(lines[i]) is not None
         or any(ch.isdigit() for ch in lines[i])
     )
@@ -62,12 +76,14 @@ def drop_fluff(text: str, ask: Ask) -> str:
     """Return ``text`` without its fluff sentences; a turn left empty disappears."""
     turns: list[tuple[str, list[int]]] = []
     lines: list[str] = []
+    speakers: list[str] = []
     for turn in text.split("\n"):
         match = _SPEAKER.match(turn)
         speaker, said = match.groups() if match else ("", turn)
         sentences = split_sentences(said)
         turns.append((speaker, list(range(len(lines), len(lines) + len(sentences)))))
         lines += sentences
+        speakers += [speaker] * len(sentences)
 
     fluff: set[int] = set()
     for start in range(0, len(lines), LINES_PER_CALL):
@@ -91,7 +107,7 @@ def drop_fluff(text: str, ask: Ask) -> str:
             if (
                 chance is not None
                 and float(chance) >= FLUFF_CUTOFF
-                and not _always_kept(lines, i)
+                and not _always_kept(lines, speakers, fluff, i)
             ):
                 fluff.add(i)
 
