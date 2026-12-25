@@ -814,7 +814,11 @@ def reread_all_sources(
             str(row[0])
             for row in conn.execute(
                 "SELECT id FROM cmap.source WHERE origin IS DISTINCT FROM 'clickup_activity' "
-                "AND read_state <> 'skipped' ORDER BY created_at"
+                "AND read_state <> 'skipped' "
+                # A conversation without any text stays empty however often it is read.
+                "AND NOT (read_state = 'failed' AND COALESCE(read_error, '') "
+                "LIKE 'all % transcript JSON turns contained no text') "
+                "ORDER BY created_at"
             ).fetchall()
         ]
         queued = _queue_reread(conn, ids)
@@ -831,12 +835,17 @@ def reread_source(
     del user
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT 1 FROM cmap.source WHERE id = %s "
+            "SELECT read_state FROM cmap.source WHERE id = %s "
             "AND origin IS DISTINCT FROM 'clickup_activity'",
             (str(source_id),),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="source not found")
+        if row[0] == "skipped":
+            raise HTTPException(
+                status_code=409,
+                detail="This source was left out on purpose, so it is not read again.",
+            )
         queued = _queue_reread(conn, [str(source_id)])
         conn.commit()
     return {"id": str(source_id), "queued": bool(queued)}
