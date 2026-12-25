@@ -15,6 +15,7 @@ import numpy as np
 import psycopg
 
 from brain.config import ENTITY_VECTOR_DIR, Settings, get_settings
+from brain.db import get_pool
 from brain.extract.normalize import normalize_name
 from brain.questions import pause_job_thread
 from brain.resolve.vector_files import MAX_PARTS, PART_ROWS, VectorFiles
@@ -335,6 +336,9 @@ class EntityVectorCache:
         self.files = files
         self._files_read = False
         self._lock = threading.Lock()
+        # One load at a time. Take it before a database connection, so that a
+        # waiting job holds none (#1921).
+        self.load_lock = threading.RLock()
         self._by_id: dict[str, tuple[str, Any, np.ndarray | None]] = {}
         self._type_dirty: set[str] = set()
         self._type_matrices: dict[str, tuple[list[str], np.ndarray]] = {}
@@ -372,22 +376,38 @@ class EntityVectorCache:
     ) -> None:
         """Incrementally drop deleted entities and fetch new or re-described embeddings.
 
+        For name linking: it drops every name not listed.
+        """
+        with self.load_lock:
+            self._read_files(live_entities)
+            with self._lock:
+                stale = [eid for eid in self._by_id if eid not in live_entities]
+                for eid in stale:
+                    etype, _, _ = self._by_id.pop(eid)
+                    self._type_dirty.add(etype)
+            self._load(conn, live_entities)
+
+    def _load(
+        self,
+        conn: psycopg.Connection,
+        live_entities: dict[str, tuple[str, Any]],
+        *,
+        retry_empty: bool = False,
+        after_batch: Callable[[], None] | None = None,
+    ) -> None:
+        """Fetch missing or outdated vectors; never drops. Holds ``load_lock``.
+
         Every batch is kept as it arrives, in memory and on disk, so a stopped
         or failed load goes on from there.
         """
-        self._read_files(live_entities)
         with self._lock:
-            stale = [eid for eid in self._by_id if eid not in live_entities]
-            for eid in stale:
-                etype, _, _ = self._by_id.pop(eid)
-                self._type_dirty.add(etype)
-
             to_fetch = [
                 eid
                 for eid, (etype, version) in live_entities.items()
                 if eid not in self._by_id
                 or self._by_id[eid][0] != etype
                 or self._by_id[eid][1] != version
+                or (retry_empty and self._by_id[eid][2] is None)
             ]
 
         if not to_fetch:
@@ -437,6 +457,8 @@ class EntityVectorCache:
             # A name without a vector is not saved: it may get one later
             # without a new version.
             self._save([(eid, *live_entities[eid], vec) for eid, vec in fetched.items()])
+            if after_batch is not None:
+                after_batch()
         logger.info(
             "entity vectors: %d of %d loaded from the database in %.0f s; %d parts on disk",
             len(to_fetch),
@@ -455,26 +477,31 @@ class EntityVectorCache:
                 self._type_dirty.add(etype)
         self._save(added)
 
-    def load_all(self, conn: psycopg.Connection) -> dict[str, np.ndarray]:
+    def load_all(self, settings: Settings | None = None) -> dict[str, np.ndarray]:
         """Every stored name vector by entity id, as held here (float16) (#1921).
 
         Report grouping uses the same ones, so they are not read a second time.
+        The arrays are shared: never change one in place. Drops nothing, so a
+        name that linking adds meanwhile stays. Uses its own connection.
         """
-        live = {
-            str(eid): (str(etype), version)
-            for eid, etype, version in conn.execute(
-                "SELECT id::text, entity_type, described_at_count FROM cmap.entity"
-            ).fetchall()
-        }
-        with self._lock:
-            # One without a vector may have got it since, without a new version.
-            for eid in [e for e, entry in self._by_id.items() if entry[2] is None]:
-                del self._by_id[eid]
-        self.sync(conn, live)
-        with self._lock:
-            return {
-                eid: vec for eid, (_type, _ver, vec) in self._by_id.items() if vec is not None
+        with self.load_lock, get_pool(settings).connection() as conn:
+            live = {
+                str(eid): (str(etype), version)
+                for eid, etype, version in conn.execute(
+                    "SELECT id::text, entity_type, described_at_count FROM cmap.entity"
+                ).fetchall()
             }
+            conn.commit()
+            # Every name: what is saved on disk and not listed is thrown away.
+            self._read_files(live)
+            # One without a vector may have got it since, without a new version.
+            self._load(conn, live, retry_empty=True, after_batch=conn.commit)
+            with self._lock:
+                return {
+                    eid: vec
+                    for eid, (_type, _version, vec) in self._by_id.items()
+                    if vec is not None
+                }
 
     def _matrix_for(self, entity_type: str) -> tuple[list[str], np.ndarray] | None:
         with self._lock:
