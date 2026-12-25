@@ -1304,16 +1304,18 @@ def _describe(  # noqa: C901 - over the limit before the check existed
     doubles, running frontier calls and embeddings in parallel batches outside
     the entity write lock. An entity whose description a withdrawal cleared
     (``described_at_count = 0``) goes first, whatever its mention count, then
-    one an incomplete topic report of the newest version waits on, then one kept
+    one a current incomplete topic report waits on, then one kept
     from a replaced source (``rewrite_sources``). Only quotes a shared report may
     rest on are read (#1921).
     """
     with _describe_conn(conn) as rconn:
-        # Topic reports only: the company report lists nearly every entity.
+        # Topic reports only: the company report lists nearly every entity. Two
+        # versions: while a build runs, most current reports are still in the last.
         rows = rconn.execute(
             "WITH awaited AS (SELECT DISTINCT unnest(entity_ids) AS awaited_id "
-            "FROM cmap.community WHERE level = 0 AND incomplete AND graph_version = "
-            "(SELECT max(graph_version) FROM cmap.community WHERE level = 0)) "
+            "FROM cmap.community WHERE level = 0 AND incomplete AND graph_version >= "
+            "(SELECT min(newest.v) FROM (SELECT DISTINCT graph_version AS v "
+            "FROM cmap.community WHERE level = 0 ORDER BY v DESC LIMIT 2) newest)) "
             "SELECT id::text, entity_type, mention_count, canonical_name, description "
             "FROM cmap.entity LEFT JOIN awaited ON awaited_id = id "
             "WHERE described_at_count = 0 OR (NOT %s AND (rewrite_sources IS NOT NULL "
@@ -2444,7 +2446,9 @@ def _resolve_loop(
     return loaded
 
 
-def run_resolve(settings: Settings | None = None) -> dict[str, int]:
+def run_resolve(
+    settings: Settings | None = None, *, walk_first: bool = True
+) -> dict[str, int]:
     """Resolve every unresolved mention; return counts per rule plus usage."""
     cfg = settings if settings is not None else get_settings()
     frontier = _Frontier(cfg)
@@ -2453,6 +2457,13 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
         corrections = load_corrections(conn)
     vec_cache = get_entity_vector_cache(cfg)
     walked = dict(_walk_after)
+    # A walk a restart cut short goes on first: a batch can take longer than the
+    # time to the next release, and the walk behind it then never moved (#768).
+    if not _known_after:
+        _load_known_after()
+    walk_open = walk_first and bool(_known_after)
+    if walk_open:
+        _link_known_names(corrections, vec_cache, stats)
     try:
         loaded = _resolve_batch(
             cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
@@ -2462,12 +2473,12 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
         _walk_after.clear()
         _walk_after.update(walked)
         # Known names need no model: a refused call must not stop them (#768).
-        if isinstance(exc, (ResolveError, httpx.HTTPError)):
+        if isinstance(exc, (ResolveError, httpx.HTTPError)) and not walk_open:
             _link_known_names(corrections, vec_cache, stats)
             logger.info("resolve: the model failed; stats=%s", stats)
         raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
-    if stats["more_pending"]:
+    if stats["more_pending"] and not walk_open:
         _link_known_names(corrections, vec_cache, stats)
     if rare_names_may_wait():
         _link_waiting_names(corrections, vec_cache, stats)
@@ -2542,7 +2553,9 @@ def handle_resolve(job: dict[str, Any]) -> None:
 
         handle_count_repairs(job)
         return
-    stats = run_resolve()
+    # A run that was cut short counts as a try, so the next one starts with the
+    # other part: neither known nor new names can be cut off every time (#768).
+    stats = run_resolve(walk_first=int(job.get("attempts") or 1) % 2 == 1)
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

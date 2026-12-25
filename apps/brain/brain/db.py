@@ -384,13 +384,18 @@ def insert_job(
 
 
 def checked_file_sql(alias: str) -> str:
-    """While the switch is on: only an email file, or a chat's PDF or picture, that
-    passed the private-paper check (#2047). The setting is read once per query."""
+    """While the switch is on, hide an email file, or a chat's PDF or picture, that has
+    not passed the private-paper check, and any chat or ClickUp file it could not read
+    (#2047). An unreadable file someone looked at (version ``hand``) is shown. The
+    setting is read once per query."""
     return (
         f"({alias}.file_check IS NOT DISTINCT FROM 'passed' "
+        f"OR ({alias}.file_check IS NOT DISTINCT FROM 'unreadable' "
+        f"AND {alias}.file_check_version IS NOT DISTINCT FROM 'hand') "
         f"OR {alias}.provider_item_type IS DISTINCT FROM 'attachment' "
-        f"OR {alias}.origin IS NULL OR {alias}.origin NOT IN ('email', 'teams_chat') "
-        f"OR ({alias}.origin = 'teams_chat' AND {alias}.kind NOT IN ('pdf', 'image')) "
+        f"OR {alias}.origin IS NULL OR {alias}.origin NOT IN ('email', 'teams_chat', 'clickup') "
+        f"OR ({alias}.file_check IS DISTINCT FROM 'unreadable' AND ({alias}.origin = 'clickup' "
+        f"OR ({alias}.origin = 'teams_chat' AND {alias}.kind NOT IN ('pdf', 'image')))) "
         "OR NOT COALESCE("
         "(SELECT hide_unchecked_files FROM cmap.worker_setting WHERE id), false))"
     )

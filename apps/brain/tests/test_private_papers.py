@@ -198,6 +198,8 @@ def test_a_social_security_number_refuses_without_asking(
 
 def test_a_carton_barcode_label_is_not_a_login(seen: list[str]) -> None:
     assert private_papers.verdict(["W0000001:00000000001"]) == private_papers.PASSED
+    # The picture reader sometimes adds a digit (#2047).
+    assert private_papers.verdict(["W0000001:000000000001"]) == private_papers.PASSED
     assert seen == []
     private_papers.verdict(["W0000001:00000000001", "Password: made-up"])
     assert len(seen) == 1
@@ -226,6 +228,44 @@ def test_the_end_of_a_long_form_is_shown_to_the_model() -> None:
 )
 def test_text_nobody_can_read_never_counts_as_passed(seen: list[str], text: str) -> None:
     assert private_papers.verdict([text]) == private_papers.UNREADABLE
+
+
+def _scrambled(text: str) -> str:
+    return "\n".join(text[i : i + 3][::-1] for i in range(0, len(text), 3))
+
+
+SIX = (
+    "person_pay", "person_tax", "person_medical", "person_identity", "login_details",
+    "person_employment",
+)
+SHEET = "ASSETS PRODUCT PACKAGING STICKER " + "\x1b\x1a\x19" * 40
+
+
+@pytest.mark.parametrize(
+    ("text", "first", "second", "expected"),
+    [
+        *[(_scrambled(PAPERS[k]), "unreadable", "nothing_personal", "unreadable") for k in SIX],
+        (SHEET, "unreadable", "business", "passed"),
+        (SHEET, "unreadable", "person_pay", "person_pay"),
+        (SHEET, "business", None, "passed"),
+        (SHEET, "nothing_personal", None, "unreadable"),
+        ("S 1 2", "unreadable", None, "unreadable"),
+    ],
+)
+def test_enough_broken_text_is_asked_about_once_more(
+    monkeypatch: pytest.MonkeyPatch, text: str, first: str, second: str | None, expected: str
+) -> None:
+    asked: list[tuple[str, Any]] = []
+
+    def post(state: str, questions: dict[str, Any], **_: Any) -> dict[str, Any]:
+        asked.append((state, questions["paper"]["criteria"]))
+        return {"answers": {"paper": {"choice": first if len(asked) == 1 else second}}}
+
+    monkeypatch.setattr(decisions, "post_decision", post)
+    assert private_papers.verdict([text]) == expected
+    assert len(asked) == (1 if second is None else 2)
+    if second:
+        assert "unreadable" not in asked[1][1] and "\x1b" not in asked[1][0]
 
 
 # ------------------------------------------------------------- files already stored
@@ -287,6 +327,18 @@ def test_stored_files_are_counted_first_and_marked_only_when_asked(
     assert _scope(db, task_file)[3] == "passed"
     db.commit()
     assert check_stored(10, write=True) == {}
+
+
+def test_a_new_check_keeps_the_mark_of_a_file_someone_looked_at(
+    db: Any, storage: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = _read(db, storage, monkeypatch, "! # $ 1", origin="clickup")
+    db.execute("UPDATE cmap.source SET file_check_version = 'hand' WHERE id = %s::uuid", (sid,))
+    db.commit()
+    handle_read_source({"id": None, "payload": {"source_id": sid}})
+    assert check_stored(10, write=True) == {}
+    private_papers.settle(sid, private_papers.PASSED)
+    assert _check_of(db, sid)[:2] == ("unreadable", "hand")
 
 
 def test_a_file_a_person_passed_is_not_judged_again(
@@ -379,7 +431,14 @@ def test_the_switch_hides_files_that_did_not_pass_and_brings_them_back(db: Any) 
         "chat passed": {"origin": "teams_chat", "file_check": "passed"},
         "chat sheet": {"origin": "teams_chat", "kind": "xlsx"},
         "mail itself": {"kind": "transcript", "provider_item_type": None},
+        "chat sheet unreadable": {
+            "origin": "teams_chat", "kind": "xlsx", "file_check": "unreadable",
+        },
         "task file": {"origin": "clickup"},
+        "task file unreadable": {"origin": "clickup", "file_check": "unreadable"},
+        "task file looked at": {
+            "origin": "clickup", "file_check": "unreadable", "file_check_version": "hand",
+        },
         "upload": {"origin": None, "provider_item_type": None},
     }
     ids = [
@@ -388,7 +447,10 @@ def test_the_switch_hides_files_that_did_not_pass_and_brings_them_back(db: Any) 
     ]
     private = _stored(db, PAPERS["person_pay"], 99, title="private")
     private_papers.settle(private, "person_pay")
-    hidden = {"mail sheet", "mail unreadable", "chat picture", "chat pdf"}
+    hidden = {
+        "mail sheet", "mail unreadable", "chat picture", "chat pdf",
+        "chat sheet unreadable", "task file unreadable",
+    }
     report_sql, report_params = written_from_visible_sql("r")
     report = f"SELECT {report_sql} FROM (SELECT %s::uuid[] AS source_ids) r"
     jobs = db.execute("SELECT count(*) FROM cmap.job").fetchone()

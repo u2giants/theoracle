@@ -287,6 +287,7 @@ def test_a_failed_batch_is_taken_again_by_its_retry(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(resolve, "_resolve_batch", failing_batch)
     monkeypatch.setattr(resolve, "get_pool", MagicMock())
     monkeypatch.setattr(resolve, "load_corrections", MagicMock())
+    monkeypatch.setattr(resolve, "_load_known_after", lambda: None)  # no open walk
     for _ in range(2):
         with pytest.raises(RuntimeError):
             resolve.run_resolve(get_settings())

@@ -502,12 +502,13 @@ def test_a_description_an_incomplete_report_waits_on_is_written_first(
         row[0] for row in db.execute("SELECT id FROM cmap.entity ORDER BY id").fetchall()
     ]
     db.execute("UPDATE cmap.entity SET description = NULL, described_at_count = 0")
-    # An older version's report no longer counts.
-    for version, entity_id in ((1, first), (2, last)):
+    # A build is writing version 3: the report that waits is still in version 2.
+    # Version 1 is older than both and no longer counts.
+    for version, entity_id, waits in ((1, first, True), (2, last, True), (3, last, False)):
         db.execute(
             "INSERT INTO cmap.community (level, entity_ids, graph_version, incomplete) "
-            "VALUES (0, %s, %s, true)",
-            ([entity_id], version),
+            "VALUES (0, %s, %s, %s)",
+            ([entity_id], version, waits),
         )
     db.commit()
     monkeypatch.setenv("BRAIN_MAX_FRONTIER_CALLS_PER_JOB", "1")
@@ -1436,6 +1437,58 @@ def test_known_names_are_linked_when_the_model_refuses(
     assert _entity_of(db, known) == smith
 
 
+def test_an_unfinished_walk_goes_on_before_the_batch(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On 2026-12-25 restarts kept landing in the batch, so the walk stood still."""
+    source = _seed_text(db, "Audit note.", "walk-first")
+    smith = _admin_entity(db, "Person", "Jessica Smith", _unit("jessica"))
+    _alias(db, smith, "Person", normalize_name("Jessica Smith", "Person"))
+    known = _mention(db, source, "Person", "Jessica Smith", None)
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    seen: list[str] = []
+
+    def restarted(*_args: Any, **_kwargs: Any) -> int:
+        seen.append(_entity_of(db, known))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(resolve_mod, "_resolve_batch", restarted)
+    # No walk is open: the batch comes first.
+    with pytest.raises(KeyboardInterrupt):
+        run_resolve()
+    # A walk is open, and only the database knows it after a restart.
+    resolve_mod._save_known_after((0, ""))
+    resolve_mod._known_after.clear()
+    with pytest.raises(KeyboardInterrupt):
+        run_resolve()
+    assert seen == ["None", smith]
+
+
+def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every try is cut off in the walk; the second one takes its batch first."""
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    resolve_mod._save_known_after((0, ""))
+    steps: list[str] = []
+
+    def batch(*_args: Any, **_kwargs: Any) -> int:
+        steps.append("batch")
+        return resolve_mod.RESOLVE_BATCH_MENTIONS
+
+    def cut_off(*_args: Any, **_kwargs: Any) -> None:
+        steps.append("walk")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(resolve_mod, "_resolve_batch", batch)
+    monkeypatch.setattr(resolve_mod, "_link_known_names", cut_off)
+    for attempts in (1, 2, 3):
+        with pytest.raises(KeyboardInterrupt):
+            handle_resolve({"payload": {}, "attempts": attempts})
+    assert steps == ["walk", "batch", "walk", "walk"]
+    resolve_mod._save_known_after(None)  # no open walk for the tests after this
+
+
 @pytest.fixture()
 def rare_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """As on the live database, where start-up has built the two indexes."""
@@ -1631,6 +1684,8 @@ def test_descriptions_wait_while_known_names_are_linked(
     fake = _fake(monkeypatch)
     fake_embeddings(monkeypatch)
     monkeypatch.setattr(resolve_mod, "_known_after", [(3, "")])
+    # The walk stays unfinished, as one over many sources does.
+    monkeypatch.setattr(resolve_mod, "_link_known_names", lambda *_args: None)
     source = _seed_text(db, "artwork log three times", "describe-later")
     for index in range(3):
         _mention(db, source, "System", "artwork log", _unit("x"), quote=f"q {index}")
