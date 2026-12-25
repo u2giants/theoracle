@@ -65,6 +65,7 @@ from brain import passage_index
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
+from brain.answer.numbers import stored_number_items
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
@@ -1047,6 +1048,18 @@ def _build_calculation_references(
             )
         )
     return output
+
+
+def _measured_items(question: str) -> tuple[list[str], list[None]]:
+    """Numbers an answer may state as measured: ClickUp timings and stored metrics."""
+    timing, timing_evidence = clickup_duration_items(question)
+    try:
+        stored, stored_evidence = stored_number_items(question)
+    except PostgresError:
+        # Numbers missing is a gap in the answer; the ClickUp timings still stand.
+        logger.warning("stored numbers could not be read", exc_info=True)
+        stored, stored_evidence = [], []
+    return timing + stored, timing_evidence + stored_evidence
 
 
 # ------------------------------------------------------------------- routing
@@ -3939,7 +3952,7 @@ def _local_answer(
     # with graph, chunks and each other, instead of one after another.
     early = {
         "item_trace": _prefetch(lambda: item_trace_items(question)),
-        "clickup_duration": _prefetch(lambda: clickup_duration_items(question)),
+        "clickup_duration": _prefetch(lambda: _measured_items(question)),
         "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
         "decisions": _prefetch(
             lambda: _select_decisions(vector, function_ids, include_history, settings)
@@ -4073,7 +4086,7 @@ def _local_answer(
     company_evidence = item_evidence + company_evidence
     duration_lines, duration_evidence = _optional(
         "clickup_duration",
-        lambda: clickup_duration_items(question),
+        lambda: _measured_items(question),
         ([], []),
         strategies,
         arms_started,
@@ -4743,7 +4756,7 @@ def _global_answer(
     item_lines, item_evidence = item_trace_items(question)
     company_lines = item_lines + company_lines
     company_evidence = item_evidence + company_evidence
-    duration_lines, duration_evidence = clickup_duration_items(question)
+    duration_lines, duration_evidence = _measured_items(question)
     company_lines = duration_lines + company_lines
     company_evidence = duration_evidence + company_evidence
     try:

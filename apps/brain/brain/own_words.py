@@ -13,6 +13,7 @@ import re
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -200,7 +201,7 @@ def reword(
         return {}
     with ThreadPoolExecutor(max_workers=min(WORKERS, len(found))) as pool:
         futures = {
-            i: pool.submit(copy_context().run, _reworded, *texts[i], settings)
+            i: pool.submit(copy_context().run, partial(_reworded, *texts[i], settings))
             for i in found
         }
         return {i: future.result() for i, future in futures.items()}

@@ -13,6 +13,7 @@ import pytest
 from brain.answer import answer
 from brain.config import get_settings
 from brain.db import ENTITY_WRITE_LOCK
+from brain.graph.project import run_project
 from brain.read.cleanup import drop_orphaned
 from brain.resolve import resolve
 
@@ -135,6 +136,16 @@ def test_cleanup_counts_later_and_a_change_during_a_count_is_not_lost(
     def deadlock(*_: Any) -> None:
         raise psycopg.errors.DeadlockDetected
 
+    def timeout(*_: Any) -> None:
+        raise psycopg.errors.QueryCanceled
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resolve, "_refresh_counts", timeout)
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            run_project()
+    assert db.execute("SELECT count(*) FROM cmap.entity_recount").fetchone()[0] == 1
+    db.commit()
+
     with monkeypatch.context() as patch:
         patch.setattr(resolve, "_refresh_counts", deadlock)
         resolve.refresh_marked_counts()  # does not fail the job; the mark stays
@@ -152,7 +163,9 @@ def test_cleanup_counts_later_and_a_change_during_a_count_is_not_lost(
     db.commit()
     with psycopg.connect(get_settings().database_url) as other:
         other.execute("SELECT pg_advisory_xact_lock(%s)", (resolve.RECOUNT_LOCK,))
-        waiting = threading.Thread(target=resolve.refresh_marked_counts)
+        waiting = threading.Thread(
+            target=resolve.refresh_marked_counts, kwargs={"require_complete": True}
+        )
         waiting.start()
         waiting.join(0.8)
         assert waiting.is_alive()

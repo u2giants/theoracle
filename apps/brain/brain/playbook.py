@@ -1,19 +1,25 @@
 """How a job works here (#520 I6): one page per role or person.
 
-Built from the stored map when somebody opens it, so it is always current and
-nothing has to be kept in step. No model writes any of it: every line names
+Built from the stored map and its graph when somebody opens it, so nothing has
+to be kept in step. No model writes any of it: every line names
 the sources it comes from, and a line whose sources the reader may not see is
 left out.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+from redis.exceptions import RedisError
 
 from brain.flow_understanding import is_stale, load_main_flows
 from brain.gaps import load_gaps
+from brain.graph.query import linked_things
 from brain.insights import load_insights
 from brain.visibility import source_visible_sql
+
+logger = logging.getLogger(__name__)
 
 JOB_TYPES = ("Role", "Person")
 # What a linked thing means to somebody who does this job.
@@ -95,33 +101,39 @@ def _part_in(flow: dict[str, Any], me: set[str]) -> dict[str, Any] | None:
 
 
 def _linked_things(
-    conn: Any, scope: list[str], employee_id: str | None
+    conn: Any, links: list[dict[str, Any]], employee_id: str | None
 ) -> dict[str, list[dict[str, Any]]]:
-    """Rules, systems, exceptions and problems tied to the job or its processes."""
+    """Rules, systems, exceptions and problems tied to the job or its processes.
+
+    The links come from the graph: joining them live took over a minute for a
+    busy job. The sources are checked live, so a withdrawn one never shows.
+    """
     vis_sql, vis_params = source_visible_sql("src", employee_id)
-    rows = conn.execute(
-        "WITH link AS ("
-        "  SELECT r.chunk_id, fm.entity_id AS near, tm.entity_id AS far FROM cmap.relation r "
-        "  JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-        "  JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-        "  WHERE r.retracted_at IS NULL AND r.rel_type = ANY(%s) "
-        "  AND (fm.entity_id = ANY(%s::uuid[]) OR tm.entity_id = ANY(%s::uuid[])))"
-        "SELECT e.id::text, e.canonical_name, e.entity_type, COALESCE(e.description, ''), "
-        "jsonb_agg(DISTINCT jsonb_build_object('id', src.id, 'title', src.title, "
-        "  'kind', src.kind, 'origin', src.origin)) "
-        "FROM link JOIN cmap.entity e ON e.id IN (link.near, link.far) "
-        " AND NOT e.id = ANY(%s::uuid[]) AND e.entity_type = ANY(%s) "
-        "JOIN cmap.chunk c ON c.id = link.chunk_id "
-        f"JOIN cmap.source src ON src.id = c.source_id AND {vis_sql} "
-        "GROUP BY e.id ORDER BY count(DISTINCT src.id) DESC, e.canonical_name",
-        [list(LINKS), scope, scope, scope, list(SECTIONS), *vis_params],
-    ).fetchall()
+    sources = {
+        r[0]: {"id": r[1], "title": r[2], "kind": r[3], "origin": r[4]}
+        for r in conn.execute(
+            "SELECT c.id::text, src.id::text, src.title, src.kind, src.origin FROM cmap.chunk c "
+            f"JOIN cmap.source src ON src.id = c.source_id AND {vis_sql} "
+            "WHERE c.id = ANY(%s::uuid[])",
+            [*vis_params, sorted({chunk for link in links for chunk in link["chunk_ids"]})],
+        ).fetchall()
+    }
+    things: dict[str, dict[str, Any]] = {}
+    for link in links:
+        thing = things.setdefault(link["id"], {**link, "sources": {}})
+        thing["sources"].update(
+            {sources[c]["id"]: sources[c] for c in link["chunk_ids"] if c in sources}
+        )
     out: dict[str, list[dict[str, Any]]] = {section: [] for section in SECTIONS.values()}
-    for entity_id, name, entity_type, description, sources in rows:
-        section = out[SECTIONS[entity_type]]
-        if len(section) < MAX_ITEMS:
+    for thing in sorted(things.values(), key=lambda t: (-len(t["sources"]), t["name"])):
+        section = out[SECTIONS[thing["type"]]]
+        if thing["sources"] and len(section) < MAX_ITEMS:
             section.append(
-                {"id": entity_id, "name": name, "description": description, "sources": sources}
+                {
+                    "id": thing["id"], "name": thing["name"],
+                    "description": thing["description"],
+                    "sources": list(thing["sources"].values()),
+                }
             )
     return out
 
@@ -135,14 +147,22 @@ def build_playbook(
         return None
     # A person's page covers their role; a role's page is not about its people.
     me = {job["id"], *([r["id"] for r in job["linked"]] if job["type"] == "Person" else [])}
-    flows = load_main_flows(conn, employee_id)
+    flows = load_main_flows(conn, employee_id, performers=sorted(me))
     parts = {f["id"]: p for f in flows if (p := _part_in(f, me))}
     processes = [f["process_entity_id"] for f in flows if f["id"] in parts]
+    try:
+        links = linked_things([*me, *processes], list(LINKS), list(SECTIONS))
+        links_missing = False
+    except (RedisError, OSError) as exc:
+        # The steps are what people open the page for; the page says what is missing.
+        logger.warning("job page without its links, the graph did not answer: %s", exc)
+        links, links_missing = [], True
     names = {job["name"], *(r["name"] for r in job["linked"] if job["type"] == "Person")}
     return {
         "job": job,
         "processes": list(parts.values()),
-        **_linked_things(conn, [*me, *processes], employee_id),
+        "links_missing": links_missing,
+        **_linked_things(conn, links, employee_id),
         "weak_points": [
             {k: i[k] for k in ("id", "title", "detail", "sources")}
             for i in load_insights(conn, employee_id)

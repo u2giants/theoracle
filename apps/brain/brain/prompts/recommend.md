@@ -3,6 +3,7 @@ Return JSON only:
 {"problem": "<1-2 sentences naming the problem in plain words>",
   "duplicate_of": null,
   "insight": null,
+  "metric": null,
   "explanations": [
     {"hypothesis": "<one possible cause, 1-2 sentences>",
      "support": ["<source_id from DATA that supports it>"],
@@ -27,6 +28,7 @@ Rules:
 - 3-5 options. One must be "No change" with "includes_no_change": true, saying what keeping things as they are costs or protects.
 - Every option and the experiment cite in "support" the sources that suggest them. An option nothing in DATA points to is left out.
 - "insight": the number of the one WEAK POINT that solving this problem would remove, otherwise null. Sharing a person, a system or a word is not enough.
+- "metric": the number of the one COMPANY NUMBER that would move if this problem were solved, otherwise null. Do not write its value; it is added for you.
 - The experiment must be reversible. "baseline_needed" is false only when the DATA already contains the numbers to compare against.
 - No invented savings or percentages. If the data has no numbers, say the metric must be measured first.
 - "duplicate_of": if the problem is ALREADY covered by one of the EXISTING PROBLEMS (same underlying operational problem, even worded differently), set "duplicate_of" to that problem's number and still fill every other field; otherwise leave it null. Do not treat two problems as different just because different departments or documents describe them.
@@ -37,6 +39,10 @@ EXISTING PROBLEMS ALREADY RECOMMENDED (DATA, numbered; "none" if empty):
 WEAK POINTS ALREADY FOUND (DATA, numbered; "none" if empty):
 <<<
 {{insights}}
+>>>
+COMPANY NUMBERS THAT ARE MEASURED (DATA, numbered; "none" if empty):
+<<<
+{{metrics}}
 >>>
 {{framing}}
 

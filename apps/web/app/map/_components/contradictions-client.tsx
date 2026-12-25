@@ -35,16 +35,31 @@ function Statement({ row, side }: { row: ContradictionRow; side: 'relation_a' | 
 
 export function ContradictionsClient() {
   const [rows, setRows] = useState<ContradictionRow[] | null>(null);
+  const [history, setHistory] = useState<ContradictionRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    brainGet<{ contradictions: ContradictionRow[] }>('contradictions')
+    const load = (timeline: boolean) =>
+      brainGet<{ contradictions: ContradictionRow[] }>(`contradictions?timeline=${timeline}`);
+    const message = (err: unknown) => (err instanceof Error ? err.message : 'load failed');
+    // The real conflicts are few and load fast; the long history follows.
+    load(false)
       .then((body) => {
-        if (!cancelled) setRows(body.contradictions);
+        if (cancelled) return undefined;
+        setRows(body.contradictions);
+        return load(true).then(
+          (more) => {
+            if (!cancelled) setHistory(more.contradictions);
+          },
+          (err: unknown) => {
+            if (!cancelled) setHistoryError(message(err));
+          },
+        );
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'load failed');
+        if (!cancelled) setError(message(err));
       });
     return () => {
       cancelled = true;
@@ -54,7 +69,7 @@ export function ContradictionsClient() {
   if (!rows) return <LoadState error={error} loading={!error} />;
 
   const conflicts = rows.filter((row) => row.kind !== 'changed_over_time');
-  const timeline = rows.filter((row) => row.kind === 'changed_over_time');
+  const timeline = (history ?? []).filter((row) => row.kind === 'changed_over_time');
 
   return (
     <div className="space-y-6" data-testid="contradictions-page">
@@ -113,8 +128,11 @@ export function ContradictionsClient() {
         </ul>
       </section>
       <section className="space-y-3">
-        <h2 className="text-sm font-semibold">Recorded timeline changes ({timeline.length})</h2>
-        {timeline.length === 0 && (
+        <h2 className="text-sm font-semibold">
+          Recorded timeline changes{history && ` (${timeline.length})`}
+        </h2>
+        {!history && <LoadState error={historyError} loading={!historyError} />}
+        {history && timeline.length === 0 && (
           <p className="text-sm text-muted-foreground">None recorded.</p>
         )}
         <ul className="space-y-3">
