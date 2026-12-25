@@ -54,6 +54,7 @@ from typing import Any
 import httpx
 import numpy as np
 import psycopg
+from psycopg.types.json import Jsonb
 
 from brain import embed as embed_mod
 from brain.config import Settings, get_settings
@@ -472,8 +473,29 @@ UNRESOLVED_PAGE_SOURCES = 200
 _walk_after: dict[str, str] = {}
 
 
-# Where the walk over known names stopped: (kind of source, source).
+# Where the walk over known names stopped: (kind of source, source). Also kept in
+# cmap.worker_setting, so that a restart goes on from there.
 _known_after: list[tuple[int, str]] = []
+
+
+def _load_known_after() -> None:
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT known_names_after FROM cmap.worker_setting WHERE id"
+        ).fetchone()
+    if row is not None and row[0]:
+        kind, source_id = row[0]
+        _known_after[:] = [(int(kind), str(source_id))]
+
+
+def _save_known_after(place: tuple[int, str] | None) -> None:
+    _known_after[:] = [place] if place else []
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.worker_setting SET known_names_after = %s WHERE id",
+            (Jsonb(list(place)) if place else None,),
+        )
+        conn.commit()
 
 
 def _ranked_sources(conn: psycopg.Connection) -> list[tuple[int, str]]:
@@ -544,6 +566,8 @@ def _link_known_names(
     """
     with get_pool().connection() as conn:
         sources = _ranked_sources(conn)
+    if not _known_after:
+        _load_known_after()
     start = bisect_right(sources, _known_after[0]) if _known_after else 0
     deadline = time.monotonic() + KNOWN_NAMES_SECONDS
     found: dict[str, int] = {}
@@ -568,9 +592,9 @@ def _link_known_names(
             aside = set_rare_aside(unknown)
             stats["set_aside"] = stats.get("set_aside", 0) + len(aside)
             start += UNRESOLVED_PAGE_SOURCES
-            _known_after[:] = [page[-1]]
+            _save_known_after(page[-1])
         if start >= len(sources):
-            _known_after.clear()
+            _save_known_after(None)
     finally:
         stats["known_names"] = found.get("alias", 0)
         refresh_marked_counts()

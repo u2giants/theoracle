@@ -1363,12 +1363,17 @@ def test_known_names_are_linked_without_waiting_for_a_batch(
         resolve_mod._link_known_names(corrections, EntityVectorCache(), stats)
         return stats["known_names"]
 
-    # An earlier run stopped after the first source: this one goes on from there.
+    # An earlier run stopped after the first source and the service restarted
+    # since: this run goes on from there.
     first = min(sources)
-    resolve_mod._known_after[:] = [(0, first)]
+    resolve_mod._save_known_after((0, first))
+    resolve_mod._known_after.clear()
     assert link() == 1
     assert _entity_of(db, known[sources.index(first)]) == "None"
-    assert resolve_mod._known_after == []  # and starts over next time
+    # And starts over next time, also after a restart.
+    assert resolve_mod._known_after == []
+    resolve_mod._load_known_after()
+    assert resolve_mod._known_after == []
     assert link() == 1
     assert {_entity_of(db, m) for m in known} == {smith}
     assert {_entity_of(db, m) for m in left} == {"None"}

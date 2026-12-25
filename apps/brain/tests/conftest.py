@@ -165,7 +165,7 @@ def _clean_cmap() -> None:
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "
             "VALUES (true, false, NULL, NULL) "
             "ON CONFLICT (id) DO UPDATE SET draining = false, reason = NULL, "
-            "updated_by = NULL, updated_at = now()"
+            "updated_by = NULL, updated_at = now(), known_names_after = NULL"
         )
         conn.commit()
     clear_seat_cache()
