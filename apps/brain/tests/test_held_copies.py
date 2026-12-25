@@ -309,6 +309,11 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
     assert _saved(db, mode)["held"] == {lost: ["removed_by_owner"]}
     assert _still_held(db) == {item, erased, lost}
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
+    with pytest.raises(ValueError):
+        _run(mode=mode, act=True, skip=[item[:8]])
+    _run(mode=mode, act=True, skip=[item.upper()])
+    assert _saved(db, mode)["held"][item] == ["skipped"]
+    assert _still_held(db) == {item, erased, lost}
     _run(mode=mode, act=True)
     assert _saved(db, mode)["released"] == [item]
     assert _still_held(db) == {erased, lost}

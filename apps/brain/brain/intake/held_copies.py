@@ -16,10 +16,11 @@ import os
 import re
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from threading import get_ident
 from typing import Any
+from uuid import UUID
 
 import httpx
 from psycopg.types.json import Json
@@ -158,13 +159,25 @@ def _differences(
 
 
 def _batch(
-    pool: Any, name: str, where: str, judge: Judge, *, limit: int, after: str | None, act: bool
+    pool: Any,
+    name: str,
+    where: str,
+    judge: Judge,
+    *,
+    limit: int,
+    after: str | None,
+    act: bool,
+    skip: Sequence[str],
 ) -> dict[str, Any]:
     """Judge emails in id order after ``after``; restore the proved ones only if ``act``.
+
+    The ids in ``skip`` stay as they are and are reported as ``skipped``.
 
     The report is saved on the email connector's cursor under ``name``. Holds no
     database connection while Graph answers.
     """
+    # A mistyped id stops the job: it must never let its email through.
+    left_out = {str(UUID(item)) for item in skip}
     deadline = time.monotonic() + RELEASE_SECONDS
 
     def remaining() -> float:
@@ -199,6 +212,10 @@ def _batch(
     try:
         for item_id in ids:
             remaining()
+            if item_id in left_out:
+                held[item_id] = ["skipped"]
+                report["last_id"] = item_id
+                continue
             differences, restore = judge(item_id, remaining)
             if not differences and act and not restore():
                 differences = ["changed_meanwhile"]
@@ -232,6 +249,7 @@ def release_held_copies(
     after: str | None = None,
     withdrawn: bool = False,
     act: bool = True,
+    skip: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Release held emails whose every copy still matches what is stored.
 
@@ -252,7 +270,7 @@ def release_held_copies(
         )
 
     name = "withdrawn_copy_release" if withdrawn else "held_copy_release"
-    return _batch(pool, name, _HELD[withdrawn], judge, limit=limit, after=after, act=act)
+    return _batch(pool, name, _HELD[withdrawn], judge, limit=limit, after=after, act=act, skip=skip)
 
 
 def _release(pool: Any, item_id: str, proved: list[tuple[Any, ...]], copies_sql: str) -> bool:
@@ -288,6 +306,7 @@ def find_missing_copies(
     limit: int = 20,
     after: str | None = None,
     act: bool = False,
+    skip: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Look up emails closed for having no mailbox copy, by their message id.
 
@@ -353,7 +372,7 @@ def find_missing_copies(
                 found.add("unreadable")
         return sorted(found | {"not_found"}), lambda: False
 
-    return _batch(pool, "missing_copy_lookup", _MISSING, judge, limit=limit, after=after, act=act)
+    return _batch(pool, "missing_copy_lookup", _MISSING, judge, limit=limit, after=after, act=act, skip=skip)
 
 
 def _reopen(

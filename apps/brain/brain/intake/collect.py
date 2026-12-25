@@ -2099,7 +2099,7 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         from brain.graph_ms import GraphAuth
         from brain.intake import held_copies
 
-        kw = {"after": payload.get("after")}
+        kw = {"after": payload.get("after"), "skip": payload.get("skip") or []}
         if payload.get("limit"):
             kw["limit"] = int(payload["limit"])
         with httpx.Client(auth=GraphAuth(), timeout=30) as client:
