@@ -1075,6 +1075,8 @@ def is_account_or_route_error(exc: BaseException) -> bool:
     status = getattr(exc, "http_status", None)
     code = str(getattr(exc, "error_code", None) or "").lower()
     text = str(exc).lower()
+    if "route guard active" in text:
+        return True  # the call was never sent, so the text asked about is not at fault
     if _CONTENT_REFUSAL_RE.search(f"{code} {text}"):
         return False  # some providers send a policy refusal as a 403
     if status in (401, 403, 404):
@@ -1388,6 +1390,7 @@ _CREDIT_EXHAUSTED_MARKERS = (
     "billing_hard_limit_reached",
     "billing hard limit has been reached",
     "billing_not_configured",
+    "key limit exceeded",  # OpenRouter's 403 at the key's own spending limit; it resets by itself
 )
 
 

@@ -173,7 +173,6 @@ class FrontierCapReached(RelationsError):
 _BILLING_MARKERS = (
     "insufficient credits",
     "requires more credits",
-    "key limit exceeded",
     "http 402",
 )
 
