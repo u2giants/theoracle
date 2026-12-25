@@ -3597,6 +3597,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     (run_started,),
                 ).fetchall()
             } - forgotten
+            # A source closed to the company mid-build is forgotten the same way.
+            closed = conn.execute(
+                "SELECT id::text FROM cmap.source WHERE visibility_scope <> 'workspace'"
+            ).fetchall()
+            dead |= tracked_sources.intersection(str(row[0]) for row in closed)
             if not dead:
                 return
             forgotten.update(dead)
@@ -3927,8 +3932,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 if cluster["summary"] is not None and cluster["row_id"] in shown
             ]
             # The parent carries the lineage of every child text it reads, so a
-            # later withdrawal of any of it reaches the parent.
-            l1_source_ids = sorted(set(l1_source_ids).union(*shown.values()))
+            # later withdrawal of any of it reaches the parent. A child it does
+            # not read adds nothing: its closed source would refuse the parent.
+            read = [c["row_id"] for c in reportable if c["summary"] is not None]
+            l1_source_ids = sorted(
+                set(l1_source_ids).union(*(shown.get(row, ()) for row in read))
+            )
             complete = len(available) == len(reportable) and not any(
                 c["stale"] or c.get("awaiting") for c in reportable
             )
@@ -4102,7 +4111,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             input_rows: list[str] = []
             for count, summary in level1_summaries:
                 stored = _stored_row(conn, summary["row_id"])
-                if stored is None or not stored["has_text"]:
+                if (
+                    stored is None
+                    or not stored["has_text"]
+                    or not set(stored["source_ids"] or ()) <= tracked_sources
+                ):
                     partial_function = True
                     continue
                 input_sources.update(stored["source_ids"] or ())

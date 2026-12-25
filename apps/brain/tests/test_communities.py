@@ -282,6 +282,86 @@ def test_a_department_left_on_an_older_version_is_moved_to_the_new_one(
     ).fetchall() == [(True,)]
 
 
+def _written_departments(db: Any, without: str) -> None:
+    """The department and the company are written now, without that source."""
+    for level in (1, 2):
+        row = db.execute(
+            "SELECT content_hash IS NOT NULL, %s = ANY(source_ids::text[]), "
+            "graph_version = (SELECT max(graph_version) FROM cmap.community) "
+            "FROM cmap.community WHERE level = %s ORDER BY graph_version DESC LIMIT 1",
+            (without, level),
+        ).fetchone()
+        assert row == (True, False, True), level
+
+
+def test_a_child_that_is_not_read_adds_no_source_to_its_department(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: an old topic text on a closed conversation blocked every department."""
+    source = _locked_source_map(monkeypatch, db)
+    ask = communities_mod._ask_with_retry
+    # The second topic stays due for a report: it keeps one open source.
+    other = _seed_text(db, "The line feeds Acme, which ships to Big Box.", "still-open")
+    acme, box, line = (
+        _mention(db, other, kind, name, _entity_id(db, name))
+        for kind, name in (
+            ("Vendor", "Acme Factory"),
+            ("Customer", "Big Box"),
+            ("System", "Line 7"),
+        )
+    )
+    _relation(db, other, acme, box, "PRODUCES", "the factory ships", confidence=0.9)
+    _relation(db, other, line, acme, "DEPENDS_ON", "the line feeds", confidence=0.9)
+    db.commit()
+    run_project()
+    run_communities()
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false "
+        "WHERE id = %s",
+        (source,),
+    )
+    db.execute(
+        "UPDATE cmap.community SET incomplete = true, content_hash = 'old' "
+        "WHERE level IN (0, 1, 2)"
+    )
+    db.commit()
+
+    def no_topics(*args: Any) -> Any:
+        return None if args[1] == communities_mod.SCOPE_L0 else ask(*args)
+
+    monkeypatch.setattr(communities_mod, "_ask_with_retry", no_topics)
+    run_communities()
+
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level = 0 "
+        "AND report_md IS NOT NULL AND %s = ANY(source_ids::text[])",
+        (source,),
+    ).fetchone()[0]  # the old text still rests on it
+    _written_departments(db, source)
+
+
+def test_a_source_closed_during_a_build_does_not_block_its_department(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    source = _locked_source_map(monkeypatch, db)
+    ask = communities_mod._ask_with_retry
+
+    def close(*args: Any) -> Any:
+        if args[1] == communities_mod.SCOPE_L1:
+            db.execute(
+                "UPDATE cmap.source SET visibility_scope = 'restricted', "
+                "map_eligible = false WHERE id = %s",
+                (source,),
+            )
+            db.commit()
+        return ask(*args)
+
+    monkeypatch.setattr(communities_mod, "_ask_with_retry", close)
+    run_communities()
+
+    _written_departments(db, source)
+
+
 def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:
     """Two topics, their department and the company, all due for a rewrite.
 

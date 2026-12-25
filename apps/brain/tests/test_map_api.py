@@ -245,6 +245,22 @@ def test_function_cards_carry_counts_and_top_issues(
     )
 
 
+def test_a_department_card_keeps_its_newest_text_after_a_newer_build(
+    seeded: dict[str, Any], db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    """#1921: a build that writes no department report must not empty the cards."""
+
+    def cards() -> dict[str, str]:
+        body = client.get("/map/functions", headers=user_headers).json()
+        return {c["key"]: c["summary"] for c in body["functions"] if c["summary"]}
+
+    before = cards()
+    assert before
+    db.execute("UPDATE cmap.community SET graph_version = graph_version - 1 WHERE level = 1")
+    db.commit()
+    assert cards() == before
+
+
 def test_function_cards_read_the_stored_name_counts(
     seeded_with_issues: dict[str, Any],
     db: Any,
