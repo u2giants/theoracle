@@ -45,8 +45,9 @@ def source_visible_sql(
       UUID present in ``allowed_employee_ids``.
     - ``workspace`` sources are visible to any active employee (or service path
       with ``employee_id=None``).
-    - While the switch is on, a file that has not passed the private-paper check
-      is not visible (``checked_file_sql``). ``unchecked_files=True`` leaves that
+    - While their switches are on, a file that has not passed the private-paper
+      check, or that its email did not allow, is not visible
+      (``checked_file_sql``). ``unchecked_files=True`` leaves that
       out. It is only for code that builds or keeps stored text, so that the
       switch never clears or rewrites any; never use it to show or answer.
     """

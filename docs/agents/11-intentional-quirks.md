@@ -381,8 +381,12 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   `source_visible_sql` and `LIVE_SOURCE_SQL` carry it. Code that builds or keeps stored text passes
   `unchecked_files=True` or keeps its own filter, so the switch never clears or rewrites a report.
 - Each paper inside a ZIP is judged by itself, and one private paper refuses the whole ZIP.
-- Email and chat conversations themselves are not covered. ClickUp files are checked, but the switch above
-  does not hide them.
+- Email and chat conversations themselves are not covered. Of the ClickUp files,
+  the switch above hides only `unreadable` ones that nobody looked at (`file_check_version = 'hand'`).
+- `cmap.worker_setting.hide_refused_files` is off by default. On, a file whose email did not allow it (owner
+  ruling Q66, `read_error = 'skipped:email_text'`) is not shown and not used for answers either, although its
+  older passages stay stored. It works in the same places as the switch above, and an email that allows the
+  file brings it back.
 
 ## AI cost totals are estimates and never stop a call (#520 H5, 2026-12-25)
 
