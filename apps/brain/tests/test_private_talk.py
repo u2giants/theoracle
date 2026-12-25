@@ -9,7 +9,10 @@ from uuid import uuid4
 
 import pytest
 
+from brain.extract.decisions import _load_source, extract_source
+from brain.extract.flat import handle_classify_extract
 from brain.intake import ingest, private_talk
+from brain.intake.private_papers import closed_as_private
 from brain.intake.private_talk import PrivateTalkError, drop_private, questions
 from tests.test_intake_screen import T0
 
@@ -298,17 +301,21 @@ def _more(db: Any, key: str, text: str) -> None:
     )
 
 
+def _close(db: Any, key: str) -> None:
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = '{}', "
+        "quarantine_reason = 'private_paper' WHERE external_ref = %s",
+        (key,),
+    )
+
+
 @pytest.fixture()
 def closed(db: Any, asked: list[str], chat: tuple[str, list[bytes]]) -> str:
     """A stored chat somebody closed by hand, with a message collected since."""
     key, _ = chat
     _since(db, "infinity")
     ingest.ingest_thread(db, "teams_chat", key, "t", T0)
-    db.execute(
-        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = '{}', "
-        "quarantine_reason = 'private_paper' WHERE external_ref = %s",
-        (key,),
-    )
+    _close(db, key)
     _more(db, key, "It shipped")
     return key
 
@@ -328,6 +335,118 @@ def test_a_closed_chat_opens_only_with_checked_text(
     assert asked and PRIVATE.encode() not in chat[1][-1]
     assert _open_versions(db, closed) == 1
     db.rollback()
+
+
+def _nothing_private(monkeypatch: pytest.MonkeyPatch) -> None:
+    reply = {"choices": [{"message": {"content": '{"private": []}'}}], "usage": {"cost": 0.001}}
+    monkeypatch.setattr(private_talk, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(private_talk, "stage_chat", lambda *_a, **_k: reply)
+
+
+@pytest.mark.parametrize("new_message", [True, False])
+def test_a_closed_chat_with_nothing_marked_stays_closed(
+    db: Any, closed: str, monkeypatch: pytest.MonkeyPatch, new_message: bool
+) -> None:
+    if not new_message:
+        db.execute(
+            "DELETE FROM cmap.intake_item WHERE thread_key = %s AND body_text = 'It shipped'",
+            (closed,),
+        )
+    db.execute("UPDATE cmap.source SET map_eligible = false WHERE external_ref = %s", (closed,))
+    _nothing_private(monkeypatch)
+    outcome = ingest.ingest_thread(db, "teams_chat", closed, "t", T0)[0]
+    assert outcome == ("versioned" if new_message else "unchanged")
+    assert _open_versions(db, closed) == 0
+    now = db.execute(
+        "SELECT s.quarantine_reason, s.map_eligible FROM cmap.source s "
+        "JOIN cmap.intake_thread t ON t.source_id = s.id WHERE t.thread_key = %s",
+        (closed,),
+    ).fetchone()
+    assert now == ("private_paper", False)
+    db.rollback()
+
+
+def test_a_cut_chat_closed_by_hand_stays_closed(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, _ = chat
+    _since(db, "-infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    _close(db, key)
+    _more(db, key, "It shipped")
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
+    assert _open_versions(db, key) == 0
+    db.rollback()
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_closed_clickup_task_opens_only_cut(
+    db: Any,
+    asked: list[str],
+    chat: tuple[str, list[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+    marked: bool,
+) -> None:
+    key, saved = chat
+    for table in ("intake_item", "intake_thread"):
+        db.execute(f"UPDATE cmap.{table} SET origin = 'clickup' WHERE thread_key = %s", (key,))
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "clickup", key, "t", T0)
+    _close(db, key)
+    if not marked:
+        _nothing_private(monkeypatch)
+    outcome = ingest.ingest_thread(db, "clickup", key, "t", T0)[0]
+    assert outcome == ("versioned" if marked else "unchanged")
+    assert _open_versions(db, key) == int(marked)
+    assert not marked or PRIVATE.encode() not in saved[-1]
+    db.rollback()
+
+
+def test_a_version_an_older_rule_passed_is_withdrawn_when_the_rule_finds_more(
+    db: Any, chat: tuple[str, list[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, saved = chat
+    _since(db, "-infinity")
+    _nothing_private(monkeypatch)
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
+    assert PRIVATE.encode() in saved[0]
+    found = private_talk.Cut(_turns(f"PO {key} ships Friday"), 1)
+    monkeypatch.setattr(ingest, "drop_private", lambda *_a: found)
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
+    live = "SELECT count(*) FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL"
+    assert db.execute(live, (key,)).fetchone()[0] == 1
+    db.rollback()
+
+
+@pytest.mark.parametrize("scope", ["workspace", "restricted", "quarantined"])
+def test_a_source_that_is_not_open_is_not_read_for_the_map(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], scope: str
+) -> None:
+    key, _ = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    source_id = db.execute(
+        "UPDATE cmap.source SET visibility_scope = %s, map_eligible = true, "
+        "read_state = 'extracting' WHERE external_ref = %s RETURNING id::text",
+        (scope, key),
+    ).fetchone()[0]
+    _since(db, "now")
+    db.commit()
+    try:
+        is_open = scope == "workspace"
+        assert closed_as_private(source_id) is not is_open
+        assert (_load_source(db, source_id) is not None) is is_open
+        state = db.execute("SELECT read_state FROM cmap.source WHERE id = %s", (source_id,))
+        assert state.fetchone()[0] == ("extracting" if is_open else "read")
+        if not is_open:
+            handle_classify_extract({"payload": {"source_id": source_id}})  # asks no model
+            assert extract_source(source_id) == {"skipped": True}
+    finally:
+        db.rollback()
+        db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.source WHERE external_ref = %s", (key,))
+        db.commit()
 
 
 @pytest.mark.parametrize("why", ["HTTP 402: insufficient credits", "no route"])
@@ -431,11 +550,7 @@ def test_a_closed_old_chat_changed_only_by_the_password_step(
     key, saved = chat
     _since(db, "infinity")
     ingest.ingest_thread(db, "teams_chat", key, "t", T0)
-    db.execute(
-        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = '{}', "
-        "quarantine_reason = 'private_paper' WHERE external_ref = %s",
-        (key,),
-    )
+    _close(db, key)
 
     def cut(rows: list[dict[str, Any]], _conn: Any = None) -> Removed:
         for row in rows:
