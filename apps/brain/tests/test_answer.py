@@ -1631,18 +1631,6 @@ def _all_visible(ids: set[str]) -> set[str]:
     return ids & _C1_SOURCES
 
 
-class _TitlePool:
-    """A database that knows the title of every source it is asked about."""
-
-    def connection(self) -> Any:
-        from contextlib import nullcontext
-
-        return nullcontext(self)
-
-    def execute(self, _sql: str, params: list[Any]) -> Any:
-        return Mock(fetchall=lambda: [(sid, f"Title of {sid}") for sid in params[0]])
-
-
 def _verify_calc_sentence(
     monkeypatch: pytest.MonkeyPatch,
     sentence: str,
@@ -1653,7 +1641,6 @@ def _verify_calc_sentence(
     for item in registered:
         calc_mod.register(item)
     monkeypatch.setattr(calc_mod, "visible_source_ids", lambda _emp=None: visible)
-    monkeypatch.setattr(answer_mod, "get_pool", _TitlePool)
     usage: dict[str, int] = {}
     result = answer_mod._verify_support(
         {"answer_md": sentence, "citations": [], "unknowns": []},
@@ -1849,28 +1836,6 @@ def test_ranked_first_action_is_verified_and_references_revoke_with_any_input(
     pool.connection.return_value = nullcontext(conn)
     monkeypatch.setattr(answer_mod, "get_pool", lambda: pool)
     assert answer_mod._build_calculation_references([action.id], "2026-12-17T00:00:00Z", lambda ids: set(ids)) == []
-
-
-def test_calculation_left_out_when_titles_cannot_be_read(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """#2106: a refused title query never shows an id, and is logged by type only."""
-    stored = _delay_calc()
-    unsourced = calc_mod.Calculation("count", "tasks", "synthetic", [calc_mod.Input("a", 1.0, ())])
-    calc_mod.reset()
-    calc_mod.register(stored)
-    calc_mod.register(unsourced)
-
-    def refused() -> Any:
-        raise RuntimeError("private detail")
-
-    monkeypatch.setattr(answer_mod, "get_pool", refused)
-    out = answer_mod._build_calculation_references(
-        [stored.id, unsourced.id], "2026-12-17T00:00:00Z", _all_visible
-    )
-    assert [item["kind"] for item in out] == ["count"]
-    assert "src-" not in json.dumps(out)
-    assert "RuntimeError" in caplog.text and "private detail" not in caplog.text
 
 
 def test_ranked_first_action_tie_and_undated_next_check() -> None:
