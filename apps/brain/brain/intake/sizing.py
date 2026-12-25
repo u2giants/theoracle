@@ -29,6 +29,7 @@ from typing import Any
 
 import httpx
 
+from brain.db import NETWORK_LIMITS
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
 from brain.read.chunk import count_tokens
 
@@ -111,7 +112,7 @@ def resolve_people(firsts: list[str]) -> list[tuple[str, str]]:
     import psycopg
 
     out = []
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    with psycopg.connect(os.environ["DATABASE_URL"], **NETWORK_LIMITS) as conn:
         for first in firsts:
             # Directory titles are not always current (one of the two owner-named
             # managers carries another title), so the title only breaks ties.

@@ -22,7 +22,7 @@ import psycopg
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import NETWORK_LIMITS, get_pool
 
 logger = logging.getLogger(__name__)
 
@@ -235,7 +235,7 @@ def run_designflow_journey_sync(settings: Settings | None = None) -> dict[str, A
         logger.info("designflow_journey_sync skipped: not enabled or no database URL")
         return result
     result["enabled"] = True
-    with psycopg.connect(url, connect_timeout=10) as src:
+    with psycopg.connect(url, connect_timeout=10, **NETWORK_LIMITS) as src:
         src.read_only = True
         docs = stage_documents(src)
     with get_pool(cfg).connection() as conn:

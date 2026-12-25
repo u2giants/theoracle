@@ -42,7 +42,7 @@ import psycopg
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import NETWORK_LIMITS, get_pool
 from brain.extract.events import (
     EVENTS_VERSION,
     add_object_link,
@@ -545,7 +545,7 @@ def run_order_history_sync(
     result["enabled"] = True
     if only is not None and not only:
         return result
-    with psycopg.connect(url, connect_timeout=10) as src:
+    with psycopg.connect(url, connect_timeout=10, **NETWORK_LIMITS) as src:
         src.read_only = True
         orders, production = fetch_orders(src, only=only)
     if only is not None and not orders:

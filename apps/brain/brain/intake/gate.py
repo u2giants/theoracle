@@ -27,6 +27,7 @@ import psycopg
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings, intake_spend_cap
+from brain.db import NETWORK_LIMITS
 from brain.decisions import (
     decision_model,
     decisions_available,
@@ -1107,7 +1108,7 @@ def main(argv: list[str] | None = None) -> None:
     settings = get_settings()
     if a.run:
         cap = intake_spend_cap(settings)  # refuses to run without a cap
-        with psycopg.connect(settings.database_url) as conn:
+        with psycopg.connect(settings.database_url, **NETWORK_LIMITS) as conn:
             stats = gate_pending_threads(
                 conn,
                 settings,
@@ -1123,7 +1124,7 @@ def main(argv: list[str] | None = None) -> None:
     if not decisions_available(settings):
         raise SystemExit("--probe requires BRAIN_DECISION_MODEL and OPENROUTER_API_KEY")
     intake_spend_cap(settings)  # refuses to run without a cap
-    with psycopg.connect(settings.database_url) as conn:
+    with psycopg.connect(settings.database_url, **NETWORK_LIMITS) as conn:
         threads = _load(conn)
     origin_tokens: dict[str, int] = {}
     for t in threads:

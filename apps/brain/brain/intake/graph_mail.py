@@ -39,6 +39,7 @@ import psycopg
 from psycopg.types.json import Json
 
 from brain.config import get_settings
+from brain.db import NETWORK_LIMITS
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages, graph_token
 from brain.intake.clean import capture_body
 from brain.intake.passwords import strip_passwords
@@ -848,7 +849,7 @@ def main(argv: list[str] | None = None) -> None:
     ) as client:
         threads = collect(client, people, since, stats)
     if not a.dry_run:
-        with psycopg.connect(get_settings().database_url) as conn:
+        with psycopg.connect(get_settings().database_url, **NETWORK_LIMITS) as conn:
             store(conn, threads)
     _report(stats, a.dry_run)
 

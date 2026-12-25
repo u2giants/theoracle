@@ -34,7 +34,7 @@ import psycopg
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import NETWORK_LIMITS, get_pool
 from brain.extract.designflow_licensing import parse_event_date
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
@@ -241,7 +241,7 @@ def read_designflow(settings: Settings, since: date) -> tuple[list[Sample], Stag
     url = settings.order_history_database_url or settings.dflow_directory_database_url
     if not url:
         raise LateSampleError("no DesignFlow database address is set")
-    with psycopg.connect(url, connect_timeout=10, prepare_threshold=None) as src:
+    with psycopg.connect(url, connect_timeout=10, prepare_threshold=None, **NETWORK_LIMITS) as src:
         src.read_only = True
         days: StageDays = defaultdict(dict)
         for key, stage, scope, duration in src.execute(STAGE_DAYS_SQL).fetchall():

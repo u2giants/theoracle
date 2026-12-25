@@ -35,6 +35,7 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.db import NETWORK_LIMITS
 from brain.extract.event_kinds import event_kind
 
 logger = logging.getLogger(__name__)
@@ -982,7 +983,7 @@ def _main() -> None:
     ap = argparse.ArgumentParser(description="Step 2.3 coverage ledger (counts only)")
     ap.add_argument("command", choices=["ledger"])
     ap.parse_args()
-    with psycopg.connect(get_settings().database_url) as conn:
+    with psycopg.connect(get_settings().database_url, **NETWORK_LIMITS) as conn:
         print(json.dumps(coverage_ledger(conn), indent=2))
 
 
