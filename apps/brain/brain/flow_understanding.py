@@ -346,9 +346,14 @@ def evidence_sources(
 
 
 def load_main_flows(
-    conn: Any, employee_id: str | None = None, flow_id: str | None = None
+    conn: Any,
+    employee_id: str | None = None,
+    flow_id: str | None = None,
+    performers: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Repeatable processes with their main steps, traceable to live sources.
+
+    ``performers`` keeps only processes with a step done by one of them.
 
     A step whose every source is withdrawn or hidden from this employee is left
     out, and so is a flow with no step left. ``n`` keeps the stored numbering.
@@ -358,8 +363,10 @@ def load_main_flows(
         "f.function_id::text, fn.name, fn.key, f.process_entity_id::text, f.version "
         "FROM cmap.process_flow f LEFT JOIN cmap.function fn ON fn.id = f.function_id "
         f"WHERE f.scope = 'process' AND {CURRENT_FLOW_SQL} "
-        "AND (%s::uuid IS NULL OR f.id = %s::uuid) ORDER BY f.title, f.id",
-        (flow_id, flow_id),
+        "AND (%s::uuid IS NULL OR f.id = %s::uuid) "
+        "AND (%s::text[] IS NULL OR EXISTS (SELECT 1 FROM jsonb_array_elements(f.main_steps) s "
+        "  WHERE s->>'performer_id' = ANY(%s::text[]))) ORDER BY f.title, f.id",
+        (flow_id, flow_id, performers, performers),
     ).fetchall()
     all_steps = [s for r in rows for s in (r[4] or [])]
     sources = evidence_sources(

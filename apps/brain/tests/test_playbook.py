@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from flow_seed import entity, make_flow, mention, relation, source
 
 from brain import gaps
+from brain.graph.project import run_project
 
 
 @pytest.fixture()
@@ -37,6 +38,7 @@ def seeded(db: Any) -> dict[str, str]:
     relation(db, process, rush, "EXCEPT_WHEN")
     db.commit()
     gaps.refresh_gaps()
+    run_project()
     return {
         "role": entity(db, "Coordinator", "Role"), "process": flow["process"], "guide": src,
     }
