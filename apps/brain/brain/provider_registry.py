@@ -17,8 +17,9 @@ from urllib.request import Request, urlopen
 import httpx
 
 from brain.config import Settings, get_settings
+from brain.provider_reporter import ProviderReporter
 from brain.seats import shared_provider_rules
-from brain.shared_ai_store import append_provider_observation
+from brain.shared_ai_store import ObservationRow, ObservationStore
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +41,6 @@ _PROVIDER_NAME_CACHE: dict[str, dict[str, str]] = {}
 _ZDR_CACHE_SECONDS = 3600.0
 _ZDR_LOCK = threading.Lock()
 _ZDR_CACHE: tuple[float, frozenset[str]] | None = None
-_OBSERVATION_WARNING_INTERVAL = 60.0
-_OBSERVATION_WARNING_LOCK = threading.Lock()
-_observation_next_warning = 0.0
 
 
 def _valid_slug(slug: Any) -> bool:
@@ -396,33 +394,16 @@ def apply_to_payload(
         return _keep_no_text(payload)
 
 
-def _send_observation(
-    model: str,
-    provider_slug: str,
-    task_scope: str,
-    outcome: str,
-    detail: str | None,
-    settings: Settings,
-) -> None:
-    global _observation_next_warning
-    if settings.shared_ai_database_url:
-        try:
-            append_provider_observation(
-                settings.shared_ai_database_url, model[:200], provider_slug[:200],
-                task_scope[:100], outcome, detail[:500] if detail else None,
-            )
-        except Exception as exc:  # noqa: BLE001 - observation failures are non-blocking
-            with _OBSERVATION_WARNING_LOCK:
-                now = time.monotonic()
-                if now < _observation_next_warning:
-                    return
-                _observation_next_warning = now + _OBSERVATION_WARNING_INTERVAL
-            logger.warning("Shared OpenRouter provider observation failed: %s", type(exc).__name__)
-        return
+def _http_reporting(settings: Settings) -> tuple[str, str] | None:
     url = (settings.supabase_url or "").strip()
     key = (settings.supabase_service_role_key or "").strip()
     if not url or not key or url.startswith("http://localhost"):
-        return
+        return None
+    return url, key
+
+
+def _post_observation(url: str, key: str, row: ObservationRow) -> bool:
+    model, provider_slug, task_scope, outcome, detail = row
     body = json.dumps(
         {
             "p_model_id": model[:200],
@@ -446,19 +427,41 @@ def _send_observation(
     )
     try:
         with urlopen(request, timeout=5.0):
-            pass
+            return True
     except Exception as exc:  # noqa: BLE001 - observation failures are non-blocking
         logger.debug("OpenRouter provider observation failed: %s", type(exc).__name__)
+        return False
 
 
-def _resolve_and_send(
-    model: str, provider: str | None, scopes: list[str], outcome: str,
-    detail: str | None, settings: Settings,
-) -> None:
+_observation_store = ObservationStore()
+
+
+def _send_observations(reports: list[tuple[str, str | None, str, str, str | None]]) -> int:
     """Worker thread: name lookup may read OpenRouter, so it never runs on the caller."""
-    slug = provider_tag_for_name(model, provider) or "unknown"
-    for scope in scopes:
-        _send_observation(model, slug, scope, outcome, detail, settings)
+    rows = [
+        (model, provider_tag_for_name(model, provider) or "unknown", scope, outcome, detail)
+        for model, provider, scope, outcome, detail in reports
+    ]
+    settings = get_settings()
+    if settings.shared_ai_database_url:
+        _observation_store.append(settings.shared_ai_database_url, rows)
+        return len(rows)
+    target = _http_reporting(settings)
+    return sum(_post_observation(*target, row) for row in rows) if target else 0
+
+
+# The lambda looks the sender up late, so a test can replace it.
+_reporter = ProviderReporter(lambda reports: _send_observations(reports))
+
+
+def observation_stats() -> dict[str, int]:
+    """Queued, sent, failed and dropped report totals since this process started."""
+    return _reporter.stats()
+
+
+def flush_observations() -> bool:
+    """Give waiting reports a few seconds to be saved before the process stops."""
+    return _reporter.flush()
 
 
 def report_observation(
@@ -468,7 +471,7 @@ def report_observation(
     outcome: str,
     detail: str | None = None,
 ) -> None:
-    """Report sanitized outcomes asynchronously; inference never waits for it."""
+    """Queue sanitized outcomes; inference never waits for the database."""
     allowed_outcomes = {"ok", "schema_invalid", "no_image_support", "http_error", "timeout", "other"}
     if outcome not in allowed_outcomes:
         outcome = "other"
@@ -477,11 +480,8 @@ def report_observation(
         settings = get_settings()
     except Exception:  # noqa: BLE001 - this is a best-effort side channel
         return
+    if not settings.shared_ai_database_url and _http_reporting(settings) is None:
+        return
     scopes = (task_scopes,) if isinstance(task_scopes, str) else task_scopes
-    names = list(dict.fromkeys(s for s in scopes if isinstance(s, str)))
-    threading.Thread(
-        target=_resolve_and_send,
-        args=(model, provider, names, outcome, safe_detail, settings),
-        name="oracle-provider-observation",
-        daemon=True,
-    ).start()
+    for scope in dict.fromkeys(s for s in scopes if isinstance(s, str)):
+        _reporter.submit((model, provider, scope, outcome, safe_detail))

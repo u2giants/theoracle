@@ -26,6 +26,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cached_property
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -103,31 +104,13 @@ WHERE e.entity_type = 'Person'
 ORDER BY score DESC, e.canonical_name
 """
 
-# Employees who contributed evidence about the question's entities: their own
-# Teams contributions / interview answers (the only sources linked back to an
-# employee through teams_intake and answered questions) carry mention rows for
-# those entities. The question's entity_ids may be dangling after
-# re-resolution, so entities are also recovered from the question text via the
-# mention names. Edge weight never enters this ranking — evidence ownership
-# does; "The Oracle" (the bot) is not a person to ask.
-_EVIDENCE_CONTRIBUTOR_SQL = """
-WITH topic AS (
-  SELECT e.id
-  FROM cmap.entity e
-  WHERE e.id = ANY(%(ids)s::uuid[])
-  UNION
-  SELECT DISTINCT m.entity_id
-  FROM cmap.mention m
-  WHERE m.entity_id IS NOT NULL
-    AND m.normalized_name <> ''
-    AND (
-      position(' ' || m.normalized_name || ' ' IN ' ' || %(q_person)s || ' ') > 0
-      OR position(' ' || m.normalized_name || ' ' IN ' ' || %(q_proc)s || ' ') > 0
-      OR (position(m.normalized_name IN %(q_person)s) > 0
-          AND (m.normalized_name ~ '[^ -~]' OR length(m.normalized_name) >= 6))
-    )
-),
-own AS (
+# What employees said themselves: their Teams contributions and interview answers
+# (the only sources linked back to an employee, through teams_intake and answered
+# questions), the entities each one names, and every name those entities go by.
+# This side is a few dozen sources; starting from a question instead read all of
+# cmap.mention once per question (#1920). Every linked mention's name is an alias.
+_OWN_EVIDENCE_SQL = """
+WITH own AS MATERIALIZED (
   SELECT ti.employee_id AS employee_id, ti.source_id AS source_id
   FROM cmap.teams_intake ti
   WHERE ti.source_id IS NOT NULL
@@ -135,16 +118,28 @@ own AS (
   SELECT oq.target_employee_id AS employee_id, oq.answer_source_id AS source_id
   FROM cmap.open_question oq
   WHERE oq.answer_source_id IS NOT NULL AND oq.target_employee_id IS NOT NULL
+),
+said AS MATERIALIZED (
+  SELECT DISTINCT o.employee_id, o.source_id, m.entity_id, m.normalized_name
+  FROM own o
+  JOIN cmap.chunk ch ON ch.source_id = o.source_id
+  JOIN cmap.mention m ON m.chunk_id = ch.id
+  WHERE m.entity_id IS NOT NULL
+),
+names AS (
+  SELECT entity_id, array_agg(normalized_name) AS names
+  FROM (
+    SELECT entity_id, normalized_name FROM said
+    UNION
+    SELECT a.entity_id, a.normalized_name FROM cmap.entity_alias a
+    WHERE a.entity_id IN (SELECT entity_id FROM said)
+  ) every_name
+  GROUP BY entity_id
 )
-SELECT o.employee_id::text,
-       count(DISTINCT o.source_id) AS own_sources,
-       count(DISTINCT m.entity_id) AS entities
-FROM own o
-JOIN cmap.chunk ch ON ch.source_id = o.source_id
-JOIN cmap.mention m ON m.chunk_id = ch.id
-JOIN topic t ON t.id = m.entity_id
-GROUP BY o.employee_id
-ORDER BY own_sources DESC, entities DESC, o.employee_id
+SELECT s.entity_id::text, n.names,
+       array_agg(DISTINCT ARRAY[s.employee_id::text, s.source_id::text])
+FROM said s JOIN names n USING (entity_id)
+GROUP BY s.entity_id, n.names
 """
 
 
@@ -239,6 +234,7 @@ def select_target(
     conn: psycopg.Connection,
     question: dict[str, Any],
     reachable: dict[str, Target],
+    facts: RoutingFacts,
 ) -> Target | None:
     """Pick who to ask: manual pick, then the vetted pool, else a named Person."""
     skipped = {str(item) for item in question.get("skipped_by") or []}
@@ -257,8 +253,8 @@ def select_target(
             # only an explicit suggested_person, never an evidence scatter.
             picks = _suggested_targets(question, reachable, skipped)
             return picks[0] if picks else None
-        return _department_target(conn, question, reachable, skipped, department)
-    picked = _evidence_contributor(conn, question, reachable, skipped)
+        return _department_target(facts, question, reachable, skipped, department)
+    picked = _evidence_contributor(facts, question, reachable, skipped)
     if picked is not None:
         return picked
     ids = [str(item) for item in question.get("entity_ids") or []]
@@ -277,33 +273,88 @@ def select_target(
     return None
 
 
+class RoutingFacts:
+    """What picking a person needs, read once for a whole list of questions."""
+
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self._conn = conn
+        self._members: dict[str, list[str]] = {}
+
+    @cached_property
+    def evidence(self) -> list[tuple[str, list[str], list[list[str]]]]:
+        """(entity, its names, the [employee, own source] pairs that name it)."""
+        return self._conn.execute(_OWN_EVIDENCE_SQL).fetchall()
+
+    @cached_property
+    def last_asked(self) -> dict[str, datetime]:
+        return {
+            str(employee_id): sent_at
+            for employee_id, sent_at in self._conn.execute(
+                "SELECT employee_id, max(sent_at) FROM cmap.interview_send "
+                "GROUP BY employee_id"
+            ).fetchall()
+        }
+
+    def members(self, department: str) -> list[str]:
+        if department not in self._members:
+            self._members[department] = [
+                str(row[0])
+                for row in self._conn.execute(
+                    _DEPARTMENT_MEMBERS_SQL, {"dept": department}
+                ).fetchall()
+            ]
+        return self._members[department]
+
+
+def _named_in(name: str, as_person: str, as_process: str) -> bool:
+    """Whether a question names this: a whole word, or a long or non-Latin part."""
+    if not name:
+        return False
+    return (
+        f" {name} " in f" {as_person} "
+        or f" {name} " in f" {as_process} "
+        or (name in as_person and (len(name) >= 6 or not name.isascii()))
+    )
+
+
 def _own_evidence_rows(
-    conn: psycopg.Connection,
+    facts: RoutingFacts,
     question: dict[str, Any],
 ) -> list[tuple[str, int, int]]:
-    """Employees whose own sources mention the question's entities, best first."""
-    ids = [str(item) for item in question.get("entity_ids") or []]
+    """Employees whose own sources mention the question's entities, best first.
+
+    The question's entity_ids may be dangling after re-resolution, so entities
+    also count when the question text names them. Edge weight never enters this
+    ranking — evidence ownership does.
+    """
+    ids = {str(item) for item in question.get("entity_ids") or []}
     text = str(question.get("question") or "")
     if not ids and not text.strip():
         return []
     q_person = normalize_name(text, "Person") if text.strip() else ""
     q_proc = normalize_name(text, "Process") if text.strip() else ""
-    rows = conn.execute(
-        _EVIDENCE_CONTRIBUTOR_SQL,
-        {"ids": ids, "q_person": q_person, "q_proc": q_proc},
-    ).fetchall()
-    return [(str(eid), int(sources), int(entities)) for eid, sources, entities in rows]
+    sources: dict[str, set[str]] = {}
+    entities: dict[str, set[str]] = {}
+    for entity_id, names, said_by in facts.evidence:
+        if entity_id in ids or any(_named_in(n, q_person, q_proc) for n in names):
+            for employee_id, source_id in said_by:
+                sources.setdefault(employee_id, set()).add(source_id)
+                entities.setdefault(employee_id, set()).add(entity_id)
+    return sorted(
+        ((eid, len(found), len(entities[eid])) for eid, found in sources.items()),
+        key=lambda row: (-row[1], -row[2], row[0]),
+    )
 
 
 def _evidence_contributor(
-    conn: psycopg.Connection,
+    facts: RoutingFacts,
     question: dict[str, Any],
     reachable: dict[str, Target],
     skipped: set[str],
 ) -> Target | None:
     """The reachable employee who contributed the most evidence about the topic."""
     by_id = {target.employee_id: target for target in reachable.values()}
-    for employee_id, _sources, _entities in _own_evidence_rows(conn, question):
+    for employee_id, _sources, _entities in _own_evidence_rows(facts, question):
         target = by_id.get(employee_id)
         if target is not None and target.employee_id not in skipped:
             return target
@@ -388,7 +439,7 @@ def _suggested_targets(
 
 
 def _department_target(
-    conn: psycopg.Connection,
+    facts: RoutingFacts,
     question: dict[str, Any],
     reachable: dict[str, Target],
     skipped: set[str],
@@ -407,30 +458,20 @@ def _department_target(
     for picked in _suggested_targets(question, reachable, skipped):
         pool[picked.employee_id] = picked
     by_id = {target.employee_id: target for target in reachable.values()}
-    for (employee_id,) in conn.execute(
-        _DEPARTMENT_MEMBERS_SQL, {"dept": department}
-    ).fetchall():
-        target = by_id.get(str(employee_id))
+    for employee_id in facts.members(department):
+        target = by_id.get(employee_id)
         if target is not None and target.employee_id not in skipped:
             pool[target.employee_id] = target
     if not pool:
         return None
     evidence = {
         employee_id: (sources, entities)
-        for employee_id, sources, entities in _own_evidence_rows(conn, question)
-    }
-    last_asked = {
-        str(employee_id): sent_at
-        for employee_id, sent_at in conn.execute(
-            "SELECT employee_id, max(sent_at) FROM cmap.interview_send "
-            "WHERE employee_id = ANY(%s::uuid[]) GROUP BY employee_id",
-            (list(pool),),
-        ).fetchall()
+        for employee_id, sources, entities in _own_evidence_rows(facts, question)
     }
 
     def _rank(target: Target) -> tuple[Any, ...]:
         sources, entities = evidence.get(target.employee_id, (0, 0))
-        sent_at = last_asked.get(target.employee_id)
+        sent_at = facts.last_asked.get(target.employee_id)
         # Least-recently-asked first: never asked, then the longest ago.
         return (
             -sources,
@@ -497,6 +538,7 @@ def queued_for(
     picked: list[tuple[str, str]] = []
     # Only questions everyone may read are ever sent (#2139).
     shown_sql, shown_params = question_shown_sql("q")
+    facts = RoutingFacts(conn)
     for qid, text, entity_ids, manual, skipped, person, department in conn.execute(
         "SELECT id::text, question, entity_ids, target_employee_id::text, skipped_by, "
         "suggested_person, department FROM cmap.open_question q WHERE state = 'open' "
@@ -516,6 +558,7 @@ def queued_for(
                 "department": department,
             },
             reachable,
+            facts,
         )
         if target is not None and target.employee_id == employee_id:
             picked.append((str(qid), str(text)))
@@ -635,6 +678,8 @@ def run_interview_tick(settings: Settings | None = None) -> dict[str, Any]:
             shown_params,
         ).fetchall()
         busy = busy_employees(conn)
+        # Whoever is asked in this run turns busy, so these stay true for the rest.
+        facts = RoutingFacts(conn)
         for qid, text, entity_ids, manual, skipped, person, department in questions:
             # Re-read the switch every question so turning it off stops a run.
             if not interviews_enabled(conn, cfg):
@@ -660,6 +705,7 @@ def run_interview_tick(settings: Settings | None = None) -> dict[str, Any]:
                     "department": department,
                 },
                 reachable,
+                facts,
             )
             if target is None:
                 result["unrouted"] += 1

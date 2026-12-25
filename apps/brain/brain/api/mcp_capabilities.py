@@ -544,7 +544,7 @@ def list_open_contradictions(args: dict[str, Any]) -> dict[str, Any]:
         cv = constitution_version(conn)
         rows = conn.execute(
             "SELECT ct.id::text, ct.kind, ct.summary, ra.quote, ca.source_id::text, "
-            "rb.quote, cb.source_id::text FROM cmap.contradiction ct "
+            "rb.quote, cb.source_id::text, ra.id = rb.id FROM cmap.contradiction ct "
             "JOIN cmap.relation ra ON ra.id = ct.relation_a "
             "JOIN cmap.relation rb ON rb.id = ct.relation_b "
             "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
@@ -559,7 +559,8 @@ def list_open_contradictions(args: dict[str, Any]) -> dict[str, Any]:
         items = []
         for r in rows:
             sides = provenance(conn, [(r[4], r[3], "current"), (r[6], r[5], "current")], cv)
-            if len(sides) < 2:
+            # A fact employees dispute (#520 G4) has the same statement on both sides.
+            if len(sides) < (1 if r[7] else 2):
                 continue  # one side's source was retracted or replaced
             items.append({"id": r[0], "kind": r[1], "summary": untrusted(r[2]), "provenance": sides})
     return {

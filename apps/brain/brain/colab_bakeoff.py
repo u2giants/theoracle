@@ -79,7 +79,7 @@ def compute_ccu_economics(
     return round(ccu_spent, 6), round(per_1000, 4)
 
 
-def build_bakeoff_attempts_from_colab(
+def build_bakeoff_attempts_from_colab(  # noqa: C901 - over the limit before the check existed
     packet_path: str | Path,
     results_path: str | Path,
     *,

@@ -508,7 +508,7 @@ def _comment_raw_attachments(
     return out
 
 
-def discover_task_attachments(
+def discover_task_attachments(  # noqa: C901 - over the limit before the check existed
     client: httpx.Client,
     workspace_id: str,
     task: dict[str, Any],

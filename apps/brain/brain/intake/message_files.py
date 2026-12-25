@@ -10,7 +10,8 @@ Rules:
   and depth (no nested archives); encrypted, macro-bearing or unsupported
   files are not stored and become a visible gap on ``cmap.message_file``.
 - Links are never followed except tenant SharePoint/OneDrive files, which are
-  read through Graph under the collector's existing authorization.
+  read through Graph under the collector's existing authorization, and only
+  when Microsoft shows the sender (or the whole company) may open them (#2080).
 - Identical bytes are stored once; every message carrying them is a separate
   parent link. A file stays usable only while at least one parent message is
   live, so withdrawing the original never hides a forwarded copy and
@@ -29,12 +30,16 @@ import base64
 import hashlib
 import html
 import io
+import json
 import logging
 import posixpath
 import re
+import time
 import zipfile
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
@@ -136,6 +141,7 @@ GAP_SHORT_LINK = (
 )
 GAP_NOT_RELEVANT = "not_relevant"  # stored as "not_relevant:<reason>"
 GAP_UNJUDGED = "relevance_unchecked"  # retried like fetch_failed
+GAP_NOT_SHARED = "sender_access_not_proven"  # Oracle could open it; the sender may not
 
 
 @dataclass
@@ -496,6 +502,89 @@ def shared_meta(
     if int(body.get("size") or 0) > cap:
         raise OverflowError
     return body
+
+
+# "Everyone except external users" and "Everyone", as SharePoint names them.
+_ALL_STAFF_LOGIN = re.compile(
+    r"(?i)^(?:c:0-\.f\|rolemanager\|spo-grid-all-users/|c:0\(\.s\|true$)"
+)
+
+
+def _grant_live(grant: dict[str, Any]) -> bool:
+    """A grant that gives reading rights now; anything unreadable does not count."""
+    if not {"read", "write", "owner"} & set(grant.get("roles") or []):
+        return False
+    if grant.get("hasPassword") or (grant.get("link") or {}).get("preventsDownload"):
+        return False
+    expires = grant.get("expirationDateTime")
+    if not expires or str(expires).startswith("0001-"):  # Graph's "never"
+        return True
+    when = datetime.fromisoformat(str(expires))
+    return (when if when.tzinfo else when.replace(tzinfo=UTC)) > datetime.now(UTC)
+
+
+def file_audience(
+    client: httpx.Client,
+    meta: dict[str, Any],
+    sender: str | None,
+    *,
+    raise_refusal: bool = False,
+    remaining: Callable[[], float] | None = None,
+) -> str | None:
+    """Who Microsoft shows may open the item in ``meta`` (#2080).
+
+    ``"company"``: a live link open to the whole company, or a grant to all staff.
+    ``"sender"``: ``sender`` (a Microsoft user id) owns the drive or is named on
+    the item. ``None``: neither is shown, which includes access through a group,
+    because Graph does not say who is in it. Oracle's own right to read a file
+    never counts. Raises httpx or paging errors when Graph gave no answer, and
+    with ``raise_refusal`` also when it would not list the permissions.
+    """
+    drive = str((meta.get("parentReference") or {}).get("driveId") or "")
+    item = str(meta.get("id") or "")
+    if not drive or not item:
+        return None
+    base = f"{GRAPH}/drives/{quote(drive, safe='')}"
+    wanted = (sender or "").casefold()
+    named = False
+    try:
+        for grant in graph_pages(
+            client,
+            f"{base}/items/{quote(item, safe='')}/permissions",
+            require_value=True,
+            remaining=remaining,
+        ):
+            if not _grant_live(grant):
+                continue
+            if (grant.get("link") or {}).get("scope") in ("organization", "anonymous"):
+                return "company"
+            for who in [
+                grant.get("grantedToV2") or {},
+                *(grant.get("grantedToIdentitiesV2") or []),
+            ]:
+                login = str((who.get("siteUser") or {}).get("loginName") or "")
+                if _ALL_STAFF_LOGIN.match(login):
+                    return "company"
+                user = str((who.get("user") or {}).get("id") or "").casefold()
+                named = named or bool(wanted and user == wanted)
+        if named:
+            return "sender"
+    except httpx.HTTPStatusError as exc:
+        if raise_refusal or exc.response.status_code not in (403, 404, 410):
+            raise
+    except (AttributeError, TypeError, ValueError):
+        return None  # an answer that cannot be read proves nothing
+    if not wanted:
+        return None
+    owner = client.get(base, params={"$select": "id,owner"})
+    if owner.status_code in (403, 404, 410):
+        return None
+    owner.raise_for_status()
+    try:
+        owner_id = str(owner.json()["owner"]["user"]["id"]).casefold()
+    except (KeyError, TypeError, ValueError):
+        return None  # a team site's drive belongs to no one person
+    return "sender" if owner_id == wanted else None
 
 
 def mail_files(client: httpx.Client, mailbox: str, message_id: str) -> list[FileRef]:
@@ -1042,7 +1131,7 @@ def _mail_refs(conn: Any, client: httpx.Client, item_id: str) -> list[FileRef]:
     return []
 
 
-def capture_message(
+def capture_message(  # noqa: C901 - over the limit before the check existed
     conn: Any, client: httpx.Client, row: tuple, *, judge: Any = None
 ) -> dict[str, int]:
     """Capture every file on one message, committing after each file.
@@ -1071,6 +1160,13 @@ def capture_message(
             counts["gap"] += 1
         return True
 
+    sender: str | None = None
+    if origin == "teams_chat":
+        found = conn.execute(
+            "SELECT author_ref FROM cmap.intake_item WHERE id = %s::uuid", (item_id,)
+        ).fetchone()
+        conn.commit()  # no open transaction while Graph answers
+        sender = found[0] if found else None
     refs: list[FileRef] | None = None
     whole = FileRef("*", "message", "")
     try:
@@ -1092,8 +1188,13 @@ def capture_message(
         name, data = "", b""
         if gap is None:
             try:
-                if ref.surface == "link":
-                    gap = _judge_link(conn, client, ref, raw, item_id, thread_key, judge)
+                if ref.surface in ("link", "reference"):
+                    # Check, judge and download one and the same item.
+                    ref.metadata = shared_meta(client, str(ref.url))
+                    if file_audience(client, ref.metadata, sender) is None:
+                        gap = GAP_NOT_SHARED
+                if gap is None and ref.surface == "link":
+                    gap = _judge_link(conn, ref, raw, item_id, thread_key, judge)
                     conn.commit()
                 if gap is None:
                     name, data = fetch_bytes(client, ref)
@@ -1165,7 +1266,6 @@ def capture_message(
 
 def _judge_link(
     conn: Any,
-    client: httpx.Client,
     ref: FileRef,
     raw: dict[str, Any],
     item_id: str,
@@ -1175,9 +1275,8 @@ def _judge_link(
     """Return ``None`` to read the link, a ``not_relevant:<reason>`` gap, or GAP_UNJUDGED."""
     from brain.intake import teams_links  # noqa: PLC0415
 
-    # Screen the actual item and download that same item, even for named URLs.
-    ref.metadata = shared_meta(client, str(ref.url))
-    ref.name = str(ref.metadata.get("name") or "")
+    # Screen the actual item's name, even for named URLs.
+    ref.name = str((ref.metadata or {}).get("name") or "")
     if not ref.name:
         return GAP_UNJUDGED
     context = teams_links.chat_context(conn, item_id, thread_key, raw)
@@ -1285,6 +1384,85 @@ def sweep(conn: Any, client: httpx.Client, *, limit: int = 200) -> dict[str, Any
     return report
 
 
+MAX_ACCESS_SAMPLE = 500
+ACCESS_COUNT_SECONDS = 600
+
+
+def count_file_access(
+    pool: Any, client: httpx.Client, *, limit: int = 200
+) -> dict[str, int]:
+    """Count who may open a sample of the Teams files already stored (#2080).
+
+    Changes no file: only counts are saved, on the Teams connector's cursor as
+    ``file_access_counts``. Bounded in files and time, takes the same sample on
+    every run, and holds no database connection while Graph answers. A file
+    Graph will not answer for is ``unknown``, never open.
+    """
+    deadline = time.monotonic() + ACCESS_COUNT_SECONDS
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("file access count reached its time limit")
+        return left
+
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT f.file_ref, f.surface, i.author_ref, i.raw FROM cmap.message_file f "
+            "JOIN cmap.intake_item i ON i.origin = f.origin "
+            "AND i.external_id = f.message_ref "
+            "WHERE f.origin = 'teams_chat' AND f.surface IN ('link', 'reference') "
+            "AND f.status = 'ready' AND i.retracted_at IS NULL "
+            "ORDER BY md5(f.message_ref || f.file_ref) LIMIT %s",
+            (max(1, min(limit, MAX_ACCESS_SAMPLE)),),
+        ).fetchall()
+    counts: dict[str, int] = {"sample": len(rows), "checked": 0}
+    for file_ref, surface, sender, raw in rows:
+        found = "unknown"
+        ref = next((r for r in teams_files(raw or {}) if r.file_ref == file_ref), None)
+        try:
+            remaining()
+            if ref is not None and not ref.gap:
+                found = (
+                    file_audience(
+                        client,
+                        shared_meta(client, str(ref.url)),
+                        sender,
+                        raise_refusal=True,
+                        remaining=remaining,
+                    )
+                    or "not_proven"
+                )
+        except TimeoutError:
+            counts["stopped_early"] = 1
+            break
+        except (
+            NotAFileError,
+            OverflowError,
+            PermissionError,
+            httpx.HTTPError,
+            GraphPagingError,
+            ValueError,
+        ) as exc:
+            try:
+                _stop_if_graph_down(client, exc)
+            except GraphUnavailableError:
+                counts["stopped_early"] = 1
+                break
+        counts["checked"] += 1
+        key = f"{surface}_{found}"
+        counts[key] = counts.get(key, 0) + 1
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE cmap.connector_state SET cursor = cursor || "
+            "jsonb_build_object('file_access_counts', %s::jsonb) "
+            "WHERE origin = 'teams_chat'",
+            (json.dumps(counts),),
+        )
+        conn.commit()
+    return counts
+
+
 def mark_mail_with_files(
     conn: Any, client: httpx.Client, mailbox: str, since: str
 ) -> int:
@@ -1367,6 +1545,8 @@ __all__ = [
     "FileRef",
     "Inspection",
     "capture_message",
+    "count_file_access",
+    "file_audience",
     "has_usable_carrier",
     "inspect_untrusted",
     "mark_mail_with_files",
