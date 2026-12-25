@@ -653,9 +653,8 @@ def test_a_walk_leaves_a_held_chat_alone_even_when_held_after_it_started(
 
     monkeypatch.setattr(ingest, "ingest_thread", one)
     try:
-        counts = ingest.run(
-            ingest.get_settings(), "teams_chat", thread_prefix=prefix, run_gate=False
-        )
+        cfg = ingest.get_settings().model_copy(update={"brain_intake_max_usd": 1.0})
+        counts = ingest.run(cfg, "teams_chat", thread_prefix=prefix, run_gate=False)
         assert seen == ["first", "later"]
         assert (counts["held"], counts["unchanged"]) == (1, 2)
         held = db.execute(
