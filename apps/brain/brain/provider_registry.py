@@ -348,9 +348,13 @@ def _keep_no_text(payload: dict[str, Any]) -> dict[str, Any]:
     """Ask for hosts that keep no text, when the model has one (owner, 2026-12-23).
 
     A model without such a host, or a call pinned to one host, stays as it was.
+    Muse models carry emails and chats here when Meta refuses us, so they go to
+    such a host or not at all (owner, 2026-12-25, Q135).
     """
     provider = payload.get("provider")
     provider = dict(provider) if isinstance(provider, dict) else {}
+    if str(payload.get("model") or "").lower().startswith("meta/muse-"):
+        return {**payload, "provider": {**provider, "zdr": True}}
     if "zdr" in provider or provider.get("allow_fallbacks") is False:
         return payload
     if _model_key(payload.get("model")) not in zero_retention_models():

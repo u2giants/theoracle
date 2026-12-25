@@ -250,13 +250,52 @@ def billing_recovered(provider: str) -> None:
         logger.debug("could not close billing guard for %s", provider, exc_info=True)
 
 
-def _billing_alert_text(guard: dict[str, Any], message: str, when: str) -> str:
+def stopped_stages(provider: str, settings: Any) -> list[str]:
+    """Stages with no model left to call while ``provider`` refuses over billing.
+
+    A stage that a safety block already moved to this provider has used its one
+    backup, so it stops even though its own seat is elsewhere (#1922).
+    """
+    from brain import llm, seats  # noqa: PLC0415
+
+    def open_routes(model: str) -> list[str]:
+        return [
+            name for url, key in llm.provider_chain(model, settings)
+            if key and (name := llm.provider_name(url)) != provider and url not in llm._credit_out_until
+        ]
+
+    stopped = []
+    for stage in seats.STAGES:
+        if stage in ("embed", "decision"):
+            continue  # not chat calls: they have senders of their own
+        model = seats.seat_model(settings, stage)
+        if not model:
+            continue
+        routes = open_routes(model)
+        guard = active_guard(stage, routes[0], model) if routes else None
+        if routes and guard is None:
+            continue
+        backup = (
+            guard["fallback_model"] if guard and guard["stage"] != "*"
+            else seats.stage_fallback_model(settings, stage, primary_model=model)
+        )
+        if backup and not open_routes(backup) and guard and guard["stage"] != "*":
+            backup = seats.backup_for_moved_stage(settings, stage, model, backup)
+        if not backup or not open_routes(backup):
+            stopped.append(stage)
+    return stopped
+
+
+def _billing_alert_text(
+    guard: dict[str, Any], message: str, when: str, stopped: list[str] | None = None,
+) -> str:
     fallback = guard["fallback_model"]
-    now = (
-        "No fallback model is available, so this work is waiting."
-        if fallback == "none"
-        else f"Oracle is using {fallback} meanwhile."
-    )
+    now = "" if fallback == "none" else f"Oracle is using {fallback} meanwhile. "
+    if stopped:
+        names = ", ".join(stage.replace("_", " ") for stage in stopped)
+        now += f"No fallback model is left for: {names}. That work is waiting."
+    elif fallback == "none":
+        now = "No fallback model is available, so this work is waiting."
     return "\n".join([
         f"{guard['provider']} is refusing Oracle's calls because of billing. {now}",
         f"Error: {_sanitize(message)}", f"Time: {when}.",
@@ -301,7 +340,12 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
                         f"Oracle will stay on {guard['fallback_model']} until this guard is cleared; it will not keep trying the rejected route."])
         text = "\n".join(details)
         if guard["reason"] == BILLING_REFUSAL:
-            text = _billing_alert_text(guard, message, when)
+            try:
+                stopped = stopped_stages(guard["provider"], settings)
+            except Exception as exc_stages:  # noqa: BLE001 - the alert goes out without the list
+                logger.warning("could not list the stages %s stops: %s", guard["provider"], exc_stages)
+                stopped = None
+            text = _billing_alert_text(guard, message, when, stopped)
         response = httpx.post(
             f"{base.rstrip('/')}/api/teams/bot/proactive",
             json={"employee_id": owner[0], "text": text},
