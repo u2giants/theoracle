@@ -27,7 +27,9 @@ from brain.shared_ai_store import read_runtime_config
 
 # Embedding dimensionality lock: pgvector columns / HNSW indexes require 1536 /
 # BRAIN_EMBED_DIMS = 1024; do not change the embed stage output dimension casually.
-_SHARED_CACHE_SECONDS = 3600.0
+# A change in POP Admin reaches the running service this soon, without a restart.
+# One thread reads at a time, so this stays far below the login's five connections.
+_SHARED_CACHE_SECONDS = 300.0
 _SHARED_ERROR_RETRY_SECONDS = 60.0
 _shared_cache: dict[str, str] = {}
 _shared_provider_rules_cache: list[dict[str, Any]] | None = None
