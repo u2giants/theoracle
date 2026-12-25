@@ -606,15 +606,15 @@ def test_oversized_jpeg_preserves_orientation_and_whole_image(monkeypatch) -> No
     media, encoded = calls[0][0]["content"][1]["image_url"]["url"].split(",", 1)
     assert media == "data:image/jpeg;base64"
     with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
-        assert image.size == (48, 12_000)
-        assert image.getpixel((24, 100))[0] > 240
-        assert image.getpixel((24, 11_900))[2] > 240
+        assert image.size == (32, 8_000)
+        assert image.getpixel((16, 100))[0] > 240
+        assert image.getpixel((16, 7_900))[2] > 240
     assert chunks[0].locator == {"image": True, "visual": True}
 
 
-def test_jpeg_at_existing_edge_limit_is_sent_unchanged(monkeypatch) -> None:
+def test_jpeg_at_the_readers_edge_limit_is_sent_unchanged(monkeypatch) -> None:
     calls = fake_vision(monkeypatch, "vision_flowchart.json")
-    with Image.new("RGB", (12_000, 60)) as image, io.BytesIO() as original:
+    with Image.new("RGB", (8_000, 60)) as image, io.BytesIO() as original:
         image.save(original, format="JPEG")
         data = original.getvalue()
     read_image(data)

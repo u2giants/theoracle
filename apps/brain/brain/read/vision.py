@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps
 
 from brain.config import Settings, get_settings
 from brain.llm import (
@@ -39,6 +39,9 @@ MAX_NOTE_CHARS = 500
 # A full page takes about 5,000. With no limit set, the half-price batch cuts every
 # answer at 1,024, which leaves broken JSON and fails the file (#2047).
 MAX_ANSWER_TOKENS = 16384
+# The reader refuses a larger picture, and the whole file fails (#2047).
+MAX_SENT_PIXELS = 8000  # on one side
+MAX_SENT_BYTES = 10 * 1024 * 1024  # after base64
 logger = logging.getLogger(__name__)
 
 _UNREADABLE: ContextVar[list[dict[str, Any]] | None] = ContextVar(
@@ -182,6 +185,29 @@ def flatten_alpha(image_bytes: bytes, media_type: str) -> tuple[bytes, str]:
     return out.getvalue(), "image/png"
 
 
+def fit_limits(image_bytes: bytes, media_type: str) -> tuple[bytes, str]:
+    """Shrink a picture the reader would refuse; any other stays as it is."""
+
+    def fits(size: tuple[int, int], data: bytes) -> bool:
+        return max(size) <= MAX_SENT_PIXELS and (len(data) + 2) // 3 * 4 <= MAX_SENT_BYTES
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            if fits(image.size, image_bytes):
+                return image_bytes, media_type
+            picture = ImageOps.exif_transpose(image).convert("RGB")
+    except (OSError, ValueError):
+        return image_bytes, media_type
+    side = min(max(picture.size), MAX_SENT_PIXELS)
+    while True:
+        picture.thumbnail((side, side), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        picture.save(out, format="JPEG", quality=92, subsampling=0)
+        if fits(picture.size, out.getvalue()):
+            return out.getvalue(), "image/jpeg"
+        side = side * 3 // 4
+
+
 def visual_read(
     image_bytes: bytes,
     media_type: str = "image/png",
@@ -205,6 +231,7 @@ def visual_read(
         check_picture(image_bytes)  # before any provider sees it (#2047)
     except PictureScreenError as exc:
         raise VisionError(str(exc)) from exc
+    image_bytes, media_type = fit_limits(image_bytes, media_type)
     encoded = base64.b64encode(image_bytes).decode("ascii")
     messages: list[dict[str, Any]] = [
         {
