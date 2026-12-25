@@ -6,7 +6,8 @@ it. This copy lives on a volume for seven days and is read with
 
 A log line can carry error text, and error text can quote a document, a
 database row or an address. So a value is kept only when its shape shows what
-it is: a number, an id, or a code word. All other text is left out.
+it is: a number, an id, or a code word. All other text is left out. Our own
+wording is kept because a test proves it is fixed; a library's is not kept.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 FILE_NAME = "brain.log"
-KEEP_DAYS = 7
+OLD_FILES = 6  # With today's, seven days.
 # The server's disk is shared with every other app. A day past this keeps no more.
 MAX_DAY_BYTES = 500_000_000
 LEFT_OUT = "<left out>"
@@ -78,20 +79,29 @@ def safe_value(value: Any) -> Any:
     return LEFT_OUT
 
 
+def _ours(record: logging.LogRecord) -> bool:
+    """Written by this service; ``__main__`` is its start-up."""
+    return record.name.startswith("brain") or record.name == "__main__"
+
+
 class _SafeFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         """One line: time, level, module, wording, and where an error happened."""
-        text = str(record.msg)
-        if args := record.args:
-            safe: Any = (
-                {k: safe_value(v) for k, v in args.items()}
-                if isinstance(args, Mapping)
-                else tuple(safe_value(a) for a in args)
-            )
-            try:
-                text = text % safe
-            except (TypeError, ValueError, KeyError):
-                pass  # A number was expected and left out: the wording still tells.
+        args = record.args or ()
+        safe: Any = (
+            {k: safe_value(v) for k, v in args.items()}
+            if isinstance(args, Mapping)
+            else tuple(safe_value(a) for a in args)
+        )
+        if not _ours(record):
+            text = f"library message at {record.filename}:{record.lineno} {safe or ''}"
+        else:
+            text = str(record.msg)
+            if args:
+                try:
+                    text = text % safe
+                except (TypeError, ValueError, KeyError):
+                    pass  # A number was expected and left out: the wording still tells.
         if record.exc_info and record.exc_info[1] is not None:
             exc = record.exc_info[1]
             frames = traceback.extract_tb(exc.__traceback__)[-5:]
@@ -102,12 +112,8 @@ class _SafeFormatter(logging.Formatter):
 
 
 def _wanted(record: logging.LogRecord) -> bool:
-    """Our own lines, failed requests, and library warnings with fixed wording."""
-    if record.name.startswith("brain"):
-        return True
-    if record.levelno < logging.WARNING:
-        return False
-    return bool(record.args) or record.name.startswith("uvicorn")
+    """Our own lines, and warnings from libraries, failed web requests included."""
+    return _ours(record) or record.levelno >= logging.WARNING
 
 
 class KeptLog(TimedRotatingFileHandler):
@@ -118,7 +124,7 @@ class KeptLog(TimedRotatingFileHandler):
         super().__init__(
             Path(folder) / FILE_NAME,
             when="midnight",
-            backupCount=KEEP_DAYS,
+            backupCount=OLD_FILES,
             encoding="utf-8",
             utc=True,
         )
@@ -131,11 +137,16 @@ class KeptLog(TimedRotatingFileHandler):
         self._full = False
 
     def emit(self, record: logging.LogRecord) -> None:
-        if (
-            self.stream is not None
-            and self.stream.tell() > MAX_DAY_BYTES
-            and not self.shouldRollover(record)
-        ):
+        try:  # ``tell`` writes what is waiting, so it raises on a full disk.
+            full = (
+                self.stream is not None
+                and self.stream.tell() > MAX_DAY_BYTES
+                and not self.shouldRollover(record)
+            )
+        except (OSError, ValueError):
+            self.handleError(record)
+            return
+        if full:
             if self._full:
                 return
             self._full = True

@@ -102,7 +102,7 @@ Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.
 #### Reading the Brain's log
 
 Coolify's log view shows only the running container's last 10,000 lines (minutes when busy), and a release deletes
-it. So the Brain also keeps a **cleaned copy for seven days**, across releases, on the volume `oracle-brain-logs`
+it. So the Brain also keeps a **cleaned copy for seven days** (today and the six before), across releases, on the volume `oracle-brain-logs`
 (#2601, `apps/brain/brain/kept_log.py`). Read it with the 1Password credential **Oracle intake cost log reader -
 production (read only)**, which opens the log routes and nothing else. Never use the deploy key for this.
 
@@ -122,11 +122,12 @@ op run -- bash -c 'printf "header = \"Authorization: Bearer %s\"\n" "$READER" | 
 ```
 
 - Times in the lines are UTC. Days change at midnight UTC.
-- **Kept:** the Brain's own lines and library warnings, with their fixed wording, numbers, ids, model and stage names,
-  error types and codes, and the file and line of an error.
+- **Kept:** the Brain's own lines, with their fixed wording, numbers, ids, model and stage names, error types and
+  codes, and the file and line of an error. A library's warning keeps only its file, line and error type, because its
+  wording cannot be checked.
 - **Left out:** every other text value, shown as `<left out>`, including all error messages, which can quote a document
   or a person. Put anything a reader must see in the line's fixed wording, or log it as a number, id or code word;
-  never build the wording from data (no f-strings).
+  never build the wording from data (no f-strings; a test refuses it).
 - **Limit:** a value that is one lowercase word is kept, because it looks like a code word. Never log a person's,
   company's or document's name, in any form.
 - **Not in it:** plain web requests, and a crash before the Brain starts. For those use Coolify's view.

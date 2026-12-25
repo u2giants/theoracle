@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -107,7 +108,8 @@ def test_a_model_call_line_keeps_its_stage(log: logging.Logger, tmp_path: Path) 
         ("brain.worker", logging.INFO, (), True),
         ("httpx", logging.INFO, ("x",), False),
         ("psycopg.pool", logging.WARNING, ("x",), True),
-        ("somelib", logging.WARNING, (), False),
+        ("somelib", logging.WARNING, (), True),
+        ("__main__", logging.INFO, (), True),
         ("uvicorn.error", logging.ERROR, (), True),
         ("uvicorn.access", logging.INFO, ("x",), False),
     ],
@@ -115,6 +117,61 @@ def test_a_model_call_line_keeps_its_stage(log: logging.Logger, tmp_path: Path) 
 def test_which_lines_are_kept(name: str, level: int, args: tuple, wanted: bool) -> None:
     record = logging.LogRecord(name, level, __file__, 1, "text", args, None)
     assert kept_log._wanted(record) is wanted
+
+
+def test_a_library_keeps_its_place_but_never_its_wording() -> None:
+    record = logging.LogRecord(
+        "psycopg.pool", logging.WARNING, "/lib/pool.py", 712,
+        "secret words", ("secret words", TimeoutError("secret words")), None,
+    )
+    line = kept_log._SafeFormatter().format(record)
+    assert "secret" not in line
+    assert "WARNING psycopg.pool library message at pool.py:712" in line
+    assert "TimeoutError" in line
+
+
+def test_our_own_wording_is_always_fixed_text() -> None:
+    """The wording is kept as it is, so data belongs in the arguments."""
+    levels = {"debug", "info", "warning", "error", "exception", "critical", "log"}
+    built = []
+    for path in sorted(Path(kept_log.__file__).parent.rglob("*.py")):
+        for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(call, ast.Call):
+                continue
+            name = ast.unparse(call.func)
+            owner, _, method = name.rpartition(".")
+            if method in levels and "log" in owner.lower():
+                words = call.args[1 if method == "log" else 0]
+                if ast.unparse(words) == "'evidence withheld on %s: ' + why":
+                    continue  # mail_privacy.unavailable: ``why`` is checked below.
+            elif path.name == "mail_privacy.py" and name == "unavailable":
+                words = call.args[0]
+            else:
+                continue
+            if not (isinstance(words, ast.Constant) and isinstance(words.value, str)):
+                built.append(f"{path.name}:{call.lineno}")
+    assert built == []
+
+
+def test_a_full_disk_never_reaches_the_caller(
+    log: logging.Logger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FullDisk:
+        def tell(self) -> int:
+            raise OSError(28, "No space left on device")
+
+        write = flush = lambda self, *_: self.tell()
+
+        def close(self) -> None:
+            pass
+
+    handler = next(h for h in log.handlers if isinstance(h, kept_log.KeptLog))
+    good = handler.stream
+    monkeypatch.setattr(handler, "stream", FullDisk())
+    log.warning("work goes on")
+    monkeypatch.setattr(handler, "stream", good)
+    log.warning("space again")
+    assert "space again" in _text(tmp_path)
 
 
 def test_a_full_day_says_so_once_and_stops(
@@ -139,7 +196,7 @@ def test_a_new_day_starts_a_file_and_the_oldest_goes(tmp_path: Path) -> None:
     finally:
         handler.close()
     assert "new day" in _text(tmp_path)
-    assert len(list(tmp_path.glob(f"{kept_log.FILE_NAME}.*"))) == kept_log.KEEP_DAYS
+    assert len(list(tmp_path.glob(f"{kept_log.FILE_NAME}.*"))) == kept_log.OLD_FILES == 6
 
 
 def test_a_storage_fault_does_not_stop_the_service(tmp_path: Path) -> None:
