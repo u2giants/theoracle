@@ -59,6 +59,7 @@ import numpy as np
 import psycopg
 import tiktoken
 
+from brain import passage_index
 from brain.config import Settings, get_settings
 from brain.contradictions import (
     CONFLICT_KINDS,
@@ -2025,12 +2026,19 @@ def _store(
 
 def _closest_passages(conn: psycopg.Connection, vector: list[float]) -> list[str]:
     """The passages in the whole brain nearest one question."""
-    rows = conn.execute(
-        "SELECT text FROM cmap.chunk WHERE embedding IS NOT NULL "
-        "ORDER BY embedding <=> %s::vector LIMIT %s",
-        (vector_literal(vector), PASSAGES_PER_QUESTION),
-    ).fetchall()
-    return [" ".join(str(row[0]).split())[:PASSAGE_CHARS] for row in rows]
+    vec = vector_literal(vector)
+    if get_settings().brain_passage_signature_search_enabled and passage_index.ready(conn):
+        texts = passage_index.closest_texts(
+            conn, vector, vec=vec, limit=PASSAGES_PER_QUESTION
+        )
+    else:
+        rows = conn.execute(
+            "SELECT text FROM cmap.chunk WHERE embedding IS NOT NULL "
+            "ORDER BY embedding <=> %s::vector LIMIT %s",
+            (vec, PASSAGES_PER_QUESTION),
+        ).fetchall()
+        texts = [str(row[0]) for row in rows]
+    return [" ".join(text.split())[:PASSAGE_CHARS] for text in texts]
 
 
 def _departments(conn: psycopg.Connection) -> list[str]:

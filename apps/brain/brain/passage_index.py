@@ -152,6 +152,64 @@ _COPIES = (
 )
 
 
+# The texts whose signatures are closest, with each one's exact distance.
+_CLOSEST_SQL = (
+    "WITH picked AS MATERIALIZED (SELECT key FROM cmap.passage_signature "
+    "ORDER BY bits <~> %s::bit(1024), key LIMIT %s) "
+    "SELECT v.key, v.embedding <=> %s::halfvec(1024) AS distance "
+    "FROM picked JOIN cmap.passage_vector v USING (key) ORDER BY distance, v.key"
+)
+
+
+def _closest_params(vector: list[float], vec: str) -> list[Any]:
+    return ["".join("1" if value > 0 else "0" for value in vector), CANDIDATES, vec]
+
+
+def closest_texts(conn: Any, vector: list[float], *, vec: str, limit: int) -> list[str]:
+    """The ``limit`` distinct passage texts of the whole brain nearest ``vector``.
+
+    No permission filter: for background work that reads the whole brain.
+    """
+    rows = conn.execute(
+        "WITH ranked AS MATERIALIZED (" + _CLOSEST_SQL + " LIMIT %s) "
+        "SELECT one.text FROM ranked r CROSS JOIN LATERAL "
+        "(SELECT c.text FROM cmap.chunk_passage cp JOIN cmap.chunk c ON c.id = cp.chunk_id "
+        "WHERE cp.key = r.key LIMIT 1) one ORDER BY r.distance, r.key",
+        [*_closest_params(vector, vec), limit],
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def matching(
+    vector: list[float],
+    *,
+    vec: str,
+    word_column: str,
+    word_query: str,
+    word_params: list[Any],
+    where: str,
+    where_params: list[Any],
+    limit: int,
+) -> tuple[str, list[Any]]:
+    """One permitted passage per distinct text holding the words, nearest first.
+
+    Only the ``CANDIDATES`` closest texts are looked at, so fewer than
+    ``limit`` rows means the words must be searched for on their own.
+    """
+    sql = (
+        "WITH ranked AS MATERIALIZED (" + _CLOSEST_SQL + ") "
+        "SELECT hit.id::text FROM ranked r CROSS JOIN LATERAL (SELECT c.id FROM "
+        "(SELECT chunk_id AS id, source_id, key FROM cmap.chunk_passage) c "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        "JOIN cmap.chunk ch ON ch.id = c.id "
+        "WHERE s.ingest_tier != 'rag_only'" + where + " AND c.key = r.key "
+        f"AND ch.{word_column} @@ {word_query} "
+        "ORDER BY (s.authority_tier = 'authoritative') DESC NULLS LAST, "
+        "s.effective_date DESC NULLS LAST, c.id LIMIT 1) hit LIMIT %s"
+    )
+    return sql, [*_closest_params(vector, vec), *where_params, *word_params, limit]
+
+
 def search(
     run: Callable[[str, list[Any]], list[Any]],
     vector: list[float],

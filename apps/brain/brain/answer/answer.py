@@ -2349,6 +2349,7 @@ def _lexical_arms(
     deadline: float | None = None,
     strategies: list[str] | None = None,
     by_key: bool = False,
+    by_text: list[float] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
 
@@ -2361,7 +2362,9 @@ def _lexical_arms(
     are. Each code is searched on its own, so a common one (a date) cannot
     crowd an exact order or item number out of the pool. With ``by_key``,
     ``extra_where`` names the passages by id and every match among them is
-    compared, never walked to through the vector index.
+    compared, never walked to through the vector index. With ``by_text``
+    (the question's vector), English words are looked for among the closest
+    passage texts instead of by walking the vector index (#1920).
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -2413,6 +2416,31 @@ def _lexical_arms(
             *query_params,
             limit,
         ]
+        if (
+            by_text is not None
+            and name == "lexical_en"
+            and not (extra_where or by_key)
+        ):
+            ids = _ids_by_text(
+                conn,
+                by_text,
+                vec=vec,
+                column=column,
+                query_sql=query_sql,
+                query_params=query_params,
+                matched=matched,
+                where=where,
+                params=params,
+                deadline=deadline,
+                strategies=strategies,
+            )
+            sql = (
+                f"SELECT {rank_sql} AS lex_rank, {select_rest}"
+                f"CROSS JOIN (SELECT {query_sql} AS query) q "
+                f"WHERE c.id = ANY(%s::uuid[]) AND {rank_sql} > 0"
+                " ORDER BY lex_rank DESC, c.id LIMIT %s"
+            )
+            sql_params = [*query_params, ids, limit]
         try:
             found = _bounded_rows(
                 conn,
@@ -2444,6 +2472,60 @@ def _lexical_arms(
         rows_by_id.values(), key=lambda item: (ranks[item["id"]], item["id"])
     )
     return ordered, fired
+
+
+def _ids_by_text(
+    conn: Any,
+    vector: list[float],
+    *,
+    vec: str,
+    column: str,
+    query_sql: str,
+    query_params: list[Any],
+    matched: str,
+    where: str,
+    params: list[Any],
+    deadline: float | None,
+    strategies: list[str] | None,
+) -> list[str]:
+    """The word matches nearest the question, from the passage signatures.
+
+    Words too rare to fill the pool among the closest texts are matched across
+    all passages and compared exactly, which is cheap for a rare word.
+    """
+    sql, sql_params = passage_index.matching(
+        vector,
+        vec=vec,
+        word_column=column.removeprefix("c."),
+        word_query=query_sql,
+        word_params=query_params,
+        where=where,
+        where_params=params,
+        limit=LEXICAL_CANDIDATE_POOL,
+    )
+    found = _bounded_rows(
+        conn,
+        "lexical_en",
+        sql,
+        sql_params,
+        deadline=deadline,
+        strategies=strategies,
+        setup=("SET LOCAL work_mem = '64MB'",),
+    )
+    if len(found) < LEXICAL_CANDIDATE_POOL:
+        exact = _bounded_rows(
+            conn,
+            "lexical_en",
+            "SELECT m.near_id::text FROM (SELECT c.id AS near_id, "
+            "c.embedding <=> %s::vector AS distance "
+            + matched
+            + " OFFSET 0) m ORDER BY m.distance LIMIT %s",
+            [vec, *query_params, *params, LEXICAL_CANDIDATE_POOL],
+            deadline=deadline,
+            strategies=strategies,
+        )
+        found = exact or found
+    return [str(row[0]) for row in found]
 
 
 def _diversify_by_source(
@@ -2844,6 +2926,7 @@ def _select_chunks(
                 vec=vec,
                 deadline=deadline,
                 strategies=strategies,
+                by_text=vector if by_text else None,
             )
         matching_rules = _matching_rules(conn, function_ids, nodes or [])
         if strategies is not None:

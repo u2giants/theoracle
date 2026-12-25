@@ -392,3 +392,42 @@ def test_rewriting_every_signature_does_not_grow_the_table(db: Any) -> None:
         )
         db.commit()
     assert db.execute(size).fetchone()[0] <= before * 1.25
+
+
+@pytest.mark.parametrize("pool", [1, 60])
+def test_word_search_through_signatures_keeps_permissions(
+    db: Any, monkeypatch: pytest.MonkeyPatch, pool: int
+) -> None:
+    """#1920: with a full pool the signature rows are used, else the exact search."""
+    shared = _passage(db, "The deposit clears before release.", "lex-shared", 0.3)
+    _passage(
+        db, "The secret deposit terms.", "lex-hidden", 0.0,
+        visibility_scope="restricted",
+    )
+    _passage(db, OTHER, "lex-other", 0.0)
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+    monkeypatch.setattr(A, "LEXICAL_CANDIDATE_POOL", pool)
+    statements: list[str] = []
+    real = A._bounded_rows
+
+    def record(conn: Any, name: str, sql: str, params: Any, **kwargs: Any) -> list[Any]:
+        if name == "lexical_en":
+            statements.append(sql)
+        return real(conn, name, sql, params, **kwargs)
+
+    monkeypatch.setattr(A, "_bounded_rows", record)
+    chunks = A._select_chunks(_direction(0.0), [], False, None, "deposit")
+
+    assert [c["source_id"] for c in chunks if "lexical" in c["arms"]] == [shared]
+    assert any("cmap.passage_signature" in sql for sql in statements)
+    assert any("OFFSET 0) m" in sql for sql in statements) is (pool == 60)
+
+
+def test_closest_texts_of_the_whole_brain_are_distinct_and_nearest_first(db: Any) -> None:
+    for tag, text, theta in (("a", SHARED, 0.0), ("b", SHARED, 0.0), ("c", OTHER, 0.5)):
+        _passage(db, text, f"closest-{tag}", theta)
+    vector = _direction(0.0)
+
+    found = passage_index.closest_texts(db, vector, vec=vector_literal(vector), limit=4)
+
+    assert found == [SHARED, OTHER]
