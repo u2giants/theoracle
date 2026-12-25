@@ -15,7 +15,7 @@ from typing import Any
 from brain.config import Settings
 from brain.db import get_pool
 from brain.decisions import decisions_available, post_decision
-from brain.text_util import split_sentences
+from brain.text_util import sentence_slices
 
 logger = logging.getLogger(__name__)
 
@@ -74,16 +74,20 @@ def _always_kept(lines: list[str], speakers: list[str], fluff: set[int], i: int)
 
 def drop_fluff(text: str, ask: Ask) -> str:
     """Return ``text`` without its fluff sentences; a turn left empty disappears."""
-    turns: list[tuple[str, list[int]]] = []
+    turns: list[tuple[str, range]] = []
     lines: list[str] = []
+    separators: list[str] = []
     speakers: list[str] = []
     for turn in text.split("\n"):
         match = _SPEAKER.match(turn)
         speaker, said = match.groups() if match else ("", turn)
-        sentences = split_sentences(said)
-        turns.append((speaker, list(range(len(lines), len(lines) + len(sentences)))))
-        lines += sentences
-        speakers += [speaker] * len(sentences)
+        start = len(lines)
+        for sentence, separator in sentence_slices(said):
+            lines.append(sentence)
+            separators.append(separator)
+            speakers.append(speaker)
+        prefix = speaker + said[: len(said) - len(said.lstrip())]
+        turns.append((prefix, range(start, len(lines))))
 
     fluff: set[int] = set()
     for start in range(0, len(lines), LINES_PER_CALL):
@@ -111,8 +115,16 @@ def drop_fluff(text: str, ask: Ask) -> str:
             ):
                 fluff.add(i)
 
-    kept = [(speaker, [lines[i] for i in ids if i not in fluff]) for speaker, ids in turns]
-    return "\n".join(speaker + " ".join(said) for speaker, said in kept if said)
+    kept = []
+    for prefix, ids in turns:
+        remaining = [i for i in ids if i not in fluff]
+        if not ids:
+            kept.append(prefix)
+        elif remaining:
+            # Keep original separators between sentences and the turn's trailing whitespace.
+            body = "".join(lines[i] + separators[i] for i in remaining[:-1])
+            kept.append(prefix + body + lines[remaining[-1]] + separators[ids[-1]])
+    return "\n".join(kept)
 
 
 def clean_pending(cfg: Settings) -> dict[str, int]:

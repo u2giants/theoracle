@@ -60,6 +60,14 @@ def test_kept_sentences_are_word_for_word() -> None:
         assert turn.split(": ", 1)[1] in RAW
 
 
+def test_original_spacing_survives_cleaning() -> None:
+    raw = "Ann:  确认。明天发货。  Ship it.\t  Call first.  \n\n"
+    assert clean.drop_fluff(raw, _ask()) == raw
+    assert clean.drop_fluff("Ann: Hi everyone. 确认。明天发货。  Ship it.", _ask()) == (
+        "Ann: 确认。明天发货。  Ship it."
+    )
+
+
 def test_unsure_or_unanswered_lines_are_kept() -> None:
     assert clean.drop_fluff(RAW, _ask(0.89)) == RAW
     assert clean.drop_fluff(RAW, lambda _s, _q: {}) == RAW
