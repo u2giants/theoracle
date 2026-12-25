@@ -33,6 +33,7 @@ PASSWORD_REMOVED = "[password removed]"
 CONTEXT_LINES = 6
 LINES_PER_QUESTION = 60
 MIN_CHARS, MAX_CHARS = 4, 200
+COMMON_CHARS = 6  # a shorter value may be ordinary text elsewhere
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "passwords.md"
 
 _WORD = re.compile(
@@ -258,7 +259,8 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
         found, guessed = _ask(text) if conn is None else _kept(conn, text)
         guess |= guessed and bool(found)
         for n, secret in found:
-            if secret.isalpha():  # A plain word may be used elsewhere in the chat.
+            # A plain word, a number or a short value may be ordinary elsewhere in the chat.
+            if secret.isalpha() or secret.isdigit() or len(secret) < COMMON_CHARS:
                 only_in.setdefault(owner[block[n]], set()).add(secret)
                 plain_words.append((secret, text[n]))
             else:

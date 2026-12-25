@@ -381,3 +381,16 @@ def test_an_older_copy_loses_the_same_secrets(asked: list[str]) -> None:
 def test_other_words_do_not_pass_for_a_removed_password() -> None:
     assert same_text(f"use {PASSWORD_REMOVED} today", f"use {PW} today")
     assert not same_text(f"use {PASSWORD_REMOVED} today", "use the old door today")
+
+
+def test_a_code_like_a_year_goes_only_from_its_own_message(
+    asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _answers(monkeypatch, {"line": 1, "value": "2026"})
+    texts = ("What is the door code?", "2026", *["ok"] * 20, "The Spring 2026 line has 2026 units")
+    rows = _rows(*texts)
+    clean = older_copy(strip_passwords(rows))
+    assert rows[1]["body_text"] == PASSWORD_REMOVED
+    assert rows[-1]["body_text"] == texts[-1]
+    copy = "\n".join(f"Kim: {text}" for text in texts)
+    assert clean(copy) == copy.replace("Kim: 2026\n", f"Kim: {PASSWORD_REMOVED}\n")
