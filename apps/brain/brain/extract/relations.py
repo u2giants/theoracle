@@ -1639,6 +1639,7 @@ def _draft_round(
                 run.prep[cid].anchor_text, run.prep[cid].known, "", prior.get(cid, "")
             ),
             max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
+            stage="relations_messages",
         )
         for cid in active_ids
     ]
@@ -1685,6 +1686,7 @@ def _audit_round(
                 custom_id=cid,
                 prompt=build_message_audit_prompt(run.prep[cid].anchor_text, "", draft),
                 max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
+                stage="relations_messages",
             )
         )
     if not items:
@@ -1740,6 +1742,7 @@ def _gate_items(
                     run.prep[cid].anchor_text, "", sub_aud
                 ),
                 max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
+                stage="relations_messages",
             )
         )
     return items
