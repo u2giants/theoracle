@@ -7,6 +7,7 @@ runs against the real test database.
 
 from __future__ import annotations
 
+import json
 from functools import cached_property
 from typing import Any
 from uuid import uuid4
@@ -28,6 +29,7 @@ from brain.interview.inbound import (
 from brain.interview.strings import strings
 from brain.interview.tick import (
     MESSAGE_TEMPLATE,
+    handle_interview_tick,
     maybe_queue_interview_tick,
     run_interview_tick,
 )
@@ -973,9 +975,20 @@ def test_three_people_asked_leaves_it_to_an_admin(
 
 
 def test_misfiled_answer_moves_to_the_question_it_quotes(
-    db: Any, storage: Any, capsys: pytest.CaptureFixture[str]
+    db: Any, storage: Any, sent: list[tuple[str, str]], caplog: pytest.LogCaptureFixture
 ) -> None:
-    from brain.interview import refile
+    def run(**payload: Any) -> dict[str, Any]:
+        """Run the job as the worker does; return what it keeps with itself."""
+        job_id, stored = db.execute(
+            "INSERT INTO cmap.job (kind, payload) VALUES ('interview_tick', %s::jsonb) "
+            "RETURNING id::text, payload",
+            (json.dumps({"mode": "refile", **payload}),),
+        ).fetchone()
+        db.commit()
+        handle_interview_tick({"id": job_id, "payload": stored})
+        return db.execute(
+            "SELECT payload->'stats' FROM cmap.job WHERE id = %s", (job_id,)
+        ).fetchone()[0]
 
     def answered(question: str, sent: str) -> tuple[str, str]:
         """An answer filed under a question asked long after the quoted message."""
@@ -1012,11 +1025,14 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
         )
     db.commit()
     before = _states(db)
-    refile.main([])
+    listed = run()
     assert _states(db) == before
-    assert "would refile" in capsys.readouterr().out
-    refile.main(["--apply"])
-    assert "no question matches" in capsys.readouterr().out
+    assert (listed["misfiled"], listed["with_match"], listed["refiled"]) == (2, 1, [])
+    caplog.set_level("INFO")
+    applied = run(apply=True)
+    assert [r["wrong_id"] for r in applied["refiled"]] == [wrong]
+    assert applied["rows_before"][0]["answer"].endswith("Yes, the item library.")
+    assert "1 refiled" in caplog.text and "item library" not in caplog.text
     right = batch["Is there a design library?"]
     assert _states(db) == {**before, wrong: "open", right: "answered"}
     answer, new_source = db.execute(
@@ -1031,8 +1047,9 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
         "SELECT count(*) FROM cmap.job WHERE payload->>'source_id' = %s", (new_source,)
     ).fetchone()[0]
     db.commit()
-    refile.main(["--apply"])
-    assert "refiled" not in capsys.readouterr().out
+    again = run(apply=True)
+    assert (again["misfiled"], again["refiled"]) == (1, [])
+    assert sent == []
 
 
 def test_disabled_sends_nothing(
