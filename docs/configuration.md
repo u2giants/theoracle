@@ -10,15 +10,6 @@ read-when: adding or changing configuration, env vars, secrets or feature flags
 
 Every environment variable, where it comes from, and what fails when it's missing.
 
-## Connected employee-answer budgets
-
-`ORACLE_CHAT_EVIDENCE_MAX_CHARACTERS` defaults to 18000 (integer 2000–60000).
-`ORACLE_CHAT_ADDITIONAL_DOMAIN_SEARCHES` defaults to 2 (integer 0–6). Both are optional
-server runtime environment variables; invalid configured values fail loudly. The latter
-bounds extra domain-specific passes for multi-domain questions. Setting it to zero retains
-the initial search and reviewed relationship support expansion. Truncation and omitted
-domain expansion are observable, not represented as complete knowledge. No secret values.
-
 ## Environment variables — required
 
 Oracle 2 and the old workers were removed in #398 (2026-11-04); variables used only by the deleted code were removed from this list.
@@ -34,22 +25,7 @@ Oracle 2 and the old workers were removed in #398 (2026-11-04); variables used o
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Newer alias of the anon key | Supabase → Project Settings → API | yes | yes | Same value as anon key. |
 | `SUPABASE_SERVICE_ROLE_KEY` | Bypasses RLS. Server-side only — never in any file that ships to the browser. | Supabase → Project Settings → API → `service_role` `secret` | yes | yes | Treat like a database password. |
 | `ANTHROPIC_API_KEY` | Direct Anthropic API key — `AnthropicAdapter` uses it for interview chat (Claude Haiku 4.5) | https://console.anthropic.com/settings/keys | yes | yes | The SDK reads this env var automatically. Loaded by the worker / chat route's adapter constructor via `process.env.ANTHROPIC_API_KEY`. |
-| `GOOGLE_CLOUD_PROJECT` | GCP project ID for Vertex AI — `VertexGeminiAdapter` uses it for extraction (Gemini 2.5 Flash) and synthesis | The active Oracle GCP project. Currently: `vertex-ai-497120`. | yes | yes | Set the value in `.env.local`, AND ensure ADC is configured (`gcloud auth application-default login`) so the SDK can authenticate. |
-| `GOOGLE_CLOUD_LOCATION` | Vertex region | Pick a region with Gemini Flash availability. Currently: `us-central1`. | yes | yes | The `VertexGeminiAdapter` defaults to `us-central1` if unset; setting it explicitly is preferred. |
-| `GEMINI_API_KEY` | Optional direct Gemini Developer API key for `GoogleGeminiAdapter`. If unset, the adapter uses `GOOGLE_APPLICATION_CREDENTIALS_JSON` to mint an OAuth token for the Gemini API. | Google AI Studio / Gemini API keys | optional | optional | `google/*` routes need either this key or `GOOGLE_APPLICATION_CREDENTIALS_JSON`. This does not replace Vertex credentials for existing `vertex/*` routes. |
-| `GOOGLE_GEMINI_REQUEST_TIMEOUT_MS` | Per-request timeout (ms) for `GoogleGeminiAdapter` `generateContent` calls (both the API-key SDK path and the service-account OAuth/REST path). | A positive integer in ms | optional | optional | Defaults to **180000** (3 min). Replaced a hard-coded 60s that aborted dense `google/gemini-2.5-flash` extraction on image-derived transcripts at ~60.1s (2026-06-26 bug fix). Only lower it deliberately — dense diagram extraction legitimately runs ~60s+. |
-| `GOOGLE_VERTEX_CONTEXT_CACHE_GCS_BUCKET` | Temporary GCS bucket used by `VertexGeminiAdapter` when it needs to build a file-backed explicit cache from a large local artifact | A bucket in the same GCP project/region as Vertex when possible | optional | recommended for large-document workloads | Required only for the oversized file-backed cache path. If unset, the adapter falls back to text-prefix caching only. |
-| `GOOGLE_VERTEX_CONTEXT_CACHE_GCS_PREFIX` | Object prefix inside the temporary cache bucket | Any short prefix, e.g. `oracle-context-cache` | optional | optional | Defaults to `oracle-context-cache`. Keeps temporary uploaded cache-source objects grouped for cleanup. |
-| `GOOGLE_VERTEX_BATCH_GCS_BUCKET` | GCS bucket used by `VertexGeminiAdapter.submitBatch` for JSONL input/output of Vertex Batch Prediction jobs (D14, ~50% off) | A regional bucket in the same region as your Vertex deployment, with the SA granted `roles/storage.objectAdmin` | optional | required to use batch mode | Required only when `extraction_dispatch_mode = 'batch'` and the chosen route's provider is `vertex`. Throws a clear error at `submitBatch` if missing. |
-| `GOOGLE_VERTEX_BATCH_GCS_PREFIX` | Object prefix inside the batch GCS bucket | Any short prefix, e.g. `oracle-batch` | optional | optional | If set, batch I/O lives under `gs://$BUCKET/$PREFIX/oracle-batch-<uuid>/`. If unset, lives under `gs://$BUCKET/oracle-batch-<uuid>/`. |
 | `OPENAI_API_KEY` | Direct OpenAI API key — `OpenAIAdapter` uses it for fallback / schema-repair routes (GPT-4o-mini) AND `text-embedding-3-small` (1536-dim embeddings) | https://platform.openai.com/api-keys | yes | yes | Embeddings are required for hybrid retrieval and contradiction ANN search. Without this key, embeddings fall back to a deterministic zero vector and similarity becomes meaningless. |
-| `OPENAI_ORG_ID` | Optional OpenAI organization passed to the OpenAI SDK. | OpenAI organization settings | optional | optional | Only needed for accounts that require selecting an org. The adapter omits it when unset. |
-| `DEEPSEEK_API_KEY` | Direct DeepSeek API key — `DeepSeekAdapter` uses `api.deepseek.com` (OpenAI-compatible). DeepSeek inference is ALWAYS direct, never OpenRouter. | https://platform.deepseek.com/api_keys | recommended | **required** (transcript summary targets `deepseek/deepseek-v4-flash`) | Without it, the DeepSeek adapter is omitted from `buildStandardAdapters()` (loud `console.error`, NOT silent) and any worker / chat request routed to a `deepseek/*` model fails with "no adapter registered for provider deepseek" and falls back to the next pool candidate. |
-| `DASHSCOPE_API_KEY` | Alibaba DashScope key — `QwenAdapter` uses `dashscope-us.aliyuncs.com/compatible-mode/v1` (OpenAI-compatible). | https://bailian.console.alibabacloud.com → API Key (International region) | optional | recommended | Same omitted-when-missing behavior as DeepSeek above. Only required if any `qwen/*` model is selected in a stage's pool. **Region matters — set `DASHSCOPE_BASE_URL` accordingly.** `dashscope-intl.aliyuncs.com/compatible-mode/v1` IS the OpenAI-compatible endpoint for the INTL region (CONFIRMED 2026-06-25: it serves `qwen3-vl-235b-a22b-thinking` and the org key authenticates there; `dashscope-us` returned 401 for that same key). Set `DASHSCOPE_BASE_URL` to point the adapter at the region that serves your selected model — prod uses the intl endpoint. |
-| `DASHSCOPE_BASE_URL` | Overrides the QwenAdapter base URL (default `https://dashscope-us.aliyuncs.com/compatible-mode/v1`). | n/a — set to `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` for the intl region. | optional | recommended (intl) | Read at runtime by `qwen-adapter.ts` via `process.env.DASHSCOPE_BASE_URL`. Must match the region your `DASHSCOPE_API_KEY` + selected `qwen/*` model live in. Applies to ALL Qwen calls (vision, extraction, translation). |
-| `META_MUSE_API_KEY` | Meta Muse key — `MetaMuseAdapter` uses `https://api.meta.ai/v1` (OpenAI-compatible; override with `META_MUSE_BASE_URL`). Models: `muse-spark-1.3`, `muse-spark-1.2`, `muse-spark-1.1`. `muse-spark-1.3-contributor` is retired (owner, 2026-12-22): Oracle's key gets 404 `model_not_found` for it. | 1Password `vibe_coding` → "Meta ai Muse Spark API Key" | optional | optional | Omitted-when-missing like DeepSeek. Only needed if a `meta_muse/*` model is selected in a pool. Muse Spark reasons internally, so keep output caps generous (a 200-token cap can return empty content). Live-smoked 2026-09-28. Set in Vercel Production on 2026-09-28 (#49). |
-| `ZAI_API_KEY` | Z.ai GLM key — `ZaiGlmAdapter` uses `https://api.z.ai/api/paas/v4` by default (override with `ZAI_BASE_URL`). Models: `glm-5.3`, `glm-5.3-flash`, `glm-5.3-flashx`, `glm-5.2`, `glm-5.1`, `glm-5`, `glm-4.7` and older. | 1Password `vibe_coding` → "GLM z.ai API" (field "api key") | optional | optional | Omitted-when-missing. As of 2026-09-28 the stored key has no pay-as-you-go balance on the general endpoint (429 "Insufficient balance"); it only works on the Coding Plan endpoint `https://api.z.ai/api/coding/paas/v4`. Top up the general account before selecting `zai/*` in production. |
-| `STEPFUN_API_KEY` | StepFun key — `StepFunAdapter` uses `https://api.stepfun.ai/v1` (override with `STEPFUN_BASE_URL`). Catalog eval route: `step-5-preview`. | https://platform.stepfun.ai | optional | optional | Omitted-when-missing. Key: 1Password "stepfun step5 ai api key" (field `credential`); live-smoked 2026-09-28 (generateText, generateObject on `step-5-preview`). Set in Vercel Production on 2026-09-28 (#49). |
 | `ORACLE_RUN_VECTOR_INDEXES` | Opt-in flag for expensive vector index migration file `packages/db/migrations/sql/99_vector_indexes.sql`. | Shell/env only when intentionally creating HNSW indexes | optional | optional | Set to `1` when you want the migration runner to execute the opt-in vector-index file. Omit for normal migration runs. |
 | `NEXT_PUBLIC_GIT_SHA` | Build commit SHA displayed in admin surfaces. | Generated by `apps/web/next.config.ts` at build time | no | no | Do not set manually; `next.config.ts` injects it from `git rev-parse HEAD`. |
 | `NEXT_PUBLIC_GIT_TIMESTAMP` | Build commit timestamp displayed in admin surfaces. | Generated by `apps/web/next.config.ts` at build time | no | no | Do not set manually; `next.config.ts` injects it from `git show -s --format=%ct HEAD`. |
@@ -68,56 +44,17 @@ Oracle 2 and the old workers were removed in #398 (2026-11-04); variables used o
 `.env.local` lives at the **monorepo root**. Next.js, the migration runner, the smoke runners, and the wet-test runner all load it explicitly via `dotenv` from there. Next.js's default behavior of reading `.env.local` only from the app directory is overridden in `apps/web/next.config.ts`.
 
 
-## Google Cloud / Vertex AI authentication
+## Retired settings
 
-The `VertexGeminiAdapter` authenticates via **Application Default Credentials** (ADC). The SDK looks for credentials in this order:
-
-1. `GOOGLE_APPLICATION_CREDENTIALS` env var pointing at a service-account JSON (production-style).
-2. ADC from `gcloud auth application-default login` (developer-style; what we use locally).
-3. Metadata server (cloud-native; Vercel / GCE / GKE).
-
-For local development:
-
-```powershell
-gcloud config configurations create oracle      # one-time
-gcloud config set project vertex-ai-497120
-gcloud config set account u2giants@gmail.com
-gcloud auth application-default login           # opens browser
-gcloud auth application-default set-quota-project vertex-ai-497120
-gcloud services enable aiplatform.googleapis.com --project=vertex-ai-497120
-```
-
-**For Vercel runtime (set 2026-05-27):** the `VertexGeminiAdapter` looks for `GOOGLE_APPLICATION_CREDENTIALS_JSON` (raw JSON content of a service-account key) FIRST, and if present writes it to a deterministic temp file then points `GOOGLE_APPLICATION_CREDENTIALS` at it before delegating to the standard ADC flow. The production Vercel env has all three set:
-
-- `GOOGLE_APPLICATION_CREDENTIALS_JSON` — the JSON content of an SA key for `oracle-trigger-worker@vertex-ai-497120`
-- `GOOGLE_CLOUD_PROJECT` = `vertex-ai-497120`
-- `GOOGLE_CLOUD_LOCATION` = `us-central1`
-
-If you enable the oversized file-backed explicit-cache path, also set:
-
-- `GOOGLE_VERTEX_CONTEXT_CACHE_GCS_BUCKET` — writable by the same ADC/service account
-- `GOOGLE_VERTEX_CONTEXT_CACHE_GCS_PREFIX` — optional grouping prefix for temporary uploaded objects
-
-To rotate the SA key:
-
-```powershell
-$gcloud = "$env:LOCALAPPDATA\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd"
-& $gcloud iam service-accounts keys create $env:TEMP\new-key.json `
-  --iam-account=oracle-trigger-worker@vertex-ai-497120.iam.gserviceaccount.com `
-  --project=vertex-ai-497120
-# upload the file content as GOOGLE_APPLICATION_CREDENTIALS_JSON in Vercel
-# then revoke the old key:
-& $gcloud iam service-accounts keys delete <OLD_KEY_ID> `
-  --iam-account=oracle-trigger-worker@vertex-ai-497120.iam.gserviceaccount.com
-Remove-Item $env:TEMP\new-key.json -Force
-```
+No code reads these (#2110, 2026-12-25). Do not set them. A value may still be stored in Vercel or in an old `.env.local`:
+`OPENAI_ORG_ID`, `GOOGLE_*`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `DASHSCOPE_*`, `META_MUSE_*`, `ZAI_*`, `STEPFUN_*`, `TEAMS_NOTIFICATION_*`, `TEAMS_WEBHOOK_CLIENT_STATE`, `ORACLE_MCP_ENABLED_TOOLS`, `ORACLE_MCP_DISABLED_TOOLS`, `BRAIN_SCALEDOWN_FUNCTION_*`, `ORACLE_CHAT_EVIDENCE_MAX_CHARACTERS`, `ORACLE_CHAT_ADDITIONAL_DOMAIN_SEARCHES`.
 
 ## How env vars are managed
 
 - **Source of truth: Vercel project Environment Variables tab.** Set them for Production and Preview. They're injected at build/runtime for the deployed app.
 - **Local dev: `.env.local` at the repo root.** Gitignored. Populated by:
   - `npx vercel@latest env pull .env.local --environment=development --yes`, OR
-  - Manual paste for the direct-provider keys (Anthropic / OpenAI) and Google Cloud variables, which are not stored in Vercel.
+  - Manual paste for the direct-provider keys (Anthropic / OpenAI), which are not stored in Vercel.
 - **Vercel quirk:** "Sensitive" env vars in Vercel cannot be added to the Development environment. Either convert them to "Encrypted" or paste manually into `.env.local`.
 - **Brain service env vars** live in the Coolify `oracle-brain` service environment, separate from Vercel.
 
@@ -204,9 +141,6 @@ Read by `apps/brain/brain/config.py`, passed through `apps/brain/deploy/compose.
 | `BRAIN_MUSE_OPENROUTER_RESERVE_USD` | `6` | `#520`. The last dollars of the daily stop on Muse through OpenRouter (36), kept for new messages and answers. While Meta refuses every key, workers leave `decisions` jobs queued once only this much is left; they go on at midnight New York time, or as soon as Meta accepts calls. `0` keeps nothing back. The health panel says so beside the waiting jobs. Passed through the Coolify compose. |
 | `BRAIN_PROCESS_PASS_PARALLEL` | `4` | `#520`. How many documents (1-8) of one `process_pass` run wait for the model at the same time. Other rebuild jobs wait for the run. Passed through the Coolify compose. |
 | `BRAIN_RELATIONS_PRIOR_CONTEXT_ENABLED` | `false` | `#768` Step 3.3. Appends existing current map relations for the window's entities to relation-extraction prompts (ordinary, message and batched paths) as `EXISTING MAP CONTEXT (reference only — NEVER copy or quote this block)`. Quotes are still validated against the source text only. Keep `false` in production until the offline `#607` precision audit shows no false relationships pass. |
-| `BRAIN_SCALEDOWN_FUNCTION_ASSIGN_ENABLED` | `false` | Message intake (`plan_pm_message_intake.md` step 2.5, `#607`). Opt-in switch for ScaleDown `/classify` business-function sorting on `origin IS NOT NULL` message sources (with 3-attempt automatic model fallback). Off by default because ScaleDown missed the step 2.5 precision/recall gates; message sources instead route `function_assign` to `BRAIN_MESSAGE_FUNCTION_MODEL` or `relations_messages` (`openai/gpt-6-luna`). |
-| `BRAIN_SCALEDOWN_FUNCTION_THRESHOLD` | `0.1` | Message intake (`plan_pm_message_intake.md` step 2.5, `#607`). Minimum ScaleDown `/classify` score kept as a function weight (top 3 max) when `BRAIN_SCALEDOWN_FUNCTION_ASSIGN_ENABLED=true`. |
-| `BRAIN_SCALEDOWN_FUNCTION_MULTI_LABEL` | `false` | Message intake (`plan_pm_message_intake.md` step 2.5, `#607`). Passes `multi_label=true` to ScaleDown `/classify` when enabled. |
 | `BRAIN_MESSAGE_FUNCTION_MODEL` | unset | Message intake (`plan_pm_message_intake.md` step 2.5, `#607`). Optional explicit model override for message-source `function_assign`; defaults to `relations_messages` when configured so message sources never fall back to a frontier model (`L9`). |
 | `BRAIN_CLICKUP_IMAGE_READING_ENABLED` | `false` | ClickUp attachments. Keep ClickUp image reading off by default per Albert's 2026-12-13 ruling. Set `true` to opt in; PDFs, Office files, ClickUp text content, and non-ClickUp uploaded images remain readable. |
 | `ORDER_HISTORY_SYNC_ENABLED` | `false` | #768. Every 6 hours, reads sales orders, production orders, pick tickets and invoices (read-only, popcre/shared-db#7378) into the order process log. |

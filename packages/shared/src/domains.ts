@@ -1,4 +1,4 @@
-// Org-unit departments. Distinct from KNOWLEDGE_DOMAINS (subject areas the AI
+// Org-unit departments. Distinct from subject areas (which the AI
 // tags content with). Departments are an org chart concept: who an employee
 // reports through, who owns a clarification request, who is paged when a
 // claim needs human input. Mirrored in packages/db schema as the `department`
@@ -33,46 +33,6 @@ export const AUTH_PROVIDERS = [
 ] as const;
 
 export type AuthProvider = (typeof AUTH_PROVIDERS)[number];
-
-// ===========================================================================
-// R3.5 — Three-layer knowledge taxonomy
-//
-// Layer 1: top-level domains (text PK in `knowledge_top_domains`; this list is
-// the seed source of truth).
-// Layer 2: sub-topics (auto-discovered, NOT predeclared here).
-// Layer 3: orthogonal entity tags (entity_type values below).
-//
-// Per docs/oracle/07-knowledge-segmentation.md.
-// ===========================================================================
-
-/**
- * Entity types in the canonical entity registry.
- *
- * - `licensor` is a first-class type distinct from `vendor` — Disney, Marvel,
- *   Star Wars, NBCUniversal, Warner Bros, etc. govern approvals and brand
- *   rules, not capacity or freight.
- * - Operating vendors are split into specific sub-types so factory questions
- *   don't surface freight material and vice versa. `vendor` itself is the
- *   residual bucket.
- */
-export const ENTITY_TYPES = [
-  'system',
-  'customer',
-  'licensor',
-  'factory',
-  'freight_provider',
-  'testing_lab',
-  'packaging_supplier',
-  'service_provider',
-  'vendor',
-  'person',
-  'sku_or_product_line',
-  'process_stage',
-  'department',
-  'geography',
-  'document_class',
-] as const;
-export type EntityType = (typeof ENTITY_TYPES)[number];
 
 // Supported content/reader languages for the bilingual claim layer.
 // 'en' = English; 'zh-CN' = Simplified Chinese (mainland). See china_imp.md.
