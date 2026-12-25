@@ -11,11 +11,15 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from conftest import fake_embeddings
 
 from brain import storage as storage_mod
+from brain.chain import run_ensure_chain
+from brain.config import get_settings
 from brain.db import run_sql
 from brain.intake import collect, held_copies, ingest, mail_copies
 from brain.migrate import SQL_DIR
+from brain.read.pipeline import handle_read_source
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
 PRIVATE = ("Priya", "zebra", "example.test", "box-", "secret-host", "Subjectline")
@@ -419,6 +423,56 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
     assert _still_held(db) == {erased, lost}
     assert ingest.ingest_thread(db, "email", "w", "t", T0)[0] == "versioned"
     assert _usable_thread(db, "w")
+
+
+def test_an_email_withdrawn_while_it_was_read_is_read_again_after_its_restore(
+    db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#520: the hourly check skips the withdrawn source, never the restored email."""
+    fake_embeddings(monkeypatch)
+    monkeypatch.setenv("BRAIN_INTAKE_ENABLED", "true")
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'w', 'kept', 1)"
+    )
+    item = _copy(db, "w", "a", "zebra <https://t1.co/a>")
+    ingest.ingest_thread(db, "email", "w", "t", T0)
+    old = db.execute(
+        "UPDATE cmap.source SET read_state = 'extracting' RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    assert _copy(db, "w", "b", "zebra other words") == item  # held and withdrawn
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+    assert db.execute(
+        "SELECT read_state, retracted_at IS NOT NULL FROM cmap.source WHERE id = %s", (old,)
+    ).fetchone() == ("extracting", True)
+    db.commit()
+    assert run_ensure_chain()["classify_extract"] == 0
+
+    _run(mode="withdrawn_copy_release", act=True, ids=[item])
+    rebuild = db.execute("SELECT payload FROM cmap.job WHERE kind = 'intake_ingest'").fetchone()[0]
+    db.commit()
+    ingest.handle_intake_ingest({"id": None, "payload": rebuild})
+    new = db.execute(
+        "SELECT payload->>'source_id' FROM cmap.job WHERE kind = 'read_source' AND state = 'queued'"
+    ).fetchone()[0]
+    db.commit()
+    assert new != old
+    handle_read_source({"id": None, "payload": {"source_id": new}})
+    assert db.execute(
+        "SELECT s.read_state, s.retracted_at IS NULL, count(c.id) > 0, "
+        "EXISTS (SELECT 1 FROM cmap.job j WHERE j.kind = 'classify_extract' "
+        " AND j.state = 'queued' AND j.payload->>'source_id' = s.id::text) "
+        "FROM cmap.source s LEFT JOIN cmap.chunk c ON c.source_id = s.id "
+        "WHERE s.id = %s GROUP BY s.id",
+        (new,),
+    ).fetchone() == ("extracting", True, True, True)
+    db.commit()
+    assert _usable_thread(db, "w")
+    get_settings.cache_clear()
 
 
 def _usable_thread(db: Any, key: str) -> bool:
