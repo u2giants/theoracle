@@ -224,6 +224,26 @@ def test_muse_ember_goes_on_through_openrouter_when_meta_refuses(
     assert reported == [("meta", "the same model through openrouter")]
 
 
+def test_decisions_leave_the_last_dollars_to_new_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#520: only near the stop, only while Meta refuses every key, never by guess."""
+    settings = Settings(
+        brain_muse_openrouter_daily_stop_usd=36, brain_muse_openrouter_reserve_usd=6)
+    monkeypatch.setattr(llm, "meta_api_key", lambda _s: "one")
+    monkeypatch.setattr(llm, "meta_backup_api_key", lambda _s: "two")
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    spent: dict[str, Any] = {"usd": 30.0}
+    monkeypatch.setattr(llm.ai_cost, "muse_openrouter_today", lambda: spent["usd"])
+    assert not llm.decisions_wait_for_midnight(settings), "Meta may still answer"
+    llm.trip_credit_breaker(llm.META_BASE_URL)
+    assert not llm.decisions_wait_for_midnight(settings), "the second key may still answer"
+    llm.trip_credit_breaker(f"{llm.META_BASE_URL}#backup")
+    assert llm.decisions_wait_for_midnight(settings)
+    spent["usd"] = 29.99
+    assert not llm.decisions_wait_for_midnight(settings)
+    spent["usd"] = None  # not readable
+    assert not llm.decisions_wait_for_midnight(settings)
+
+
 def test_muse_through_openrouter_stops_at_the_daily_amount(
     routes: dict[str, str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

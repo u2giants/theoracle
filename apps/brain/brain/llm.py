@@ -909,6 +909,27 @@ def credit_breaker_open(base_url: str) -> bool:
         return _credit_out_until.get(base_url, 0.0) > time.monotonic()
 
 
+def decisions_wait_for_midnight(settings: Settings) -> bool:
+    """True while the rest of today's Muse stop is kept for new messages (#520).
+
+    Only while Meta refuses every key of ours: its own account has no daily stop.
+    When the spending cannot be told, decisions go on.
+    """
+    try:
+        limit = (
+            settings.brain_muse_openrouter_daily_stop_usd
+            - settings.brain_muse_openrouter_reserve_usd
+        )
+        if ai_cost.muse_openrouter_today() < limit:
+            return False
+        keys = [k for k in (meta_api_key(settings), meta_backup_api_key(settings)) if k]
+        with _credit_lock:
+            return all(_account(META_BASE_URL, k, settings) in _credit_out_until for k in keys)
+    except Exception as exc:  # noqa: BLE001 - never stops the worker
+        logger.warning("decisions go on, spending not known: %s", type(exc).__name__)
+        return False
+
+
 def credit_calls_blocked(base_url: str) -> bool:
     """Like ``credit_breaker_open``, but the first caller after the window may test."""
     with _credit_lock:

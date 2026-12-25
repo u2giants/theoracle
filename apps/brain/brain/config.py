@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     # Dollars per New York day for Meta's Muse models through OpenRouter, which
     # stand in while Meta refuses our account (Q135). Twice the waiting jobs' cost.
     brain_muse_openrouter_daily_stop_usd: float = 36.0
+    # The last dollars of that stop, kept for new messages and answers: queued
+    # decisions jobs wait once only this much is left (#520).
+    brain_muse_openrouter_reserve_usd: float = Field(default=6.0, ge=0)
     # Straitly AI gateway key for non-OpenAI, non-Anthropic models
     # (GLM, DeepSeek, Qwen, Gemini, etc.). BRAIN_STRAITLY_API_KEY overrides
     # STRAITLY_API_KEY when set.

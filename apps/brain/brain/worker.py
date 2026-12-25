@@ -63,6 +63,7 @@ from brain.interview.tick import handle_interview_tick, maybe_queue_interview_ti
 from brain.learnings import handle_curate_learnings, maybe_queue_curate_learnings
 from brain.llm import (
     background_pricing,
+    decisions_wait_for_midnight,
     is_non_retryable_exception,
     probe_refusing_accounts,
 )
@@ -1022,6 +1023,13 @@ def run_worker(
             if kinds == WHOLE_MAP_KINDS and not _orphans_swept.is_set():
                 stop.wait(POLL_SECONDS)
                 continue
+            # The last dollars of the daily stop are for new messages (#520): the
+            # jobs stay queued, untouched, instead of being refused in turn.
+            skip = exclude
+            if (main or "decisions" in (kinds or ())) and decisions_wait_for_midnight(
+                get_settings()
+            ):
+                skip = (*exclude, "decisions")
             # A queued priority job (one linking pass, a scheduled sync) goes
             # before any non-priority work (#768, 2026-12-08).
             job: dict[str, Any] | None = None
@@ -1032,7 +1040,7 @@ def run_worker(
                         respect_drain=True,
                         kinds=PRIORITY_KINDS,
                         prefer_priority=False,
-                        exclude_kinds=exclude,
+                        exclude_kinds=skip,
                     )
                 except Exception as exc:
                     logger.warning("priority job claim failed: %s", exc)
@@ -1049,7 +1057,7 @@ def run_worker(
                         respect_drain=True,
                         kinds=kinds,
                         prefer_priority=prefer_priority,
-                        exclude_kinds=exclude,
+                        exclude_kinds=skip,
                     )
                 except Exception as exc:
                     logger.warning("job claim failed: %s", exc)
