@@ -20,6 +20,12 @@ if (pkg.scripts?.['build:vercel'] !== 'pnpm --filter @oracle/web build') {
   throw new Error('build:vercel must build the web app.');
 }
 
+// Every build installs exactly the versions reviewed in pnpm-lock.yaml (#2082).
+const install = vercel.installCommand;
+if (typeof install !== 'string' || !/(^|\s)--frozen-lockfile(\s|$)/.test(install)) {
+  throw new Error('vercel.json installCommand must install with the strict --frozen-lockfile setting.');
+}
+
 console.log(
   `PASS: Vercel buildCommand is ${command.length}/256 characters and delegates to build:vercel.`,
 );

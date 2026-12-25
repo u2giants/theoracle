@@ -58,7 +58,6 @@ from threading import Lock
 from typing import Any
 
 import httpx
-import psycopg
 from psycopg import Error as PostgresError
 from psycopg.errors import QueryCanceled
 
@@ -82,7 +81,7 @@ from brain.corrections import (
 from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
-from brain.feedback import disputed_chunks
+from brain.feedback import disputed_statements, same_statement
 from brain.flow_understanding import load_main_flows, main_flow_lines
 from brain.function_assign import (
     _call_decision_classify,
@@ -998,7 +997,7 @@ def _measured_items(question: str) -> tuple[list[str], list[None]]:
     timing, timing_evidence = clickup_duration_items(question)
     try:
         stored, stored_evidence = stored_number_items(question)
-    except psycopg.Error:
+    except PostgresError:
         # Numbers missing is a gap in the answer; the ClickUp timings still stand.
         logger.warning("stored numbers could not be read", exc_info=True)
         stored, stored_evidence = [], []
@@ -3193,27 +3192,32 @@ def _expand_parent_threads(
     return out
 
 
-# #520 G4: employees said an answer resting on this passage is wrong.
-DISPUTED_TAG = "[DISPUTED — employees say this is no longer right; say so when you use it]"
+# #520 G4: employees said this statement of the passage is wrong.
+DISPUTED_NOTE = "DISPUTED — employees say this is no longer right; say so when you use it"
 
 
-def _mark_disputed(chunks: list[dict[str, Any]]) -> None:
+def _mark_disputed(chunks: list[dict[str, Any]], quotes: list[dict[str, str]]) -> None:
+    """Label disputed statements in the passages and in the quotes taken from them."""
     try:
         with get_pool().connection() as conn:
-            disputed = disputed_chunks(conn, [c["id"] for c in chunks if c.get("id")])
-    except psycopg.Error as exc:  # a missing label never costs the answer
+            disputed = disputed_statements(conn, [c["id"] for c in chunks if c.get("id")])
+    except PostgresError as exc:  # a missing label never costs the answer
         logger.warning("disputed passages not checked: %s", type(exc).__name__)
         return
     for chunk in chunks:
         if chunk.get("id") in disputed:
-            chunk["disputed"] = True
+            chunk["disputed"] = disputed[chunk["id"]]
+    for quote in quotes:
+        if any(same_statement(quote["quote"], s) for s in disputed.get(quote["chunk_id"], [])):
+            quote["note"] = DISPUTED_NOTE
 
 
 def _passage_text(chunk: dict[str, Any]) -> str:
     """One passage as shown to the model: chunk_id, source tag, labels, verbatim text."""
     chunk_tag = f"[chunk_id: {chunk['id']}] " if chunk.get("id") else ""
     if chunk.get("disputed"):
-        chunk_tag += f"{DISPUTED_TAG} "
+        said = "; ".join(f"“{statement}”" for statement in chunk["disputed"])
+        chunk_tag += f"[{DISPUTED_NOTE}: {said}] "
     policy = rule_tag(chunk.get("locator"))
     if policy:
         # #768 C1-BR: a library rule carries its own status, never the
@@ -3957,7 +3961,7 @@ def _local_answer(
         strategies.append("parent_thread_expansion")
         chunks = chunks + neighbours
     quotes = _quotes_for(chunks, include_history)
-    _mark_disputed(chunks)
+    _mark_disputed(chunks, quotes)
     texts = [_passage_text(chunk) for chunk in chunks]
     graph_block = _render_graph(nodes, edges)
 
@@ -4723,8 +4727,8 @@ def _global_answer(
     chunks, quotes, chunk_strategies = _global_passages(
         question, include_history, settings, usage, retrieval
     )
+    _mark_disputed(chunks, quotes)
     quote_items = [_serialize_quote(quote) for quote in quotes]
-    _mark_disputed(chunks)
     texts = [_passage_text(chunk) for chunk in chunks]
     ceiling = settings.brain_answer_context_tokens
     report_cap = int(ceiling * 0.60)

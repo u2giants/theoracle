@@ -624,7 +624,7 @@ def _entity_names(
     return {str(entity_id): str(name) for entity_id, name in rows}
 
 
-def _merge_steps(
+def _merge_steps(  # noqa: C901 - over the limit before the check existed
     existing: list[dict[str, Any]],
     new: list[FlowStepDraft],
     names: dict[str, str] | None = None,

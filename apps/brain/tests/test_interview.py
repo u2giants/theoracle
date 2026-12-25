@@ -7,6 +7,7 @@ runs against the real test database.
 
 from __future__ import annotations
 
+from functools import cached_property
 from typing import Any
 from uuid import uuid4
 
@@ -1067,6 +1068,75 @@ def test_service_routes_need_token(client: Any) -> None:
     assert client.get(f"/interview/teams/conversation/{EMPLOYEE_ID}").status_code == 401
 
 
+def _is_employee(client: Any, email: str) -> bool:
+    from conftest import TEST_TOKEN
+
+    response = client.post(
+        "/interview/teams/is-employee",
+        json={"email": email},
+        headers={"x-brain-token": TEST_TOKEN},
+    )
+    assert response.status_code == 200
+    assert set(response.json()) == {"active"}
+    return bool(response.json()["active"])
+
+
+def test_is_employee_matches_linked_email(db: Any, client: Any) -> None:
+    linked = "linked.address@test.invalid"
+    assert _is_employee(client, EMPLOYEE_EMAIL.upper()) is True
+    assert _is_employee(client, linked) is False
+    db.execute(
+        "INSERT INTO public.employee_identities (id, employee_id, auth_user_id, email) "
+        "VALUES (gen_random_uuid(), %s, gen_random_uuid(), %s)",
+        (EMPLOYEE_ID, linked),
+    )
+    db.commit()
+    try:
+        assert _is_employee(client, linked) is True
+    finally:
+        db.execute("DELETE FROM public.employee_identities WHERE email = %s", (linked,))
+        db.commit()
+
+
+def test_is_employee_false_for_disabled(db: Any, client: Any) -> None:
+    db.execute(
+        "UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMPLOYEE_ID,)
+    )
+    db.commit()
+    try:
+        assert _is_employee(client, EMPLOYEE_EMAIL) is False
+    finally:
+        db.execute(
+            "UPDATE public.employees SET disabled_at = NULL WHERE id = %s",
+            (EMPLOYEE_ID,),
+        )
+        db.commit()
+
+
+def test_is_employee_is_service_only(
+    client: Any, user_headers: dict[str, str], admin_headers: dict[str, str]
+) -> None:
+    body = {"email": EMPLOYEE_EMAIL}
+    path = "/interview/teams/is-employee"
+    assert client.post(path, json=body).status_code == 401
+    assert client.post(path, json=body, headers=user_headers).status_code == 403
+    assert client.post(path, json=body, headers=admin_headers).status_code == 403
+
+
+def test_is_employee_writes_nothing(db: Any, client: Any) -> None:
+    """An unknown company address is not registered by being checked."""
+    counts = (
+        "SELECT (SELECT count(*) FROM public.employees), "
+        "(SELECT count(*) FROM cmap.teams_conversation), "
+        "(SELECT count(*) FROM cmap.teams_intake)"
+    )
+    before = db.execute(counts).fetchone()
+    db.commit()
+    assert _is_employee(client, "never.registered@popcre.com") is False
+    assert db.execute(counts).fetchone() == before
+    db.commit()
+
+
 def test_admin_overview_pause_and_route(
     db: Any, client: Any, admin_headers: dict[str, str], user_headers: dict[str, str]
 ) -> None:
@@ -1146,6 +1216,47 @@ def test_overview_preview_matches_the_real_send(
     # Now mid-interview: the real send passes them over, so the preview does too.
     body = client.get("/interview/overview", headers=admin_headers).json()
     assert next(q for q in body["questions"] if q["id"] == by_person)["next_target"] is None
+
+
+def test_overview_reads_the_evidence_once_for_all_questions(
+    db: Any, client: Any, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: it searched every mention again for each question and never answered."""
+    other_id = str(uuid4())
+    db.execute(
+        "INSERT INTO public.employees (id, email, name) VALUES (%s, %s, 'Aaron First')",
+        (other_id, f"{uuid4().hex[:12]}@test.invalid"),
+    )
+    for employee_id in (EMPLOYEE_ID, other_id):
+        db.execute(
+            "INSERT INTO cmap.employee_flags (employee_id, department) VALUES (%s, 'Licensing') "
+            "ON CONFLICT (employee_id) DO UPDATE SET department = 'Licensing'",
+            (employee_id,),
+        )
+    topic = _thing(db, "Licensing approval")
+    _evidence(db, EMPLOYEE_ID, EMPLOYEE_NAME, {topic: "Licensing approval"})
+    # The question uses a name the employee did not, known only as an alias.
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name) "
+        "VALUES (%s, 'Process', 'licensor stamp')",
+        (topic,),
+    )
+    db.commit()
+    by_id = _question(db, "Who signs?", [topic], department="Licensing")
+    by_alias = _question(db, "Who gives the licensor stamp?", [], department="Licensing")
+    neither = _question(db, "Who sweeps?", [str(uuid4())], department="Licensing")
+    reads: list[int] = []
+    read = tick_mod.RoutingFacts.evidence.func
+    counted = cached_property(lambda self: reads.append(1) or read(self))
+    counted.__set_name__(tick_mod.RoutingFacts, "evidence")
+    monkeypatch.setattr(tick_mod.RoutingFacts, "evidence", counted)
+
+    body = client.get("/interview/overview", headers=admin_headers).json()
+    db.execute("DELETE FROM public.employees WHERE id = %s", (other_id,))
+    db.commit()
+    shown = {q["id"]: (q["next_target"] or {}).get("employee_id") for q in body["questions"]}
+    assert shown == {by_id: EMPLOYEE_ID, by_alias: EMPLOYEE_ID, neither: other_id}
+    assert reads == [1]
 
 
 def test_skipped_questions_still_count_toward_cap(

@@ -48,6 +48,7 @@ from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
 from brain.extract.structured import deterministic_relation_ids_sql
+from brain.extract.tables import plan_table
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.llm import (
     OPENAI_BASE_URL,
@@ -909,10 +910,13 @@ def _load_chunks(source_id: str) -> tuple[str, list[tuple[str, str, str | None]]
             "SELECT kind FROM cmap.source WHERE id = %s", (source_id,)
         ).fetchone()
         rows = conn.execute(
-            "SELECT id, text, passage_kind FROM cmap.chunk "
+            "SELECT id, text, passage_kind, locator FROM cmap.chunk "
             "WHERE source_id = %s ORDER BY ordinal",
             (source_id,),
         ).fetchall()
+    # The passages of a large table the map does not read (#1922).
+    skip = plan_table([(str(row[0]), str(row[1]), row[3]) for row in rows]).skip
+    rows = [row for row in rows if str(row[0]) not in skip]
     kind = str(source_row[0]) if source_row else ""
     return kind, [(str(row[0]), str(row[1]), row[2]) for row in rows]
 
@@ -1535,7 +1539,7 @@ def _skip_slow_window(
     return True
 
 
-def _run_message_batch(
+def _run_message_batch(  # noqa: C901 - over the limit before the check existed
     pending: list[tuple[str, list[WindowEntry]]],
     model: str,
     prompt_hash: str,
@@ -2073,7 +2077,7 @@ def _is_colab_offload(source_id: str) -> bool:
     return bool(row and row[0])
 
 
-def handle_relations(job: dict[str, Any]) -> None:
+def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limit before the check existed
     """Extract relations for every non-chatter chunk of one source."""
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "")

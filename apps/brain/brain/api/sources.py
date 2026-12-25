@@ -688,7 +688,9 @@ def delete_source(
         storage_path = row[0]
         touched = touched_entities(conn, str(source_id))
         if touched:
-            lock_entity_writes(conn)  # before the deletes: no deadlock with resolve
+            # Before the deletes: no deadlock with resolve. A person is waiting, so
+            # not the jobs' long wait.
+            lock_entity_writes(conn, max_wait="2min")
         # #768 1.2: the shared commit-time forgetting helper invalidates derived
         # artifacts, deletes the row and queues the rebuild in ONE transaction.
         retract_or_delete_source_data(conn, [str(source_id)], hard_delete=True)

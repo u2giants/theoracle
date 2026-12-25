@@ -453,10 +453,10 @@ def gap_target(
         if function is not None and function["key"] == function_key and name:
             members[str(emp_id)] = str(name)
     if members:
-        from brain.interview.tick import _own_evidence_rows
+        from brain.interview.tick import RoutingFacts, _own_evidence_rows
 
         for employee_id, _sources, _entities in _own_evidence_rows(
-            conn, {"entity_ids": entity_ids, "question": ""}
+            RoutingFacts(conn), {"entity_ids": entity_ids, "question": ""}
         ):
             if employee_id in members:
                 return function_name, members[employee_id], employee_id
@@ -496,10 +496,14 @@ def _write_gap(
         (question.strip().lower(),),
     )
     existing = conn.execute(
-        "UPDATE cmap.open_question SET source_ids = COALESCE(source_ids, %s::uuid[]) "
+        # A waiting question of unknown origin takes this conflict's reason with its
+        # documents: the old reason may come from others.
+        "UPDATE cmap.open_question SET "
+        "why = CASE WHEN source_ids IS NULL THEN %s ELSE why END, "
+        "source_ids = COALESCE(source_ids, %s::uuid[]) "
         "WHERE state IN ('open', 'asked') "
         "AND lower(btrim(question)) = lower(btrim(%s)) RETURNING 1",
-        (source_ids, question),
+        (f"{GAP_WHY_PREFIX}{summary}", source_ids, question),
     ).fetchone()
     if existing is not None:
         return False
@@ -824,7 +828,7 @@ def _disagreement_rows(
         "SELECT ct.id::text, ct.kind, ct.summary, "
         "ra.quote, ra.description, ra.rel_type, ra.stance, sa.title, sa.effective_date, "
         "rb.quote, rb.description, rb.rel_type, rb.stance, sb.title, sb.effective_date, "
-        "sa.id::text, sb.id::text "
+        "sa.id::text, sb.id::text, ra.id = rb.id "
         "FROM cmap.contradiction ct "
         "JOIN cmap.relation ra ON ra.id = ct.relation_a "
         "JOIN cmap.relation rb ON rb.id = ct.relation_b "
@@ -846,7 +850,9 @@ def _disagreement_rows(
         {
             "id": row[0],
             "kind": str(row[1]),
-            "source_ids": [row[15], row[16]],
+            "source_ids": [row[15]] if row[17] else [row[15], row[16]],
+            # The same fact on both sides: employees dispute it (#520 G4).
+            "disputed": bool(row[17]),
             "summary": str(row[2]),
             "relation_a": {
                 "quote": str(row[3]),
@@ -876,7 +882,9 @@ def disagreement_evidence(
     return [
         {
             "text": (
-                f"sources disagree: {item['summary']} "
+                f"{item['summary']} ({item['relation_a']['source_title']})"
+                if item["disputed"]
+                else f"sources disagree: {item['summary']} "
                 f"({item['relation_a']['source_title']} vs {item['relation_b']['source_title']})"
             ),
             "source_ids": item["source_ids"],

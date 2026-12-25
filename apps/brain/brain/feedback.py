@@ -4,10 +4,14 @@ A complaint becomes a correction note, so it lands in the one queue where an
 admin already approves corrections; approving it turns it into a source and
 the map learns from it like from any other.
 
-Until then a passage counts as disputed when three people complained about
-answers resting on it, or one person whose own work it describes. A disputed
-passage is still used, but every answer is told it is disputed, and a gap asks
-what is right. Both end by themselves when the note is applied or dismissed.
+A complaint may point at one cited statement; an answer that cites only one
+needs no pointing. The facts read from that statement count as disputed when
+three people said so, or one person whose own work it is. A complaint that
+points at nothing is only reviewed, so it never discredits what was right.
+
+A disputed fact is still used, but every answer is told it is disputed. It
+stands on the contradictions page as a row with the same fact on both sides,
+which is also what raises the gap. That ends when the note is reviewed.
 """
 
 from __future__ import annotations
@@ -26,42 +30,66 @@ OWN_WORK = ("PERFORMS", "OWNS", "RESPONSIBLE_FOR", "APPROVES")
 
 # "Incomplete" disputes nothing that was said.
 _DISPUTED = (
-    "SELECT c.chunk_id FROM cmap.answer_feedback f "
+    "SELECT d.relation_id FROM cmap.answer_feedback f "
     "JOIN cmap.correction_note n ON n.id = f.note_id AND n.status = 'open' "
-    "CROSS JOIN LATERAL unnest(f.chunk_ids) AS c(chunk_id) "
-    "WHERE f.kind <> 'incomplete' {only} GROUP BY c.chunk_id "
-    "HAVING bool_or(c.chunk_id = ANY(f.own_chunk_ids)) "
+    "CROSS JOIN LATERAL unnest(f.relation_ids) AS d(relation_id) "
+    "WHERE f.kind <> 'incomplete' GROUP BY d.relation_id "
+    "HAVING bool_or(d.relation_id = ANY(f.own_relation_ids)) "
     f"OR count(DISTINCT f.employee_id) >= {INDEPENDENT_REPORTS}"
 )
+_REVIEWED = "An admin reviewed what employees said about it."
 
 
-def _own_chunks(conn: Any, chunk_ids: list[str], name: str, role: str) -> list[str]:
-    """The passages saying what this person, or their role, does or owns."""
-    names = [
-        (kind, normalize_name(text, kind))
-        for kind, text in (("Person", name), ("Role", role))
-        if text.strip()
+def _plain(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def same_statement(a: str, b: str) -> bool:
+    """One of the two quotes contains the other."""
+    a, b = _plain(a), _plain(b)
+    return bool(a and b) and (a in b or b in a)
+
+
+def _facts(conn: Any, chunk_id: str, quote: str) -> list[str]:
+    """The facts read from this statement of the passage."""
+    return [
+        r[0]
+        for r in conn.execute(
+            "SELECT id::text, quote FROM cmap.relation "
+            "WHERE chunk_id = %s::uuid AND retracted_at IS NULL ORDER BY id",
+            (chunk_id,),
+        ).fetchall()
+        if same_statement(r[1], quote)
     ]
-    if not chunk_ids or not names:
+
+
+def _own(conn: Any, relation_ids: list[str], names: list[tuple[str, str]]) -> list[str]:
+    """Those of the facts that say what this person, or their role, does or owns."""
+    known = [(kind, normalize_name(text, kind)) for kind, text in names if text.strip()]
+    if not relation_ids or not known:
         return []
     return [
         r[0]
         for r in conn.execute(
-            "SELECT DISTINCT m.chunk_id::text FROM cmap.mention m "
-            "JOIN cmap.relation r ON r.from_mention_id = m.id AND r.retracted_at IS NULL "
-            " AND r.rel_type = ANY(%s) "
+            "SELECT DISTINCT r.id::text FROM cmap.relation r "
+            "JOIN cmap.mention m ON m.id = r.from_mention_id "
             "JOIN cmap.entity_alias a ON a.entity_id = m.entity_id "
-            "WHERE m.chunk_id = ANY(%s::uuid[]) AND (a.entity_type, a.normalized_name) IN "
+            "WHERE r.id = ANY(%s::uuid[]) AND r.rel_type = ANY(%s) "
+            "AND (a.entity_type, a.normalized_name) IN "
             "(SELECT * FROM unnest(%s::text[], %s::text[]))",
-            (list(OWN_WORK), chunk_ids, [k for k, _ in names], [n for _, n in names]),
+            (relation_ids, list(OWN_WORK), [k for k, _ in known], [n for _, n in known]),
         ).fetchall()
     ]
 
 
 def record_feedback(
-    conn: Any, turn_id: str, employee_id: str, kind: str, note: str
+    conn: Any, turn_id: str, employee_id: str, kind: str, note: str,
+    statement: tuple[str, str] | None = None,
 ) -> str | None:
-    """File one complaint about the caller's own answer; ``None`` when not theirs."""
+    """File one complaint about the caller's own answer; ``None`` when not theirs.
+
+    ``statement`` is the (passage, quote) of the answer that it is about.
+    """
     turn = conn.execute(
         "SELECT t.question, t.chunk_ids::text[], t.function_ids::text[] "
         "FROM cmap.conversation_turn t JOIN cmap.conversation c ON c.id = t.conversation_id "
@@ -71,50 +99,69 @@ def record_feedback(
     if turn is None:
         return None
     question, chunk_ids, function_ids = turn
-    name, role = conn.execute(
-        "SELECT COALESCE(name, ''), COALESCE(role::text, '') FROM public.employees WHERE id = %s",
+    name, role, job_title = conn.execute(
+        "SELECT COALESCE(e.name, ''), COALESCE(e.role::text, ''), COALESCE(f.job_title, '') "
+        "FROM public.employees e LEFT JOIN cmap.employee_flags f ON f.employee_id = e.id "
+        "WHERE e.id = %s",
         (employee_id,),
     ).fetchone()
+    facts = _facts(conn, *statement) if statement and statement[0] in chunk_ids else []
     # Changing one's mind before anybody looked replaces the first complaint.
     conn.execute(
         "DELETE FROM cmap.correction_note n USING cmap.answer_feedback f WHERE n.id = f.note_id "
         "AND f.turn_id = %s AND f.employee_id = %s AND n.status = 'open'",
         (turn_id, employee_id),
     )
+    about = f" (it says: “{statement[1]}”)" if facts and statement else ""
     note_id = conn.execute(
         "INSERT INTO cmap.correction_note (employee_id, employee_name, function_id, page_ref, "
         "what_is_wrong, correction_text) VALUES (%s, %s, "
         "(SELECT id FROM cmap.function WHERE id = %s::uuid), '/map/ask', %s, %s) "
         "RETURNING id::text",
         (employee_id, name, function_ids[0] if len(function_ids) == 1 else None,
-         f"{KINDS[kind]}: the answer to “{question}”", note),
+         f"{KINDS[kind]}: the answer to “{question}”{about}", note),
     ).fetchone()[0]
     conn.execute(
         "INSERT INTO cmap.answer_feedback (turn_id, employee_id, kind, question, note_id, "
-        "chunk_ids, own_chunk_ids) VALUES (%s, %s, %s, %s, %s, %s::uuid[], %s::uuid[]) "
+        "relation_ids, own_relation_ids) VALUES (%s, %s, %s, %s, %s, %s::uuid[], %s::uuid[]) "
         "ON CONFLICT (turn_id, employee_id) DO UPDATE SET kind = EXCLUDED.kind, "
-        "note_id = EXCLUDED.note_id, own_chunk_ids = EXCLUDED.own_chunk_ids, created_at = now()",
-        (turn_id, employee_id, kind, question, note_id, chunk_ids,
-         _own_chunks(conn, chunk_ids, name, role)),
+        "note_id = EXCLUDED.note_id, relation_ids = EXCLUDED.relation_ids, "
+        "own_relation_ids = EXCLUDED.own_relation_ids, created_at = now()",
+        (turn_id, employee_id, kind, question, note_id, facts,
+         _own(conn, facts, [("Person", name), ("Role", role), ("Role", job_title)])),
     )
+    sync_disputes(conn)
     return note_id
 
 
-def disputed_chunks(conn: Any, chunk_ids: list[str]) -> set[str]:
-    """Which of these passages are disputed right now."""
-    if not chunk_ids:
-        return set()
-    only = "AND f.chunk_ids && %s::uuid[] AND c.chunk_id = ANY(%s::uuid[])"
-    rows = conn.execute(_DISPUTED.format(only=only), (chunk_ids, chunk_ids)).fetchall()
-    return {str(r[0]) for r in rows}
+def sync_disputes(conn: Any) -> None:
+    """Open a contradiction for each disputed fact; close those reviewed since."""
+    conn.execute(
+        "UPDATE cmap.contradiction SET status = 'resolved', resolution = %s "
+        "WHERE status = 'open' AND kind = 'true_contradiction' AND relation_a = relation_b "
+        f"AND NOT relation_a = ANY(ARRAY({_DISPUTED}))",
+        (_REVIEWED,),
+    )
+    conn.execute(
+        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
+        "SELECT r.id, r.id, 'true_contradiction', "
+        "'Employees say this is no longer right: “' || r.quote || '”' "
+        f"FROM cmap.relation r WHERE r.id IN ({_DISPUTED}) AND NOT EXISTS "
+        "(SELECT 1 FROM cmap.contradiction c WHERE c.relation_a = r.id "
+        " AND c.relation_b = r.id AND c.status = 'open')"
+    )
 
 
-def disputed_questions(conn: Any) -> list[tuple[str, str, int]]:
-    """(first note id, question, people) for every answer resting on a disputed passage."""
-    return conn.execute(
-        "SELECT min(f.note_id::text), f.question, count(DISTINCT f.employee_id) "
-        "FROM cmap.answer_feedback f "
-        "JOIN cmap.correction_note n ON n.id = f.note_id AND n.status = 'open' "
-        f"WHERE f.kind <> 'incomplete' AND f.chunk_ids && ARRAY({_DISPUTED.format(only='')}) "
-        "GROUP BY f.question ORDER BY 1",
-    ).fetchall()
+def disputed_statements(conn: Any, chunk_ids: list[str]) -> dict[str, list[str]]:
+    """The disputed statements of these passages, by passage."""
+    found: dict[str, list[str]] = {}
+    if chunk_ids:
+        for chunk_id, quote in conn.execute(
+            "SELECT DISTINCT r.chunk_id::text, r.quote FROM cmap.contradiction c "
+            "JOIN cmap.relation r ON r.id = c.relation_a "
+            "WHERE c.relation_a = c.relation_b AND c.status = 'open' "
+            "AND c.kind = 'true_contradiction' AND r.chunk_id = ANY(%s::uuid[]) ORDER BY 1, 2",
+            (chunk_ids,),
+        ).fetchall():
+            found.setdefault(chunk_id, []).append(quote)
+    return found

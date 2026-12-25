@@ -11,19 +11,6 @@
         "const r=process.env.CLAUDE_PROJECT_DIR;if(!r)throw Error('Oracle MCP project root unavailable');const u=await import('node:url');const p=await import('node:path');const m=await import(u.pathToFileURL(p.resolve(r,'scripts/mcp-supabase-launch.mjs')).href);await m.runSupabaseMcp();"
       ]
     },
-    "trigger": {
-      "args": [
-        "/c",
-        "${USERPROFILE}\\.config\\ai-devops\\mcp-launch.cmd",
-        "cmd",
-        "/c",
-        "npx",
-        "-y",
-        "trigger.dev@4.4.6",
-        "mcp"
-      ],
-      "command": "cmd"
-    },
     "recall-ai": {
       "args": [
         "/c",

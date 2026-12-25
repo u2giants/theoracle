@@ -12,9 +12,19 @@ const KINDS = [
   ['incomplete', 'Something is missing'],
 ] as const;
 
-export function AnswerFeedback({ turnId }: { turnId: string }) {
+type Statement = { chunk_id: string | null; quote: string };
+
+export function AnswerFeedback({
+  turnId,
+  statements,
+}: {
+  turnId: string;
+  statements: Statement[];
+}) {
   const [kind, setKind] = useState<string | null>(null);
   const [note, setNote] = useState('');
+  // The only cited statement is the one meant; among several the employee may point.
+  const [about, setAbout] = useState(statements.length === 1 ? '0' : '');
   const [state, setState] = useState<'open' | 'busy' | 'sent'>('open');
   const [error, setError] = useState('');
 
@@ -22,7 +32,12 @@ export function AnswerFeedback({ turnId }: { turnId: string }) {
     setState('busy');
     setError('');
     try {
-      await brainPost(`answer/turns/${turnId}/feedback`, { kind, note });
+      const statement = about === '' ? undefined : statements[Number(about)];
+      await brainPost(`answer/turns/${turnId}/feedback`, {
+        kind,
+        note,
+        ...(statement && { chunk_id: statement.chunk_id, quote: statement.quote }),
+      });
       setState('sent');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'That did not work');
@@ -55,6 +70,25 @@ export function AnswerFeedback({ turnId }: { turnId: string }) {
       </div>
       {kind && (
         <div className="space-y-2">
+          {kind !== 'incomplete' && statements.length > 1 && (
+            <label className="block space-y-1">
+              <span>Which statement? (if you know)</span>
+              <select
+                value={about}
+                onChange={(event) => setAbout(event.target.value)}
+                className="w-full rounded border p-1 text-sm"
+              >
+                <option value="">Not sure</option>
+                {statements.map((statement, index) => (
+                  <option key={index} value={index}>
+                    {statement.quote.length > 120
+                      ? `${statement.quote.slice(0, 120)}…`
+                      : statement.quote}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label className="block space-y-1">
             <span>What is right?</span>
             <textarea

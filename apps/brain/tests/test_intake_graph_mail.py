@@ -372,7 +372,8 @@ def test_health_does_not_wait_on_the_rights_check(monkeypatch: pytest.MonkeyPatc
                 await asyncio.wait_for(started.wait(), timeout=2)
                 response = await asyncio.wait_for(client.get("/health"), timeout=2)
                 assert response.status_code == 200
-                assert response.json() == {"ok": True, "db": True, "graph": True}
+                body = response.json()
+                assert (body["ok"], body["db"], body["graph"]) == (True, True, True)
             finally:
                 release.set()
                 withheld = await pending
