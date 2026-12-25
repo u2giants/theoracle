@@ -130,3 +130,24 @@ def test_workflow_native_anthropic_preserves_medium_effort(monkeypatch):
     )
     assert out["usage"]["total_tokens"] == 20
     assert out["choices"][0]["message"]["content"] == "{}"
+
+
+def test_a_half_price_picture_answer_has_room_for_a_full_page(monkeypatch):
+    """The batch cuts an answer at 1,024 tokens unless a limit is sent (#2047)."""
+    from brain import anthropic_batch
+
+    sent = []
+
+    def run_one(body, **_):
+        sent.append(anthropic_batch._native_request(body)["max_tokens"])
+        return {"choices": [{"message": {"content": "{}"}}], "usage": {}}
+
+    monkeypatch.setattr(llm, "is_background", lambda: True)
+    monkeypatch.setattr(anthropic_batch, "run_one", run_one)
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}}
+    vision._post_chat(
+        [{"role": "user", "content": [image]}],
+        Settings(anthropic_api_key="direct"),
+        model="anthropic/claude-haiku-5.5",
+    )
+    assert sent == [16384]
