@@ -346,6 +346,15 @@ asks for proof in the email's text for a report is wrong (#2470, undone by #2492
 name for the stored answer asks every file again, so do not rename it. Test reports, expense
 reports, price quotes and other files still follow Q66.
 
+Owner ruling Q155 (2026-12-25): manuals, guides and written instructions from customers, licensors,
+carriers and testing companies are read, known by subject, file name or the start of the file, also
+when the email's text is silent. Contracts are not, unless the text shows that they help. This last
+question needs the start of the file, so an attached document that failed the other two is downloaded,
+looked at and not kept. Do not go back to the name alone: of 35 files that looked like a guide by name,
+only 7 did by their first page. `python -m brain.intake.judge_email_files ID ... --write` judges stored
+refused files again and keeps only a yes. With `--by-hand` it allows a file a person looked at; that mark
+(`email_file_by_hand` beside the answer) outlives later judging.
+
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.
