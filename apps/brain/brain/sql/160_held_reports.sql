@@ -11,7 +11,6 @@ CREATE TABLE IF NOT EXISTS cmap.held_report (
   incomplete boolean NOT NULL,
   rewrite_sources uuid[],
   entity_ids uuid[],
-  translations jsonb NOT NULL DEFAULT '[]',
   source_ids uuid[] NOT NULL,     -- what the report rested on
   closed uuid[] NOT NULL,         -- of those, already not open to all when it was held
   replaced jsonb NOT NULL,        -- {old source id: cut version's source id}

@@ -81,11 +81,10 @@ def hold(conn: Any, replaced: Mapping[str, str]) -> None:
     # Only written text waits; a stand-in is put together again from others.
     held = conn.execute(
         "INSERT INTO cmap.held_report AS h (community_id, title, report_md, findings, "
-        "content_hash, incomplete, rewrite_sources, entity_ids, translations, source_ids, "
+        "content_hash, incomplete, rewrite_sources, entity_ids, source_ids, "
         "closed, replaced, stored) "
         "SELECT c.id, c.title, c.report_md, c.findings, c.content_hash, c.incomplete, "
-        "c.rewrite_sources, c.entity_ids, COALESCE((SELECT jsonb_agg(to_jsonb(t)) FROM cmap.translation t "
-        "WHERE t.kind = 'community' AND t.ref_id = c.id), '[]'), c.source_ids, "
+        "c.rewrite_sources, c.entity_ids, c.source_ids, "
         "ARRAY(SELECT x FROM unnest(c.source_ids) x WHERE NOT EXISTS (SELECT 1 "
         "FROM cmap.source s WHERE s.id = x AND s.visibility_scope = 'workspace' "
         "AND (s.retracted_at IS NULL OR x = ANY(%(old)s::uuid[])))), %(pairs)s::jsonb, "
@@ -99,7 +98,6 @@ def hold(conn: Any, replaced: Mapping[str, str]) -> None:
         "report_md = EXCLUDED.report_md, findings = EXCLUDED.findings, "
         "content_hash = EXCLUDED.content_hash, incomplete = EXCLUDED.incomplete, "
         "rewrite_sources = EXCLUDED.rewrite_sources, entity_ids = EXCLUDED.entity_ids, "
-        "translations = EXCLUDED.translations, "
         "source_ids = EXCLUDED.source_ids, closed = EXCLUDED.closed, "
         "replaced = h.replaced || EXCLUDED.replaced, stored = EXCLUDED.stored, "
         "held_at = now() "
@@ -156,14 +154,15 @@ def removed_lines(conn: Any, old_ids: list[str], new_id: str) -> list[str]:
     Raises when a version cannot be read.
     """
     title, said = _said(conn, new_id)
-    kept = {sentence for _, sentence in said}
+    # By speaker too: another person saying the same words does not keep them.
+    kept = set(said)
     gone: dict[str, None] = {}
     for old_id in old_ids:
         old_title, old_said = _said(conn, old_id)
         if old_title and old_title != title:
             gone[f"Subject: {old_title}"] = None
         for speaker, sentence in old_said:
-            if sentence not in kept:
+            if (speaker, sentence) not in kept:
                 gone[f"{speaker}: {sentence}"] = None
     return list(gone)
 
@@ -290,14 +289,9 @@ def _text(conn: Any, community_id: str) -> str:
         "ON q.why = h.title AND q.entity_ids = h.entity_ids WHERE h.community_id = %s",
         (community_id,),
     ).fetchall()
-    translated = conn.execute(
-        "SELECT t->>'text' FROM cmap.held_report h, jsonb_array_elements(h.translations) t "
-        "WHERE h.community_id = %s AND t->>'lang' = 'en'",
-        (community_id,),
-    ).fetchall()
     said = [str((f or {}).get("text") or "") for f in findings or [] if isinstance(f, dict)]
     return "\n".join(
-        [str(title or ""), str(report_md), *said, *(r[0] for r in [*questions, *translated])]
+        [str(title or ""), str(report_md), *said, *(r[0] for r in questions)]
     )
 
 
@@ -331,9 +325,11 @@ def _put_back(conn: Any, community_id: str, replaced: Mapping[str, str]) -> bool
         "UPDATE cmap.community c SET title = h.title, report_md = h.report_md, "
         "findings = h.findings, content_hash = h.content_hash, incomplete = h.incomplete, "
         "rewrite_sources = h.rewrite_sources, source_ids = h.source_ids, "
-        "graph_version = GREATEST(c.graph_version, (SELECT max(n.graph_version) "
-        "FROM cmap.community n WHERE n.level = c.level "
-        "AND n.function_id IS NOT DISTINCT FROM c.function_id)) "
+        "entity_ids = h.entity_ids, "
+        # A department has one row for ever, so it rejoins the current map.
+        # A topic or company row may have been replaced meanwhile: it stays.
+        "graph_version = CASE WHEN c.level = 1 THEN GREATEST(c.graph_version, "
+        "(SELECT max(n.graph_version) FROM cmap.community n)) ELSE c.graph_version END "
         "FROM cmap.held_report h WHERE h.community_id = c.id AND c.id = %s "
         # Blank or a stand-in: a build that wrote the row since keeps its text.
         "AND c.content_hash IS NULL RETURNING h.entity_ids, h.title",
@@ -343,15 +339,9 @@ def _put_back(conn: Any, community_id: str, replaced: Mapping[str, str]) -> bool
         return False
     entity_ids, title = restored
     keep_replaced_reports(conn, final, only=community_id)
-    # A stand-in's translations go; the held report's own come back.
+    # No translation comes back: only the English text was asked about.
     conn.execute(
         "DELETE FROM cmap.translation WHERE kind = 'community' AND ref_id = %s",
-        (community_id,),
-    )
-    conn.execute(
-        "INSERT INTO cmap.translation SELECT t.* FROM cmap.held_report h, "
-        "jsonb_populate_recordset(NULL::cmap.translation, h.translations) t "
-        "WHERE h.community_id = %s ON CONFLICT DO NOTHING",
         (community_id,),
     )
     for old, new in final.items():

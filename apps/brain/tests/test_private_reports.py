@@ -130,7 +130,8 @@ def test_an_ordinary_report_waits_hidden_and_then_stays(
     assert old in _question_cites(db)  # withdrawn, so hidden
 
     _run(db)
-    assert _shown(db, report) == (ORDINARY, [new], True, 1)
+    # Its translation is not brought back: only the English text was asked about.
+    assert _shown(db, report) == (ORDINARY, [new], True, 0)
     assert _question_cites(db) == {new} and _waiting(db) == 0
     assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
     # The removed line is kept nowhere by the check.
@@ -237,6 +238,37 @@ def test_an_unchanged_cut_version_holds_reports_too_and_asks_again(
     _run(db)
     assert _shown(db, second)[0] is None and len(judge) == 2
     assert _shown(db, report)[0] == ORDINARY
+
+
+@pytest.mark.parametrize("level,version", [(0, 1), (1, 2), (2, 1)])
+def test_only_a_department_rejoins_a_newer_map(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str], level: int, version: int  # noqa: F811,E501
+) -> None:
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, ORDINARY, level)
+    db.execute(
+        "INSERT INTO cmap.community (level, title, report_md, entity_ids, graph_version) "
+        "VALUES (0, 'newer', 'a newer build', '{}', 2)"
+    )
+    db.commit()
+    _run(db)
+    row = db.execute(
+        "SELECT report_md, graph_version, cardinality(entity_ids) FROM cmap.community "
+        "WHERE id = %s",
+        (report,),
+    ).fetchone()
+    assert row == (ORDINARY, version, 1)
+
+
+def test_the_same_words_from_another_speaker_do_not_keep_a_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said = {
+        "old": ("t", [("Ann", "I am leaving."), ("Bo", "I am leaving.")]),
+        "new": ("t", [("Bo", "I am leaving.")]),
+    }
+    monkeypatch.setattr(private_reports, "_said", lambda _conn, source_id: said[source_id])
+    assert private_reports.removed_lines(None, ["old"], "new") == ["Ann: I am leaving."]
 
 
 def test_a_line_repeated_word_for_word_needs_no_model(
