@@ -29,6 +29,16 @@ Each set was judged twice. "Marked" means at least one line was marked.
 
 In the random set, Muse Ember marked a login code (right, both times) and one remark to a supplier (wrong, once).
 
+**The shipped code on whole conversations, subject included (one run each):**
+
+| Set | Muse Ember 1.1 | GLM-5.3 Flash |
+|---|---:|---:|
+| 18 private conversations, cut | 18 | 18 |
+| 99 business conversations, cut | 3 | 4 |
+| of those, wrong after reading each | 1 | 2 |
+
+The right cuts were a login code, an account activation link and a person's own phone number. One wrong cut took a subject line that names salaries; the message itself stayed.
+
 ## Method and limits
 
 - **Truth:** read by hand. The 63 passages were found by a word search and by an earlier version of the judge, so talk that neither finds is not measured.
