@@ -43,7 +43,11 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, bulk_read, get_pool, insert_job
 from brain.extract.normalize import normalize_name
-from brain.flow_words import follow_rebuilt_conversations, still_shared
+from brain.flow_words import (
+    follow_rebuilt_conversations,
+    forget_flow_words,
+    still_shared,
+)
 from brain.llm import is_billing_refusal, message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -62,9 +66,12 @@ MAX_SOURCES_PER_RUN = 100
 MAX_RUNS_PER_DAY = 5
 # A process is shown to everyone, so a file sent along with a message is read only
 # once it passed the private-paper check, whatever the switch in ``checked_file_sql``.
+# Pictures sent along are not read at all: they are screenshots of one item's status, a
+# form or a menu. They were 50 of the first 71 documents, and their boxes became steps (#520).
+SENT_PICTURE_SQL = "(s.provider_item_type IS NOT DISTINCT FROM 'attachment' AND s.kind = 'image')"
 PASSED_FILE_SQL = (
     "(s.provider_item_type IS DISTINCT FROM 'attachment' "
-    "OR s.file_check IS NOT DISTINCT FROM 'passed')"
+    f"OR s.file_check IS NOT DISTINCT FROM 'passed') AND NOT {SENT_PICTURE_SQL}"
 )
 # So many failed calls in a row: the provider refuses, it is not the document.
 MAX_FAILURES_IN_A_ROW = 3
@@ -557,18 +564,16 @@ def _attribute_process(
     """The Process entity this flow belongs to (never invented).
 
     1. a cited ``process_key`` that resolves to a Process entity;
-    2. the source's single Process entity;
-    3. the Process entity with the name closest to the title: the same name, or
+    2. the Process entity with the name closest to the title: the same name, or
        one of the two holds all words of the other, in order and at least two.
        A single word such as "update" or "request" says too little.
+
+    Not the source's only Process entity: a document can name one in passing (#520).
     """
     key = _text(payload.get("process_key"))
     info = context.entity_by_key.get(key)
     if info is not None and info.entity_type == PROCESS_TYPE:
         return info.entity_id
-    processes = [item for item in context.entities if item.entity_type == PROCESS_TYPE]
-    if len(processes) == 1:
-        return processes[0].entity_id
     title = normalize_name(_text(payload.get("title")) or context.title, PROCESS_TYPE)
     if not title:
         return None
@@ -1105,6 +1110,38 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
     )
 
 
+def _leave_former_flow(conn: Any, source_id: str, process_entity_id: str | None) -> None:
+    """Take a source read before out of the flow it no longer belongs to."""
+    row = conn.execute(
+        "SELECT read_notes->'process_pass'->>'process_entity_id' FROM cmap.source WHERE id = %s",
+        (source_id,),
+    ).fetchone()
+    if row and row[0] and row[0] != process_entity_id:
+        forget_flow_words(conn, [source_id])
+
+
+def forget_sent_pictures() -> int:
+    """Take the steps of pictures read before ``SENT_PICTURE_SQL`` out of the flows (#520)."""
+    with get_pool().connection() as conn:
+        pictures = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT s.id::text FROM cmap.source s WHERE s.read_notes ? 'process_pass' "
+                f"AND s.read_notes->'process_pass' ? 'process_entity_id' AND {SENT_PICTURE_SQL}"
+            ).fetchall()
+        ]
+        conn.commit()
+    for picture in pictures:
+        with get_pool().connection() as conn:
+            forget_flow_words(conn, [picture])
+            conn.execute(
+                "UPDATE cmap.source SET read_notes = read_notes - 'process_pass' WHERE id = %s",
+                (picture,),
+            )
+            conn.commit()
+    return len(pictures)
+
+
 # --------------------------------------------------------------------- runs
 
 
@@ -1257,7 +1294,11 @@ def run_process_pass(
             if not still_shared(conn, target):
                 stats["skipped"] += 1  # withdrawn or closed during the model call
                 continue
-            process_entity_id = _attribute_process(payload, context, conn)
+            about_work = payload.get("about") != "other"
+            process_entity_id = (
+                _attribute_process(payload, context, conn) if about_work else None
+            )
+            _leave_former_flow(conn, target, process_entity_id)
             if process_entity_id is None:
                 _record_process_notes(
                     conn,
@@ -1265,7 +1306,7 @@ def run_process_pass(
                     {
                         "prompt_hash": prompt_hash,
                         "status": "skipped",
-                        "reason": "no_process_entity",
+                        "reason": "no_process_entity" if about_work else "not_a_way_of_working",
                         "steps": 0,
                         "drop_reasons": drops,
                     },
@@ -1273,9 +1314,10 @@ def run_process_pass(
                 conn.commit()
                 stats["skipped"] += 1
                 stats["dropped"] += sum(drops.values())
-                logger.warning(
-                    "process_pass source=%s skipped: no Process entity (drops=%s)",
+                logger.info(
+                    "process_pass source=%s skipped: about_work=%s drops=%s",
                     target,
+                    about_work,
                     drops,
                 )
                 continue
@@ -1321,9 +1363,14 @@ def handle_process_pass(job: dict[str, Any]) -> None:
     """
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "") or None
+    pictures = 0 if source_id else forget_sent_pictures()
     repointed = 0 if source_id else follow_rebuilt_conversations()
     limit = int(payload.get("limit") or MAX_SOURCES_PER_RUN)
-    stats = {**run_process_pass(source_id=source_id, limit=limit), "steps_repointed": repointed}
+    stats = {
+        **run_process_pass(source_id=source_id, limit=limit),
+        "steps_repointed": repointed,
+        "pictures_forgotten": pictures,
+    }
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

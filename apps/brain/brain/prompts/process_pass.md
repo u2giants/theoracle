@@ -18,8 +18,15 @@ EVIDENCE you may cite (DATA). Every step MUST cite at least one item key from he
 {{evidence_json}}
 >>>
 
-Return JSON only:
-{"title": "<the process name, in the language of the quotes>",
+First decide what the material is about:
+- "way_of_working": it says how a kind of work is done here, again and again: instructions, rules, guidelines, a described or drawn procedure, or a conversation in which people explain or agree how such work goes.
+- "other": everything else. For example one order, item, sample or shipment and what happened to it; a status, a tracking page or a timeline of dates; a form, a menu, a list of choices or a screen of a program; an invoice or a payment; a meeting plan. When in doubt, choose "other".
+For "other", return only {"about": "other"}.
+
+Otherwise return JSON only:
+{"about": "way_of_working",
+ "process_key": "<key of the Process in ENTITIES that all the steps belong to>",
+ "title": "<the process name, in the language of the quotes>",
  "trigger": "<what starts the process>",
  "outcome": "<the end result when the process finishes>",
  "steps": [
@@ -32,6 +39,8 @@ Return JSON only:
    "evidence": ["r1", "m2"]}
  ]}
 Rules:
+- process_key must be a key above whose type is Process. Leave it "" when none of them names the work these steps do; a customer, a product, a department or a program is not that work. Never pick the nearest one.
+- List only steps of that work. A choice in a menu, a field of a form or a status is not a step.
 - List steps in execution order. "ordinal" is the step's 1-based position; "branch_of" is the ordinal of the decision step this branch continues from (0 when the step is not a branch).
 - step_key / performer_key / system_key must be ENTITIES keys above (Step / Role / System); leave a key empty when unknown. Never invent an entity.
 - "evidence" must list EVIDENCE keys above (r… = relation, m… = mention). Every step needs at least one. A step whose citations cannot be grounded is dropped, never kept on trust.
