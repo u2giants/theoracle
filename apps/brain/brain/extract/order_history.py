@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from typing import Any
@@ -59,17 +59,16 @@ MAPPING_VERSION = "order_history:v1"
 WINDOW_DAYS = 365
 SYNC_INTERVAL_SECONDS = 6 * 3600
 
-# Read only the latest snapshot of each sales order line (the source keeps one
-# row per sync run).
+# The source keeps one row per item of a pre-pack in every sync run, all under the same
+# line number, and two items can share a line number. ``_current_lines`` puts them together.
 LINES_SQL = """
-SELECT DISTINCT ON (company_code, sales_order_no, sales_order_line_no)
-  id::text, company_code, sales_order_no, sales_order_line_no, master_item_no,
-  customer_code, po_number, created_time, line_qty, prod_reference_no
+SELECT id::text, company_code, sales_order_no, sales_order_line_no, master_item_no,
+  customer_code, po_number, created_time, line_qty, prod_reference_no, fetched_at
 FROM coldlion.order_history_line
 WHERE created_time > now() - make_interval(days => %(days)s)
   AND (%(only)s::text[] IS NULL
        OR company_code::text || '-' || sales_order_no::text = ANY(%(only)s::text[]))
-ORDER BY company_code, sales_order_no, sales_order_line_no, fetched_at DESC
+ORDER BY company_code, sales_order_no, sales_order_line_no, fetched_at DESC, id
 """
 PICKS_SQL = (
     "SELECT line_id::text, pick_ticket_no FROM coldlion.order_history_pick_ticket_ref "
@@ -81,12 +80,11 @@ INVOICES_SQL = (
     "FROM coldlion.order_history_invoice_ref "
     "WHERE line_id = ANY(%(ids)s::uuid[]) AND btrim(invoice_no) <> '' "
 )
-# Shipped quantity per line (#768 B4 dispatch). The component table carries no
-# ship date or per-invoice quantity; use a dated invoice only on single-invoice lines.
-SHIPPED_SQL = (
-    "SELECT line_id::text, sum(ship_qty), sum(order_qty) "
-    "FROM coldlion.order_history_component WHERE line_id = ANY(%(ids)s::uuid[]) "
-    "GROUP BY line_id"
+# Quantities per item (#768 B4 dispatch). The component table carries no ship
+# date or per-invoice quantity; use a dated invoice only on single-invoice lines.
+COMPONENTS_SQL = (
+    "SELECT line_id::text, btrim(coalesce(sub_item_no, '')), ship_qty, order_qty "
+    "FROM coldlion.order_history_component WHERE line_id = ANY(%(ids)s::uuid[])"
 )
 PRODUCTION_SQL = """
 SELECT po.production_order_number, po.factory_id::text, po.sent_po_date, po.etd, po.eta,
@@ -132,21 +130,67 @@ class Order:
     )
 
 
+Parts = dict[str, list[tuple[str, Any, Any]]]  # row id -> (item, shipped, ordered)
+
+
+def _current_lines(rows: list[tuple[Any, ...]], parts: Parts) -> list[list[tuple[Any, ...]]]:
+    """The source rows that make up each order line now, one list per line and item.
+
+    A pre-pack line has a row per item. A sync run can rewrite only the items that
+    changed, so items missing from the newest run are taken from the run before when
+    they bring the pack to exactly the line's quantity. Otherwise they were replaced.
+    """
+    copies: dict[tuple[Any, ...], list[tuple[Any, ...]]] = defaultdict(list)
+    for row in rows:
+        copies[row[1:4]].append(row)
+    out = []
+    for found in copies.values():
+        newest = max(r[10] for r in found)
+        for sku in dict.fromkeys(r[4] for r in found if r[10] == newest):
+            same = sorted((r for r in found if r[4] == sku), key=lambda r: r[10], reverse=True)
+            now = [r for r in same if r[10] == newest]
+            seen = {item for r in now for item, _, _ in parts.get(r[0], [])}
+            older = []
+            for r in same[len(now):]:
+                items = {item for item, _, _ in parts.get(r[0], [])}
+                if items and not items & seen:
+                    older.append(r)
+                    seen |= items
+            whole = sum(n or 0 for r in now + older for _, _, n in parts.get(r[0], []))
+            out.append(now + older if older and whole == now[0][8] else now)
+    return out
+
+
 def fetch_orders(
     src: psycopg.Connection, days: int = WINDOW_DAYS, only: set[str] | None = None
 ) -> tuple[list[Order], dict[str, dict[str, Any]]]:
     """Read the granted tables and group them by sales order (``only`` these keys)."""
     keys = None if only is None else sorted(only)
     rows = src.execute(LINES_SQL, {"days": days, "only": keys}).fetchall()
+    if not rows:
+        return [], {}
+    parts: Parts = defaultdict(list)
+    try:
+        for rid, *part in src.execute(COMPONENTS_SQL, {"ids": [r[0] for r in rows]}).fetchall():
+            parts[rid].append(tuple(part))
+    except psycopg.errors.InsufficientPrivilege:
+        # Grant not yet in place (popcre/shared-db#7661): dispatch stays unproven.
+        src.rollback()
+    current = _current_lines(rows, parts)
+    numbers = Counter(group[0][1:4] for group in current)
     orders: dict[str, Order] = {}
     by_id: dict[str, tuple[Order, dict[str, Any]]] = {}
     nums: set[str] = set()
-    for rid, company, so, ln, sku, cust, po, created, qty, prod_ref in rows:
+    for group in current:
+        rid, company, so, ln, sku, cust, po, created, qty, prod_ref, _ = group[0]
         key = f"{company}-{so}"
         order = orders.setdefault(key, Order(key=key))
         line = {
             "id": rid,
             "line_no": int(ln),
+            # Items sharing one line number are told apart by the item.
+            "ref": f"{int(ln)}:{str(sku or '').strip()}" if numbers[group[0][1:4]] > 1
+            else str(int(ln)),
             "customer": str(cust or "").strip(),
             "sku": str(sku or "").strip(),
             "po": str(po or "").strip(),
@@ -154,26 +198,26 @@ def fetch_orders(
             "qty": qty,
             "prod_ref": str(prod_ref or "").strip(),
         }
+        found = sorted((p for r in group for p in parts.get(r[0], [])), key=lambda p: p[0])
+        if found:
+            line["shipped"] = sum(p[1] or 0 for p in found)
+            line["ordered"] = sum(p[2] or 0 for p in found)
+            line["pack"] = [p for p in found if p[0]]
         order.lines.append(line)
-        by_id[rid] = (order, line)
+        by_id.update({r[0]: (order, line) for r in group})
         if line["prod_ref"]:
             nums.add(line["prod_ref"])
-    if not by_id:
-        return [], {}
     ids = list(by_id)
     for rid, ticket in src.execute(PICKS_SQL, {"ids": ids}).fetchall():
         order, line = by_id[rid]
-        order.picks[rid].append(str(ticket).strip())
+        picks = order.picks[line["id"]]
+        if (number := str(ticket).strip()) not in picks:  # every item of a pack names it
+            picks.append(number)
     for rid, inv, when in src.execute(INVOICES_SQL, {"ids": ids}).fetchall():
         order, line = by_id[rid]
-        order.invoices[rid].append((str(inv).strip(), when if _at(when) else None))
-    try:
-        for rid, shipped, ordered in src.execute(SHIPPED_SQL, {"ids": ids}).fetchall():
-            by_id[rid][1]["shipped"] = shipped
-            by_id[rid][1]["ordered"] = ordered
-    except psycopg.errors.InsufficientPrivilege:
-        # Grant not yet in place (popcre/shared-db#7661): dispatch stays unproven.
-        src.rollback()
+        bill = (str(inv).strip(), when if _at(when) else None)
+        if bill not in order.invoices[line["id"]]:
+            order.invoices[line["id"]].append(bill)
     production: dict[str, dict[str, Any]] = {}
     if nums:
         for row in src.execute(PRODUCTION_SQL, {"nums": sorted(nums)}).fetchall():
@@ -187,11 +231,15 @@ def fetch_orders(
     return list(orders.values()), production
 
 
+def _ref(line: dict[str, Any]) -> str:
+    return str(line.get("ref", line["line_no"]))
+
+
 def _line_text(order: Order, line: dict[str, Any]) -> str:
     created = _at(line.get("created"))
     entered = created.date().isoformat() if created else "-"
     text = (
-        f"Sales order {order.key} line {line['line_no']}: item {line['sku'] or '-'}, "
+        f"Sales order {order.key} line {_ref(line)}: item {line['sku'] or '-'}, "
         f"customer {line.get('customer', order.customer) or '-'}, customer PO {line['po'] or '-'}, "
         f"qty {line['qty']}, entered {entered}, "
         f"production order {line['prod_ref'] or '-'}"
@@ -200,10 +248,15 @@ def _line_text(order: Order, line: dict[str, Any]) -> str:
         text += f", shipped {line['shipped']}, component ordered qty {line.get('ordered')}"
         if len({inv for inv, _ in order.invoices.get(line["id"], [])}) > 1:
             text += ", multiple invoices"
+    if line.get("pack"):
+        text += ", pre-pack of " + "; ".join(
+            f"{item} ordered {ordered} shipped {shipped}"
+            for item, shipped, ordered in line["pack"]
+        )
     return text
 
 
-def _invoice_text(inv: str, at: datetime | None, order_key: str, line_no: int) -> str:
+def _invoice_text(inv: str, at: datetime | None, order_key: str, line_no: str) -> str:
     dated = f" dated {at:%Y-%m-%d}" if at is not None else ""
     return f"Invoice {inv}{dated} for sales order {order_key} line {line_no}"
 
@@ -211,14 +264,14 @@ def _invoice_text(inv: str, at: datetime | None, order_key: str, line_no: int) -
 def order_document(order: Order, production: dict[str, dict[str, Any]]) -> str:
     """The exact text Oracle stores for one sales order (one row per line)."""
     out: list[str] = []
-    for line in sorted(order.lines, key=lambda ln: ln["line_no"]):
+    for line in sorted(order.lines, key=lambda ln: (ln["line_no"], _ref(ln))):
         out.append(_line_text(order, line))
         for ticket in sorted(order.picks.get(line["id"], [])):
             out.append(
-                f"Pick ticket {ticket} for sales order {order.key} line {line['line_no']}"
+                f"Pick ticket {ticket} for sales order {order.key} line {_ref(line)}"
             )
         for inv, when in sorted(order.invoices.get(line["id"], []), key=str):
-            out.append(_invoice_text(inv, _at(when), order.key, line["line_no"]))
+            out.append(_invoice_text(inv, _at(when), order.key, _ref(line)))
     for num in sorted(
         {ln["prod_ref"] for ln in order.lines if ln["prod_ref"] in production}
     ):
@@ -296,7 +349,7 @@ def ingest_order(
             invoices = order.invoices.get(line["id"])
             if not invoices or line.get("shipped") is None or line["shipped"] > 0:
                 continue
-            prefix = f"{order.key}#{line['line_no']}"
+            prefix = f"{order.key}#{_ref(line)}"
             keys.append(f"{prefix}:entered")
             keys.extend(f"{prefix}:invoice:{inv}" for inv, _ in invoices)
         if not keys or not conn.execute(
@@ -363,8 +416,8 @@ def ingest_order(
 
     linked_factories: set[str] = set()
     order_obj = ("order", order.key, order.key)
-    for line in sorted(order.lines, key=lambda ln: ln["line_no"]):
-        ln = line["line_no"]
+    for line in sorted(order.lines, key=lambda ln: (ln["line_no"], _ref(ln))):
+        ln = _ref(line)
         line_key = f"{order.key}#{ln}"
         line_obj = ("order_line", line_key, f"{order.key} line {ln}")
         quote = _line_text(order, line)
@@ -493,8 +546,8 @@ def ingest_order(
             "mapping": MAPPING_VERSION,
             "preprocessing_window": f"sales order lines entered in the last {WINDOW_DAYS} days",
             "id_normalization": (
-                "latest sync snapshot per (company, order, line); order lines keyed "
-                "within their order; production order joined only by the number the "
+                "latest sync snapshot per (company, order, line), all pre-pack items "
+                "together; order lines keyed within their order; production order joined only by the number the "
                 "line itself names, and only when that number is unique"
             ),
             "timestamp_semantics": "calendar dates from the ERP and PLM (noon UTC)",
