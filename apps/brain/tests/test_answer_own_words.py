@@ -7,8 +7,10 @@ from typing import Any
 import pytest
 from test_answer import _seed_text
 
+from brain import own_words
 from brain.answer import answer as answer_mod
 from brain.config import get_settings
+from brain.text_util import fold_key
 
 RAW = (
     "Hi all, please hold the blue canvas samples for order QX-4417 until the "
@@ -130,18 +132,18 @@ def test_a_withheld_passage_that_was_read_but_not_cited_counts(
 
 def test_names_numbers_and_codes_are_not_a_copy() -> None:
     line = "Order QX-4417 QX-4418 QX-4419 for Northgate Blue Canvas Wall Art Set, 12/03/2026, 4,800 pcs"
-    withheld = answer_mod._folded(f"see {line} today")
-    assert not answer_mod._copies(line + " [1]", withheld, "")
+    withheld = own_words.folded(f"see {line} today")
+    assert not own_words.copies(line + " [1]", withheld, "")
 
 
 def test_folding_matches_fold_key() -> None:
     text = "".join(map(chr, range(128))) + " Don't  hold QX-4417, please. Café’s 請保留蓝色QX样品，谢谢。\n"
-    slow = " ".join(answer_mod._words(answer_mod.fold_key(text)))
-    assert answer_mod._folded(text) == f" {slow} "
+    slow = " ".join(own_words._words(fold_key(text)))
+    assert own_words.folded(text) == f" {slow} "
 
 
 def test_chinese_copies_are_found() -> None:
     raw = "请在买家确认新的纸箱尺寸之前保留蓝色样品"
-    withheld = answer_mod._folded(raw)
-    assert answer_mod._copies(f"工厂说{raw}。[1]", withheld, "")
-    assert not answer_mod._copies("纸箱尺寸未定，蓝色样品先不寄。[1]", withheld, "")
+    withheld = own_words.folded(raw)
+    assert own_words.copies(f"工厂说{raw}。[1]", withheld, "")
+    assert not own_words.copies("纸箱尺寸未定，蓝色样品先不寄。[1]", withheld, "")
