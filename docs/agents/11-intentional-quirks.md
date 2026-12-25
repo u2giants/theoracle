@@ -209,6 +209,7 @@ Code: `apps/brain/brain/route_guard.py`, `stage_fallback_model`, `apps/brain/bra
 Code: `ProviderReporter`, `ObservationStore`, `flush_observations`
 
 - `report_observation` only adds to a queue (`apps/brain/brain/provider_reporter.py`): 1,000 reports, batches of 50, one thread, one held connection. Never open a connection per report. The shared login allows five; about 16 reports in one second once made the pooler retry refused connections 80 times a second for two minutes, 20,000 refusals a day.
+- The hourly settings read (`_shared_ai_seats`) uses the same login, so one thread reads and the rest keep the last copy. Without that, 13 workers read at once after a restart and four were refused.
 - A lost connection keeps its batch and retries (1 to 60 seconds). A full queue drops its oldest. `GET /health` → `provider_reports` counts `queued`, `sent`, `failed` and `dropped` since start-up.
 - The shutdown flush (5 seconds) runs in the FastAPI lifespan, because uvicorn raises SIGTERM again before code after `uvicorn.run` executes.
 
