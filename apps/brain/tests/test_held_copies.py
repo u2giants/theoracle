@@ -1,4 +1,4 @@
-"""The read-only check of held email copies (#2271)."""
+"""Held email copies: the comparison and the release on fresh proof (#2271)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
-from brain.intake import collect, held_copies, mail_copies
+from brain.intake import collect, held_copies, ingest, mail_copies
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
 PRIVATE = ("Priya", "zebra", "example.test", "box-", "secret-host", "Subjectline")
@@ -35,10 +35,26 @@ def test_the_mildest_difference_is_named(a: str, b: str, kind: str) -> None:
     assert held_copies.compare(a, b) == held_copies.compare(b, a) == kind
 
 
-def _held(db: Any, name: str, boxes: list[str]) -> str:
-    item = ""
-    for n, box in enumerate(boxes):
-        item = mail_copies.record_occurrence(
+@pytest.mark.parametrize(
+    ("a", "b", "same"),
+    [
+        ("see <https://t1.co/abc> now", "see  <HTTP://t2.co/xyz?u=9>\r\nnow", True),
+        ("see <https://t.co/a>now", "see <https://t.co/b>never", False),
+        ("see https://t.co/a", "see", False),
+        ("pay 100", "pay 900", False),
+        ("Pay", "pay", False),
+    ],
+)
+def test_only_a_link_address_may_differ(a: str, b: str, same: bool) -> None:
+    assert mail_copies.same_text(a, b) is mail_copies.same_text(b, a) is same
+
+
+def _copy(db: Any, name: str, box: str, text: str, history: str | None = None) -> str:
+    raw: dict[str, Any] = {"id": f"{name}-{box}", "uniqueBody": {"content": text}}
+    if history is not None:
+        raw["body"] = {"contentType": "text", "content": history}
+    return str(
+        mail_copies.record_occurrence(
             db,
             tenant_id="tenant-test",
             mailbox=f"box-{box}@example.test",
@@ -48,23 +64,37 @@ def _held(db: Any, name: str, boxes: list[str]) -> str:
             sender="Priya@example.test",
             subject="Subjectline",
             sent_at=T0,
-            body_text=f"zebra {n}",
+            body_text=text,
             folder_id="inbox",
             allowed_employee_ids=[],
             observed_at=T0,
-            raw={"id": f"{name}-{box}", "uniqueBody": {"content": f"zebra {n}"}},
+            raw=raw,
         )
-        # A withdrawn email records no further copy; the real ones are held only.
-        db.execute(
-            "UPDATE cmap.intake_item SET retracted_at = NULL, suppress_recollect = false, "
-            "withdrawal_reason = NULL WHERE id = %s",
-            (item,),
-        )
-    return str(item)
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "history", "held"),
+    [
+        ("zebra https://t2.co/b", "all https://t2.co/b", False),
+        ("zebra changed https://t2.co/b", "all https://t2.co/b", True),
+        ("zebra https://t2.co/b", "all changed https://t2.co/b", True),
+    ],
+)
+def test_a_copy_with_its_own_tracking_links_is_not_a_conflict(
+    db: Any, text: str, history: str, held: bool
+) -> None:
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread")
+    item = _copy(db, "m", "a", "zebra https://t1.co/a", "all https://t1.co/a")
+    assert _copy(db, "m", "b", text, history) == item
+    assert db.execute(
+        "SELECT restricted_review FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone() == (held,)
 
 
 @pytest.fixture
-def asked(db: Any, monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """What each mailbox answers; ``asked`` lists the requests."""
     db.execute(
         "TRUNCATE cmap.mail_occurrence, cmap.mailbox_freshness, "
         "cmap.intake_item, cmap.intake_thread"
@@ -73,22 +103,28 @@ def asked(db: Any, monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
         "INSERT INTO cmap.connector_state (origin) VALUES ('email') ON CONFLICT DO NOTHING"
     )
     db.commit()
-    seen: list[httpx.Request] = []
+    world: dict[str, Any] = {"asked": []}
 
     def answer(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
+        world["asked"].append(request)
         path = request.url.path
         if "gone" in path:
             return httpx.Response(404, json={"error": {"message": "box-gone@example.test"}})
         if "broken" in path:
             raise httpx.ConnectError("secret-host box-broken@example.test")
-        own = "zebra 0 more" if "box-b@" in path else "zebra 0"
+        if "box-hook@" in path and world.get("hook"):
+            world["hook"]()
+        text = "zebra <https://t9.co/z>"
+        if "words" in path:
+            text = "zebra changed <https://t9.co/z>"
+        full = "zebra other" if "longer" in path else "zebra <https://t9.co/z> history"
+        who = "Priya.new@example.test" if "renamed" in path else "PRIYA@example.test"
         return httpx.Response(
             200,
             json={
-                "from": {"emailAddress": {"name": "Priya", "address": "priya@example.test"}},
-                "uniqueBody": {"content": own},
-                "body": {"content": "zebra 0 more"},
+                "from": {"emailAddress": {"name": "Priya", "address": who}},
+                "uniqueBody": {"content": text},
+                "body": {"content": full},
             },
         )
 
@@ -96,73 +132,143 @@ def asked(db: Any, monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
     monkeypatch.setattr(
         collect.httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(answer))
     )
-    return seen
+    return world
 
 
-def _run(ids: list[str]) -> None:
-    collect.handle_intake_collect({"payload": {"mode": "held_copy_check", "item_ids": ids}})
+def _held(db: Any, name: str, boxes: list[str], history: str | None = None) -> str:
+    """One conversation whose only message is held and whose source went with it."""
+    item = ""
+    for box in boxes:
+        item = _copy(db, name, box, "zebra <https://t1.co/a>", history)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', %s, 'kept', 1)",
+        (name,),
+    )
+    db.execute(
+        "UPDATE cmap.intake_item SET restricted_review = true WHERE id = %s", (item,)
+    )
+    db.commit()
+    return item
+
+
+def _run(**payload: Any) -> None:
+    collect.handle_intake_collect({"payload": {"mode": "held_copy_release", **payload}})
 
 
 def _saved(db: Any) -> dict[str, Any]:
     report = db.execute(
-        "SELECT cursor->'held_copy_check' FROM cmap.connector_state WHERE origin = 'email'"
+        "SELECT cursor->'held_copy_release' FROM cmap.connector_state WHERE origin = 'email'"
     ).fetchone()[0]
     db.commit()
     return report
 
 
-def _snapshot(db: Any) -> list[Any]:
-    rows = [
-        db.execute(f"SELECT to_jsonb(t) FROM cmap.{table} t ORDER BY id").fetchall()
-        for table in ("intake_item", "mail_occurrence", "job", "source")
-    ]
+def _still_held(db: Any) -> set[str]:
+    rows = db.execute("SELECT id::text FROM cmap.intake_item WHERE restricted_review").fetchall()
     db.commit()
-    return rows
+    return {r[0] for r in rows}
 
 
-def test_check_reports_categories_and_nothing_personal(
-    db: Any, asked: list[httpx.Request], caplog: pytest.LogCaptureFixture
+def test_only_an_email_whose_every_copy_matches_is_released(
+    db: Any, boxes: dict[str, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
-    held = _held(db, "one", ["a", "b", "broken", "gone"])
-    refused = _held(db, "two", ["c", "denied"])
+    good = [
+        _held(db, "good", ["a", "b"]),
+        _held(db, "full", ["a", "b"], "zebra <https://t1.co/a> history"),
+    ]
+    bad = {
+        _held(db, "words", ["a", "words"]): ["text:more_after"],
+        _held(db, "whole", ["a", "longer"], "zebra <https://t1.co/a> history"): ["full:words_50"],
+        _held(db, "sender", ["a", "renamed"]): ["sender"],
+        _held(db, "gone", ["a", "gone"]): ["unreadable"],
+        _held(db, "broken", ["a", "broken"]): ["unreadable"],
+        _held(db, "denied", ["a", "denied"]): ["denied"],
+        _held(db, "nocopy", ["a"]): ["no_copy"],
+    }
+    withdrawn = _held(db, "withdrawn", ["a"])
     db.execute(
         "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state) "
         "VALUES ('tenant-test', 'box-denied@example.test', 'denied')"
     )
+    db.execute("DELETE FROM cmap.mail_occurrence WHERE provider_id = 'nocopy-a'")
+    db.execute("UPDATE cmap.intake_item SET retracted_at = now() WHERE id = %s", (withdrawn,))
+    db.execute("DELETE FROM cmap.job")
     db.commit()
-    before = _snapshot(db)
     with caplog.at_level(logging.INFO):
-        _run([held, refused])
-    assert _snapshot(db) == before
+        _run(limit=100)
     saved = _saved(db)
-    assert saved["items"][held] == [
-        "stored_text:same stored_full:none sender:same chars:7/7",
-        "stored_text:more_after stored_full:none sender:same "
-        "copies_text:more_after copies_full:same chars:7/12",
-        "unreadable",
-        "unreadable",
-    ]
-    assert len(saved["items"][refused]) == 1
-    assert all(r.method == "GET" and "denied" not in r.url.path for r in asked)
+    assert sorted(saved["released"]) == sorted(good)
+    assert saved["held"] == bad
+    assert _still_held(db) == {*bad, withdrawn}
+    stamped = db.execute(
+        "SELECT id::text FROM cmap.intake_item WHERE withdrawal_evidence ? 'held_copy_released'"
+    ).fetchall()
+    queued = db.execute(
+        "SELECT payload->>'thread_prefix' FROM cmap.job WHERE kind = 'intake_ingest' ORDER BY 1"
+    ).fetchall()
+    db.commit()
+    assert sorted(r[0] for r in stamped) == sorted(good)
+    assert queued == [("full",), ("good",)]
+    assert all(r.method == "GET" and "denied@" not in r.url.path for r in boxes["asked"])
     for text in (json.dumps(saved), caplog.text):
-        assert "stored_text:more_after" in text
+        assert "text:more_after" in text
         assert not [word for word in PRIVATE if word.lower() in text.lower()]
 
 
-def test_check_is_bounded_in_emails_copies_and_time(
-    db: Any, asked: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ids = [_held(db, f"m{n}", ["a", "b"]) for n in range(21)]
-    many = _held(db, "many", ["a", "b", "c", "d", "e", "f"])
-    plain = _held(db, "plain", ["a"])  # one copy, never held, so never read
+def test_a_released_conversation_is_usable_again(db: Any, boxes: dict[str, Any]) -> None:
+    """The live state: the source went with a withdrawal that was later disproved."""
+    item = _held(db, "back", ["a"])
+    db.execute("UPDATE cmap.intake_item SET restricted_review = false WHERE id = %s", (item,))
+    ingest.ingest_thread(db, "email", "back", "t", T0)
+    db.execute("UPDATE cmap.source SET retracted_at = now()")
+    db.execute(
+        "UPDATE cmap.intake_item SET restricted_review = true, withdrawal_evidence = "
+        "jsonb_build_object('restored_retractions', jsonb_build_array(now())) WHERE id = %s",
+        (item,),
+    )
     db.commit()
-    _run([many, plain])
-    assert len(asked) == held_copies.MAX_COPIES
-    asked.clear()
-    _run(ids)
-    assert len(asked) == 2 * held_copies.MAX_ITEMS
-    asked.clear()
-    monkeypatch.setattr(held_copies, "CHECK_SECONDS", -1.0)
-    _run(ids)
-    assert asked == []
-    assert _saved(db)["stopped_early"] is True
+    assert ingest.ingest_thread(db, "email", "back", "t", T0) == ("empty", 0)
+    db.commit()
+    _run()
+    assert ingest.ingest_thread(db, "email", "back", "t", T0)[0] == "versioned"
+    assert db.execute(
+        "SELECT s.retracted_at IS NULL FROM cmap.intake_thread t "
+        "JOIN cmap.source s ON s.id = t.source_id"
+    ).fetchone() == (True,)
+
+
+def test_a_copy_that_arrives_during_the_check_stops_the_release(
+    db: Any, boxes: dict[str, Any]
+) -> None:
+    item = _held(db, "late", ["hook"])
+
+    def arrive() -> None:
+        _copy(db, "late", "new", "zebra another text")
+        db.execute(
+            "UPDATE cmap.intake_item SET retracted_at = NULL, withdrawal_reason = NULL "
+            "WHERE id = %s",
+            (item,),
+        )
+        db.commit()
+
+    boxes["hook"] = arrive
+    _run()
+    assert _saved(db)["held"] == {item: ["changed_meanwhile"]}
+    assert _still_held(db) == {item}
+
+
+def test_release_continues_in_batches_and_stops_on_time(
+    db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = sorted(_held(db, f"m{n}", ["a"]) for n in range(5))
+    _run(limit=2)
+    first = _saved(db)
+    assert (first["released"], first["last_id"]) == (ids[:2], ids[1])
+    monkeypatch.setattr(held_copies, "RELEASE_SECONDS", -1.0)
+    _run(after=first["last_id"])
+    stopped = _saved(db)
+    assert (stopped["released"], stopped["last_id"]) == ([], ids[1])
+    assert stopped["stopped_early"] is True
+    monkeypatch.undo()
+    assert _still_held(db) == set(ids[2:])
