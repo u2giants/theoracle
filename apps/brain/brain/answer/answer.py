@@ -842,19 +842,23 @@ def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tupl
 
 
 NOT_VERIFIED = "I couldn't verify an answer. Ask your manager who can confirm it."
+PARTLY_VERIFIED = (
+    "I couldn't verify a complete answer. Ask your manager who can confirm "
+    "the remaining details.\n\n"
+)
 
 
 def _state_offered_numbers(
     question: str, result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
-    """Give an answer that lost every sentence the stored numbers that answer it.
+    """Give an answer that failed its check the stored numbers that answer it.
 
     The draft may state a stored number in its own words, which the check never
     lets through. The model then only chooses among the offered sentences: the
-    reader gets them as stored, after the same check.
+    reader gets them as stored, after the same check, before what else passed it.
     """
     offered = offered_sentences()
-    if result.get("answer_md") != NOT_VERIFIED or not offered:
+    if result.get("answered", True) or not offered:
         return result
     prompt = (
         NUMBER_PICK_PROMPT_PATH.read_text(encoding="utf-8")
@@ -881,7 +885,24 @@ def _state_offered_numbers(
         settings,
         usage,
     )
-    return stated if stated["answered"] else result
+    if not stated["answered"]:
+        return result
+    checked = str(result["answer_md"])
+    if checked.startswith(PARTLY_VERIFIED):
+        others = "".join(
+            sentence + separator
+            for sentence, separator in _support_slices(checked.removeprefix(PARTLY_VERIFIED))
+            if _LIST_PREFIX.sub("", sentence.strip()) not in stated["answer_md"]
+        ).strip()
+        stated["answer_md"], stated["citations"] = _keep_referenced_citations(
+            f"{stated['answer_md']}\n\n{others}".strip(), result["citations"]
+        )
+        known = {item["id"] for item in stated["calculations"]}
+        stated["calculations"] += [c for c in result["calculations"] if c["id"] not in known]
+        stated["supported_share"] = supported_share_of(
+            stated["answer_md"], stated["citations"]
+        )
+    return stated
 
 
 def _verify_support(
@@ -1028,10 +1049,7 @@ def _verify_support_inner(
     if not _has_factual_content(verified_md):
         verified_md = NOT_VERIFIED
     elif abstained:
-        verified_md = (
-            "I couldn't verify a complete answer. Ask your manager who can confirm "
-            f"the remaining details.\n\n{verified_md}"
-        )
+        verified_md = PARTLY_VERIFIED + verified_md
     result["answer_md"] = verified_md
     result["calculations"] = [references[cid] for cid in dict.fromkeys(kept_calc_ids)]
     result["supported_share"] = supported_share_of(verified_md, result["citations"])
