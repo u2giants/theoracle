@@ -605,10 +605,15 @@ def test_a_record_list_with_a_persons_commission_is_closed(
     for text in (record.format("0"), record.format('""'), record.format("0.00"),
                  "Sales person name: J. Sample. Broker commission: 5"):
         assert private_papers.verdict([text]) == private_papers.PASSED
-    # In a table the field name makes the check ask about pay.
-    asked.clear()
-    private_papers.verdict(["customerDesc, commissionPerc1\nSample Stores, 3.25"])
-    assert private_papers.PAY_QUESTION in asked
+    # A company's rate, also with a contact's name, and a table: the check asks about pay.
+    agent = '{"agentName": "Sample Trading", "commissionPerc": 5.5, "firstName": "Jane"}'
+    for text in (agent, "customerDesc, commissionPerc1\nSample Stores, 3.25"):
+        asked.clear()
+        assert private_papers.verdict([text]) == private_papers.PASSED
+        assert private_papers.PAY_QUESTION in asked
+    # A customer export with an empty commission column shows nobody's pay.
+    empty = "| customerDesc | salesPersonCode1 | commissionPerc1 |\n| Sample Stores | 001 |  |"
+    assert private_papers.verdict([empty]) == private_papers.PASSED
 
 
 def test_one_persons_pay_inside_a_business_account_closes_it(
