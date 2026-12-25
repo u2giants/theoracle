@@ -1243,7 +1243,7 @@ def _drop_unrewritable(conn: psycopg.Connection, entity_ids: list[str]) -> None:
             # Read, but its names are not linked yet.
             "OR EXISTS (SELECT 1 FROM cmap.chunk c "
             "JOIN cmap.mention m ON m.chunk_id = c.id "
-            "WHERE c.source_id = s.id AND m.entity_id IS NULL))) "
+            f"WHERE c.source_id = s.id AND {MENTION_DUE}))) "
             "RETURNING e.id::text",
             (entity_ids,),
         ).fetchall()
