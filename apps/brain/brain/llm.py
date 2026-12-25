@@ -250,6 +250,34 @@ _OPENAI_REASONING_FAMILY = re.compile(r"^(?:gpt-[56](?=[.-]|$)|o[134](?=-|$))")
 _RESCUE_REASONING: dict[str, Any] = {"effort": "low", "exclude": True}
 _MIN_RESCUE_MAX_TOKENS = 4000
 
+
+def _rescue_with_less_thinking(rescue: dict[str, Any], data: Any, base_url: str) -> None:
+    """Second try for a Muse Ember reply whose whole budget went on hidden reasoning (#2324).
+
+    At "low" such a try mostly runs out again and is paid in full; "minimal"
+    answered 21 of 27 of those rows. It finds fewer names, so it is never the
+    first try. Only the two routes known to accept "minimal" get it, and an
+    effort the caller chose above "low" is kept. The limit is not doubled past
+    Ember's normal one: a second runaway would cost twice the first.
+    """
+    if (
+        base_url not in (META_BASE_URL, OPENROUTER_BASE_URL)
+        or "muse-ember" not in str(rescue.get("model") or "").lower()
+        or _empty_reply_facts(data)["finish_reason"] != "length"
+    ):
+        return
+    if base_url == META_BASE_URL:
+        if rescue.get("reasoning_effort", "low") != "low":
+            return
+        rescue["reasoning_effort"] = "minimal"
+    else:
+        reasoning = rescue.get("reasoning") or dict(_RESCUE_REASONING)
+        if not isinstance(reasoning, dict) or reasoning.get("effort") != "low":
+            return
+        rescue["reasoning"] = {**reasoning, "effort": "minimal"}
+    doubled = rescue["max_tokens"]
+    rescue["max_tokens"] = min(doubled, max(doubled // 2, _META_EMBER_MIN_TOKENS))
+
 # The one repair instruction appended when a stage reply is not JSON: bounded
 # (a single re-ask) and model-agnostic.
 _JSON_ONLY_INSTRUCTION = (
@@ -1693,6 +1721,7 @@ def _post_chat_to(  # noqa: C901 - over the limit before the check existed
                 base_url != OPENAI_BASE_URL or _is_openai_reasoning_model(model)
             ):
                 rescue.setdefault("reasoning", dict(_RESCUE_REASONING))
+            _rescue_with_less_thinking(rescue, data, base_url)
             if base_url == OPENROUTER_BASE_URL:
                 try:
                     rescue = apply_to_payload(rescue, task_scopes)
