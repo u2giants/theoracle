@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from brain.config import get_settings
+from brain.intake.retract import retract_or_delete_source_data
 from brain.meetings import commitments
 from brain.meetings.private import ORIGIN
 
@@ -136,9 +137,13 @@ def test_deleting_the_closing_call_opens_the_item_again(
     calls(date(2026, 12, 7), FIRST)
     later = calls(date(2026, 12, 14), SECOND)
     commitments.follow_pending(get_settings())
-    db.execute("DELETE FROM cmap.source WHERE id = %s", (later,))
+    closing = "SELECT count(*) FROM cmap.commitment WHERE closed_quote IS NOT NULL"
+    assert db.execute(closing).fetchone() == (1,)
+    retract_or_delete_source_data(db, [later], hard_delete=True)
     db.commit()
     assert "Send the spring line sheet" in _states(db, date(2026, 12, 15))
+    # The words of the deleted call are gone too (#2263).
+    assert db.execute(closing).fetchone() == (0,)
 
 
 def test_a_failed_reading_is_tried_again(
