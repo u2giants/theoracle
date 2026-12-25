@@ -428,7 +428,11 @@ def name_part_matches(surface: str, normalized: str, canonical: str) -> bool:
 # One whole-corpus resolve job links at most this many mentions, then commits,
 # releases the entity-write lock and queues the next batch (#768: a
 # 1.1M-mention backlog held the lock for hours and never finished).
-RESOLVE_BATCH_MENTIONS = 5000
+# Known names are linked apart (``_link_known_names``), so nearly all of a batch
+# needs a model call: with 5,000 a run would end on its limit of 3,000 calls.
+RESOLVE_BATCH_MENTIONS = 2000
+# How long one run links names it already knows before it goes on.
+KNOWN_NAMES_SECONDS = 20 * 60.0
 # Consecutive timed-out lookups before a batch gives up (database is down).
 RESOLVE_MAX_SLOW_IN_A_ROW = 10
 
@@ -458,6 +462,72 @@ _MENTION_COLUMNS = (
 UNRESOLVED_PAGE_SOURCES = 200
 # Where each kind's walk stopped; a restart starts it over.
 _walk_after: dict[str, str] = {}
+
+
+# Where the walk over known names stopped: (kind of source, source).
+_known_after: list[tuple[int, str]] = []
+
+
+def _ranked_sources(conn: psycopg.Connection) -> list[tuple[int, str]]:
+    """Every source as (kind, id), documents first."""
+    rank = " ".join(f"WHEN {group} THEN {n}" for n, group in enumerate(_ORIGIN_GROUPS))
+    rows = conn.execute(
+        f"SELECT CASE {rank} END, s.id::text FROM cmap.source s"
+    ).fetchall()
+    return sorted((int(kind), str(sid)) for kind, sid in rows)
+
+
+def _link_known_names(
+    corrections: Corrections, vec_cache: EntityVectorCache, stats: dict[str, int]
+) -> None:
+    """Link waiting mentions whose exact name already belongs to an entity.
+
+    On 2026-12-25 that was 70% of 6.6 million waiting mentions. It is the rule a
+    batch applies first (``alias``), without a model call or an entity index, so
+    they need not wait for 5,000 at a time. Names a correction speaks about are
+    left to the batch.
+    """
+    with get_pool().connection() as conn:
+        sources = _ranked_sources(conn)
+    start = bisect_right(sources, _known_after[0]) if _known_after else 0
+    deadline = time.monotonic() + KNOWN_NAMES_SECONDS
+    index = ResolveIndex()  # only collects what is linked here
+    found: dict[str, int] = {}
+    try:
+        while start < len(sources) and time.monotonic() < deadline:
+            pause_job_thread()  # nothing is locked between pages
+            page = sources[start : start + UNRESOLVED_PAGE_SOURCES]
+            with get_pool().connection() as conn:
+                rows = conn.execute(
+                    "SELECT m.id::text, m.entity_type, m.surface_name, "
+                    "m.normalized_name, a.entity_id::text "
+                    "FROM cmap.chunk c JOIN cmap.mention m "
+                    "ON m.chunk_id = c.id AND m.entity_id IS NULL "
+                    "JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
+                    "AND a.normalized_name = m.normalized_name "
+                    "WHERE c.source_id = ANY(%s::uuid[])",
+                    ([sid for _, sid in page],),
+                ).fetchall()
+            known = [
+                (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
+                for mid, etype, surface, name, eid in rows
+                if name
+                and corrections.merge_partner(key := mention_key(name, etype)) is None
+                and not corrections.has_blocking_pair(key)
+            ]
+            for first in range(0, len(known), 1000):
+                pause_job_thread()
+                _commit_wave(
+                    known[first : first + 1000], [], [], {},
+                    index, vec_cache, corrections, set(), found,
+                )
+            start += UNRESOLVED_PAGE_SOURCES
+            _known_after[:] = [page[-1]]
+        if start >= len(sources):
+            _known_after.clear()
+    finally:
+        stats["known_names"] = found.get("alias", 0)
+        refresh_marked_counts()
 
 
 def _load_unresolved(
@@ -2295,6 +2365,8 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
         raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
     vec_cache = get_entity_vector_cache(cfg)
+    if stats["more_pending"]:
+        _link_known_names(corrections, vec_cache, stats)
     try:
         stats["described"] = _describe(None, frontier, vec_cache=vec_cache)
     except FrontierCapReached as exc:

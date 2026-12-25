@@ -290,7 +290,7 @@ def close_conversation(conn: Any, conversation_id: str, reason: str) -> None:
     Whatever the reason (#2104): a question left ``asked`` with no live
     conversation is never sent again. A question since referred to a colleague
     is theirs, and only their conversation releases it (#2192). Someone who
-    ended the talk or gave no usable reply is not sent the same question again.
+    ended the talk, stayed silent or gave no usable reply is not sent it again.
     """
     conv = get_conversation(conn, conversation_id)
     if conv is None or conv["state"] == "closed":
@@ -308,7 +308,7 @@ def close_conversation(conn: Any, conversation_id: str, reason: str) -> None:
         "AND q.id IN (SELECT question_id FROM cmap.interview_turn "
         "  WHERE conversation_id = %s)",
         (
-            reason in {"done", "unusable"},
+            reason in {"done", "unusable", "no_answer"},
             conv["employee_id"],
             conv["employee_id"],
             conversation_id,

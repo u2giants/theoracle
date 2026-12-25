@@ -616,6 +616,36 @@ def test_process_pass_persistent_non_json_fails_naming_provider(
     assert len(calls) == 2, "bounded: first call plus one repair re-ask"
 
 
+def test_only_a_statement_about_it_can_disagree() -> None:
+    """Two documents that merely mention the same steps do not disagree on their order."""
+    row = {"ordinal": 1, "step_entity_id": "s1", "system_entity_id": "x", "performer_entity_id": "p"}
+    stored = [
+        {**row, "evidence_relation_ids": ["about", "order-a", "uses-a"]},
+        {"ordinal": 2, "step_entity_id": "s2", "evidence_relation_ids": ["about", "order-a"]},
+    ]
+    empty = {"input": "", "output": "", "decision": "", "branch_of": None, "typical_duration": ""}
+    new = [
+        process_pass_mod.FlowStepDraft(
+            ordinal=1, model_ordinal=1, step_entity_id="s2", performer_entity_id=None,
+            system_entity_id=None, evidence_ids=["order-b"], **empty,
+        ),
+        process_pass_mod.FlowStepDraft(
+            ordinal=2, model_ordinal=2, step_entity_id="s1", performer_entity_id="q",
+            system_entity_id="y", evidence_ids=["order-b", "uses-b"], **empty,
+        ),
+    ]
+    says = {
+        "about": "APPLIES_TO", "order-a": "PRECEDES", "order-b": "HANDS_OFF_TO",
+        "uses-a": "USES", "uses-b": "USES",
+    }
+    _, found = process_pass_mod._merge_steps(stored, new, {}, says)
+    assert [(c.relation_a, c.relation_b) for c in found] == [
+        ("order-a", "order-b"), ("uses-a", "uses-b"),
+    ]
+    _, found = process_pass_mod._merge_steps(stored, new, {}, dict.fromkeys(says, "APPLIES_TO"))
+    assert found == []
+
+
 # ----------------------------------------- contradiction FK guard (#752)
 
 

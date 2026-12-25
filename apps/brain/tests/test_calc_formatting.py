@@ -42,7 +42,9 @@ def test_grouped_citations_survive_answer_verification(
 
     c = _calc()
     monkeypatch.setattr(calc, "visible_source_ids", lambda _employee: lambda ids: ids)
-    monkeypatch.setattr(answer, "get_pool", lambda: Mock(connection=lambda: nullcontext()))
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = [(f"s{i}", f"Title {i}") for i in range(3)]
+    monkeypatch.setattr(answer, "get_pool", lambda: Mock(connection=lambda: nullcontext(conn)))
     monkeypatch.setattr(
         answer, "add_designflow_citations", lambda _, md, cites, *args, **kwargs: (md, cites)
     )

@@ -1327,6 +1327,53 @@ def test_whole_corpus_batch_takes_documents_before_mail(db: Any) -> None:
     assert ids.index(doc_mention) < ids.index(mail_mention)
 
 
+def test_known_names_are_linked_without_waiting_for_a_batch(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """70% of 6.6 million waiting mentions had a known name (2026-12-25)."""
+    from brain.corrections import load_corrections
+    from brain.resolve.index import EntityVectorCache
+
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    monkeypatch.setattr(resolve_mod, "UNRESOLVED_PAGE_SOURCES", 1)
+    sources = [_seed_text(db, f"Audit note {n}.", f"known-{n}") for n in range(2)]
+    smith = _admin_entity(db, "Person", "Jessica Smith", _unit("jessica"))
+    other = _admin_entity(db, "Person", "Avery Stone", _unit("avery"))
+    for entity, name in ((smith, "Jessica Smith"), (other, "Avery Stone")):
+        _alias(db, entity, "Person", normalize_name(name, "Person"))
+    known = [_mention(db, s, "Person", "Jessica Smith", None) for s in sources]
+    # Same name, other type; a name nobody knows; a name a person has corrected.
+    left = [
+        _mention(db, sources[0], "Customer", "Jessica Smith", None),
+        _mention(db, sources[0], "Person", "Robin Newname", None),
+        _mention(db, sources[1], "Person", "Avery Stone", None),
+    ]
+    db.execute(
+        "INSERT INTO cmap.correction (action, target_kind, target_key, payload) "
+        "VALUES ('reject', 'entity', %s, jsonb_build_object('pair', %s::text))",
+        (entity_key("Avery Stone", "Person"), entity_key("Avery Rock", "Person")),
+    )
+    db.commit()
+    corrections = load_corrections(db)
+    assert corrections.has_blocking_pair(entity_key("Avery Stone", "Person"))
+
+    def link() -> int:
+        stats: dict[str, int] = {}
+        resolve_mod._link_known_names(corrections, EntityVectorCache(), stats)
+        return stats["known_names"]
+
+    # An earlier run stopped after the first source: this one goes on from there.
+    first = min(sources)
+    resolve_mod._known_after[:] = [(0, first)]
+    assert link() == 1
+    assert _entity_of(db, known[sources.index(first)]) == "None"
+    assert resolve_mod._known_after == []  # and starts over next time
+    assert link() == 1
+    assert {_entity_of(db, m) for m in known} == {smith}
+    assert {_entity_of(db, m) for m in left} == {"None"}
+    assert link() == 0
+
+
 def test_a_gone_candidate_or_mention_is_skipped(db: Any, frontier_env) -> None:
     """#1921: the judge runs outside the entity lock, so what it chose can vanish."""
     source = _seed_text(db, "Sample room booking and sample room review.", "gone")
