@@ -478,6 +478,29 @@ def test_get_capability_details_for_every_capability(
     assert unknown["error"]["code"] == mcp_mod.INVALID_PARAMS
 
 
+@pytest.mark.parametrize(
+    "fired, warned",
+    [(["vector"], False), (["vector", "skipped_passages_open_timeout"], True),
+     (["answer_budget"], True)],
+)
+def test_answer_warns_when_searches_were_skipped(
+    client: Any, synthetic: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    fired: list[str], warned: bool,
+) -> None:
+    """#2272: the web page says so; this interface must too."""
+    from brain.answer import answer as answer_mod
+
+    real = answer_mod.answer_question
+
+    def answer(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {**real(*args, **kwargs), "strategies_fired": fired}
+
+    monkeypatch.setattr(answer_mod, "answer_question", answer)
+    reply = invoke(client, synthetic["headers"], "ask_company_map", {"question": "q"})
+    payload = reply["result"]["structuredContent"]
+    assert ("evidence_warning" in payload) is warned
+
+
 def test_invoke_tool_every_capability_returns_provenance(
     client: Any, synthetic: dict[str, Any], db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
