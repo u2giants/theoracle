@@ -16,7 +16,7 @@ from redis.exceptions import RedisError
 from brain.flow_understanding import is_stale, load_main_flows
 from brain.gaps import load_gaps
 from brain.graph.query import linked_things
-from brain.insights import load_insights
+from brain.insights import _step_before, load_insights
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,22 @@ LINKS = ("OWNS", "USES", "APPLIES_TO", "EXCEPT_WHEN", "BLOCKED_BY", "CAUSES", "D
 MAX_ITEMS = 25
 
 
-def _job(conn: Any, entity_id: str) -> dict[str, Any] | None:
+def _visible_ids(conn: Any, ids: set[str], employee_id: str | None) -> set[str]:
+    """As on the entity page, require at least one readable mention."""
+    if not ids:
+        return set()
+    vis_sql, params = source_visible_sql("src", employee_id)
+    return {
+        row[0] for row in conn.execute(
+            "SELECT e.id::text FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) AND EXISTS ("
+            "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+            f"JOIN cmap.source src ON src.id = c.source_id WHERE m.entity_id = e.id AND {vis_sql})",
+            [sorted(ids), *params],
+        ).fetchall()
+    }
+
+
+def _job(conn: Any, entity_id: str, employee_id: str | None) -> dict[str, Any] | None:
     row = conn.execute(
         "SELECT id::text, canonical_name, entity_type, COALESCE(description, '') "
         "FROM cmap.entity WHERE id = %s AND entity_type = ANY(%s)",
@@ -53,9 +68,12 @@ def _job(conn: Any, entity_id: str) -> dict[str, Any] | None:
         f"JOIN cmap.entity e ON e.id = m.{other} WHERE m.{mine} = %s ORDER BY 2",
         (entity_id,),
     ).fetchall()
+    visible = _visible_ids(conn, {row[0], *(r[0] for r in linked)}, employee_id)
+    if row[0] not in visible:
+        return None
     return {
         "id": row[0], "name": row[1], "type": row[2], "description": row[3],
-        "linked": [{"id": r[0], "name": r[1]} for r in linked],
+        "linked": [{"id": r[0], "name": r[1]} for r in linked if r[0] in visible],
     }
 
 
@@ -76,20 +94,44 @@ def _part_in(flow: dict[str, Any], me: set[str]) -> dict[str, Any] | None:
     def is_me(step: dict[str, Any]) -> bool:
         return bool(step["performer"]) and step["performer"]["id"] in me
 
+    # Derive both directions from the same edges, including alternative outcomes.
+    by_number = {s["n"]: s for s in steps}
+    previous = {}
+    following: dict[int, list[dict[str, Any]]] = {}
+    for i, step in enumerate(steps[1:], start=1):
+        parent = _step_before(steps, i)
+        if parent["ends_process"] or (not step["branch_of"] and parent["n"] + 1 != step["n"]):
+            continue
+        previous[step["n"]] = parent
+        following.setdefault(parent["n"], []).append(step)
+
     parts = []
     for i in mine:
         step = steps[i]
-        # A branch follows its decision, any other step the one before it.
-        before = next((s for s in steps if s["n"] == step["branch_of"]), None) or (
-            steps[i - 1] if i else None
-        )
-        after = None if step["ends_process"] or i + 1 == len(steps) else steps[i + 1]
+        before = previous.get(step["n"])
+        destinations = []
+        for after in following.get(step["n"], []):
+            if is_me(after):
+                continue
+            destination = _name(after)
+            if after["branch_of"] == step["n"]:
+                destination += f" (if {after['branch_label'] or 'this branch is taken'})"
+            destinations.append(destination)
+        name = step["name"]
+        if step["branch_label"]:
+            decision = by_number.get(step["branch_of"], {}).get("decision")
+            question = f"{decision} " if decision else ""
+            name = f"{question}If {step['branch_label']}: {name}"
+        elif step["branch_of"]:
+            name = f"After decision {step['branch_of']}: {name}"
         parts.append(
             {
-                **{k: step[k] for k in ("n", "name", "input", "output", "decision", "sources")},
+                **{k: step[k] for k in ("n", "input", "output", "decision", "sources")},
+                "name": name,
+                "branch_of": step["branch_of"], "branch_label": step["branch_label"],
                 "system": step["system"]["name"] if step["system"] else "",
                 "from": "" if before is None or is_me(before) else _name(before),
-                "to": "" if after is None or is_me(after) else _name(after),
+                "to": "; ".join(destinations),
             }
         )
     newest = max((s["last_confirmed"] for s in steps), default="")
@@ -142,12 +184,18 @@ def build_playbook(
     conn: Any, entity_id: str, employee_id: str | None = None
 ) -> dict[str, Any] | None:
     """Everything known about one job; ``None`` when it is no role or person."""
-    job = _job(conn, entity_id)
+    job = _job(conn, entity_id, employee_id)
     if job is None:
         return None
     # A person's page covers their role; a role's page is not about its people.
     me = {job["id"], *([r["id"] for r in job["linked"]] if job["type"] == "Person" else [])}
     flows = load_main_flows(conn, employee_id, performers=sorted(me))
+    performers = {s["performer"]["id"] for f in flows for s in f["steps"] if s["performer"]}
+    visible = _visible_ids(conn, performers - me, employee_id) | me
+    for flow in flows:
+        for step in flow["steps"]:
+            if step["performer"] and step["performer"]["id"] not in visible:
+                step["performer"] = None
     parts = {f["id"]: p for f in flows if (p := _part_in(f, me))}
     processes = [f["process_entity_id"] for f in flows if f["id"] in parts]
     try:
@@ -185,4 +233,5 @@ def list_jobs(conn: Any, employee_id: str | None = None) -> list[dict[str, Any]]
         }.values():
             if performer["type"] in JOB_TYPES:
                 jobs.setdefault(performer["id"], {**performer, "processes": 0})["processes"] += 1
-    return sorted(jobs.values(), key=lambda j: (-j["processes"], j["name"]))
+    visible = _visible_ids(conn, set(jobs), employee_id)
+    return sorted((jobs[key] for key in visible), key=lambda j: (-j["processes"], j["name"]))

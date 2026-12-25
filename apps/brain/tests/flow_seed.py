@@ -87,6 +87,9 @@ def make_flow(
             if step.get("performer")
             else None
         )
+        if performer:
+            mention(db, step_source, performer, step["performer"], step.get("performer_type", "Role"),
+                    f"{step['performer']} performs {step['name']}.")
         system = entity(db, step["system"], "System") if step.get("system") else None
         db.execute(
             "INSERT INTO cmap.flow_step (flow_id, ordinal, step_entity_id, performer_entity_id, "
