@@ -197,6 +197,21 @@ def test_scan_keeps_seen_links_and_refusal_quarantines(db: Any, storage: Any) ->
     assert row is None or row[0] == "quarantined" or row[1] is not None
 
 
+def test_a_file_losing_its_last_link_is_cleared_ahead(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = _ingest(db, _candidate("a1", "T1"))["source_id"]
+    _ingest(db, _candidate("a2", "T2"))
+    asked: list[list[str]] = []
+    monkeypatch.setattr(
+        clickup_files, "preclear_descriptions", lambda _c, ids: asked.append(ids)
+    )
+    clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T2")
+    clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T1")
+    db.commit()
+    assert asked == [[], [sid]]
+
+
 @pytest.mark.parametrize("refused", [None, "http_403_denied"])
 @pytest.mark.parametrize(
     "carrier,kept", [("upload", True), ("message", True), ("secret_message", False)]

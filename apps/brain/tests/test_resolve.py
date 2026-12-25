@@ -29,10 +29,12 @@ from brain.embed import vector_literal
 from brain.extract.flat import handle_classify_extract
 from brain.extract.normalize import normalize_name
 from brain.graph.project import _load_entities
+from brain.intake import retract
 from brain.intake.retract import handle_entity_orphans, retract_or_delete_source_data
 from brain.read.pipeline import _store_chunks
 from brain.resolve import resolve as resolve_mod
 from brain.resolve.resolve import handle_resolve, run_resolve
+from brain.visibility import _set_visibility
 
 
 @pytest.fixture()
@@ -1677,3 +1679,146 @@ def test_a_reread_during_the_describe_call_discards_the_answer(
     assert "WITHDRAWN" in fake.describe_prompts[0]
     assert _described(db)[1] is None, "still waiting for a fresh description"
     assert _descriptions_translated(db) == 0
+
+
+def _described_pair(db: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[str]]:
+    """One source naming two described entities; returns it and their ids in order."""
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    gone = _seed_text(db, "artwork log and swatch book", "large-1921")
+    _mention(db, gone, "System", "artwork log", _unit("x"))
+    _mention(db, gone, "System", "swatch book", _unit("y"))
+    run_resolve()
+    db.execute("UPDATE cmap.entity SET description = 'old', described_at_count = 2")
+    db.commit()
+    ids = db.execute("SELECT id::text FROM cmap.entity ORDER BY id::text").fetchall()
+    assert len(ids) == 2
+    return gone, [r[0] for r in ids]
+
+
+def _texts(db: Any) -> list[str | None]:
+    rows = db.execute(
+        "SELECT description FROM cmap.entity ORDER BY id::text"
+    ).fetchall()
+    db.rollback()
+    return [r[0] for r in rows]
+
+
+@pytest.mark.parametrize("large", [True, False])
+def test_only_a_large_source_is_cleared_ahead_of_its_withdrawal(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, large: bool
+) -> None:
+    gone, _ids = _described_pair(db, monkeypatch)
+    if large:
+        monkeypatch.setattr(retract, "PRECLEAR_OVER", 1)
+    retract_or_delete_source_data(db, [gone])
+    db.rollback()
+    # Cleared ahead stays cleared; a small source changes only with its withdrawal.
+    assert _texts(db) == ([None, None] if large else ["old", "old"])
+
+
+def test_pre_clearing_stopped_halfway_goes_on(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    gone, ids = _described_pair(db, monkeypatch)
+    monkeypatch.setattr(retract, "PRECLEAR_OVER", 0)
+    monkeypatch.setattr(retract, "PRECLEAR_SLICE", 1)
+    monkeypatch.setattr(retract, "ORPHAN_JOB_SLICE", 1)
+    db.execute(
+        "CREATE FUNCTION cmap.stop_here() RETURNS trigger LANGUAGE plpgsql "
+        "AS $$ BEGIN RAISE EXCEPTION 'stopped'; END $$"
+    )
+    db.execute(
+        "CREATE TRIGGER stop_here BEFORE UPDATE ON cmap.entity FOR EACH ROW "
+        f"WHEN (old.id = '{ids[1]}') EXECUTE FUNCTION cmap.stop_here()"
+    )
+    db.commit()
+    try:
+        with pytest.raises(psycopg.errors.RaiseException):
+            retract_or_delete_source_data(db, [gone])
+        db.rollback()
+        assert _texts(db) == [None, "old"]
+    finally:
+        db.rollback()
+        db.execute("DROP FUNCTION cmap.stop_here() CASCADE")
+        db.commit()
+    retract_or_delete_source_data(db, [gone])
+    db.commit()
+    assert _texts(db) == [None, None]
+    # One follow-up job per slice.
+    assert _run_orphan_jobs(db) == 2
+
+
+def test_the_withdrawal_clears_what_was_written_back_after_pre_clearing(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    gone, _ids = _described_pair(db, monkeypatch)
+    monkeypatch.setattr(retract, "PRECLEAR_OVER", 0)
+    preclear = retract.preclear_descriptions
+    seen: list[list[str | None]] = []
+
+    def then_resolve_writes(conn: Any, ids: list[str]) -> None:
+        preclear(conn, ids)
+        with get_pool().connection() as other:
+            seen.append(
+                [r[0] for r in other.execute("SELECT description FROM cmap.entity")]
+            )
+            other.execute(
+                "UPDATE cmap.entity SET description = 'back', described_at_count = 2"
+            )
+
+    monkeypatch.setattr(retract, "preclear_descriptions", then_resolve_writes)
+    retract_or_delete_source_data(db, [gone])
+    db.commit()
+    assert seen == [[None, None]]
+    assert _texts(db) == [None, None]
+
+
+def test_nothing_is_cleared_ahead_under_the_intake_lock(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    gone, _ids = _described_pair(db, monkeypatch)
+    monkeypatch.setattr(retract, "PRECLEAR_OVER", 0)
+    retract.lock_intake_source_changes(db)
+    retract.preclear_descriptions(db, [gone])
+    db.rollback()
+    assert _texts(db) == ["old", "old"]
+
+
+def test_narrowing_a_large_source_clears_ahead(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    gone, _ids = _described_pair(db, monkeypatch)
+    monkeypatch.setattr(retract, "PRECLEAR_OVER", 0)
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'workspace' WHERE id = %s::uuid",
+        (gone,),
+    )
+    db.commit()
+    _set_visibility(db, gone, "quarantined", [], "test", False)
+    db.rollback()
+    assert _texts(db) == [None, None]
+
+
+def test_passage_embeddings_are_cleared_in_slices(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    sid = _seed_text(db, "artwork log", "slices-1921")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, text, locator, token_count) "
+        "SELECT %s::uuid, g, 'more', '{}'::jsonb, 1 FROM generate_series(1000, 1002) g",
+        (sid,),
+    )
+    db.execute(
+        "UPDATE cmap.chunk SET embedding = %s::vector WHERE source_id = %s::uuid",
+        (vector_literal(_unit("x")), sid),
+    )
+    db.commit()
+    monkeypatch.setattr(retract, "CHUNK_SLICE", 2)
+    retract_or_delete_source_data(db, [sid])
+    db.commit()
+    assert db.execute(
+        "SELECT count(embedding), count(*) > 2 FROM cmap.chunk WHERE source_id = %s::uuid",
+        (sid,),
+    ).fetchone() == (0, True)
+
