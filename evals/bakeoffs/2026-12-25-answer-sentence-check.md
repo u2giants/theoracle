@@ -14,12 +14,17 @@ Tracking issue: [#1920](https://github.com/u2giants/theoracle/issues/1920). The 
 Keep the checks on Muse Ember. Do not set GLM-5.3 Flash to low effort (PR #2526): it
 accepted 28 sentences that go beyond their passage where Ember accepted 2.
 
+Ember's misses are mostly true sentences refused (14 of 78 against 2 wrong accepts).
+
+Left as it is: GLM-5.3 Flash at default effort still takes the checks when both Meta and
+OpenRouter fail for Ember, and there it wrongly accepted 11 of 51.
+
 ## Sample and truth
 
 200 sentences from stored answers and 60 controls (the same sentences with another
 answer's passage), fixed by seed, two passes. Every setup must refuse the controls.
-The 39 real sentences on which any two replies disagreed were judged blind by the
-session that ran the test (one judge, not a human), strictly: a name or an effect the
+The 39 real sentences on which any two replies disagreed were judged by the AI session
+that ran the test, blind to which setup said what (one judge, not a human), strictly: a name or an effect the
 passage does not state is not supported. The other real sentences were not judged.
 
 ## Setups
