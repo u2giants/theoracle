@@ -16,8 +16,6 @@ from contextvars import copy_context
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from brain.config import Settings
 from brain.lang import is_cjk
 from brain.llm import parse_json_reply
@@ -128,14 +126,7 @@ def _ask(prompt: str, field: str, settings: Settings) -> str:
         )
         value = parse_json_reply(str(body["choices"][0]["message"]["content"]))
         return str(value[field]).strip()
-    except (
-        OwnWordsError,
-        httpx.HTTPError,
-        KeyError,
-        IndexError,
-        TypeError,
-        ValueError,
-    ) as exc:
+    except Exception as exc:  # noqa: BLE001 - a failed call must never lose the report
         logger.warning("own words: no usable reply (%s)", type(exc).__name__)
         return ""
 

@@ -124,15 +124,25 @@ def test_a_stored_report_is_corrected_without_writing_it_again(
     assert model.reworded == []
 
 
+@pytest.mark.parametrize("reply", ["", COPY, "failed call"])
 def test_without_a_usable_reply_the_copy_is_left_out(
-    report: Any, db: Any, monkeypatch: pytest.MonkeyPatch
+    report: Any, db: Any, monkeypatch: pytest.MonkeyPatch, reply: str
 ) -> None:
     run_communities()
     report()
-    monkeypatch.setattr(own_words, "_ask", _Model(reply=""))
+    if reply == "failed call":
+
+        def refuse(*_: Any, **__: Any) -> None:
+            raise RuntimeError("no model")
+
+        monkeypatch.setattr(own_words, "stage_chat", refuse)
+    else:
+        monkeypatch.setattr(own_words, "_ask", _Model(reply))
     stats = run_communities()
     stored = _stored(db)
     assert "hold the blue canvas" not in stored
     assert KEPT in stored
     # A report that lost text is written again, not kept short.
     assert stats["reports_reused"] < stats["reports"]
+    assert stats["texts_reworded"] == 0
+    assert 0 < stats["texts_left_out"] < stats["texts_checked"]

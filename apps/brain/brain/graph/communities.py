@@ -1927,8 +1927,9 @@ def _in_own_words(
     sources: SourceTexts,
     valid_sources: set[str],
     settings: Settings,
-) -> int:
-    """#2343: reword what new reports copy from withheld sources; count it.
+    stats: dict[str, Any],
+) -> None:
+    """#2343: reword what new reports copy from withheld sources.
 
     Each report comes with the ``(quote, source id)`` pairs its prompt showed.
     It is compared with those quotes and with every source it cites.
@@ -1953,6 +1954,7 @@ def _in_own_words(
             slots.append((holder, key))
             items.append((str(text or ""), withheld, shown))
     changed = reword(items, settings)
+    _count_texts(stats, items, changed)
     for index, (text, _cut) in changed.items():
         holder, key = slots[index]
         holder[key] = text
@@ -1960,13 +1962,27 @@ def _in_own_words(
         report["title"] = report["title"] or "Untitled area"
         report["findings"] = [f for f in report["findings"] if f.get("text") != ""]
         report["open_questions"] = [q for q in report["open_questions"] if q]
-    return len(changed)
+
+
+def _count_texts(
+    stats: dict[str, Any],
+    items: Sequence[tuple[str, str, str]],
+    changed: Mapping[int, tuple[str, bool]],
+) -> None:
+    """Texts compared with a withheld source, reworded, and cut for want of a rewording."""
+    cut = sum(was_cut for _text, was_cut in changed.values())
+    stats["texts_checked"] += sum(1 for text, withheld, _ in items if text and withheld)
+    stats["texts_reworded"] += len(changed) - cut
+    stats["texts_left_out"] += cut
 
 
 def _reword_stored(
-    conn: psycopg.Connection, sources: SourceTexts, settings: Settings
-) -> int:
-    """#2343: reword what stored reports copy from withheld sources; count it.
+    conn: psycopg.Connection,
+    sources: SourceTexts,
+    settings: Settings,
+    stats: dict[str, Any],
+) -> None:
+    """#2343: reword what stored reports copy from withheld sources.
 
     Runs before a build reads them, so no reused report keeps a copy. A report
     the model could not reword loses those sentences and is marked incomplete,
@@ -2001,7 +2017,9 @@ def _reword_stored(
             slots.append((position, part))
             items.append((part, withheld, shown))
     new_texts: dict[int, dict[str, tuple[str, bool]]] = {}
-    for index, change in reword(items, settings).items():
+    changed = reword(items, settings)
+    _count_texts(stats, items, changed)
+    for index, change in changed.items():
         position, part = slots[index]
         new_texts.setdefault(position, {})[part] = change
 
@@ -2048,7 +2066,12 @@ def _reword_stored(
                     (fixed(text) or "—", row_id, field, lang, text),
                 )
     conn.commit()
-    return sum(len(changes) for changes in new_texts.values())
+    logger.info(
+        "communities: stored texts checked for copies: %d, reworded %d, left out %d",
+        stats["texts_checked"],
+        stats["texts_reworded"],
+        stats["texts_left_out"],
+    )
 
 
 def _report_tail(report_md: str) -> tuple[list[str], list[str]]:
@@ -3206,7 +3229,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         "reports_reused": 0,
         "reports_failed": 0,
         "findings_dropped": 0,
+        "texts_checked": 0,
         "texts_reworded": 0,
+        "texts_left_out": 0,
         "open_questions": 0,
         "open_questions_retired": 0,
         "cluster_ids_reused": 0,
@@ -3255,7 +3280,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         _repair_reports(conn)
         conn.commit()
         source_texts = SourceTexts()
-        stats["texts_reworded"] += _reword_stored(conn, source_texts, cfg)
+        _reword_stored(conn, source_texts, cfg, stats)
         # The bulk reads pass the role's 2-minute limit under load (#1921).
         conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
         nodes = _load_entities(conn)
@@ -3637,7 +3662,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 frontier,
                 [(SCOPE_L0, "", context) for context in chunk_contexts],
             )
-            stats["texts_reworded"] += _in_own_words(
+            _in_own_words(
                 conn,
                 [
                     (
@@ -3654,6 +3679,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 source_texts,
                 valid_sources,
                 cfg,
+                stats,
             )
             prepared = iter(
                 _prepare_open_questions(
@@ -3869,8 +3895,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 continue
             partial_function |= not complete
             _resolve_source_aliases(report, l1_aliases)
-            stats["texts_reworded"] += _in_own_words(
-                conn, [(report, ())], source_texts, valid_sources, cfg
+            _in_own_words(
+                conn, [(report, ())], source_texts, valid_sources, cfg, stats
             )
             report["handoffs"] = function_handoffs
             if not hold_inputs(l1_source_ids):
@@ -4041,8 +4067,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
             if company is None:
                 raise RuntimeError("company community report failed after retries")
             _resolve_source_aliases(company, l2_aliases)
-            stats["texts_reworded"] += _in_own_words(
-                conn, [(company, ())], source_texts, valid_sources, cfg
+            _in_own_words(
+                conn, [(company, ())], source_texts, valid_sources, cfg, stats
             )
             company["handoffs"] = matrix_lines
             def company_fallback(row_id: str | None) -> str | None:
