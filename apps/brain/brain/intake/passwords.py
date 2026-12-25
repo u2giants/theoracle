@@ -223,7 +223,8 @@ def older_copy(removed: Removed) -> Callable[[Any], Any]:
         for word, line in removed.plain_words:
             # Only on its own line: the word may be ordinary elsewhere.
             whole = re.compile(rf"(^|: ){re.escape(line.strip())}[ \t]*$", re.MULTILINE)
-            value = whole.sub(lambda m, w=word: _without(m.group(), [w]), value)
+            for match in reversed(list(whole.finditer(value))):
+                value = value[: match.start()] + _without(match.group(), [word]) + value[match.end() :]
         return value
 
     return clean
