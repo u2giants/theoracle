@@ -176,6 +176,13 @@ def test_department_without_approver_has_no_approved_questions(
 
 def test_legacy_approvals_without_approver_are_reset(db: Any) -> None:
     dept = _function(db, "dept-h")
+    retired = _function(db, "retired-h")
+    db.execute("UPDATE cmap.function SET active = false WHERE id = %s", (retired,))
+    unassigned = _question(db, None)
+    db.execute(
+        "UPDATE cmap.eval_question SET function = %s WHERE id = %s",
+        (["retired-h"], unassigned),
+    )
     legacy, approved_at = db.execute(
         "INSERT INTO cmap.eval_question (question, expected_points, "
         "expected_source_titles, author, approved_at, function) "
@@ -207,6 +214,7 @@ def test_legacy_approvals_without_approver_are_reset(db: Any) -> None:
         ).fetchall()
     )
     assert rows[legacy] == (None, dept)  # reset, and scoped from its one function
+    assert rows[unassigned][1] is None  # reruns cannot assign a retired department
     assert rows[several][1] is None  # several functions stay unscoped
     assert rows[kept][0] is not None  # an approval with an approver survives
 

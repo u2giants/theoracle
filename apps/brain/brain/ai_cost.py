@@ -281,6 +281,36 @@ def flush() -> bool:
             return False
 
 
+_SPENT_CACHE_SECONDS = 60.0
+_spent: tuple[float, float] | None = None  # (read again after, dollars)
+
+
+def muse_openrouter_today() -> float:
+    """Dollars spent today on Muse models through OpenRouter, at most two minutes old.
+
+    When the table cannot be read, the last figure stands: this never fails a call.
+    """
+    global _spent
+    now = time.monotonic()
+    if _spent is not None and now < _spent[0]:
+        return _spent[1]
+    dollars = _spent[1] if _spent else 0.0
+    _spent = (now + _SPENT_CACHE_SECONDS, dollars)  # one reader at a time is enough
+    try:
+        with get_pool().connection(timeout=2) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(sum(usd), 0) FROM cmap.ai_cost_daily "
+                "WHERE day = (now() AT TIME ZONE 'America/New_York')::date "
+                "AND provider = 'openrouter' AND model LIKE 'meta/muse-%%'",
+                (),
+            ).fetchone()
+        dollars = float(row[0]) if row else 0.0
+        _spent = (now + _SPENT_CACHE_SECONDS, dollars)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("today's Muse spending not read: %s", type(exc).__name__)
+    return dollars
+
+
 def day_total(conn: Any) -> dict[str, Any]:
     """Today's estimated dollars (New York day) for the health panel."""
     row = conn.execute(

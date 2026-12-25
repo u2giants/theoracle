@@ -6,6 +6,7 @@ session-pooler pool and stalled the relations workers.
 
 from __future__ import annotations
 
+import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -78,10 +79,80 @@ def test_process_pass_releases_connection_before_model(monkeypatch):
     monkeypatch.setattr(process_pass, "validate_steps", lambda *a, **k: ([], {}))
     monkeypatch.setattr(process_pass, "_attribute_process", lambda *a, **k: None)
     monkeypatch.setattr(process_pass, "_record_process_notes", lambda *a, **k: None)
-    stats = process_pass.run_process_pass(settings=SimpleNamespace())
+    stats = process_pass.run_process_pass(
+        settings=SimpleNamespace(brain_process_pass_parallel=4)
+    )
     assert seen == [0]
     assert stats["skipped"] == 1
     assert pool.open == 0
+
+
+def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
+    """#520: one at a time, 100 documents held the other rebuild jobs back for 85 minutes."""
+    pool = _Pool()
+    monkeypatch.setattr(process_pass, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(process_pass, "stage_model", lambda *a, **k: "m")
+    names = [f"s{n}" for n in range(4)]
+    monkeypatch.setattr(
+        process_pass, "_pending_source_ids", lambda conn, h, one: [one] if one else names
+    )
+    monkeypatch.setattr(
+        process_pass,
+        "_load_context",
+        lambda conn, t: SimpleNamespace(
+            name=t, flow_bearing=True, entity_by_key={}, evidence_by_key={}
+        ),
+    )
+    everyone = threading.Barrier(len(names), timeout=10)
+    held: list[int] = []
+
+    def fake_model(context: Any, _settings: Any):
+        everyone.wait()  # breaks unless all of them are asked at the same time
+        held.append(pool.open)
+        if context.name == "s1":
+            raise process_pass.ProcessPassError("unreadable reply")
+        return {"from": context.name}
+
+    monkeypatch.setattr(process_pass, "_call_model", fake_model)
+    monkeypatch.setattr(process_pass, "validate_steps", lambda *a, **k: ([], {}))
+    monkeypatch.setattr(process_pass, "still_shared", lambda *a, **k: True)
+    pairs: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        process_pass,
+        "_attribute_process",
+        lambda payload, context, conn: pairs.append((payload["from"], context.name)),
+    )
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        process_pass,
+        "_record_process_notes",
+        lambda conn, target, marker: notes.append((target, marker["status"])),
+    )
+    stats = process_pass.run_process_pass(
+        settings=SimpleNamespace(brain_process_pass_parallel=4)
+    )
+    good = [name for name in names if name != "s1"]
+    assert pairs == [(name, name) for name in good]  # each answer with its own document
+    assert notes == [(name, "failed" if name == "s1" else "skipped") for name in names]
+    assert (stats["skipped"], stats["failed"]) == (len(good), 1)
+    assert set(held) == {0}
+
+    # A refusal over billing ends the run with nothing marked failed, so the document
+    # is read later, and the answers already paid for are kept.
+    notes.clear()
+    refusal = process_pass.ProcessPassError("provider returned HTTP 402")
+    refusal.http_status = 402
+
+    def refuse_first(context: Any, _settings: Any):
+        if context.name == "s0":
+            raise refusal
+        return {"from": context.name}
+
+    monkeypatch.setattr(process_pass, "_call_model", refuse_first)
+    with pytest.raises(process_pass.ProcessPassError) as refused:
+        process_pass.run_process_pass(settings=SimpleNamespace(brain_process_pass_parallel=4))
+    assert refused.value is refusal
+    assert notes == [("s1", "skipped"), ("s2", "skipped"), ("s3", "skipped")]
 
 
 def test_pending_chunks_is_bounded_with_timeout(monkeypatch: Any):

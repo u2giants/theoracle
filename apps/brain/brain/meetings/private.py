@@ -45,6 +45,10 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "meeting_private
 EASTERN = ZoneInfo("America/New_York")
 _SPEAKER = re.compile(r"^([^:]{2,60}): (.*)$", re.S)
 
+# Passed evals/bakeoffs/2026-12-24-meeting-private-talk.md. The seat on POP Admin
+# chooses; a model joins this list only after the same test.
+TESTED_MODELS = frozenset({"muse-ember-1.1"})
+
 # Takes the filled prompt and returns the reply text.
 Ask = Callable[[str], str]
 
@@ -119,11 +123,10 @@ def drop_private(text: str, ask: Ask) -> tuple[str, float]:
 def _asker(cfg: Settings) -> Ask:
     def ask(prompt: str) -> str:
         body = stage_chat(
-            "flat",
+            "private_talk",
             [{"role": "user", "content": prompt}],
             cfg,
-            # Only the model tested for private talk, regardless of the flat seat.
-            model="meta-direct/muse-ember-1.1",
+            tested_models=TESTED_MODELS,
             max_tokens=6000,
             reasoning={"effort": "low"},
             response_format={"type": "json_object"},
@@ -131,8 +134,6 @@ def _asker(cfg: Settings) -> Ask:
             error_cls=PrivateTalkError,
             label="meeting private talk",
             parse=_stretches,
-            # The backup model misses more private talk, so the call waits instead.
-            _allow_model_fallback=False,
         )
         return message_content(body)
 
@@ -191,7 +192,7 @@ def _read(
 def read_pending(cfg: Settings) -> dict[str, int]:
     """Filter each cleaned call once, then read it or leave it out."""
     counts = {"read": 0, "left_out": 0, "read_failed": 0}
-    if not stage_model(cfg, "flat"):
+    if not stage_model(cfg, "private_talk"):
         return counts
     pool = get_pool(cfg)
     with pool.connection() as conn:

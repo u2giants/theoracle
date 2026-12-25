@@ -33,6 +33,7 @@ from brain.intake.private_papers import (
     PrivatePaperError,
     check_new_text,
     record_check,
+    split_papers,
 )
 from brain.interview.conversation import source_chain_ended
 from brain.job_usage import record_job_usage
@@ -328,7 +329,10 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 raise PictureSecretError("the file shows a credential")
             checked = None
             if is_checked_file and chunks:
-                checked = check_new_text(source_id, [c.text for c in chunks])
+                checked = check_new_text(
+                    source_id,
+                    split_papers((c.text, c.locator.get("archive_member")) for c in chunks),
+                )
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)
             _record_read_notes(source_id, notes)

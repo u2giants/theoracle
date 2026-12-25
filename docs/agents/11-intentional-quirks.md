@@ -125,7 +125,7 @@ Why:
 Native live spoken awareness would require Microsoft media-bot infrastructure. Recall provides the audio and speech-to-text without changing Oracle's infrastructure.
 
 Do not change because:
-Do not confuse the two paths, and do not promise live reactions from either. Both end as a finished transcript in the brain's meeting list. Oracle then removes private talk and reads the rest (`apps/brain/brain/meetings/private.py`, owner Q115, 2026-12-24).
+Do not confuse the two paths, and do not promise live reactions from either. Both end as a finished transcript in the brain's meeting list. Oracle then removes private talk and reads the rest (`apps/brain/brain/meetings/private.py`, owner Q115, 2026-12-24). The model comes from the `private_talk` seat on POP Admin, but each filter names the models that passed its own test (`tested_models` in `stage_chat`): any other choice or backup is refused and the text waits, on purpose.
 
 ### ESLint config imports eslint-config-next natively, not via FlatCompat
 
@@ -374,7 +374,9 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   picture, that has not passed is not shown and not used for answers. It changes no file, so off brings all back.
   `source_visible_sql` and `LIVE_SOURCE_SQL` carry it. Code that builds or keeps stored text passes
   `unchecked_files=True` or keeps its own filter, so the switch never clears or rewrites a report.
-- Email and chat conversations themselves, and ClickUp files, are not covered.
+- Each paper inside a ZIP is judged by itself, and one private paper refuses the whole ZIP.
+- Email and chat conversations themselves are not covered. ClickUp files are checked, but the switch above
+  does not hide them.
 
 ## AI cost totals are estimates and never stop a call (#520 H5, 2026-12-25)
 
@@ -403,3 +405,4 @@ Code: `strip_passwords`, `contains_secret`, `apps/brain/brain/intake/passwords.p
 - A cheap word check picks the lines to ask about, so most messages cost nothing.
 - When the model cannot be reached the read fails and is tried again. When it answers but the answer is unusable, `_suspects` removes what the word check itself points at: one message must not stop a mailbox. That can cost a real number, so it must stay rare, and a re-read never saves such a guess over the stored message.
 - Its errors never quote the reply, because the reply holds the password.
+- The map rebuild copies the chunk and mention heaps block range by block range into temporary tables inside one repeatable-read transaction, then joins them (`brain/graph/project.py`). Do not fold it back into one statement (it held the disk while questions waited) or batch by id range (random reads: about 35 minutes live). A caller that holds its own transaction copies each table in one piece, because ranges are only safe on one snapshot. The last join runs over hash partitions of those temporary tables, the load stops above `LOAD_MAX_TEMP_BYTES` so it cannot fill the database disk, and the pauses for questions are capped per load, so the snapshot does not hold up vacuum for long (#1920).

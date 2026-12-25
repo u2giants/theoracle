@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     ai_key_encryption_secret: str | None = None
     falkordb_url: str = "redis://localhost:6379"
     openrouter_api_key: str | None = None
+    # Dollars per New York day for Meta's Muse models through OpenRouter, which
+    # stand in while Meta refuses our account (Q135). Twice the waiting jobs' cost.
+    brain_muse_openrouter_daily_stop_usd: float = 36.0
     # Straitly AI gateway key for non-OpenAI, non-Anthropic models
     # (GLM, DeepSeek, Qwen, Gemini, etc.). BRAIN_STRAITLY_API_KEY overrides
     # STRAITLY_API_KEY when set.
@@ -155,6 +158,8 @@ class Settings(BaseSettings):
     # Workers on the intake backfill lane: each loads one person's history, so
     # widening the roster no longer waits one person at a time (#768).
     brain_intake_backfill_workers: int = Field(default=1, ge=1, le=6)
+    # Documents of one process pass that wait for the model at the same time (#520).
+    brain_process_pass_parallel: int = Field(default=4, ge=1, le=8)
     # Parallelism inside a single resolve batch (#768): wave size, concurrent
     # frontier judge/describe HTTP calls, and concurrent 64-text embed batches.
     brain_resolve_judge_workers: int = Field(default=64, ge=1, le=64)

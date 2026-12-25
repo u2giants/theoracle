@@ -187,13 +187,20 @@ def test_mandatory_erasure_beats_later_copy(db: Any) -> None:
 
 
 @pytest.mark.parametrize("withdrawn_first", [False, True])
-def test_a_permanent_erasure_takes_the_answer_record(db: Any, withdrawn_first: bool) -> None:
+@pytest.mark.parametrize("old_attachment", [False, True])
+def test_a_permanent_erasure_takes_the_answer_record(
+    db: Any, withdrawn_first: bool, old_attachment: bool
+) -> None:
     """#2428: a withdrawal keeps who asked; an erasure leaves nothing, now or later."""
+    import threading
+
     from brain.answer import answer as answer_mod
+    from brain.intake.retract import retract_or_delete_source_data
+    from brain.visibility import upsert_parent_link
 
     item = _copy(db, BOX_A, "pa", EMP_A)
-    origin, thread = db.execute(
-        "SELECT origin, thread_key FROM cmap.intake_item WHERE id = %s", (item,)
+    origin, thread, message = db.execute(
+        "SELECT origin, thread_key, external_id FROM cmap.intake_item WHERE id = %s", (item,)
     ).fetchone()
     source = db.execute(
         "INSERT INTO cmap.source (kind, title, storage_path, bytes, origin, external_ref, sha256) "
@@ -205,6 +212,17 @@ def test_a_permanent_erasure_takes_the_answer_record(db: Any, withdrawn_first: b
         "ON CONFLICT (origin, thread_key) DO UPDATE SET source_id = EXCLUDED.source_id",
         (origin, thread, source),
     )
+    if old_attachment:
+        # A file that a newer copy replaced: the message no longer lists it.
+        source = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, bytes, origin, sha256) "
+            "VALUES ('text', 'Private title', 'f.txt', 1, 'email_attachment', 'file-2437') "
+            "RETURNING id::text"
+        ).fetchone()[0]
+        upsert_parent_link(
+            db, source_id=source, origin=origin, workspace_id="graph", parent_type="message",
+            parent_id=message, surface="attachment",
+        )
     db.commit()
 
     def write() -> None:
@@ -223,6 +241,9 @@ def test_a_permanent_erasure_takes_the_answer_record(db: Any, withdrawn_first: b
 
     write()
     assert cleared() == [(False,)]
+    if old_attachment:
+        retract_or_delete_source_data(db, [source])
+        db.commit()
     if withdrawn_first:
         mail_copies.remove_occurrence(db, TENANT, BOX_A, "pa", reason="folder_removal", evidence={})
         db.commit()
@@ -231,7 +252,14 @@ def test_a_permanent_erasure_takes_the_answer_record(db: Any, withdrawn_first: b
     mail_copies.remove_occurrence(
         db, TENANT, BOX_A, "pa", reason="mandatory_erasure", evidence={}
     )
+    # #2437: an answer recorded while the erasure is not yet committed waits for it.
+    late = threading.Thread(target=write)
+    late.start()
+    late.join(1)
+    waited = late.is_alive()
     db.commit()
+    late.join(20)
+    assert waited and not late.is_alive()
     write()
     assert cleared() == []
 
