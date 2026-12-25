@@ -2259,9 +2259,18 @@ def test_followup_uses_server_history(
     from brain.api import answer as api_answer
 
     seen: list[list[dict[str, str]]] = []
+    searched: list[str] = []
+    replies = ['{"question": "Why does the art director approve art?"}', "no JSON"]
+
+    def chat(stage: str, messages: Any, _settings: Any, **_kw: Any) -> dict[str, Any]:
+        assert stage == "flat" and "Who approves art?" in messages[0]["content"]
+        return {"choices": [{"message": {"content": replies.pop(0)}}]}
+
+    monkeypatch.setattr("brain.conversations.stage_chat", chat)
 
     def fake(question: str, mode: str, history: Any, **_kw: Any) -> dict[str, Any]:
         seen.append(history)
+        searched.append(question)
         return {"answer_md": f"About {question}", "citations": [], "answered": True}
 
     monkeypatch.setattr(api_answer, "answer_question", fake)
@@ -2276,10 +2285,15 @@ def test_followup_uses_server_history(
         {"role": "user", "content": "Who approves art?"},
         {"role": "assistant", "content": "About Who approves art?"},
     ]
+    # The search gets the follow-up in full; the log keeps what was typed.
+    assert searched == ["Who approves art?", "Why does the art director approve art?"]
+    _ask(client, user_headers, "And then?", conversation_id=first["conversation_id"])
+    assert searched[-1] == "And then?", "a failed rewrite never costs the answer"
+    assert [t["content"] for t in seen[2] if t["role"] == "user"][-1] == "Why them?"
     # Somebody else's conversation is never continued.
     other = _ask(client, admin_headers, "Why them?", conversation_id=first["conversation_id"])
     assert other["conversation_id"] != first["conversation_id"]
-    assert seen[2] == []
+    assert seen[3] == []
 
 
 # ------------------------------------------------------------- #520 J2
