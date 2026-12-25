@@ -22,6 +22,7 @@ from brain.db import get_pool
 from brain.llm import (
     _parse_provider_error,
     classify_call_error,
+    is_billing_refusal,
     is_non_retryable_exception,
     is_non_retryable_http_error,
     log_openrouter_call,
@@ -94,7 +95,7 @@ def _post_embeddings(
         except ProviderRegistryUnavailable as exc:
             raise EmbedError(str(exc)) from exc
         except (EmbedError, httpx.HTTPError) as exc:
-            if is_non_retryable_exception(exc):
+            if is_non_retryable_exception(exc) or is_billing_refusal(exc):
                 raise
             logger.warning("embeddings call failed: %s", exc)
             last_error = exc
@@ -160,7 +161,7 @@ def _post_embeddings_once(
         if non_retryable:
             mark_non_retryable(err, status_code=response.status_code, error_code=reason,
                                provider="openrouter", request_id=request_id)
-        elif response.status_code == 402:
+        elif is_billing_refusal(err) or response.status_code == 402:
             err.http_status = 402  # type: ignore[attr-defined] # the job keeps its tries
             report_billing_refusal("openrouter", err, settings)
         raise err

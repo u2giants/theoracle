@@ -1,4 +1,5 @@
 """POP Admin Model Endpoints override provider routing (popcre/shared-db#7623)."""
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -242,6 +243,41 @@ def test_decisions_leave_the_last_dollars_to_new_messages(monkeypatch: pytest.Mo
     assert not llm.decisions_wait_for_midnight(settings)
     spent["usd"] = None  # not readable
     assert not llm.decisions_wait_for_midnight(settings)
+
+
+def test_bulk_work_leaves_the_keys_last_dollars_to_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1922: the provider's own number decides, whoever spent the rest."""
+    settings = Settings(openrouter_api_key="k")
+    monkeypatch.setattr(llm, "decisions_wait_for_midnight", lambda _s: False)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(llm.time, "monotonic", lambda: clock["now"])
+    asked: list[str] = []
+    answer: dict[str, Any] = {}
+
+    def get(url: str, **_kwargs: Any) -> httpx.Response:
+        asked.append(url)
+        return httpx.Response(answer["status"], json={"data": {"limit_remaining": answer["left"]}},
+                              request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(llm.httpx, "get", get)
+    every = (*llm.OLD_WORK_KINDS, *llm.NEW_MESSAGE_KINDS)
+    for status, left, waiting in (
+        (200, 15.0, ()), (200, 14.99, llm.OLD_WORK_KINDS), (200, 5, llm.OLD_WORK_KINDS), (200, 4.99, every),
+        (200, 0, every), (200, None, ()), (500, 0, ()),
+    ):
+        answer.update(status=status, left=left)
+        monkeypatch.setattr(llm, "_key_left", None)
+        kinds, until = llm.kinds_waiting_for_money(settings)
+        assert kinds == waiting, (status, left)
+        assert (until is not None) == bool(waiting)
+        assert until is None or (until.utcoffset() == timedelta(0) and until.hour == 0 and until > datetime.now(UTC))
+    asked.clear()
+    llm.kinds_waiting_for_money(settings)
+    assert asked == [], "asked once a minute, not at every claim"
+    clock["now"] += llm.KEY_LEFT_SECONDS
+    llm.kinds_waiting_for_money(settings)
+    assert len(asked) == 1
+    assert not {"interview_reply", "communities"} & set(every)
 
 
 def test_muse_through_openrouter_stops_at_the_daily_amount(

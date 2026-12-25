@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
-from brain import llm, llm_batch, route_guard
+from brain import embed, llm, llm_batch, route_guard
 from brain.config import Settings
 
 
@@ -188,3 +188,26 @@ def test_probe_reopens_the_account_without_a_restart(monkeypatch: pytest.MonkeyP
     for _ in range(3):
         assert llm.message_content(meta["call"]()) == "OK"
     assert meta["sent"] == 6
+
+
+def test_a_key_at_its_own_spending_limit_waits_and_sets_no_route_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-25: OpenRouter answered 403 at the key's daily limit; 3,249 jobs failed for good in 11 minutes."""
+    text = "Key limit exceeded (daily limit). Manage it using https://openrouter.ai/workspaces/default/keys/x"
+    reply = httpx.Response(403, json={"error": {"message": text, "code": 403}})
+    assert llm.is_non_retryable_http_error(reply) == (False, None)
+    refused = _Err(f"call failed: provider openrouter returned HTTP 403: {reply.text}")
+    refused.http_status = 403  # type: ignore[attr-defined]
+    assert llm.is_billing_refusal(refused)
+    assert not llm.is_non_retryable_exception(refused)
+    assert route_guard.is_guardable_rejection(refused) == (False, "")
+    denied = httpx.Response(403, json={"error": {"message": "Forbidden", "code": 403}})
+    assert llm.is_non_retryable_http_error(denied)[0], "any other 403 still fails at once"
+
+    reported: list[str] = []
+    monkeypatch.setattr(embed.httpx, "post", lambda *_a, **_k: reply)
+    monkeypatch.setattr(embed, "log_openrouter_call", lambda **_k: None)
+    monkeypatch.setattr(embed, "report_billing_refusal", lambda provider, *_a, **_k: reported.append(provider))
+    with pytest.raises(embed.EmbedError) as failed:
+        embed.embed_texts(["x"], Settings(openrouter_api_key="k", brain_embed_model="voyageai/x"))
+    assert llm.is_billing_refusal(failed.value) and not llm.is_non_retryable_exception(failed.value)
+    assert set(reported) == {"openrouter"}

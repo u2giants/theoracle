@@ -51,9 +51,11 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -930,6 +932,69 @@ def decisions_wait_for_midnight(settings: Settings) -> bool:
         return False
 
 
+# Jobs that spend on the OpenRouter key in bulk: first the ones that work on what is
+# already read, then the ones that read new messages. Answers and interviews are no
+# jobs of these kinds, and the report build (communities) runs on another account.
+OLD_WORK_KINDS = (
+    "decisions", "resolve", "reembed", "function_assign", "process_pass", "contradictions",
+    "glossary_drift", "structured_backfill", "count_private_descriptions",
+    "check_private_messages",
+)
+NEW_MESSAGE_KINDS = (
+    "read_source", "classify_extract", "relations", "intake_ingest", "meeting_sweep",
+    "cut_private_messages",
+)
+KEY_LEFT_SECONDS = 60.0
+_key_left_lock = threading.Lock()
+_key_left: tuple[float, float | None] | None = None  # (read at, dollars)
+
+
+def openrouter_key_left(settings: Settings) -> float | None:
+    """Dollars the OpenRouter key may still spend before its own limit resets.
+
+    The provider's number, so tests and anything else on the key count too.
+    ``None`` when the key has no limit or the number cannot be read.
+    """
+    global _key_left
+    key = openrouter_api_key(settings)
+    if not key:
+        return None
+    with _key_left_lock:
+        if _key_left is not None and time.monotonic() - _key_left[0] < KEY_LEFT_SECONDS:
+            return _key_left[1]
+        left: float | None = None
+        try:
+            reply = httpx.get(
+                f"{OPENROUTER_BASE_URL}/key", headers={"Authorization": f"Bearer {key}"}, timeout=5.0
+            )
+            reply.raise_for_status()
+            value = reply.json()["data"]["limit_remaining"]
+            left = None if value is None else float(value)
+        except Exception as exc:  # noqa: BLE001 - never stops the worker
+            logger.warning("OpenRouter key's remaining limit not known: %s", type(exc).__name__)
+        _key_left = (time.monotonic(), left)
+        return left
+
+
+def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], datetime | None]:
+    """Job kinds that stay queued now, and when their money starts again.
+
+    What is left serves answers first, then new messages, then old work.
+    """
+    left = openrouter_key_left(settings)
+    if left is not None and left < settings.brain_openrouter_key_backlog_usd:
+        tomorrow = datetime.now(UTC).date() + timedelta(days=1)
+        reset = datetime.combine(tomorrow, datetime.min.time(), UTC)  # the key's day is a UTC day
+        if left < settings.brain_openrouter_key_answers_usd:
+            return (*OLD_WORK_KINDS, *NEW_MESSAGE_KINDS), reset
+        return OLD_WORK_KINDS, reset
+    if decisions_wait_for_midnight(settings):
+        new_york = ZoneInfo("America/New_York")
+        tomorrow = datetime.now(new_york).date() + timedelta(days=1)
+        return ("decisions",), datetime.combine(tomorrow, datetime.min.time(), new_york)
+    return (), None
+
+
 def credit_calls_blocked(base_url: str) -> bool:
     """Like ``credit_breaker_open``, but the first caller after the window may test."""
     with _credit_lock:
@@ -1075,6 +1140,8 @@ def is_account_or_route_error(exc: BaseException) -> bool:
     status = getattr(exc, "http_status", None)
     code = str(getattr(exc, "error_code", None) or "").lower()
     text = str(exc).lower()
+    if "route guard active" in text:
+        return True  # the call was never sent, so the text asked about is not at fault
     if _CONTENT_REFUSAL_RE.search(f"{code} {text}"):
         return False  # some providers send a policy refusal as a 403
     if status in (401, 403, 404):
@@ -1388,6 +1455,7 @@ _CREDIT_EXHAUSTED_MARKERS = (
     "billing_hard_limit_reached",
     "billing hard limit has been reached",
     "billing_not_configured",
+    "key limit exceeded",  # OpenRouter's 403 at the key's own spending limit; it resets by itself
 )
 
 

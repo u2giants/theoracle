@@ -8,6 +8,7 @@ New York day's recorded model usage.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -227,11 +228,12 @@ def test_health_says_that_decisions_wait_on_purpose(
 
     db.execute("INSERT INTO cmap.job (kind, state) VALUES ('decisions', 'queued'), ('relations', 'queued')")
     db.commit()
+    until = datetime(2026, 12, 26, tzinfo=UTC)
     for waits in (True, False):
-        monkeypatch.setattr(sources_api, "decisions_wait_for_midnight", lambda _s, w=waits: w)
+        monkeypatch.setattr(sources_api, "kinds_waiting_for_money", lambda _s, w=waits: (("decisions",), until) if w else ((), None))
         body = client.get("/sources/health", headers=admin_headers).json()
-        marks = {row["stage"]: row["waits_for_midnight"] for row in body["backlog"]}
-        assert marks == {"decisions": waits, "relations": False}
+        marks = {row["stage"]: row["waits_until"] for row in body["backlog"]}
+        assert marks == {"decisions": until.isoformat() if waits else None, "relations": None}
 
 
 def test_health_names_steps_without_a_success_in_a_day(

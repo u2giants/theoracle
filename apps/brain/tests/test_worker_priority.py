@@ -265,13 +265,13 @@ class DecisionsReserveTest(unittest.TestCase):
                     patch.object(worker, "jobs_should_wait", return_value=False),
                     patch.object(worker, "boot_time", return_value=0),
                     patch.object(worker, "claim_next_job", side_effect=claim),
-                    patch.object(worker, "decisions_wait_for_midnight", return_value=waits),
+                    patch.object(worker, "kinds_waiting_for_money",
+                                 return_value=(("decisions",) if waits else (), None)),
                 ):
                     worker.run_worker(stop, kinds=kinds)
                     self.assertTrue(skipped)
-                    expected = waits and kinds != worker.READER_KINDS
                     for names in skipped:
-                        self.assertEqual(expected, "decisions" in names)
+                        self.assertEqual(waits, "decisions" in names)
                         self.assertNotIn("relations", names if kinds else ())
 
 
