@@ -124,6 +124,7 @@ _BODY_URL = re.compile(r"""https://[A-Za-z0-9-]+\.sharepoint\.com/[^\s"'<>]+""")
 
 # Gap reasons. ``fetch_failed`` is the only one retried.
 GAP_SECRET = "secret"
+GAP_PRIVATE = "private_paper"  # stored as "private_paper:<kind>"
 GAP_OVERSIZED = "oversized"
 GAP_EMPTY = "empty"
 GAP_TYPE_MISMATCH = "type_mismatch"
@@ -1106,14 +1107,36 @@ def withdraw_message_files(
     return unusable
 
 
-def withhold_secret_file(conn: Any, source_id: str) -> None:
+def withhold_private_paper(conn: Any, source_id: str, kind: str) -> None:
+    """One person's private paper, seen when the file was read (``private_papers``).
+
+    A new file is removed and only the gap stays. A file read before the check
+    existed is closed to everyone instead, so a wrong answer can be undone.
+    """
+    from brain.intake.retract import preclear_descriptions  # noqa: PLC0415
+
+    if not conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM cmap.chunk WHERE source_id = %s::uuid)", (source_id,)
+    ).fetchone()[0]:
+        withhold_secret_file(conn, source_id, gap=f"{GAP_PRIVATE}:{kind}")
+        return
+    preclear_descriptions(conn, [source_id])  # before the source row is locked
+    conn.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false, "
+        "allowed_employee_ids = '{}'::uuid[], quarantine_reason = %s, "
+        "read_state = 'skipped', read_error = %s WHERE id = %s::uuid",
+        (GAP_PRIVATE, f"skipped:{GAP_PRIVATE}", source_id),
+    )
+
+
+def withhold_secret_file(conn: Any, source_id: str, *, gap: str = GAP_SECRET) -> None:
     """A credential found only when the file was read: remove the file, keep the gap."""
     from brain.intake.retract import retract_or_delete_source_data  # noqa: PLC0415
 
     conn.execute(
         "UPDATE cmap.message_file SET status = 'gap', gap_reason = %s, name_key = NULL, "
         "sha256 = NULL, source_id = NULL, updated_at = now() WHERE source_id = %s::uuid",
-        (GAP_SECRET, source_id),
+        (gap, source_id),
     )
     for path in retract_or_delete_source_data(conn, [source_id], hard_delete=True):
         try:
@@ -1647,5 +1670,6 @@ __all__ = [
     "store_file",
     "sweep",
     "withdraw_message_files",
+    "withhold_private_paper",
     "withhold_secret_file",
 ]

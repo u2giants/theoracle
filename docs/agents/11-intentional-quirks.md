@@ -331,6 +331,13 @@ wording so that they fail. Test reports, expense reports, price quotes and other
   on `cmap.source_parent_link.locator`. A refused file becomes `skipped` with `skipped:email_text`
   and keeps any passages it already has. A later email or Teams message that allows it queues it again.
 - Files read before this check stay as they are.
+- The email's text cannot show that a file is private, so `brain/intake/private_papers.py` checks the
+  opened file itself, before any passage is stored: pay, personal tax, medical, retirement, identity and
+  personal bank papers, and any social security number. Unsure means refuse, and with no answer from the
+  model nothing is stored. A new file is removed and leaves the gap `private_paper:<kind>`. A file that
+  already has passages becomes `restricted` with `quarantine_reason = 'private_paper'`, so it can be
+  opened again. Business royalty, sales and audit reports must still pass (Q111). Email bodies, Teams
+  and ClickUp files are not covered.
 - On 560 emails the wording was not tuned on, about 5% passed. A very low pass rate is expected.
 - `cmap.relation_fact` holds each relation's fact key and source so the status recompute does not read the mention and passage tables. Only the recompute writes it. Writers just note changes in `cmap.relation_fact_dirty` (`sql/113`). Do not make a trigger lock or update existing rows: a relation writer and resolve could deadlock that way (#1920).
 

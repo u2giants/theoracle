@@ -22,7 +22,12 @@ from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.embed import embed_and_store
 from brain.intake import email_files
-from brain.intake.message_files import secret_in_chunks, withhold_secret_file
+from brain.intake.message_files import (
+    secret_in_chunks,
+    withhold_private_paper,
+    withhold_secret_file,
+)
+from brain.intake.private_papers import PrivatePaperError, private_kind
 from brain.interview.conversation import source_chain_ended
 from brain.job_usage import record_job_usage
 from brain.read.archive import (
@@ -313,6 +318,10 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 # B2/B3: a credential seen only after reading removes the file;
                 # nothing reaches chunks or models.
                 raise PictureSecretError("the file shows a credential")
+            if origin == "email" and is_attachment:
+                paper = private_kind([c.text for c in chunks])
+                if paper is not None:
+                    raise PrivatePaperError(paper)
             _record_read_notes(source_id, notes)
             pairs = _store_chunks(source_id, chunks)
             with pool.connection() as conn:
@@ -367,6 +376,11 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
     except PictureSecretError:
         with pool.connection() as conn:
             withhold_secret_file(conn, source_id)
+            conn.commit()
+        return
+    except PrivatePaperError as exc:
+        with pool.connection() as conn:
+            withhold_private_paper(conn, source_id, str(exc))
             conn.commit()
         return
     except Exception as exc:

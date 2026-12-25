@@ -89,7 +89,9 @@ CRITERIA: dict[str, str] = {
         "mentions a file; only a signature."
     ),
     "not_operations": (
-        "The attachment is unrelated to how the company works: personal matters, a job "
+        "The attachment is unrelated to how the company works: personal matters, one "
+        "person's own tax, pay, health, retirement, bank or identity papers (example: 'here "
+        "are your 2025 estimates, nothing is due with the extension'), a job "
         "applicant's resume, advertising, a newsletter or an event invitation."
     ),
 }
