@@ -417,7 +417,7 @@ export function HealthPanel() {
                         {b.stage}: {b.queued.toLocaleString()} queued · {b.running} running
                         {b.oldest_queued_minutes != null && ` · oldest ${b.oldest_queued_minutes} min`}
                         {b.waits_for_midnight &&
-                          ' · waiting on purpose until midnight New York time: the rest of today’s AI money is kept for new messages'}
+                          ' · waiting on purpose until the daily AI money starts again: what is left is kept for answers and new messages'}
                       </li>
                     ))}
                   </ul>

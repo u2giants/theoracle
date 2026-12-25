@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     # The last dollars of that stop, kept for new messages and answers: queued
     # decisions jobs wait once only this much is left (#520).
     brain_muse_openrouter_reserve_usd: float = Field(default=6.0, ge=0)
+    # What the OpenRouter key itself may still spend today, by the provider's own
+    # number: below the first, decisions wait; below the second, all bulk work
+    # does, so that a question can always be answered (#1922).
+    brain_openrouter_key_decisions_usd: float = Field(default=15.0, ge=0)
+    brain_openrouter_key_answers_usd: float = Field(default=5.0, ge=0)
     # Straitly AI gateway key for non-OpenAI, non-Anthropic models
     # (GLM, DeepSeek, Qwen, Gemini, etc.). BRAIN_STRAITLY_API_KEY overrides
     # STRAITLY_API_KEY when set.

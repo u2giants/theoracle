@@ -244,6 +244,37 @@ def test_decisions_leave_the_last_dollars_to_new_messages(monkeypatch: pytest.Mo
     assert not llm.decisions_wait_for_midnight(settings)
 
 
+def test_bulk_work_leaves_the_keys_last_dollars_to_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1922: the provider's own number decides, whoever spent the rest."""
+    settings = Settings(openrouter_api_key="k")
+    monkeypatch.setattr(llm, "decisions_wait_for_midnight", lambda _s: False)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(llm.time, "monotonic", lambda: clock["now"])
+    asked: list[str] = []
+    answer: dict[str, Any] = {}
+
+    def get(url: str, **_kwargs: Any) -> httpx.Response:
+        asked.append(url)
+        return httpx.Response(answer["status"], json={"data": {"limit_remaining": answer["left"]}},
+                              request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(llm.httpx, "get", get)
+    for status, left, waiting in (
+        (200, 15.0, ()), (200, 14.99, ("decisions",)), (200, 4.99, llm.OPENROUTER_BULK_KINDS),
+        (200, 0, llm.OPENROUTER_BULK_KINDS), (200, None, ()), (500, 0, ()),
+    ):
+        answer.update(status=status, left=left)
+        monkeypatch.setattr(llm, "_key_left", None)
+        assert llm.kinds_waiting_for_money(settings) == waiting, (status, left)
+    asked.clear()
+    llm.kinds_waiting_for_money(settings)
+    assert asked == [], "asked once a minute, not at every claim"
+    clock["now"] += llm.KEY_LEFT_SECONDS
+    llm.kinds_waiting_for_money(settings)
+    assert len(asked) == 1
+    assert "interview_reply" not in llm.OPENROUTER_BULK_KINDS
+
+
 def test_muse_through_openrouter_stops_at_the_daily_amount(
     routes: dict[str, str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

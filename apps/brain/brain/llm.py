@@ -930,6 +930,56 @@ def decisions_wait_for_midnight(settings: Settings) -> bool:
         return False
 
 
+# Jobs that spend on the OpenRouter key in bulk. Answers and interviews are no jobs
+# of these kinds, and the report build (communities) runs on another account.
+OPENROUTER_BULK_KINDS = (
+    "decisions", "read_source", "classify_extract", "relations", "resolve", "reembed",
+    "intake_ingest", "meeting_sweep", "function_assign", "process_pass", "contradictions",
+    "glossary_drift", "structured_backfill", "count_private_descriptions",
+    "check_private_messages", "cut_private_messages",
+)
+KEY_LEFT_SECONDS = 60.0
+_key_left_lock = threading.Lock()
+_key_left: tuple[float, float | None] | None = None  # (read at, dollars)
+
+
+def openrouter_key_left(settings: Settings) -> float | None:
+    """Dollars the OpenRouter key may still spend before its own limit resets.
+
+    The provider's number, so tests and anything else on the key count too.
+    ``None`` when the key has no limit or the number cannot be read.
+    """
+    global _key_left
+    key = openrouter_api_key(settings)
+    if not key:
+        return None
+    with _key_left_lock:
+        if _key_left is not None and time.monotonic() - _key_left[0] < KEY_LEFT_SECONDS:
+            return _key_left[1]
+        left: float | None = None
+        try:
+            reply = httpx.get(
+                f"{OPENROUTER_BASE_URL}/key", headers={"Authorization": f"Bearer {key}"}, timeout=5.0
+            )
+            reply.raise_for_status()
+            value = reply.json()["data"]["limit_remaining"]
+            left = None if value is None else float(value)
+        except Exception as exc:  # noqa: BLE001 - never stops the worker
+            logger.warning("OpenRouter key's remaining limit not known: %s", type(exc).__name__)
+        _key_left = (time.monotonic(), left)
+        return left
+
+
+def kinds_waiting_for_money(settings: Settings) -> tuple[str, ...]:
+    """Job kinds that stay queued now, so that the money left serves what matters more."""
+    left = openrouter_key_left(settings)
+    if left is not None and left < settings.brain_openrouter_key_answers_usd:
+        return OPENROUTER_BULK_KINDS
+    if left is not None and left < settings.brain_openrouter_key_decisions_usd:
+        return ("decisions",)
+    return ("decisions",) if decisions_wait_for_midnight(settings) else ()
+
+
 def credit_calls_blocked(base_url: str) -> bool:
     """Like ``credit_breaker_open``, but the first caller after the window may test."""
     with _credit_lock:

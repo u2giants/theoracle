@@ -42,7 +42,7 @@ from brain.chain import steps_without_success
 from brain.config import ENTITY_VECTOR_DIR, get_settings
 from brain.db import MAIN_LANE, enqueue_job, get_pool, insert_job, lock_entity_writes
 from brain.intake.retract import retract_or_delete_source_data
-from brain.llm import decisions_wait_for_midnight
+from brain.llm import kinds_waiting_for_money
 from brain.meetings.sweep import stage_recall_transcript
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import (
@@ -1166,7 +1166,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
     """
     del user
     # Asked first: it may need a connection of its own.
-    decisions_waiting = decisions_wait_for_midnight(get_settings())
+    waiting = kinds_waiting_for_money(get_settings())
     pool = get_pool()
     with pool.connection() as conn:
         state_rows = conn.execute(
@@ -1249,7 +1249,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
                 "queued": int(r[1]),
                 "running": int(r[2]),
                 "oldest_queued_minutes": r[3],
-                "waits_for_midnight": r[0] == "decisions" and decisions_waiting,
+                "waits_for_midnight": r[0] in waiting,
             }
             for r in conn.execute(
                 "SELECT kind, count(*) FILTER (WHERE state = 'queued'), "

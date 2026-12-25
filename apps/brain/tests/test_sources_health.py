@@ -228,7 +228,7 @@ def test_health_says_that_decisions_wait_on_purpose(
     db.execute("INSERT INTO cmap.job (kind, state) VALUES ('decisions', 'queued'), ('relations', 'queued')")
     db.commit()
     for waits in (True, False):
-        monkeypatch.setattr(sources_api, "decisions_wait_for_midnight", lambda _s, w=waits: w)
+        monkeypatch.setattr(sources_api, "kinds_waiting_for_money", lambda _s, w=waits: ("decisions",) if w else ())
         body = client.get("/sources/health", headers=admin_headers).json()
         marks = {row["stage"]: row["waits_for_midnight"] for row in body["backlog"]}
         assert marks == {"decisions": waits, "relations": False}
