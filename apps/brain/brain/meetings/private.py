@@ -10,6 +10,7 @@ The limit comes from evals/bakeoffs/2026-12-24-meeting-private-talk.md.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import uuid
@@ -24,7 +25,7 @@ from brain import storage as storage_mod
 from brain.config import Settings
 from brain.db import get_pool, insert_job
 from brain.intake.retract import retract_or_delete_source_data
-from brain.llm import message_content, parse_json_reply
+from brain.llm import message_content
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import split_sentences
@@ -55,12 +56,19 @@ class PrivateTalkError(RuntimeError):
 def _stretches(reply: str) -> list[tuple[int, int]]:
     """The marked stretches; anything but the wanted JSON is an error."""
     try:
-        marked = parse_json_reply(reply)["private"]
-        found = [(int(item["first"]), int(item["last"])) for item in marked]
-    except (ValueError, KeyError, TypeError) as exc:
+        result = json.loads(reply)
+    except (ValueError, TypeError) as exc:
         raise PrivateTalkError("the private-talk check gave no usable reply") from exc
-    if any(first > last for first, last in found):
-        raise PrivateTalkError("the private-talk check gave a stretch that ends before it starts")
+    if not isinstance(result, dict) or not isinstance(result.get("private"), list):
+        raise PrivateTalkError("expected a list of private stretches")
+    found = []
+    for item in result["private"]:
+        if not isinstance(item, dict):
+            raise PrivateTalkError("expected a private stretch")
+        first, last = item.get("first"), item.get("last")
+        if type(first) is not int or type(last) is not int or first > last:
+            raise PrivateTalkError("invalid private line numbers")
+        found.append((first, last))
     return found
 
 
@@ -88,11 +96,12 @@ def drop_private(text: str, ask: Ask) -> tuple[str, float]:
             .replace("{{last}}", str(end - 1))
             .replace("{{lines}}", data)
         )
-        return {
-            i
-            for first, last in _stretches(reply)
-            for i in range(max(start, first), min(end, last + 1))
-        }
+        marked: set[int] = set()
+        for first, last in _stretches(reply):
+            if first < start or last >= end:
+                raise PrivateTalkError("private stretch outside the requested lines")
+            marked.update(range(first, last + 1))
+        return marked
 
     private: set[int] = set()
     with ThreadPoolExecutor(THREADS) as pool:
@@ -108,14 +117,13 @@ def drop_private(text: str, ask: Ask) -> tuple[str, float]:
 
 
 def _asker(cfg: Settings) -> Ask:
-    model = stage_model(cfg, "flat")
-
     def ask(prompt: str) -> str:
         body = stage_chat(
             "flat",
             [{"role": "user", "content": prompt}],
             cfg,
-            model=model,
+            # Only the model tested for private talk, regardless of the flat seat.
+            model="meta-direct/muse-ember-1.1",
             max_tokens=6000,
             reasoning={"effort": "low"},
             response_format={"type": "json_object"},

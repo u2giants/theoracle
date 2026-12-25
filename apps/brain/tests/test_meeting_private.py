@@ -7,6 +7,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -53,8 +54,7 @@ def test_every_line_of_a_long_call_is_judged_with_context() -> None:
     def ask(prompt: str) -> str:
         first, last = _judged(prompt)
         asked.append((first, last, len(re.findall(r"^\[\d+\]", prompt, re.M))))
-        # A stretch reaching into the context marks only the judged lines.
-        return json.dumps({"private": [{"first": 0, "last": 999}] if first == 40 else []})
+        return json.dumps({"private": [{"first": first, "last": last}] if first == 40 else []})
 
     text, _ = private.drop_private("\n".join(f"Ann: Line {n}." for n in range(90)), ask)
     assert sorted(asked) == [(0, 39, 46), (40, 79, 52), (80, 89, 16)]
@@ -69,6 +69,14 @@ def test_every_line_of_a_long_call_is_judged_with_context() -> None:
         "nothing private",
         "{}",
         '{"private": null}',
+        '{"private": {}}',
+        '{"private": ""}',
+        '{"private": [{"first": false, "last": 1}]}',
+        '{"private": [{"first": 0, "last": 1.5}]}',
+        '{"private": [{"first": "0", "last": 1}]}',
+        '{"private": [{"first": -1, "last": 0}]}',
+        '{"private": [{"first": 1, "last": 2}]}',
+        '{"private": [{"first": 2, "last": 3}]}',
         '{"private": [{"first": 1}]}',
         '{"private": [{"first": 3, "last": 1}]}',
     ],
@@ -76,6 +84,24 @@ def test_every_line_of_a_long_call_is_judged_with_context() -> None:
 def test_an_unusable_reply_stops_the_call(reply: str) -> None:
     with pytest.raises(private.PrivateTalkError):
         private.drop_private(WORK, lambda _p: reply)
+
+
+def test_context_lines_cannot_be_marked_private() -> None:
+    def ask(prompt: str) -> str:
+        first, _ = _judged(prompt)
+        return json.dumps({"private": [{"first": 39, "last": 40}] if first == 40 else []})
+
+    with pytest.raises(private.PrivateTalkError):
+        private.drop_private("\n".join(f"Ann: Line {n}." for n in range(41)), ask)
+
+
+def test_privacy_model_ignores_flat_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(private, "stage_model", lambda *_a: "z-ai/glm-5.3-flash")
+    chat = Mock(return_value={"choices": [{"message": {"content": '{"private": []}'}}]})
+    monkeypatch.setattr(private, "stage_chat", chat)
+    private._asker(Mock())("prompt")
+    assert chat.call_args.kwargs["model"] == "meta-direct/muse-ember-1.1"
+    assert chat.call_args.kwargs["_allow_model_fallback"] is False
 
 
 def test_only_a_checked_call_is_read(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
