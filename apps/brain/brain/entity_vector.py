@@ -3,6 +3,9 @@
 ``brain/sql/158`` keeps it current with a trigger; ``run_backfill`` fills it
 once for the entities that were already there. Readers use it only once
 ``ready``: until then they score ``cmap.entity`` as before.
+
+``brain/sql/161`` keeps each vector's signature (the sign of each number) from
+this copy. ``signature_batch`` fills it once, after the copy is complete.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 # Small: a writer of one of these entities waits until the batch commits.
 BACKFILL_BATCH = 500
+SIGNATURE_BATCH = 2000  # locks no entity
 BACKFILL_REST_S = 0.2
 BACKFILL_WAIT_S = 30.0  # after a failed batch, and while draining
 _START = "00000000-0000-0000-0000-000000000000"
@@ -99,8 +103,65 @@ def backfill_batch(conn: psycopg.Connection, size: int = BACKFILL_BATCH) -> bool
     return done
 
 
+_SIGNATURE_SQL = """
+WITH b AS MATERIALIZED (
+  SELECT entity_id, embedding FROM cmap.entity_vector WHERE entity_id > %(after)s
+  ORDER BY entity_id LIMIT %(size)s
+), kept AS (
+  INSERT INTO cmap.entity_signature (entity_id, bits)
+  SELECT entity_id, binary_quantize(embedding)::bit(1024) FROM b
+  ON CONFLICT (entity_id) DO NOTHING
+)
+SELECT count(*), (SELECT entity_id FROM b ORDER BY entity_id DESC LIMIT 1) FROM b
+"""
+
+
+def signature_batch(conn: psycopg.Connection, size: int = SIGNATURE_BATCH) -> bool:
+    """Sign the next ``size`` copies and commit; True once every one is signed.
+
+    A write that lands meanwhile wins: its trigger replaces the signature, and
+    this never overwrites one.
+    """
+    conn.execute("SET LOCAL statement_timeout = '60s'")
+    after, done_at = _one_row(
+        conn,
+        "SELECT last_entity, done_at FROM cmap.entity_signature_backfill FOR UPDATE",
+    )
+    if done_at is not None:
+        conn.commit()
+        return True
+    count, last = _one_row(conn, _SIGNATURE_SQL, {"after": after, "size": size})
+    done = count < size
+    conn.execute(
+        "UPDATE cmap.entity_signature_backfill SET "
+        "last_entity = COALESCE(%s, last_entity), "
+        "done_at = CASE WHEN %s THEN now() END",
+        (last, done),
+    )
+    conn.commit()
+    return done
+
+
+def signatures_ready(conn: Any) -> bool:
+    """True once every entity with a vector has its signature."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM cmap.entity_signature_backfill WHERE done_at IS NOT NULL"
+        ).fetchone()
+        is not None
+    )
+
+
+def keep_signatures_cached(conn: Any) -> None:
+    """Read the signatures so they stay in the database's memory (#1920).
+
+    The filter makes it read the table itself rather than its key index.
+    """
+    conn.execute("SELECT count(*) FROM cmap.entity_signature WHERE bit_count(bits) >= 0")
+
+
 def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> None:
-    """Fill the copy, then end; ``should_pause`` holds it during a drain.
+    """Fill the copy, then its signatures, then end; ``should_pause`` holds it.
 
     It has its own thread, named ``brain-*`` so each batch also waits while a
     question is answered. The position is saved, so it goes on after a restart.
@@ -114,15 +175,18 @@ def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> Non
                 stop.wait(BACKFILL_WAIT_S)
                 continue
             with get_pool().connection() as conn:
-                if ready(conn):
+                if not ready(conn):
+                    table, step = "entity_vector", backfill_batch
+                elif not signatures_ready(conn):
+                    table, step = "entity_signature", signature_batch
+                else:
                     return
-                done = backfill_batch(conn)
+                done = step(conn)
             if done:
                 with get_pool().connection() as conn:
-                    conn.execute("ANALYZE cmap.entity_vector")
+                    conn.execute(f"ANALYZE cmap.{table}")
                     conn.commit()
-                logger.info("entity vector copy complete")
-                return
+                logger.info("%s fill complete", table)
         except Exception:  # noqa: BLE001 - the position is saved; try again
             logger.warning("entity vector fill batch failed", exc_info=True)
             stop.wait(BACKFILL_WAIT_S)

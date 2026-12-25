@@ -1841,40 +1841,68 @@ def _select_entities(
         # #1920: the full-vector index reads tens of thousands of pages per
         # question. The binary index is about 20x smaller and picks candidates;
         # the exact cosine distance then ranks them.
-        pool_scope = scope
-        if scope_params and _bounded_rows(
-            conn,
-            "entity_scope",
-            "SELECT 1 FROM cmap.entity_function WHERE function_id = ANY(%s::uuid[]) "
-            "AND weight >= %s OFFSET %s LIMIT 1",
-            [*scope_params, LARGE_ENTITY_SCOPE - 1],
-            deadline=deadline,
-            strategies=strategies,
-        ):
-            # IS TRUE keeps this a hashed test on the vector index's own rows.
-            pool_scope = (
-                " AND (e.id IN (SELECT ef.entity_id FROM cmap.entity_function ef "
-                "WHERE ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)) IS TRUE"
-            )
-        pool_ids = [
-            str(row[0])
-            for row in _bounded_rows(
+        if entity_vector.signatures_ready(conn):
+            # Passed as bits, so no plan works them out again for every row.
+            signature = "".join("1" if value > 0 else "0" for value in vector)
+            # #1920: every signature is ranked exactly. The index walk below
+            # read about 20,000 pages and took 2 to 22 seconds.
+            signed_scope = ""
+            if scope_params:
+                # IS TRUE keeps this a hashed test on one pass over the table.
+                signed_scope = (
+                    " WHERE (s.entity_id IN (SELECT ef.entity_id "
+                    "FROM cmap.entity_function ef "
+                    "WHERE ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)) IS TRUE"
+                )
+            pool_ids = [
+                str(row[0])
+                for row in _bounded_rows(
+                    conn,
+                    "entity_nearest",
+                    "SELECT s.entity_id::text FROM cmap.entity_signature s"
+                    + signed_scope
+                    + " ORDER BY s.bits <~> %s::bit(1024), s.entity_id LIMIT %s",
+                    [*scope_params, signature, ENTITY_CANDIDATE_POOL],
+                    deadline=deadline,
+                    strategies=strategies,
+                    timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
+                )
+            ]
+        else:
+            pool_scope = scope
+            if scope_params and _bounded_rows(
                 conn,
-                "entity_nearest",
-                "SELECT e.id::text FROM cmap.entity e WHERE e.embedding IS NOT NULL"
-                + pool_scope
-                + " ORDER BY binary_quantize(e.embedding)::bit(1024) "
-                "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
-                [*scope_params, vec, ENTITY_CANDIDATE_POOL],
+                "entity_scope",
+                "SELECT 1 FROM cmap.entity_function WHERE function_id = ANY(%s::uuid[]) "
+                "AND weight >= %s OFFSET %s LIMIT 1",
+                [*scope_params, LARGE_ENTITY_SCOPE - 1],
                 deadline=deadline,
                 strategies=strategies,
-                timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
-                setup=(
-                    "SET LOCAL hnsw.iterative_scan = relaxed_order",
-                    "SET LOCAL hnsw.ef_search = 1000",
-                ),
-            )
-        ]
+            ):
+                # IS TRUE keeps this a hashed test on the vector index's own rows.
+                pool_scope = (
+                    " AND (e.id IN (SELECT ef.entity_id FROM cmap.entity_function ef "
+                    "WHERE ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)) IS TRUE"
+                )
+            pool_ids = [
+                str(row[0])
+                for row in _bounded_rows(
+                    conn,
+                    "entity_nearest",
+                    "SELECT e.id::text FROM cmap.entity e WHERE e.embedding IS NOT NULL"
+                    + pool_scope
+                    + " ORDER BY binary_quantize(e.embedding)::bit(1024) "
+                    "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
+                    [*scope_params, vec, ENTITY_CANDIDATE_POOL],
+                    deadline=deadline,
+                    strategies=strategies,
+                    timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
+                    setup=(
+                        "SET LOCAL hnsw.iterative_scan = relaxed_order",
+                        "SET LOCAL hnsw.ef_search = 1000",
+                    ),
+                )
+            ]
         rows: list[Any] = []
         if pool_ids:
             rows = _bounded_rows(

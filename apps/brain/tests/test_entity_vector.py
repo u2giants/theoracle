@@ -21,7 +21,25 @@ def _empty_copy(db: Any) -> None:
     db.execute("TRUNCATE cmap.entity_vector")
     db.execute("DELETE FROM cmap.entity_vector_backfill")
     db.execute("INSERT INTO cmap.entity_vector_backfill (id) VALUES (true)")
+    _no_signatures(db)
+
+
+def _no_signatures(db: Any) -> None:
+    db.execute("TRUNCATE cmap.entity_signature")
+    db.execute("DELETE FROM cmap.entity_signature_backfill")
+    db.execute("INSERT INTO cmap.entity_signature_backfill (id) VALUES (true)")
     db.commit()
+
+
+def _signed(db: Any) -> dict[str, bool]:
+    """Each signature, and whether it is the one of its entity's vector."""
+    rows = db.execute(
+        "SELECT s.entity_id::text, "
+        "s.bits = binary_quantize(e.embedding::halfvec(1024))::bit(1024) "
+        "FROM cmap.entity_signature s LEFT JOIN cmap.entity e ON e.id = s.entity_id"
+    ).fetchall()
+    db.commit()
+    return {str(key): bool(same) for key, same in rows}
 
 
 def _entity(db: Any, name: str, theta: float | None) -> str:
@@ -179,3 +197,35 @@ def test_an_entity_without_a_vector_is_treated_the_same_from_either_table(
         # The graph step scores a NULL and a missing row alike: 0.
         sims = {key: 0.0 if d is None else 1 - d for key, d in far.items()}
         assert sims.get(none, 0.0) == 0.0
+
+
+def test_a_write_keeps_the_signature_of_that_entity(db: Any) -> None:
+    kept = _entity(db, "kept", 0.1)
+    cleared = _entity(db, "cleared", 0.2)
+    deleted = _entity(db, "deleted", 0.3)
+    _entity(db, "none", None)
+    assert _signed(db) == {kept: True, cleared: True, deleted: True}
+
+    db.execute("UPDATE cmap.entity SET embedding = NULL WHERE id = %s", (cleared,))
+    db.execute("DELETE FROM cmap.entity WHERE id = %s", (deleted,))
+    db.execute(
+        "UPDATE cmap.entity SET embedding = %s::vector WHERE id = %s",
+        (vector_literal(_direction(3.0)), kept),
+    )
+    db.commit()
+
+    assert _signed(db) == {kept: True}
+
+
+def test_the_fill_signs_the_copies_that_were_already_there(db: Any) -> None:
+    entities = [_entity(db, f"old-{n}", n / 10) for n in range(5)]
+    _no_signatures(db)
+    assert not entity_vector.signatures_ready(db)
+
+    batches = 1
+    while not entity_vector.signature_batch(db, size=2):
+        batches += 1
+
+    assert batches == 3
+    assert entity_vector.signatures_ready(db)
+    assert _signed(db) == dict.fromkeys(entities, True)
