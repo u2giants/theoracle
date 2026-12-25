@@ -46,7 +46,13 @@ from brain.intake.passwords import (
 )
 from brain.intake.private_talk import KIND as PRIVATE_CHECK_KIND
 from brain.intake.private_talk import ORIGINS as PRIVATE_TALK_ORIGINS
-from brain.intake.private_talk import Cut, applies, drop_private, split_title, with_title
+from brain.intake.private_talk import (
+    Cut,
+    applies,
+    drop_private,
+    split_title,
+    with_title,
+)
 from brain.intake.retract import (
     lock_intake_source_changes,
     retract_or_delete_source_data,
