@@ -1697,3 +1697,115 @@ def test_a_withdrawal_without_a_reason_is_marked_at_once(
     assert db.execute(
         "SELECT withdrawal_reason FROM cmap.intake_item WHERE retracted_at IS NOT NULL"
     ).fetchall() == [("unknown_legacy",)]
+
+
+def test_erasure_spares_the_same_words_sent_another_time(db: Any, storage: Any) -> None:
+    """#2408: a later "Approved" from the same sender is another message."""
+    from brain.intake import ingest
+
+    _ingested(db, "b1", "b", "Approved")
+    _ingested(db, "c1", "c", "Approved")
+    _ingested(db, "c2", "c", "Approved")
+    db.execute(
+        "UPDATE cmap.intake_item SET sent_at = sent_at + interval '1 day' WHERE id IN ("
+        "SELECT intake_item_id FROM cmap.mail_occurrence WHERE provider_id = 'c2')"
+    )
+    db.commit()
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "b1", reason="mandatory_erasure", evidence={}
+    )
+    ingest.ingest_thread(db, "email", "c", "t", T0)
+    assert _usable_texts(db, storage, "c") == ["Approved"]
+
+
+@pytest.mark.parametrize("key", ["b", "c"])
+def test_erased_text_does_not_return_in_a_quote(db: Any, storage: Any, key: str) -> None:
+    """#2408: a reply quotes the erased email, in its own conversation or a twin's."""
+    from psycopg.types.json import Json
+
+    from brain.intake import ingest
+
+    secret = "the withheld launch plan for the northern region"
+    _ingested(db, "b1", "b", secret)
+    _ingested(db, "c1", "c", secret)
+    _ingested(db, "r1", key, "own reply")
+    quoted = f"own reply\n\nFrom: someone@example.test\nSent: Monday\n\n{secret}"
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = raw || %s::jsonb WHERE id IN ("
+        "SELECT intake_item_id FROM cmap.mail_occurrence WHERE provider_id = 'r1')",
+        (Json({"uniqueBody": {"content": "own reply"}, "body": {"content": quoted}}),),
+    )
+    db.commit()
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "b1", reason="mandatory_erasure", evidence={}
+    )
+    ingest.ingest_thread(db, "email", key, "t", T0)
+    texts = _usable_texts(db, storage, key)
+    assert texts == ["own reply"]
+
+
+def test_a_large_group_of_identical_mail_is_erased(db: Any, storage: Any) -> None:
+    """#2408: one step per message, never one call inside another."""
+    import sys
+
+    for n in range(40):
+        _ingested(db, f"g{n}", f"g{n}", "same plan")
+    depth = 0
+    frame: Any = sys._getframe()
+    while frame:
+        depth, frame = depth + 1, frame.f_back
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(depth + 90)
+    try:
+        mail_copies.remove_occurrence(
+            db, TENANT, BOX_A, "g0", reason="mandatory_erasure", evidence={}
+        )
+    finally:
+        sys.setrecursionlimit(limit)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.intake_item WHERE withdrawal_reason = 'mandatory_erasure'"
+    ).fetchone() == (40,)
+
+
+def test_an_erasure_and_a_password_in_one_conversation(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2408 with #2407: the stored reply loses the password but keeps its history."""
+    from brain.intake import ingest, passwords
+
+    value = "Kite" + "!2041x"  # invented
+
+    def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        lines = messages[0]["content"].split("<<<\n")[1].splitlines()
+        found = [
+            {"line": int(line[1:].split("]")[0]), "value": value}
+            for line in lines
+            if line.startswith("[") and value in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
+
+    erased = "the withheld launch plan for the northern region"
+    own = f"the mailbox password\n{value}"
+    _ingested(db, "b1", "b", erased)
+    _ingested(db, "r1", "b", own)
+    quoted = f"{own}\n\nFrom: someone@example.test\nSent: Monday\n\n{erased}"
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = raw || %s::jsonb WHERE id IN ("
+        "SELECT intake_item_id FROM cmap.mail_occurrence WHERE provider_id = 'r1')",
+        (Json({"uniqueBody": {"content": own}, "body": {"content": quoted}}),),
+    )
+    db.commit()
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(passwords, "stage_chat", chat)
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "b1", reason="mandatory_erasure", evidence={}
+    )
+    ingest.ingest_thread(db, "email", "b", "t", T0)
+    cut = own.replace(value, passwords.PASSWORD_REMOVED)
+    assert _usable_texts(db, storage, "b") == [cut]
+    stored = db.execute(
+        "SELECT raw->'body'->>'content' FROM cmap.intake_item WHERE id IN ("
+        "SELECT intake_item_id FROM cmap.mail_occurrence WHERE provider_id = 'r1')"
+    ).fetchone()[0]
+    assert stored == quoted.replace(value, passwords.PASSWORD_REMOVED)

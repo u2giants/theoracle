@@ -40,6 +40,10 @@ MAX_ITEMS = 300
 RELEASE_SECONDS = 900.0
 
 
+def _sites(text: str) -> list[str]:
+    return re.findall(r"https?://([^/\s<>\"]+)", text.lower())
+
+
 def compare(a: str, b: str) -> str:
     """The mildest way in which two texts differ."""
     if a.replace("\r\n", "\n").strip() == b.replace("\r\n", "\n").strip():
@@ -78,7 +82,14 @@ _HELD = {
 _COPIES_SQL = (
     "SELECT i.raw->'uniqueBody'->>'content', i.raw->'body'->>'content', "
     "lower(i.author_ref), o.mailbox, o.provider_id, COALESCE(f.state, 'fresh') = 'denied', "
-    "o.removed_at IS NOT NULL "
+    "o.removed_at IS NOT NULL, "
+    # An admin's deletion of a kept conversation leaves no source and the same reason.
+    "i.retracted_at IS NOT NULL AND EXISTS (SELECT 1 FROM cmap.intake_thread t "
+    "WHERE t.origin = 'email' AND t.thread_key = i.thread_key AND t.verdict = 'kept' "
+    "AND t.source_id IS NULL) AND NOT EXISTS (SELECT 1 FROM cmap.source s "
+    "WHERE s.origin = 'email' AND s.external_ref = i.thread_key), "
+    # Recording a copy again raises its revision, so a change while reading shows.
+    "o.revision "
     "FROM cmap.intake_item i JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
     "LEFT JOIN cmap.mailbox_freshness f "
     "ON f.tenant_id = o.tenant_id AND f.mailbox = o.mailbox "
@@ -97,7 +108,7 @@ _MISSING = (
 _MARK_ID = "Integer 0x36"
 _MARKS = {"1": "personal", "2": "private", "3": "confidential"}
 _READ = {
-    "$select": "from,parentFolderId,uniqueBody,body",
+    "$select": "from,parentFolderId,isDraft,uniqueBody,body",
     "$expand": f"singleValueExtendedProperties($filter=id eq '{_MARK_ID}')",
 }
 MARK_DAYS = 300
@@ -150,9 +161,12 @@ def _differences(
     """What keeps an email closed (nothing when every copy matches), and how they compare."""
     found: set[str] = set()
     links = False
-    if all(removed for *_, removed in copies):
+    first_full: str | None = None
+    if all(copy[6] for copy in copies):
         found.add("no_copy")
-    for stored, history, sender, mailbox, provider_id, denied, removed in copies:
+    for stored, history, sender, mailbox, provider_id, denied, removed, no_source, _ in copies:
+        if no_source:
+            found.add("source_deleted")
         if removed:
             found.add("deleted_by_someone")
             continue
@@ -174,7 +188,21 @@ def _differences(
             continue
         found |= _message_differences(m, stored, history, sender)
         own = str((m.get("uniqueBody") or {}).get("content") or "")
-        links |= compare(stored, own) == "links"
+        if history is None:
+            # Nothing stored to compare with: the copies must agree with each other.
+            full = str((m.get("body") or {}).get("content") or own)
+            first_full = full if first_full is None else first_full
+            if not same_text(first_full, full):
+                found.add(f"full:copies_{compare(first_full, full)}")
+            elif _sites(first_full) != _sites(full):
+                found.add("links_other_site")
+        # Each recipient has their own link address, but on the same site.
+        whole = str((m.get("body") or {}).get("content") or "")
+        for ours, theirs in ((stored, own), (history or "", whole)):
+            if compare(ours, theirs) == "links":
+                links = True
+                if _sites(ours) != _sites(theirs):
+                    found.add("links_other_site")
     return sorted(found), "only_links" if links else "same"
 
 
@@ -436,6 +464,8 @@ def find_missing_copies(
                     remaining=remaining,
                 ).json()["value"]
                 for m in messages:
+                    if m.get("isDraft"):
+                        continue
                     if folders.removed(owners[box], m):
                         found.add("deleted_by_someone")
                         continue
