@@ -1464,6 +1464,45 @@ def test_an_unfinished_walk_goes_on_before_the_batch(
     assert seen == ["None", smith]
 
 
+def test_cleared_descriptions_are_written_before_an_open_walk(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Topic reports wait for them, and a restart can come before a run ends (#1921)."""
+    fake = _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    monkeypatch.setattr(resolve_mod, "DESCRIBE_BEFORE_WALK", 1)
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    source = _seed_text(db, "artwork log, sample log", "describe-first")
+    for name in ("artwork log", "sample log"):
+        entity = _admin_entity(db, "System", name, _unit(name))
+        _alias(db, entity, "System", normalize_name(name, "System"))
+        mention = _mention(db, source, "System", name, None)
+        db.execute(
+            "UPDATE cmap.mention SET entity_id = %s WHERE id = %s", (entity, mention)
+        )
+    db.execute("UPDATE cmap.entity SET described_at_count = 0")
+    db.commit()
+    walks: list[int] = []
+
+    def cut_off(*_args: Any, **_kwargs: Any) -> None:
+        walks.append(len(fake.describe_prompts))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(resolve_mod, "_link_known_names", cut_off)
+    resolve_mod._known_after[:] = [(3, "")]
+    with pytest.raises(KeyboardInterrupt):
+        run_resolve()
+
+    def refused(*_args: Any, **_kwargs: Any) -> int:
+        raise resolve_mod.ResolveError("provider returned HTTP 402")
+
+    # A refused call does not keep the walk from going on.
+    monkeypatch.setattr(resolve_mod, "_describe", refused)
+    with pytest.raises(KeyboardInterrupt):
+        run_resolve()
+    assert walks == [1, 1]
+
+
 def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
     db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
