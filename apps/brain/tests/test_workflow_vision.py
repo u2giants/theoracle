@@ -1,7 +1,10 @@
+import base64
+import io
 import json
 
 import httpx
 import pytest
+from PIL import Image
 
 from brain import llm
 from brain.config import Settings
@@ -151,3 +154,30 @@ def test_a_half_price_picture_answer_has_room_for_a_full_page(monkeypatch):
         model="anthropic/claude-haiku-5.5",
     )
     assert sent == [16384]
+
+
+@pytest.mark.parametrize("size", [(9000, 100), (2200, 2200)])
+def test_a_picture_over_the_readers_limits_is_sent_smaller(monkeypatch, size):
+    """10 MB after base64 and 8,000 pixels a side; the whole file failed (#2047)."""
+    noise = Image.effect_noise(size, 90).convert("RGB")
+    out = io.BytesIO()
+    noise.save(out, format="PNG" if size[0] > 8000 else "BMP")
+    sent = []
+
+    def post(messages, settings, **_):
+        sent.append(messages[0]["content"][1]["image_url"]["url"])
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    monkeypatch.setattr(vision, "_post_chat", post)
+    monkeypatch.setattr(vision, "check_picture", lambda data: None)
+    vision.visual_read(out.getvalue(), "image/png", Settings())
+    head, data = sent[0].split(",", 1)
+    assert head == "data:image/jpeg;base64" and len(data) <= vision.MAX_SENT_BYTES
+    with Image.open(io.BytesIO(base64.b64decode(data))) as shown:
+        assert max(shown.size) == min(max(size), 8000)
+
+
+def test_a_picture_within_the_limits_is_not_changed():
+    out = io.BytesIO()
+    Image.new("RGB", (300, 200), "white").save(out, format="PNG")
+    assert vision.fit_limits(out.getvalue(), "image/png") == (out.getvalue(), "image/png")
