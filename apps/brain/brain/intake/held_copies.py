@@ -522,15 +522,17 @@ def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
 
     By mark, direction and month, and whether Oracle uses the email today. Reads
     addresses and dates only. A mailbox that does not even return normal mail for
-    the same question is ``no_answer``: its zero would prove nothing.
+    the same question is ``no_answer``, with why: its zero would prove nothing.
     """
+    from brain.intake.collect import graph_error_code
+
     since = (datetime.now(UTC) - timedelta(days=MARK_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     deadline = time.monotonic() + RELEASE_SECONDS
     with pool.connection() as conn:
         owners = _mailboxes(conn)
     staff = {box.rsplit("@", 1)[-1] for box in owners}
     seen: dict[str, tuple[str, str]] = {}  # the strictest mark of any copy
-    no_answer = 0
+    no_answer: Counter[str] = Counter()
 
     def remaining() -> float:
         left = deadline - time.monotonic()
@@ -544,7 +546,8 @@ def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
             f"{GRAPH}/users/{mailbox}/messages",
             {
                 "$filter": f"receivedDateTime ge {since} and singleValueExtendedProperties/"
-                f"Any(ep: ep/id eq '{_MARK_ID}' and ep/value eq '{value}')",
+                f"Any(ep: ep/id eq '{_MARK_ID}' and "
+                f"cast(ep/value, Edm.Int32) eq {value})",
                 "$select": "id,internetMessageId,from,toRecipients,ccRecipients,receivedDateTime",
                 "$top": top,
             },
@@ -562,7 +565,7 @@ def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
         for mailbox in owners.values():
             try:
                 if next(iter(marked(mailbox, "0", 1)), None) is None:
-                    no_answer += 1
+                    no_answer["no_normal_mail"] += 1
                     continue
                 for value, mark in _MARKS.items():
                     for m in marked(mailbox, value, 100):
@@ -575,8 +578,12 @@ def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
                         ref = str(m.get("internetMessageId") or m["id"])
                         kind = f"{mark} {direction} {str(m['receivedDateTime'])[:7]}"
                         seen[ref] = max(seen.get(ref, ("", "")), (value, kind))
-            except (httpx.HTTPError, GraphPagingError, ValueError, KeyError, TimeoutError):
-                no_answer += 1
+            except httpx.HTTPStatusError as exc:
+                no_answer[f"{exc.response.status_code} {graph_error_code(exc) or ''}".strip()] += 1
+            except (
+                httpx.HTTPError, GraphPagingError, ValueError, KeyError, TimeoutError
+            ) as exc:
+                no_answer[type(exc).__name__] += 1
     finally:
         http_log.removeFilter(hide)
     with pool.connection() as conn:
@@ -594,7 +601,7 @@ def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
         }
     report: dict[str, Any] = {
         "mailboxes": len(owners),
-        "no_answer": no_answer,
+        "no_answer": dict(no_answer),
         "in_oracle": dict(Counter(kind for ref, (_, kind) in seen.items() if ref in used)),
         "not_in_oracle": dict(Counter(kind for ref, (_, kind) in seen.items() if ref not in used)),
     }

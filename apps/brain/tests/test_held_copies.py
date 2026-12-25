@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -116,8 +117,14 @@ def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
         if path.endswith("/messages"):
             hits = world.get("found", {}).get(path.split("/")[-2], [])
             wanted = request.url.params.get("$filter", "")
-            if "ep/value eq" in wanted:
-                value = wanted.rsplit("'", 2)[1]
+            if "ep/value" in wanted:
+                if path.split("/")[-2] == "box-refused@example.test":
+                    return httpx.Response(400, json={"error": {"code": "ErrorInvalidUrlQuery"}})
+                # Graph compares a number only when it is told that it is one.
+                asked = re.search(r"cast\(ep/value, Edm\.Int32\) eq (\d)\)$", wanted)
+                if not asked:
+                    return httpx.Response(400, json={"error": {"code": "ErrorInvalidUrlQuery"}})
+                value = asked[1]
                 hits = [h for h in hits if h["singleValueExtendedProperties"][0]["value"] == value]
             return httpx.Response(200, json={"value": hits})
         if "gone" in path:
@@ -575,7 +582,7 @@ def test_marked_mail_is_counted_without_reading_it(
     db: Any, boxes: dict[str, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
     db.execute("DELETE FROM cmap.intake_roster")
-    for box in ("box-a", "box-b", "box-off"):
+    for box in ("box-a", "box-b", "box-off", "box-refused"):
         employee = db.execute(
             "INSERT INTO public.employees (id) VALUES (gen_random_uuid()) RETURNING id"
         ).fetchone()[0]
@@ -622,8 +629,9 @@ def test_marked_mail_is_counted_without_reading_it(
         _run(mode="private_mark_count")
     report = _saved(db, "private_mark_count")
     assert report == {
-        "mailboxes": 3,
-        "no_answer": 1,  # box-off: not even normal mail, so its zero proves nothing
+        "mailboxes": 4,
+        # box-off: not even normal mail, so its zero proves nothing
+        "no_answer": {"no_normal_mail": 1, "400 ErrorInvalidUrlQuery": 1},
         "in_oracle": {"private incoming 2026-11": 1},
         "not_in_oracle": {
             "confidential outgoing 2026-11": 1,
