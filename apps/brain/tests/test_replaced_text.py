@@ -39,7 +39,7 @@ from brain.intake.retract import (
     retract_or_delete_source_data,
 )
 from brain.resolve.resolve import run_resolve
-from brain.visibility import _set_visibility
+from brain.visibility import _set_visibility, replaced_visible_sql
 
 TEXT = "KEPT-SENTENCE"
 
@@ -403,3 +403,76 @@ def test_a_session_limit_does_not_follow_the_connection_back(db: Any) -> None:
     db_mod._restore_session(db)
     value = db.execute("SHOW idle_in_transaction_session_timeout").fetchone()[0]
     assert value == "0" and db.limits_set is False
+
+
+def _replaced(db: Any, source_id: str, employee_id: str | None = None) -> bool:
+    sql, params = replaced_visible_sql("listed.id", employee_id)
+    row = db.execute(
+        f"SELECT {sql} FROM (SELECT %s::uuid AS id) listed", (*params, source_id)
+    ).fetchone()
+    db.rollback()
+    return bool(row[0])
+
+
+def test_a_replaced_source_names_its_newest_copy(db: Any) -> None:
+    _report_id, old, new = _cited(db)
+    newest = _source(db, "newest copy")
+    db.commit()
+    assert not _replaced(db, old)
+    _replace(db, old, new)
+    assert _replaced(db, old) and _replaced(db, old, ADMIN)
+    assert not _replaced(db, new), "a live source was not replaced"
+    _replace(db, new, newest)
+    assert _replaced(db, old) and _replaced(db, new)
+    assert (
+        db.execute(
+            "SELECT replaced_by::text FROM cmap.source WHERE id = %s", (old,)
+        ).fetchone()[0]
+        == newest
+    )
+
+
+@pytest.mark.parametrize("which", ["old", "new"])
+@pytest.mark.parametrize("later", ["deleted", "refused", "restricted", "erased"])
+def test_any_other_withdrawal_forgets_the_replacement(
+    db: Any, later: str, which: str
+) -> None:
+    _report_id, old, new = _cited(db)
+    _replace(db, old, new)
+    target = old if which == "old" else new
+    if later == "deleted":
+        retract_or_delete_source_data(db, [target])
+    elif later == "refused":
+        quarantine_or_revoke_source(db, target, "test")
+    elif later == "restricted":
+        _set_visibility(db, target, "restricted", [ADMIN], None, False)
+    else:
+        retract_or_delete_source_data(db, [target], hard_delete=True)
+    db.commit()
+    assert not _replaced(db, old) and not _replaced(db, old, ADMIN)
+
+
+@pytest.mark.parametrize("how", ["no replacement", "narrower copy", "erasure"])
+def test_no_other_withdrawal_names_a_replacement(db: Any, how: str) -> None:
+    _report_id, old, new = _cited(db)
+    if how == "no replacement":
+        retract_or_delete_source_data(db, [old])
+        db.commit()
+    elif how == "narrower copy":
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = 'restricted', "
+            "map_eligible = false WHERE id = %s",
+            (new,),
+        )
+        _replace(db, old, new)
+    else:
+        _replace(db, old, new, hard_delete=True)
+    assert not _replaced(db, old)
+
+
+def test_a_file_that_comes_back_is_not_marked_replaced(db: Any, storage: Any) -> None:
+    first = _ingest(db, _candidate("a1"))["source_id"]
+    second = _ingest(db, _candidate("a1"), PDF + b"%v2\n")["source_id"]
+    assert _replaced(db, first)
+    assert _ingest(db, _candidate("a1"))["source_id"] == first
+    assert _replaced(db, second) and not _replaced(db, first)
