@@ -23,9 +23,10 @@ import httpx
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
-from brain.llm import message_content, post_chat_with_rescue
+from brain.llm import message_content
 from brain.read.transcript import TranscriptError, parse_turns
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -144,17 +145,16 @@ def summarize(text: str, settings: Settings) -> str:
     model = stage_model(settings, "flat")
     if not model:
         raise RuntimeError("no flat model seat is configured for meeting summaries")
-    body = post_chat_with_rescue(
-        {
-            "model": model,
-            "temperature": 0,
-            "max_tokens": 600,
-            "messages": [
-                {"role": "system", "content": SUMMARY_INSTRUCTIONS},
-                {"role": "user", "content": text[:SUMMARY_INPUT_CHARS]},
-            ],
-        },
-        settings=settings,
+    body = stage_chat(
+        "flat",
+        [
+            {"role": "system", "content": SUMMARY_INSTRUCTIONS},
+            {"role": "user", "content": text[:SUMMARY_INPUT_CHARS]},
+        ],
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=600,
         timeout=180.0,
         error_cls=RuntimeError,
         label="meeting summary",

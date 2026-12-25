@@ -326,7 +326,7 @@ def retract_intake_item(
     if legacy_mail_only and has_mail_occurrence(conn, external_id):
         return False
     row = conn.execute(
-        # No recorded reason means never restored automatically (#2104).
+        # With no recorded reason, only fresh proof from the source restores it (#2104).
         "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
         "withdrawal_reason = COALESCE(withdrawal_reason, 'unknown_legacy') "
         "WHERE origin = %s AND external_id = %s AND retracted_at IS NULL "

@@ -22,8 +22,9 @@ from typing import Any
 from brain.config import Settings, get_settings
 from brain.constitution import clear_cache, sanitize
 from brain.db import get_pool
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import message_content, parse_json_reply
 from brain.seats import frontier_model, stage_model
+from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -47,14 +48,20 @@ def normalize_term(term: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s/&+-]", " ", folded)).strip()
 
 
-def glossary_model(settings: Settings) -> str | None:
-    """The first non-frontier seat in SEAT_ORDER, else None."""
+def glossary_seat(settings: Settings) -> tuple[str, str] | None:
+    """The first non-frontier seat in SEAT_ORDER as (stage, model), else None."""
     frontier = (frontier_model(settings) or "").strip()
     for stage in SEAT_ORDER:
         model = (stage_model(settings, stage) or "").strip()
         if model and model != frontier:
-            return model
+            return stage, model
     return None
+
+
+def glossary_model(settings: Settings) -> str | None:
+    """The model of the first non-frontier seat in SEAT_ORDER, else None."""
+    seat = glossary_seat(settings)
+    return seat[1] if seat else None
 
 
 def _load_passages(conn: Any) -> list[dict[str, str]]:
@@ -123,16 +130,17 @@ def parse_terms(content: str) -> list[dict[str, Any]]:
     return [t for t in payload["terms"] if isinstance(t, dict)]
 
 
-def _ask(prompt: str, model: str, settings: Settings) -> list[dict[str, Any]]:
-    body = post_chat_json_body(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+def _ask(
+    prompt: str, model: str, settings: Settings, *, stage: str
+) -> list[dict[str, Any]]:
+    body = stage_chat(
+        stage,
+        [{"role": "user", "content": prompt}],
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=GlossaryError,
         label="glossary drift",
@@ -207,11 +215,12 @@ def store_proposals(
 
 def run_glossary_drift(settings: Settings | None = None) -> dict[str, Any]:
     cfg = settings if settings is not None else get_settings()
-    model = glossary_model(cfg)
-    if model is None:
+    seat = glossary_seat(cfg)
+    if seat is None:
         raise GlossaryError(
             "no non-frontier model on the intake_gate or contradictions seat"
         )
+    stage, model = seat
     with get_pool(cfg).connection() as conn:
         passages = _load_passages(conn)
         disagreements = _load_disagreements(conn)
@@ -221,7 +230,7 @@ def run_glossary_drift(settings: Settings | None = None) -> dict[str, Any]:
     allowed = {p["source_id"] for p in passages}
     for d in disagreements:
         allowed.update(d["source_ids"])
-    proposals = _ask(build_prompt(passages, disagreements, known), model, cfg)
+    proposals = _ask(build_prompt(passages, disagreements, known), model, cfg, stage=stage)
     with get_pool(cfg).connection() as conn:
         stats = store_proposals(conn, proposals, allowed)
         conn.commit()

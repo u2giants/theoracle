@@ -24,12 +24,13 @@ from brain.contradictions import (
     list_rows,
     question_shown_sql,
 )
-from brain.db import get_pool
+from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.flow_understanding import load_main_flows
 from brain.gaps import load_coverage
 from brain.graph.communities import _split_report_md
 from brain.graph.project import _load_edges
 from brain.graph.version import current_graph_version
+from brain.mail_privacy import TITLE_SHOWN_SQL
 from brain.translate import translations_for
 from brain.visibility import source_visible_sql
 
@@ -801,7 +802,7 @@ def get_source_chunks(
         if row is None:
             raise HTTPException(status_code=404, detail="source not found")
         chunks = conn.execute(
-            "SELECT id, ordinal, locator, text, passage_kind FROM cmap.chunk "
+            f"SELECT id, ordinal, locator, text, {PASSAGE_KIND_SQL} FROM cmap.chunk c "
             "WHERE source_id = %s ORDER BY ordinal",
             (key,),
         ).fetchall()
@@ -858,7 +859,7 @@ def search(
         ).fetchall()
         sources = conn.execute(
             f"SELECT s.id, s.kind, s.title FROM cmap.source s "
-            f"WHERE s.title ILIKE %s AND {vis_sql} "
+            f"WHERE s.title ILIKE %s AND {vis_sql} AND {TITLE_SHOWN_SQL} "
             "ORDER BY s.title LIMIT 20",
             [contains, *vis_params],
         ).fetchall()

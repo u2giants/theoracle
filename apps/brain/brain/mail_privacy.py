@@ -1,7 +1,9 @@
-"""No user reads raw mail or a private ClickUp space (owner rulings).
+"""No user reads raw mail, Teams chat or a private ClickUp space (owner rulings).
 
 Mail: 2026-12-13, B1 of #768. Tasks of a private ClickUp space and their files:
-2026-12-24, #2053, "Company-wide, like email".
+2026-12-24, #2053, "Company-wide, like email". Teams chat messages and the files
+shared in them: 2026-12-24, #2080 (Q65), "Like email". Meetings and hand uploads
+have no ``origin`` and keep their own rule.
 
 Albert: "users should not see mailboxes or individual emails. they're
 supposed to be able to interact with the 'Brain' of the system."
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 from uuid import UUID
 
@@ -53,21 +56,33 @@ RAW_KEYS = frozenset(
         "subject",
         "mailbox",
         "raw",
+        # Where a passage sits names speakers, sheets and links.
+        "locator",
+        "read_notes",
+        "read_error",
     }
 )
+# Titles that stand beside the id of their own source.
+_TITLE_OF = {
+    "source_a_id": "source_a_title",
+    "source_b_id": "source_b_title",
+    "policy_source_id": "policy_title",
+}
 KEEP_KEYS = frozenset({"finding", "fact", "claim", "established"})
 DATE_KEYS = ("effective_date", "sent_at", "date", "created_at", "observed_at")
 
 
 def _walk(node: Any, sources: set[str], chunks: set[str]) -> None:
     if isinstance(node, dict):
-        for k in ("source_id", "supersedes_source_id", "source_a_id", "source_b_id"):
+        for k in ("source_id", "supersedes_source_id", *_TITLE_OF):
             if isinstance(node.get(k), str):
                 sources.add(node[k])
         if isinstance(node.get("chunk_id"), str):
             chunks.add(node["chunk_id"])
         if isinstance(node.get("id"), str):
             sources.add(node["id"])
+            # A source page lists its passages by their own id.
+            chunks.add(node["id"])
         ids = node.get("source_ids")
         if isinstance(ids, list):
             sources.update(v for v in ids if isinstance(v, str))
@@ -94,7 +109,7 @@ _IN_OPEN_SPACE = (
 # A task thread (it has no provider item), or a file some task carries, unless
 # the task's space is known to be open: not knowing is a reason to withhold.
 _WITHHELD = (
-    "(s.origin = 'email' OR (s.origin = 'clickup' AND ("
+    "(s.origin IN ('email', 'teams_chat') OR (s.origin = 'clickup' AND ("
     "(s.provider_item_type IS NULL AND NOT "
     + _IN_OPEN_SPACE.format(task="s.external_ref")
     + ") OR EXISTS (SELECT 1 FROM cmap.source_parent_link l "
@@ -103,7 +118,39 @@ _WITHHELD = (
     + _IN_OPEN_SPACE.format(task="(l.locator->>'task_id')")
     + "))))"
 )
-_PLACEHOLDER = {"email": "Email", "clickup": "ClickUp task"}
+_PLACEHOLDER = {
+    "email": "Email",
+    "clickup": "ClickUp task",
+    "teams_chat": "Teams file or chat",
+}
+_KNOWN = (
+    "WITH known AS (SELECT cursor->'clickup_spaces' AS spaces "
+    "FROM cmap.connector_state WHERE origin = 'clickup') "
+)
+# For a query on ``cmap.source s`` that matches titles: a hidden title must not
+# be found by guessing it either.
+TITLE_SHOWN_SQL = f"NOT EXISTS ({_KNOWN}SELECT 1 WHERE {_WITHHELD})"
+
+
+def shown_titles(conn: Any, titles: dict[str, str]) -> dict[str, str]:
+    """``{source id: title}`` with every withheld title replaced by its system."""
+    hidden, _ = withheld_ids(conn, set(titles), set())
+    return {
+        sid: _PLACEHOLDER[hidden[sid]] if sid in hidden else title
+        for sid, title in titles.items()
+    }
+
+
+def hidden_title_texts(conn: Any, titles: set[str]) -> set[str]:
+    """Those of ``titles`` that only withheld sources carry (no ids at hand)."""
+    if not titles:
+        return set()
+    rows = conn.execute(
+        f"SELECT s.title FROM cmap.source s WHERE s.title = ANY(%s::text[]) "
+        f"GROUP BY s.title HAVING NOT bool_or({TITLE_SHOWN_SQL})",
+        (sorted(titles),),
+    ).fetchall()
+    return {str(r[0]) for r in rows}
 
 
 def withheld_ids(
@@ -116,9 +163,7 @@ def withheld_ids(
         return {}, {}
     # Typed uuid arrays keep both lookups on their primary-key indexes.
     rows = conn.execute(
-        "WITH known AS (SELECT cursor->'clickup_spaces' AS spaces "
-        "FROM cmap.connector_state WHERE origin = 'clickup') "
-        "SELECT s.id::text, NULL, s.origin FROM cmap.source s "
+        f"{_KNOWN}SELECT s.id::text, NULL, s.origin FROM cmap.source s "
         f"WHERE s.id = ANY(%s::uuid[]) AND {_WITHHELD} "
         "UNION ALL SELECT c.source_id::text, c.id::text, s.origin FROM cmap.chunk c "
         "JOIN cmap.source s ON s.id = c.source_id WHERE c.id = ANY(%s::uuid[]) "
@@ -147,14 +192,21 @@ def _redact(node: Any, mail_src: dict[str, str], mail_chunks: dict[str, str]) ->
                 break
         out["reference"] = ref
         out["raw_withheld"] = True
+        _name_systems(out, node, mail_src)
         return {k: _redact(v, mail_src, mail_chunks) for k, v in out.items()}
     out = {k: _redact(v, mail_src, mail_chunks) for k, v in node.items()}
-    for side in ("a", "b"):
-        # The two sides of a disagreement carry only their titles.
-        system = mail_src.get(str(node.get(f"source_{side}_id")))
-        if system is not None:
-            out[f"source_{side}_title"] = _PLACEHOLDER[system]
+    _name_systems(out, node, mail_src)
     return out
+
+
+def _name_systems(
+    out: dict[str, Any], node: dict[str, Any], mail_src: dict[str, str]
+) -> None:
+    """The sides of a disagreement and a decision's policy carry only titles."""
+    for id_key, title_key in _TITLE_OF.items():
+        system = mail_src.get(str(node.get(id_key)))
+        if system is not None:
+            out[title_key] = _PLACEHOLDER[system]
 
 
 def _system(
@@ -163,7 +215,7 @@ def _system(
     """The withheld system this object points at, if any."""
     keys = [(mail_src, "source_id"), (mail_chunks, "chunk_id")]
     if "source_id" not in node:
-        keys.append((mail_src, "id"))
+        keys += [(mail_src, "id"), (mail_chunks, "id")]
     for ids, key in keys:
         value = node.get(key)
         if isinstance(value, str) and value in ids:
@@ -178,7 +230,43 @@ def redact_mail(conn: Any, payload: Any) -> Any:
     mail_src, mail_chunks = withheld_ids(conn, sources, chunks)
     if not mail_src and not mail_chunks:
         return payload
-    return _redact(payload, mail_src, mail_chunks)
+    payload = _redact(payload, mail_src, mail_chunks)
+    names = _file_names(conn, mail_src)
+    return _unname(payload, names) if names is not None else payload
+
+
+def _file_names(conn: Any, hidden: dict[str, str]) -> re.Pattern[str] | None:
+    """The withheld files' own names, which an answer's prose may repeat."""
+    rows = conn.execute(
+        "SELECT original_filename FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+        "AND provider_item_type IS NOT NULL",
+        (list(hidden),),
+    ).fetchall()
+    # Only a whole name with its ending: a bare word could be ordinary prose.
+    names = {r[0] for r in rows if r[0] and re.search(r"[^.]\.\w{1,8}$", r[0])}
+    if not names:
+        return None
+    longest_first = sorted(names, key=len, reverse=True)
+    return re.compile(
+        r"(?<!\w)(?:" + "|".join(map(re.escape, longest_first)) + r")(?!\w)", re.I
+    )
+
+
+def _unname(node: Any, names: re.Pattern[str]) -> Any:
+    """Take the names out of prose; what an open source itself says stays."""
+    if isinstance(node, str):
+        return names.sub("a file", node)
+    if isinstance(node, list):
+        return [_unname(v, names) for v in node]
+    if not isinstance(node, dict):
+        return node
+    own = any(k in node for k in ("id", "source_id", "chunk_id"))
+    return {
+        k: v
+        if k.endswith("title") or (own and k in RAW_KEYS)
+        else _unname(v, names)
+        for k, v in node.items()
+    }
 
 
 class MailPrivacyMiddleware(BaseHTTPMiddleware):

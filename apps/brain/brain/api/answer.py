@@ -101,9 +101,8 @@ class FeedbackBody(BaseModel):
 
     kind: Literal["wrong", "out_of_date", "incomplete"]
     note: str = Field(max_length=4000)
-    # The cited statement it is about, when the employee pointed at one.
-    chunk_id: uuid.UUID | None = None
-    quote: str = Field(default="", max_length=4000)
+    # The number of the citation it is about, when the employee pointed at one.
+    citation: int | None = Field(default=None, ge=1)
 
 
 @router.post("/answer/turns/{turn_id}/feedback")
@@ -117,9 +116,8 @@ def post_feedback(
     if not note:
         raise HTTPException(status_code=400, detail="say what is right")
     with get_pool().connection() as conn:
-        statement = (str(body.chunk_id), body.quote) if body.chunk_id else None
         note_id = record_feedback(
-            conn, str(turn_id), user.employee_id, body.kind, note, statement
+            conn, str(turn_id), user.employee_id, body.kind, note, body.citation
         )
         conn.commit()
     if note_id is None:

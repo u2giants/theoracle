@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from brain import llm
 from brain.config import get_settings
 from brain.meetings import sweep
 
@@ -82,7 +83,7 @@ def test_summarize_parses_flat_seat_json(monkeypatch: pytest.MonkeyPatch) -> Non
         return {"choices": [{"message": {"content": content}}]}
 
     monkeypatch.setattr(sweep, "stage_model", lambda *_a: "z-ai/glm-5.3-flash")
-    monkeypatch.setattr(sweep, "post_chat_with_rescue", fake_post)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", fake_post)
     assert sweep.summarize("x" * 100_000, get_settings()) == (
         "The team agreed who approves designs and when."
     )
@@ -94,7 +95,7 @@ def test_summarize_rejects_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     content = json.dumps({"summary": ""})
     monkeypatch.setattr(sweep, "stage_model", lambda *_a: "z-ai/glm-5.3-flash")
     monkeypatch.setattr(
-        sweep,
+        llm,
         "post_chat_with_rescue",
         lambda *_a, **_kw: {"choices": [{"message": {"content": content}}]},
     )

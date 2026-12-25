@@ -163,6 +163,14 @@ _CONCURRENT_INDEX = re.compile(
 )
 
 
+# #1920: labels written since sql/105 live in cmap.chunk_kind; older ones stay
+# in the passage row. The only way to read a label; alias the chunk table c.
+PASSAGE_KIND_SQL = (
+    "COALESCE((SELECT k.passage_kind FROM cmap.chunk_kind k "
+    "WHERE k.chunk_id = c.id), c.passage_kind)"
+)
+
+
 def run_sql(path: str | Path, settings: Settings | None = None) -> None:
     """Execute one SQL file against the database (used by migrations)."""
     cfg = settings if settings is not None else get_settings()

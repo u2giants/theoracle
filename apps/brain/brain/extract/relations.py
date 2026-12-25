@@ -43,12 +43,13 @@ from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
 from brain.contradictions import after_source_relations
-from brain.db import current_lane, get_pool
+from brain.db import PASSAGE_KIND_SQL, current_lane, get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
+from brain.intake import email_files
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.llm import (
     OPENAI_BASE_URL,
@@ -910,7 +911,7 @@ def _load_chunks(source_id: str) -> tuple[str, list[tuple[str, str, str | None]]
             "SELECT kind FROM cmap.source WHERE id = %s", (source_id,)
         ).fetchone()
         rows = conn.execute(
-            "SELECT id, text, passage_kind, locator FROM cmap.chunk "
+            f"SELECT id, text, {PASSAGE_KIND_SQL}, locator FROM cmap.chunk c "
             "WHERE source_id = %s ORDER BY ordinal",
             (source_id,),
         ).fetchall()
@@ -2094,6 +2095,8 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
         and not awaits_reply(source_id)
     )
     origin = _source_origin(source_id)
+    if origin == "email" and email_files.skip_unless_allowed(source_id):
+        return
     message_mode = bool(origin) and message_relations_chosen(settings)
     if message_mode:
         _PEOPLE_CONTEXT.set(_people_context(source_id))
