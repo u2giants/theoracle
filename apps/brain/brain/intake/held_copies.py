@@ -37,6 +37,7 @@ from brain.intake.retract import (
 )
 
 MAX_ITEMS = 300
+MAX_RESTORE = 50  # emails one job may change; 20 of each step are read by hand
 RELEASE_SECONDS = 900.0
 
 
@@ -103,10 +104,17 @@ _MAYBE_DELETED = (
     "FROM cmap.intake_thread t WHERE i.retracted_at IS NOT NULL AND t.origin = 'email' "
     "AND t.thread_key = i.thread_key AND t.verdict = 'kept')"
 )
+# A conversation closed as private, or for lack of a usable copy, stays closed.
+_CLOSED = (
+    "(SELECT 'conversation_closed' FROM cmap.intake_thread t "
+    "JOIN cmap.source s ON s.id = t.source_id WHERE t.origin = 'email' "
+    "AND t.thread_key = i.thread_key "
+    "AND (s.visibility_scope <> 'workspace' OR s.quarantine_reason IS NOT NULL))"
+)
 _COPIES_SQL = (
     "SELECT i.raw->'uniqueBody'->>'content', i.raw->'body'->>'content', "
     "lower(i.author_ref), o.mailbox, o.provider_id, COALESCE(f.state, 'fresh') = 'denied', "
-    f"o.removed_at IS NOT NULL, {_MAYBE_DELETED}, "
+    f"o.removed_at IS NOT NULL, COALESCE({_CLOSED}, {_MAYBE_DELETED}), "
     # Recording a copy again raises its revision, so a change while reading shows.
     "o.revision "
     "FROM cmap.intake_item i JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
@@ -183,9 +191,9 @@ def _differences(
     first_full: str | None = None
     if all(copy[6] for copy in copies):
         found.add("no_copy")
-    for stored, history, sender, mailbox, provider_id, denied, removed, deletion, _ in copies:
-        if deletion:
-            found.add(deletion)
+    for stored, history, sender, mailbox, provider_id, denied, removed, closed, _ in copies:
+        if closed:
+            found.add(closed)
         if removed:
             found.add("deleted_by_someone")
             continue
@@ -341,13 +349,17 @@ def release_held_copies(
     withdrawn: bool = False,
     act: bool = False,
     skip: Sequence[str] = (),
+    ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Release held emails whose every copy still matches what is stored, only if ``act``.
 
-    With ``withdrawn``, the ones the hold also withdrew. A released email is
-    stamped ``held_copy_released`` in its evidence, so the release can be found
-    and undone, and its conversation is rebuilt.
+    With ``withdrawn``, the ones the hold also withdrew. With ``ids``, no others;
+    a release needs them, at most ``MAX_RESTORE``.
+    A released email is stamped ``held_copy_released`` in its evidence, so the
+    release can be found and undone, and its conversation is rebuilt.
     """
+    if act and (ids is None or len(ids) > MAX_RESTORE):
+        raise ValueError(f"a restore needs a list of at most {MAX_RESTORE} ids")
     copies_sql = _COPIES_SQL + _HELD[withdrawn] + _COPIES_ORDER
     folders = _Folders(client)
 
@@ -358,7 +370,10 @@ def release_held_copies(
         return found, how, lambda: _release(pool, item_id, copies, copies_sql)
 
     name = "withdrawn_copy_release" if withdrawn else "held_copy_release"
-    return _batch(pool, name, _HELD[withdrawn], judge, limit=limit, after=after, act=act, skip=skip)
+    return _batch(
+        pool, name, _HELD[withdrawn], judge,
+        limit=limit, after=after, act=act, skip=skip, only=ids,
+    )
 
 
 def _release(pool: Any, item_id: str, proved: list[tuple[Any, ...]], copies_sql: str) -> bool:

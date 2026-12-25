@@ -7,6 +7,7 @@ import logging
 import re
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -199,6 +200,22 @@ def _still_held(db: Any) -> set[str]:
     return {r[0] for r in rows}
 
 
+def _all(db: Any) -> list[str]:
+    return sorted(_still_held(db))
+
+
+@pytest.mark.parametrize("mode", ["held_copy_release", "withdrawn_copy_release"])
+@pytest.mark.parametrize("ids", [None, [str(uuid4()) for _ in range(51)]])
+def test_a_restore_needs_a_short_list_of_ids(
+    db: Any, boxes: dict[str, Any], mode: str, ids: list[str] | None
+) -> None:
+    item = _held(db, "good", ["a"])
+    _run(mode=mode, ids=ids)  # a count may run without
+    with pytest.raises(ValueError, match="50 ids"):
+        _run(mode=mode, act=True, ids=ids)
+    assert _still_held(db) == {item}
+
+
 def test_only_an_email_whose_every_copy_matches_is_released(
     db: Any, boxes: dict[str, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -240,7 +257,7 @@ def test_only_an_email_whose_every_copy_matches_is_released(
     db.execute("DELETE FROM cmap.job")
     db.commit()
     with caplog.at_level(logging.INFO):
-        _run(limit=100, act=True)
+        _run(limit=100, act=True, ids=_all(db))
     saved = _saved(db)
     assert sorted(saved["released"]) == sorted(good)
     assert saved["held"] == bad
@@ -274,12 +291,58 @@ def test_a_released_conversation_is_usable_again(db: Any, boxes: dict[str, Any])
     db.commit()
     assert ingest.ingest_thread(db, "email", "back", "t", T0) == ("empty", 0)
     db.commit()
-    _run(act=True)
+    _run(act=True, ids=_all(db))
     assert ingest.ingest_thread(db, "email", "back", "t", T0)[0] == "versioned"
     assert db.execute(
         "SELECT s.retracted_at IS NULL FROM cmap.intake_thread t "
         "JOIN cmap.source s ON s.id = t.source_id"
     ).fetchone() == (True,)
+
+
+@pytest.mark.parametrize("mode", ["held_copy_release", "withdrawn_copy_release"])
+def test_only_the_named_emails_are_released(db: Any, boxes: dict[str, Any], mode: str) -> None:
+    named, other = _held(db, "named", ["a"]), _held(db, "other", ["a"])
+    wrong = _held(db, "wrong", ["words"])
+    if mode == "withdrawn_copy_release":
+        db.execute(
+            "UPDATE cmap.intake_item SET retracted_at = now(), "
+            "withdrawal_reason = 'unknown_legacy'"
+        )
+        db.execute("UPDATE cmap.intake_thread SET verdict = 'pending'")
+        db.commit()
+    _run(mode=mode, act=True, ids=[])
+    assert _still_held(db) == {named, other, wrong}
+    _run(mode=mode, act=True, ids=[named, wrong])
+    assert _saved(db, mode)["released"] == [named]
+    assert list(_saved(db, mode)["held"]) == [wrong]
+    assert _still_held(db) == {other, wrong}
+
+
+@pytest.mark.parametrize(
+    ("scope", "reason", "retracted", "held"),
+    [
+        ("workspace", None, False, False),
+        ("workspace", None, True, False),
+        ("restricted", "private_paper", False, True),
+        ("restricted", "private_paper", True, True),
+        ("quarantined", "no_usable_mail_copy", False, True),
+        ("restricted", None, False, True),
+    ],
+)
+def test_a_closed_conversation_keeps_its_email_closed(
+    db: Any, boxes: dict[str, Any], scope: str, reason: str | None, retracted: bool, held: bool
+) -> None:
+    item = _held(db, "x", ["a"])
+    db.execute(
+        "WITH s AS (INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref, visibility_scope, quarantine_reason, retracted_at) VALUES ('transcript', "
+        "'t', 'p', 'p', 1, 'email', 'x', %s, %s, CASE WHEN %s THEN now() END) RETURNING id) "
+        "UPDATE cmap.intake_thread SET source_id = s.id FROM s",
+        (scope, reason, retracted),
+    )
+    db.commit()
+    _run()
+    assert _saved(db)["held"] == ({item: ["conversation_closed"]} if held else {})
 
 
 def test_a_copy_that_arrives_during_the_check_stops_the_release(
@@ -297,7 +360,7 @@ def test_a_copy_that_arrives_during_the_check_stops_the_release(
         db.commit()
 
     boxes["hook"] = arrive
-    _run(act=True)
+    _run(act=True, ids=_all(db))
     assert _saved(db)["held"] == {item: ["changed_meanwhile"]}
     assert _still_held(db) == {item}
 
@@ -306,11 +369,11 @@ def test_release_continues_in_batches_and_stops_on_time(
     db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ids = sorted(_held(db, f"m{n}", ["a"]) for n in range(5))
-    _run(limit=2, act=True)
+    _run(limit=2, act=True, ids=_all(db))
     first = _saved(db)
     assert (first["released"], first["last_id"]) == (ids[:2], ids[1])
     monkeypatch.setattr(held_copies, "RELEASE_SECONDS", -1.0)
-    _run(after=first["last_id"], act=True)
+    _run(after=first["last_id"], act=True, ids=_all(db))
     stopped = _saved(db)
     assert (stopped["released"], stopped["last_id"]) == ([], ids[1])
     assert stopped["stopped_early"] is True
@@ -347,11 +410,11 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
     assert _still_held(db) == {item, erased, lost}
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
     with pytest.raises(ValueError):
-        _run(mode=mode, act=True, skip=[item[:8]])
-    _run(mode=mode, act=True, skip=[item.upper()])
+        _run(mode=mode, act=True, ids=_all(db), skip=[item[:8]])
+    _run(mode=mode, act=True, ids=_all(db), skip=[item.upper()])
     assert _saved(db, mode)["held"][item] == ["skipped"]
     assert _still_held(db) == {item, erased, lost}
-    _run(mode=mode, act=True)
+    _run(mode=mode, act=True, ids=_all(db))
     assert _saved(db, mode)["released"] == [item]
     assert _still_held(db) == {erased, lost}
     assert ingest.ingest_thread(db, "email", "w", "t", T0)[0] == "versioned"
@@ -512,7 +575,7 @@ def test_undo_takes_a_restored_email_out_of_search_answers_and_pages(
             (item,),
         )
         db.commit()
-    _run(mode=mode, act=True)
+    _run(mode=mode, act=True, ids=_all(db))
     assert _saved(db, mode)["released"] == [item]
     ingest.ingest_thread(db, "email", "u", "t", T0)
     source = db.execute("SELECT source_id::text FROM cmap.intake_thread").fetchone()[0]
@@ -562,13 +625,13 @@ def test_undo_takes_a_restored_email_out_of_search_answers_and_pages(
         text = storage_mod.get_storage().download(path).decode()
         assert "quokka" in text and "zebra" not in text
     for again in ("held_copy_release", "withdrawn_copy_release"):
-        _run(mode=again, act=True)
+        _run(mode=again, act=True, ids=_all(db))
         assert _saved(db, again)["released"] == []
 
 
 def test_undo_by_id_works_after_the_stamp_is_gone(db: Any, boxes: dict[str, Any]) -> None:
     item, other = _held(db, "x", ["a"]), _held(db, "y", ["a"])
-    _run(act=True)
+    _run(act=True, ids=_all(db))
     db.execute("UPDATE cmap.intake_item SET withdrawal_evidence = NULL")
     db.commit()
     _run(mode="restore_undo", act=True)
@@ -657,7 +720,7 @@ def test_a_changed_copy_during_the_check_stops_the_release(
         db.commit()
 
     boxes["hook"] = hook
-    _run(act=True)
+    _run(act=True, ids=_all(db))
     assert _saved(db)["held"] == {item: ["changed_meanwhile"]}
     assert _still_held(db) == {item}
 
@@ -667,7 +730,7 @@ def test_undo_reaches_a_restored_email_that_lost_its_last_copy(
 ) -> None:
     """#2419: the copy comes back later, and must not restore the email."""
     item = _held(db, "x", ["a"])
-    _run(act=True)
+    _run(act=True, ids=_all(db))
     mail_copies.remove_occurrence(
         db, "tenant-test", "box-a@example.test", "x-a", reason="folder_removal", evidence={}
     )
@@ -678,7 +741,7 @@ def test_undo_reaches_a_restored_email_that_lost_its_last_copy(
     db.commit()
     assert _still_held(db) == {item}
     for mode in ("held_copy_release", "withdrawn_copy_release"):
-        _run(mode=mode, act=True)
+        _run(mode=mode, act=True, ids=_all(db))
         assert _saved(db, mode)["released"] == []
 
 

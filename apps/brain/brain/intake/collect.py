@@ -2118,7 +2118,7 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
             else:
                 report = held_copies.release_held_copies(
                     pool, client, withdrawn=mode == "withdrawn_copy_release",
-                    act=act, skip=skip, **kw,
+                    act=act, skip=skip, ids=payload.get("ids"), **kw,
                 )
         logger.info("intake_collect: %s", report)
         return
