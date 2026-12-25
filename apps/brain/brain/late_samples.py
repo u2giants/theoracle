@@ -25,7 +25,7 @@ import statistics
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -279,10 +279,10 @@ def read_designflow(settings: Settings, since: date) -> tuple[list[Sample], Stag
             sample = build_sample(item_id, sku, description, by_item[item_id])
             if sample is None or sample.photos < since:
                 continue
-            sample.merch = merch
             sent_at = parse_event_date(sent) if sent else None
-            sample.files_sent = sent_at.date() if sent_at else None
-            samples.append(sample)
+            samples.append(replace(  # a new Sample, so its files date is checked
+                sample, merch=merch, files_sent=sent_at.date() if sent_at else None
+            ))
         skus = [s.sku for s in samples]
         ordered: dict[str, date] = dict(src.execute(ORDERS_SQL, {"skus": skus}).fetchall())
         factories: dict[str, str] = dict(src.execute(FACTORIES_SQL, (skus,)).fetchall())

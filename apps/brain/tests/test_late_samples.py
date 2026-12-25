@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -243,10 +244,38 @@ def test_designflows_own_files_date_wins_over_the_mail() -> None:
     assert ls.judge(recorded, read(None), DAYS).step == "files_sent"
 
 
-@pytest.mark.parametrize("sent", [d(25), d(28, 2)])
-def test_a_recorded_files_date_from_another_round_is_ignored(sent: date) -> None:
-    item = sample(d(24), files_sent=sent)
-    assert item.files_sent is None  # so it also counts as not recorded
+@pytest.mark.parametrize(
+    ("sent", "kept"), [("2026-03-25", None), ("2026-02-28", None), ("2026-03-04", d(4))]
+)
+def test_a_recorded_files_date_from_another_round_is_ignored(
+    monkeypatch: pytest.MonkeyPatch, sent: str, kept: date | None
+) -> None:
+    rows = {
+        ls.STAGE_DAYS_SQL: [(*stage, scope, n) for stage, by in DAYS.items()
+                            for scope, n in by.items()],
+        ls.RECORDS_SQL: [(1, "Concept Submitted", "2026-03-01", "POP"),
+                         (1, "Concept Approved", "2026-03-03", "Marvel"),
+                         (1, ls.PHOTOS, "2026-03-24", "")],
+        ls.ITEMS_SQL: [(1, SKU, "Canvas", "Wall", sent)],
+    }
+
+    class Source:
+        read_only = False
+
+        def __enter__(self) -> Source:
+            return self
+
+        def __exit__(self, *_: object) -> None: ...
+
+        def execute(self, sql: str, _: Any = None) -> Any:
+            return SimpleNamespace(fetchall=lambda: rows.get(sql, []))
+
+    monkeypatch.setattr(ls.psycopg, "connect", lambda *_, **__: Source())
+    settings: Any = SimpleNamespace(order_history_database_url="db")
+    ((item,), _) = ls.read_designflow(settings, d(1))
+    assert (item.files_sent, item.merch) == (kept, "Wall")
+    if kept:
+        return
     assert ls.judge(item, read(None), DAYS).step == "cause_not_known"
     assert ls.judge(item, read(d(4)), DAYS).step == "factory"
 
