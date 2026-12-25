@@ -14,6 +14,7 @@ import pytest
 from brain import storage as storage_mod
 from brain.db import run_sql
 from brain.intake import collect, held_copies, ingest, mail_copies
+from brain.intake.private_talk import Cut
 from brain.migrate import SQL_DIR
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
@@ -97,7 +98,22 @@ def test_a_copy_with_its_own_tracking_links_is_not_a_conflict(
 
 
 @pytest.fixture
-def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def privacy_checks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The private-talk check finds nothing; the origins it was asked about."""
+    asked: list[str] = []
+
+    def nothing_private(_conn: Any, turns: list[Any], origin: str) -> Cut:
+        asked.append(origin)
+        return Cut(turns, 0)
+
+    monkeypatch.setattr(ingest, "drop_private", nothing_private)
+    return asked
+
+
+@pytest.fixture
+def boxes(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, privacy_checks: list[str]
+) -> dict[str, Any]:
     """What each mailbox answers; ``asked`` lists the requests."""
     db.execute(
         "TRUNCATE cmap.mail_occurrence, cmap.mailbox_freshness, "
@@ -260,7 +276,9 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         assert not [word for word in PRIVATE if word.lower() in text.lower()]
 
 
-def test_a_released_conversation_is_usable_again(db: Any, boxes: dict[str, Any]) -> None:
+def test_a_released_conversation_is_usable_again(
+    db: Any, boxes: dict[str, Any], privacy_checks: list[str]
+) -> None:
     """The live state: the source went with a withdrawal that was later disproved."""
     item = _held(db, "back", ["a"])
     db.execute("UPDATE cmap.intake_item SET restricted_review = false WHERE id = %s", (item,))
@@ -275,7 +293,9 @@ def test_a_released_conversation_is_usable_again(db: Any, boxes: dict[str, Any])
     assert ingest.ingest_thread(db, "email", "back", "t", T0) == ("empty", 0)
     db.commit()
     _run(act=True)
+    assert privacy_checks == []
     assert ingest.ingest_thread(db, "email", "back", "t", T0)[0] == "versioned"
+    assert privacy_checks == ["email"]
     assert db.execute(
         "SELECT s.retracted_at IS NULL FROM cmap.intake_thread t "
         "JOIN cmap.source s ON s.id = t.source_id"
@@ -319,7 +339,7 @@ def test_release_continues_in_batches_and_stops_on_time(
 
 
 def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
-    db: Any, boxes: dict[str, Any]
+    db: Any, boxes: dict[str, Any], privacy_checks: list[str]
 ) -> None:
     mode = "withdrawn_copy_release"
     db.execute(
@@ -354,7 +374,9 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
     _run(mode=mode, act=True)
     assert _saved(db, mode)["released"] == [item]
     assert _still_held(db) == {erased, lost}
+    assert privacy_checks == []
     assert ingest.ingest_thread(db, "email", "w", "t", T0)[0] == "versioned"
+    assert privacy_checks == ["email"]
     assert _usable_thread(db, "w")
 
 
