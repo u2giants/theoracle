@@ -442,3 +442,30 @@ def test_muse_ember_sub_seats_fallback_and_override(
     finally:
         seats_mod.clear_cache()
 
+
+
+def test_frontier_sends_its_own_stage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refused report or recommendation must use that job's backup (#2101)."""
+    from brain import llm
+    from brain.resolve import resolve as resolve_mod
+
+    sent: list[tuple[str, str]] = []
+
+    def record(payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        sent.append((payload["model"], kwargs["stage"]))
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    monkeypatch.setattr(resolve_mod, "stage_model", lambda _s, stage: f"test/{stage}")
+    monkeypatch.setattr(llm, "post_chat_with_rescue", record)
+    settings = get_settings()
+    reports = _Frontier(settings, "reports")
+    reports.ask("x")
+    _Frontier(settings, "recommend").ask("x")
+    _Frontier(settings).ask("x")
+    reports.ask("x")
+    assert sent == [
+        ("test/reports", "reports"),
+        ("test/recommend", "recommend"),
+        ("test/resolve", "resolve"),
+        ("test/reports", "reports"),
+    ]

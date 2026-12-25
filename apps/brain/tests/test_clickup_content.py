@@ -2292,7 +2292,6 @@ def test_content_recovery_assign_functions_no_clickup_token(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """assign_functions=True tags unassigned ready ClickUp content sources without ClickUp API calls."""
-    from brain import function_assign as fa_mod
     from brain.config import Settings, get_settings
     from brain.intake import collect
 
@@ -2336,7 +2335,7 @@ def test_content_recovery_assign_functions_no_clickup_token(
             "usage": {"total_tokens": 10},
         }
 
-    monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
+    monkeypatch.setattr("brain.llm.post_chat_with_rescue", fake_post_rescue)
     settings = Settings(
         database_url=str(db.info.dsn),
         clickup_api_token=None,
@@ -2364,7 +2363,6 @@ def test_content_recovery_assign_functions_targets_task_threads(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With task_ids, assign_functions also tags those task threads' untagged chunks only."""
-    from brain import function_assign as fa_mod
     from brain.config import Settings, get_settings
     from brain.intake import collect
 
@@ -2409,7 +2407,7 @@ def test_content_recovery_assign_functions_targets_task_threads(
             "usage": {"total_tokens": 10},
         }
 
-    monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
+    monkeypatch.setattr("brain.llm.post_chat_with_rescue", fake_post_rescue)
     settings = Settings(
         database_url=str(db.info.dsn),
         clickup_api_token=None,

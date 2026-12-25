@@ -44,9 +44,9 @@ from brain.llm import (
     mark_non_retryable,
     message_content,
     parse_json_reply,
-    post_chat_with_rescue,
 )
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -120,19 +120,17 @@ def _post_chat(
     model = stage_model(settings, stage)
     if model is None:
         raise DecisionsError(f"no model configured for seat {stage}")
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        stage,
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=DecisionsError,
         label="decisions",
-        stage=stage,
     )
 
 

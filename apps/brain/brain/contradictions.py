@@ -42,9 +42,10 @@ from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.insights import insight_shown_sql
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -135,19 +136,17 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         raise ContradictionError(
             "no model on the contradictions seat (BRAIN_FRONTIER_MODEL)"
         )
-    return post_chat_json_body(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        "contradictions",
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=ContradictionError,
         label="contradiction compare",
-        stage="contradictions",
         parse=parse_contradiction_json,
     )
 
