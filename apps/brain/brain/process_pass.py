@@ -1303,7 +1303,8 @@ def handle_process_pass(job: dict[str, Any]) -> None:
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
                 (Json(stats), job_id),
             )
-            if stats["left"] and not stats["failed"] and not payload.get("limit"):
+            one_off = source_id or payload.get("limit")
+            if stats["left"] and not stats["failed"] and not one_off:
                 conn.execute(
                     "SELECT pg_advisory_xact_lock(hashtext('cmap.process_pass.next'))"
                 )
