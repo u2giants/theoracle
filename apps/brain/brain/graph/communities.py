@@ -67,6 +67,7 @@ from brain.contradictions import (
     MAX_DISAGREEMENTS,
     disagreement_lines,
     gap_target,
+    question_shown_sql,
 )
 from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
@@ -81,6 +82,7 @@ from brain.lang import detect_language, looks_english
 from brain.mail_privacy import withheld_ids
 from brain.own_words import SourceTexts, Texts, folded, reword
 from brain.questions import pause_job_thread
+from brain.resolve.index import get_entity_vector_cache
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
 
@@ -101,7 +103,6 @@ RESOLUTION_L0 = 1.0
 MIN_COMMUNITY = 3
 MAX_MERGED_COMMUNITY = 60
 MAX_COMMUNITY = 150
-ENTITY_VECTOR_BATCH_SIZE = 2_500
 # #1921: measured inputs reach 48,000 tokens (topics) and about 45,000
 # (departments); under this they are read whole, which also costs less than
 # summarising them first. The report model accepts far more.
@@ -769,19 +770,29 @@ def _function_buckets(
 
 
 def _saved_clusters(
-    conn: psycopg.Connection, graph_version: int, buckets: list[dict[str, Any]]
+    conn: psycopg.Connection,
+    graph_version: int,
+    buckets: list[dict[str, Any]],
+    build_since: str | None = None,
 ) -> list[dict[str, Any]] | None:
-    """The grouping an unfinished build of this map version saved, if any (#1921).
+    """The grouping an unfinished build saved, if any (#1921).
 
-    Function assignments can change without a new graph version. Reuse only
-    when every current entity/function pair appears exactly once.
+    A restart of the build that saved it (saved since ``build_since``) goes on
+    with it: names that moved, came or went wait for the next build, or ingestion
+    would make every restart group again. Names no longer on the map leave it.
+    Another build reuses it only for the same map version, when every current
+    entity/function pair appears exactly once.
     """
     row = conn.execute(
-        "SELECT clusters FROM cmap.community_clustering WHERE graph_version = %s "
-        "AND saved_at > now() - interval '24 hours'",
-        (graph_version,),
+        "SELECT clusters, graph_version = %s AND saved_at > now() - interval '24 hours', "
+        "saved_at >= %s::timestamptz FROM cmap.community_clustering",
+        (graph_version, build_since),
     ).fetchone()
     if row is None:
+        return None
+    if row[2]:
+        return _resumed_clusters(row[0], buckets)
+    if not row[1]:
         return None
     by_function = {
         bucket["function_id"]: (bucket, {node["id"]: node for node in bucket["nodes"]})
@@ -806,6 +817,28 @@ def _saved_clusters(
         )
     if any(remaining for _, remaining in by_function.values()):
         return None
+    return clusters
+
+
+def _resumed_clusters(
+    saved: list[Any], buckets: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """A build's own saved grouping, over the names that are still on the map."""
+    nodes = {node["id"]: node for bucket in buckets for node in bucket["nodes"]}
+    names = {bucket["function_id"]: bucket["function_name"] for bucket in buckets}
+    names.setdefault(None, None)
+    clusters: list[dict[str, Any]] = []
+    for function_id, member_ids in saved:
+        kept = [entity_id for entity_id in member_ids if entity_id in nodes]
+        if kept and function_id in names:
+            clusters.append(
+                {
+                    "function_id": function_id,
+                    "function_name": names[function_id],
+                    "member_ids": kept,
+                    "members": [nodes[entity_id] for entity_id in kept],
+                }
+            )
     return clusters
 
 
@@ -1260,49 +1293,6 @@ def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
             )
             for entity_id, source_id in cursor:
                 out.setdefault(str(entity_id), set()).add(str(source_id))
-    return out
-
-
-def _entity_vectors(
-    conn: psycopg.Connection, entity_ids: Sequence[str] | None = None
-) -> dict[str, Any]:
-    """Entity id -> embedding, for folding entities no edge or source can reach.
-
-    float32, as the database stores them: all departments share these (#1890).
-    """
-    out: dict[str, Any] = {}
-    if entity_ids is not None:
-        ids = list(entity_ids)
-        for offset in range(0, len(ids), ENTITY_VECTOR_BATCH_SIZE):
-            pause_job_thread()  # a live question comes first (#1920)
-            rows = conn.execute(
-                "SELECT id::text, embedding::text FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
-                (ids[offset : offset + ENTITY_VECTOR_BATCH_SIZE],),
-            ).fetchall()
-            for entity_id, raw in rows:
-                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float32)
-    else:
-        last_id: str | None = None
-        while True:
-            if last_id is None:
-                rows = conn.execute(
-                    "SELECT id::text, embedding::text FROM cmap.entity "
-                    "WHERE embedding IS NOT NULL ORDER BY id LIMIT %s",
-                    (ENTITY_VECTOR_BATCH_SIZE,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT id::text, embedding::text FROM cmap.entity "
-                    "WHERE embedding IS NOT NULL AND id > %s::uuid "
-                    "ORDER BY id LIMIT %s",
-                    (last_id, ENTITY_VECTOR_BATCH_SIZE),
-                ).fetchall()
-            if not rows:
-                break
-            for entity_id, raw in rows:
-                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float32)
-            last_id = str(rows[-1][0])
     return out
 
 
@@ -2587,6 +2577,7 @@ def _store_open_questions(
     conn: psycopg.Connection,
     report: dict[str, Any],
     entity_ids: list[str],
+    source_ids: list[str],
     frontier: _Frontier,
     settings: Settings,
     seen: set[str],
@@ -2601,6 +2592,7 @@ def _store_open_questions(
     return _store_open_questions_chunk(
         conn,
         [(report, entity_ids)],
+        [source_ids],
         frontier,
         settings,
         seen,
@@ -2611,6 +2603,7 @@ def _store_open_questions(
 def _store_open_questions_chunk(
     conn: psycopg.Connection,
     entries: list[tuple[dict[str, Any], list[str]]],
+    sources: list[list[str]],
     frontier: _Frontier,
     settings: Settings,
     seen: set[str],
@@ -2622,8 +2615,10 @@ def _store_open_questions_chunk(
         conn, entries, frontier, settings, seen, departments=departments
     )
     return sum(
-        _insert_open_questions(conn, report, entity_ids, questions)
-        for (report, entity_ids), questions in zip(entries, chosen, strict=True)
+        _insert_open_questions(conn, report, entity_ids, source_ids, questions)
+        for (report, entity_ids), source_ids, questions in zip(
+            entries, sources, chosen, strict=True
+        )
     )
 
 
@@ -2709,18 +2704,44 @@ def _prepare_open_questions(
     ]
 
 
+def _shown_quote_sources(
+    cluster: dict[str, Any], quotes_by_entity: dict[str, list[tuple[Any, ...]]]
+) -> set[str]:
+    """The documents quoted in a topic's prompt, picked as ``_context_l0_lines`` does."""
+    rows = [q for eid in cluster["member_ids"] for q in quotes_by_entity.get(eid, ())]
+    return {item["source_id"] for item in _pick_quotes_from_rows(rows)}
+
+
+def _question_sources(
+    report: dict[str, Any], shown: Iterable[str], valid_sources: set[str]
+) -> list[str]:
+    """The documents a report's questions can come from (#2342).
+
+    Those its findings name and those its prompt showed: quotes for a topic,
+    the findings of the reports below for a department or the company. Not every
+    document of every member, thousands of them, or any withdrawal would hide
+    the question. The report itself follows those, and writing it again
+    replaces its questions.
+    """
+    return sorted((_cited(report.get("findings")) | set(shown)) & valid_sources)
+
+
 def _insert_open_questions(
     conn: psycopg.Connection,
     report: dict[str, Any],
     entity_ids: list[str],
+    source_ids: list[str],
     questions: list[tuple[str, dict[str, Any]]],
 ) -> int:
-    """Write one report's prepared questions; the caller commits."""
+    """Write one report's prepared questions; the caller commits.
+
+    ``source_ids`` (``_question_sources``) decide who is shown a question.
+    """
     for question, verdict in questions:
         conn.execute(
             "INSERT INTO cmap.open_question "
-            "(question, why, entity_ids, state, priority, suggested_person, department) "
-            "VALUES (%s, %s, %s, 'open', %s, %s, %s)",
+            "(question, why, entity_ids, state, priority, suggested_person, department, "
+            "source_ids) VALUES (%s, %s, %s, 'open', %s, %s, %s, %s::uuid[])",
             (
                 question,
                 report["title"],
@@ -2728,6 +2749,7 @@ def _insert_open_questions(
                 verdict["importance"],
                 verdict["person"] or None,
                 verdict["department"],
+                source_ids,
             ),
         )
     return len(questions)
@@ -2749,11 +2771,13 @@ def _refresh_open_questions(
     vetted again: answered or unimportant ones go, and each area keeps at most
     ``MAX_QUESTIONS_PER_AREA``. Contradiction gaps are independent of report
     areas and are vetted once an eligible evidence contributor is available.
-    A question the check could not judge stays as it is.
+    A question the check could not judge stays as it is, and so does a hidden
+    one of a kept area: its words are not sent to the model (#2342).
     """
+    shown_sql, _ = question_shown_sql("q")
     rows = conn.execute(
-        "SELECT id::text, question, entity_ids, starts_with(why, %s), skipped_by "
-        "FROM cmap.open_question "
+        "SELECT id::text, question, entity_ids, starts_with(why, %s), skipped_by, "
+        f"{shown_sql} FROM cmap.open_question q "
         "WHERE state = 'open' AND target_employee_id IS NULL AND created_at < %s "
         "ORDER BY created_at, id",
         (GAP_WHY_PREFIX, run_started),
@@ -2761,9 +2785,11 @@ def _refresh_open_questions(
     retire: list[str] = []
     areas: dict[tuple[frozenset[str], bool], list[tuple[str, str, list[str]]]] = {}
     gap_targets: dict[str, tuple[str | None, str | None, str]] = {}
-    for qid, question, ids, is_gap, skipped_by in rows:
+    for qid, question, ids, is_gap, skipped_by, shown in rows:
         entity_ids = [str(item) for item in (ids or [])]
         key = frozenset(entity_ids)
+        if not shown and (is_gap or key in kept_sets):
+            continue
         if is_gap:
             department, person, target = gap_target(conn, entity_ids, [])
             if target is None or target in {str(item) for item in skipped_by}:
@@ -3239,7 +3265,9 @@ def _repair_reports(conn: psycopg.Connection) -> None:
     compose_fallbacks(conn)
 
 
-def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa: C901 - over the limit before the check existed
+def run_communities(  # noqa: C901 - over the limit before the check existed
+    settings: Settings | None = None, *, build_since: str | None = None
+) -> dict[str, Any]:
     """Detect communities and write their reports at levels 0, 1 and 2.
 
     Level 0 is Leiden per function bucket, level 1 is one report per function
@@ -3315,13 +3343,22 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         conn.commit()
         source_texts = SourceTexts()
         _reword_stored(conn, source_texts, cfg, stats)
-        # The bulk reads pass the role's 2-minute limit under load (#1921).
-        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+        def _end_read() -> None:
+            # Each statement already sees its own moment (read committed), so
+            # nothing needs one transaction. An open one holds up index builds
+            # and vacuum for as long as the grouping runs (#1921).
+            conn.commit()
+            # The bulk reads pass the role's 2-minute limit under load (#1921).
+            conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+
+        _end_read()
         nodes = _load_entities(conn)
         if not nodes:
             stats.update(frontier.usage)
             return stats
+        _end_read()
         edges = _load_edges(conn)
+        _end_read()
         # What a finding may cite, and the wider set a stored report may rest on.
         source_rows = conn.execute(
             f"SELECT s.id, s.map_eligible FROM cmap.source s WHERE {TRACKED_SOURCE_SQL}"
@@ -3330,7 +3367,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         tracked_sources = {str(row[0]) for row in source_rows}
         entity_ids = [node["id"] for node in nodes]
         cluster_edges = _clustering_edges(edges)
+        _end_read()
         entity_sources = _entity_sources(conn)
+        _end_read()
         names = {node["id"]: node["name"] for node in nodes}
         function_names = _function_names(conn)
         hash_index = _load_content_hash_index(conn)
@@ -3354,24 +3393,19 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         # Level 0: one Leiden pass per function bucket — an entity assigned to
         # several functions appears in one cluster per function. Cache fetched
         # embeddings across buckets so multi-function entities are loaded once.
-        saved = _saved_clusters(conn, graph_version, buckets)
+        saved = _saved_clusters(conn, graph_version, buckets, build_since)
         stats["clustering_reused"] = int(saved is not None)
         clusters: list[dict[str, Any]] = saved or []
         if saved is None:
-            vector_cache: dict[str, list[float] | None] = {}
+            vectors: dict[str, Any] | None = None
 
-            def _load_bucket_vectors(ids: list[str]) -> dict[str, list[float]]:
-                missing = [eid for eid in ids if eid not in vector_cache]
-                if missing:
-                    loaded = _entity_vectors(conn, missing)
-                    for eid in missing:
-                        vector_cache[eid] = loaded.get(eid)
-                return {
-                    eid: vec
-                    for eid in ids
-                    if (vec := vector_cache.get(eid)) is not None
-                }
+            def _load_bucket_vectors(ids: list[str]) -> dict[str, Any]:
+                nonlocal vectors
+                if vectors is None:
+                    vectors = get_entity_vector_cache(cfg).load_all(cfg)
+                return {eid: vectors[eid] for eid in ids if eid in vectors}
 
+            conn.commit()  # grouping is long and reads nothing but the vectors
             for bucket in buckets:
                 pause_job_thread()
                 bucket_ids = [member["id"] for member in bucket["nodes"]]
@@ -3797,7 +3831,13 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                     }
                 )
                 open_questions = _insert_open_questions(
-                    conn, report, cluster["member_ids"], questions
+                    conn,
+                    report,
+                    cluster["member_ids"],
+                    _question_sources(
+                        report, _shown_quote_sources(cluster, quotes_by_entity), valid_sources
+                    ),
+                    questions,
                 )
                 # One commit per report and its questions: a withdrawn source or
                 # a restart costs only what is not yet committed (#1921).
@@ -3999,6 +4039,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 conn,
                 report,
                 member_ids,
+                _question_sources(
+                    report, (sid for c in available for sid in c["source_ids"]), valid_sources
+                ),
                 frontier,
                 cfg,
                 seen_questions,
@@ -4180,6 +4223,11 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                     conn,
                     company,
                     entity_ids,
+                    _question_sources(
+                        company,
+                        (sid for c in company_inputs for sid in c["source_ids"]),
+                        valid_sources,
+                    ),
                     frontier,
                     cfg,
                     seen_questions,
@@ -4324,8 +4372,16 @@ def _enqueue_recommend() -> None:
 
 def handle_communities(job: dict[str, Any]) -> None:
     """Job ``communities``: Leiden levels 0-2 and one report per community."""
-    stats = run_communities()
     job_id = job.get("id")
+    # When this build began: restarts and continuations keep its grouping.
+    build_since = (job.get("payload") or {}).get("build_since")
+    if build_since is None and job_id is not None:
+        with get_pool().connection() as conn:
+            row = conn.execute(
+                "SELECT created_at::text FROM cmap.job WHERE id = %s", (job_id,)
+            ).fetchone()
+        build_since = row[0] if row else None
+    stats = run_communities(build_since=build_since)
     if job_id is not None:
         with get_pool().connection() as conn:
             conn.execute(
@@ -4339,6 +4395,12 @@ def handle_communities(job: dict[str, Any]) -> None:
     if stats.get("l0_deferred") and stats["l0_completed"] and (
         previous_remaining is None or remaining < previous_remaining
     ):
-        _enqueue_communities({"continuation_of": str(job_id), "l0_remaining": remaining})
+        _enqueue_communities(
+            {
+                "continuation_of": str(job_id),
+                "l0_remaining": remaining,
+                "build_since": build_since,
+            }
+        )
     # Step 13: recommendations run after every communities pass.
     _enqueue_recommend()

@@ -66,12 +66,17 @@ def written_from_visible_sql(
 
     Its words mix all of them, so one withdrawn source hides it. An empty
     ``source_ids`` passes: where that means "not known", check it as well.
+
+    A source that only gave way to a newer copy still counts while this employee
+    may open that copy (``replaced_visible_sql``).
     """
     vis_sql, vis_params = source_visible_sql("seen", employee_id)
+    newer_sql, newer_params = replaced_visible_sql("used.id", employee_id)
     return (
         f"NOT EXISTS (SELECT 1 FROM unnest({alias}.source_ids) used(id) WHERE NOT EXISTS ("
-        f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}))",
-        vis_params,
+        f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}) "
+        f"AND NOT {newer_sql})",
+        vis_params + newer_params,
     )
 
 

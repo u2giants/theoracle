@@ -1944,7 +1944,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
             return loaded
 
         # Only now: the names above are linked before a load that can be long.
-        with get_pool().connection() as conn:
+        with vec_cache.load_lock, get_pool().connection() as conn:
             vec_cache.sync(conn, index.entity_vector_version)
 
         # Phase 3: intra-batch deduplication by (entity_type, normalized_name).

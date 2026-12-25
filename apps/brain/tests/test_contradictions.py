@@ -1239,6 +1239,134 @@ def test_old_conflict_questions_get_their_documents_or_stay_hidden(
     assert shown == {"Ordinary?"}
 
 
+# ------------------------------------ questions written from a report (#2342)
+
+
+def _report_question(db: Any, person: str, sources: list[str]) -> str:
+    """The question a department report stores, with the documents it can come from."""
+    db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('licensing', 'Licensing') "
+        "ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, active = true"
+    )
+    question = f"Who decides after \u201c{HIDDEN_QUOTE}\u201d?"
+    verdict = {"importance": 4, "person": "", "department": "Licensing"}
+    communities._insert_open_questions(
+        db, {"title": "Licensing report"}, [person], sources, [(question, verdict)]
+    )
+    db.commit()
+    return question
+
+
+def _shown(db: Any, employee_id: str, person: str) -> list[str]:
+    found = [q["question"] for q in _questions(db, employee_id, [person])]
+    db.commit()
+    return found
+
+
+def test_a_report_question_follows_each_document_it_can_come_from(
+    db: Any,
+    client: Any,
+    user_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    person, note = _seed_conflict(db)
+    guide = _source_id(db, "Open approval guide")
+    question = _report_question(db, person, [guide, note])
+    page = "/map/functions/licensing"
+    assert HIDDEN_QUOTE in client.get(page, headers=user_headers).text
+    _narrow(db, note, "restricted", [EMPLOYEE_ID])
+    assert HIDDEN_QUOTE in client.get(page, headers=user_headers).text
+    assert _shown(db, EMPLOYEE_ID, person) == [question]
+    assert HIDDEN_QUOTE not in client.get(page, headers=admin_headers).text
+    assert HIDDEN_QUOTE not in client.get("/interview/overview", headers=admin_headers).text
+    assert HIDDEN_QUOTE not in client.get("/map/functions", headers=user_headers).text
+    assert _shown(db, ADMIN_ID, person) == []
+
+    # Its words are not sent to the model either, and it is still waiting.
+    def _no_model(*_: Any, **__: Any) -> Any:
+        raise AssertionError("a hidden question reached the model")
+
+    monkeypatch.setattr(communities, "_vet_question_groups", _no_model)
+    now = db.execute("SELECT now() + interval '1 hour'").fetchone()[0]
+    frontier, settings = _Frontier(get_settings(), "reports"), get_settings()
+    kept = {frozenset([person])}
+    assert communities._refresh_open_questions(db, now, kept, frontier, settings) == 0
+
+    _narrow(db, note, "workspace", [])
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (note,))
+    db.commit()
+    assert _shown(db, EMPLOYEE_ID, person) == []
+    assert HIDDEN_QUOTE not in client.get(page, headers=user_headers).text
+    # Its area was written again: the old question goes, hidden or not.
+    assert communities._refresh_open_questions(db, now, set(), frontier, settings) == 1
+
+
+def _source_id(db: Any, title: str) -> str:
+    row = db.execute("SELECT id::text FROM cmap.source WHERE title = %s", (title,)).fetchone()
+    return str(row[0])
+
+
+def test_question_sources_are_the_findings_and_what_the_prompt_showed() -> None:
+    report = {"findings": [{"source_ids": ["a", "gone"]}, {"source_ids": ["b"]}]}
+    known = {"a", "b", "c", "member-only"}
+    assert communities._question_sources(report, ["c", "b"], known) == ["a", "b", "c"]
+
+
+def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None:
+    person, note = _seed_conflict(db)
+    guide = _source_id(db, "Open approval guide")
+    closed = _seed_source(db, "Closed note", "2026-03-01")
+    _narrow(db, closed, "restricted", [ADMIN_ID])
+    findings = json.dumps([{"text": "x", "source_ids": [guide]}])
+    for title, used in (
+        ("Known report", [guide, note]), ("Twice", [guide]), ("Twice", [guide]),
+        ("Partly closed", [guide, closed]),
+    ):
+        db.execute(
+            "INSERT INTO cmap.community (level, title, report_md, findings, entity_ids, "
+            "graph_version, source_ids) VALUES (0, %s, '# x', %s, ARRAY[%s::uuid], 1, "
+            "%s::uuid[])",
+            (title, findings, person, used),
+        )
+    role = "role change detected by the directory or role lifting"
+    for question, why in (
+        ("Known?", "Known report"), ("Two reports?", "Twice"), ("Gone?", "Gone report"),
+        ("Closed?", "Partly closed"),
+        ("Moved?", role), ("Conflict?", "Sources disagree: x"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.open_question (question, why, entity_ids) "
+            "VALUES (%s, %s, ARRAY[%s::uuid])",
+            (question, why, person),
+        )
+    db.commit()
+    for _ in range(2):
+        run_sql(SQL_DIR / "136_report_question_sources.sql")
+    stored = dict(
+        db.execute("SELECT question, source_ids::text[] FROM cmap.open_question").fetchall()
+    )
+    db.commit()
+    assert stored == {
+        "Known?": [guide], "Two reports?": [], "Gone?": [], "Closed?": [], "Moved?": None,
+        "Conflict?": None,
+    }
+    assert set(_shown(db, EMPLOYEE_ID, person)) == {"Known?", "Moved?"}
+
+
+def test_a_question_of_unknown_origin_takes_the_documents_of_its_conflict(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    person, note = _seed_conflict(db)
+    question = _seed_question(db, monkeypatch, person, note)
+    db.execute("UPDATE cmap.open_question SET source_ids = '{}', why = 'Gone report'")
+    db.commit()
+    assert _shown(db, EMPLOYEE_ID, person) == []
+    assert cx._write_gap(db, question, HIDDEN_SUMMARY, [person], [note]) is False
+    db.commit()
+    assert _shown(db, EMPLOYEE_ID, person) == [question]
+
+
 # ------------------------------------- stored shared text on narrowing (#2148)
 
 
@@ -1313,3 +1441,44 @@ def test_a_returning_question_takes_the_reason_of_its_own_documents(
     assert not cx._write_gap(db, question, "later reason", [person], [note])
     rows = db.execute("SELECT why, source_ids::text[] FROM cmap.open_question").fetchall()
     assert rows == [("Sources disagree: new reason", [note])]
+
+
+def test_a_file_replaced_by_a_newer_copy_does_not_hide_a_question(db: Any) -> None:
+    """#2342: only a real withdrawal or a closed copy hides the text."""
+    person, _ = _seed_conflict(db)
+
+    def copy(title: str, *, gone: bool) -> str:
+        sid = _seed_source(db, title, "2026-03-01")
+        db.execute(
+            "UPDATE cmap.source SET retracted_at = CASE WHEN %s THEN now() END WHERE id = %s",
+            (gone, sid),
+        )
+        return sid
+
+    old = copy("Price list v1", gone=True)
+    db.execute(
+        "INSERT INTO cmap.open_question (question, why, entity_ids, source_ids) "
+        "VALUES ('Who sets the price?', 'Pricing', ARRAY[%s::uuid], ARRAY[%s::uuid])",
+        (person, old),
+    )
+    db.commit()
+
+    def shown() -> bool:
+        sql, params = cx.question_shown_sql("q", EMPLOYEE_ID)
+        return db.execute(
+            f"SELECT {sql} FROM cmap.open_question q WHERE q.why = 'Pricing'", params
+        ).fetchone()[0]
+
+    assert not shown()  # withdrawn, with no newer copy
+    new = copy("Price list v2", gone=False)
+    db.commit()
+    assert not shown()  # a live file that did not take its place changes nothing
+    db.execute("UPDATE cmap.source SET replaced_by = %s WHERE id = %s", (new, old))
+    db.commit()
+    assert shown()
+    _narrow(db, new, "restricted", [ADMIN_ID])
+    assert not shown()
+    _narrow(db, new, "workspace", [])
+    db.execute("UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s", (old,))
+    db.commit()
+    assert not shown()
