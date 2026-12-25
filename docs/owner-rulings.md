@@ -9,6 +9,22 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-25 ~8:49 AM EST — private text, AI refusals, sample dates and milestones (Q126, Q127, Q133, Q135)
+
+Albert's exact words, typed in chat:
+
+"Q135: A, do that everywhere"
+"Q126: A"
+"Q127: c"
+"Q133: A. and do a deeper investigation into all milestones in all processes: production, sampling, licensing, or other, and determine if we're capturing all the necessary data points."
+
+What each answer means:
+
+- **Q126, private text stays out.** Oracle leaves private talk (pay, health, family, one person's performance) out of Teams chats, email, ClickUp notes and their files, new and stored. The private lines are cut out and the business text stays. Payroll, personal tax, medical, personal bank, retirement and hiring papers are left out whole. Nobody can ask Oracle about them, the owner included. Business reports stay allowed (Q111). Originals in Microsoft are not touched.
+- **Q135, when Meta refuses a call.** Automatically, in this order: both Meta keys; the same model (Muse Ember 1.1) through OpenRouter, only with hosts that do not keep our text; then the backup set in Central Admin. "Everywhere" is applied to every Oracle stage and every other POP application that calls Meta. It extends Q62, which covered PopDAM.
+- **Q133, dates and factory in DesignFlow (#2197).** DesignFlow is to record when design files are sent, when a sample is requested and which factory makes it. It fills in what it can by itself and staff enter only the rest. Albert sees a short plan first, with the amount of staff work. The wider investigation covers every milestone of every process.
+- **Q127.** Leave it as it is. The subject is private and is described only on the questions page.
+
 ## 2026-12-24 ~10:49 PM EST — Oracle may read Teams calls after a private-talk filter (Q115, #520)
 
 Asked whether Oracle may learn from Teams calls. A was: "Yes, but only after a private-talk filter is built and tested. The filter leaves out calls that are mostly private, and private parts of the others, such as pay, health, family or one person's performance. The rest is used the same way as email and Teams chats: Oracle may use it in answers to anyone, but nobody can open or read the transcript. This covers the 20 and all new ones." His exact words:
