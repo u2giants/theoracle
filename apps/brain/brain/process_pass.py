@@ -32,6 +32,8 @@ import hashlib
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -55,6 +57,10 @@ MAX_TOKENS = 8000
 # One run's documents; the job's payload may set another ``limit``. The rest waits
 # for the next run, so a backlog never becomes one very long or costly job.
 MAX_SOURCES_PER_RUN = 100
+# So many documents wait for the model at the same time: nearly all of a run is that
+# wait, and other rebuild jobs wait for the run. The database is read and written one
+# document at a time, as before.
+READ_TOGETHER = 8
 # While documents are left, a run queues the next one, so many times a day. A
 # job's payload may set another ``runs_per_day``; the next one takes it over.
 MAX_RUNS_PER_DAY = 5
@@ -1157,6 +1163,39 @@ def _pending_source_ids(
     return [str(row[0]) for row in rows]
 
 
+def _read_documents(
+    targets: list[str], prompt_hash: str, cfg: Settings
+) -> list[tuple[str, SourceContext, dict[str, Any] | ProcessPassError]]:
+    """The model's answers for a few documents, in the order given."""
+    contexts: list[tuple[str, SourceContext]] = []
+    for target in targets:
+        # Load, then release the connection before the model call: holding it
+        # idle in transaction across the call starved the shared pool (#768).
+        with get_pool().connection() as conn:
+            # The list can be many minutes old: ask again before the words go out.
+            if _pending_source_ids(conn, prompt_hash, target):
+                context = _load_context(conn, target)
+                if context.flow_bearing:
+                    contexts.append((target, context))
+            conn.commit()
+    if not contexts:
+        return []
+
+    def _ask(context: SourceContext) -> dict[str, Any] | ProcessPassError:
+        try:
+            return _call_model(context, cfg)
+        except ProcessPassError as exc:
+            return exc
+
+    with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=len(contexts)) as pool:
+        # Helper threads keep the job's pricing tier (#891).
+        waiting = [pool.submit(copy_context().run, _ask, context) for _, context in contexts]
+        return [
+            (target, context, future.result())
+            for (target, context), future in zip(contexts, waiting, strict=True)
+        ]
+
+
 def run_process_pass(
     settings: Settings | None = None,
     source_id: str | None = None,
@@ -1183,25 +1222,18 @@ def run_process_pass(
     stats["left"] = max(len(targets) - limit, 0)
     in_a_row = 0
     error: ProcessPassError | None = None
-    for target in targets[:limit]:
-        # Load, then release the connection before the model call: holding it
-        # idle in transaction across the call starved the shared pool (#768).
-        with get_pool().connection() as conn:
-            # The list can be many minutes old: ask again before the words go out.
-            if not _pending_source_ids(conn, prompt_hash, target):
-                conn.commit()
-                continue
-            context = _load_context(conn, target)
-            conn.commit()
-        if not context.flow_bearing:
-            continue
-        try:
-            payload = _call_model(context, cfg)
-        except ProcessPassError as exc:
-            in_a_row, error = in_a_row + 1, exc
+    targets = targets[:limit]
+    answers = (
+        answer
+        for start in range(0, len(targets), READ_TOGETHER)
+        for answer in _read_documents(targets[start : start + READ_TOGETHER], prompt_hash, cfg)
+    )
+    for target, context, payload in answers:
+        if isinstance(payload, ProcessPassError):
+            in_a_row, error = in_a_row + 1, payload
             if source_id or in_a_row == MAX_FAILURES_IN_A_ROW:
-                raise
-            logger.warning("process_pass source=%s failed: %s", target, exc)
+                raise payload
+            logger.warning("process_pass source=%s failed: %s", target, payload)
             stats["failed"] += 1
             with get_pool().connection() as conn:
                 _record_process_notes(conn, target, {"status": "failed"})
