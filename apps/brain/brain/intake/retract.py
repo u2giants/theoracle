@@ -151,12 +151,12 @@ def retract_or_delete_source_data(
     ids = [str(s) for s in dict.fromkeys(source_ids) if s]
     if not ids:
         return []
-    # Share one scan budget across all sources and nested file quarantines
+    # Share one cleanup budget across all sources and nested file quarantines
     # in this transaction. A timeout must abort the withdrawal too: after a
     # hard delete the mentions needed to retry cleanup no longer exist.
     prior, budget = conn.execute(
         "SELECT current_setting('statement_timeout'), "
-        "COALESCE(NULLIF(current_setting('cmap.orphan_ms', true), '')::int, 20000)"
+        "COALESCE(NULLIF(current_setting('cmap.orphan_ms', true), '')::int, 120000)"
     ).fetchone()
     if budget <= 0:
         raise psycopg.errors.QueryCanceled("orphan cleanup budget exhausted")
@@ -453,8 +453,10 @@ def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
     A description blends quotes without recording which, so one live mention
     elsewhere proves nothing about it (#1921). ``described_at_count = 0`` marks
     it as waiting for a new one; entity translations are of descriptions only.
-    Only this cheap part runs inside the withdrawal. The job queued with it
-    finds the entities with no shared source left, which wait for nothing.
+    The live-mention check is left to the job queued here, which finds the
+    entities with no shared source left: they wait for nothing. Clearing a
+    description rewrites the entity's search indexes, so an entity already
+    waiting is not written again.
     """
     rows = conn.execute(
         """
@@ -466,7 +468,7 @@ def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
             UPDATE cmap.entity e SET description = NULL, described_at_count = 0
             FROM affected
             WHERE e.id = affected.entity_id
-            AND (e.description IS NOT NULL OR e.described_at_count IS NOT NULL)
+            AND (e.description IS NOT NULL OR e.described_at_count > 0)
         ), dropped AS (
             DELETE FROM cmap.translation t USING affected
             WHERE t.kind = 'entity' AND t.ref_id = affected.entity_id

@@ -1428,6 +1428,24 @@ def test_the_orphan_job_keeps_an_entity_with_a_shared_source_waiting(
     assert _described(db) == (None, 0)
 
 
+def test_an_entity_already_waiting_is_not_written_again(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """Each write rebuilds the entity's search indexes; popular names recur."""
+    _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    kept, gone = _two_sources(db)
+    run_resolve()
+    retract_or_delete_source_data(db, [gone])
+    db.commit()
+    version = db.execute("SELECT xmin::text FROM cmap.entity").fetchall()
+    retract_or_delete_source_data(db, [kept])
+    db.commit()
+    assert db.execute("SELECT xmin::text FROM cmap.entity").fetchall() == version
+    _run_orphan_jobs(db)
+    assert _described(db) == (None, None)
+
+
 def test_a_timed_out_cleanup_rolls_the_whole_withdrawal_back(
     monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
 ) -> None:
