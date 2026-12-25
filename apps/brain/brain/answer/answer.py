@@ -997,7 +997,7 @@ def _measured_items(question: str) -> tuple[list[str], list[None]]:
     timing, timing_evidence = clickup_duration_items(question)
     try:
         stored, stored_evidence = stored_number_items(question)
-    except psycopg.Error:
+    except PostgresError:
         # Numbers missing is a gap in the answer; the ClickUp timings still stand.
         logger.warning("stored numbers could not be read", exc_info=True)
         stored, stored_evidence = [], []
