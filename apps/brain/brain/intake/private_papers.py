@@ -28,7 +28,7 @@ PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
-VERSION = "1"  # stored with each verdict; raise it when the question changes
+VERSION = "2"  # stored with each verdict; raise it when the question changes
 BY_HAND = "hand"  # the version of a verdict a person gave; it always wins
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
@@ -59,7 +59,9 @@ QUESTION = (
 )
 CRITERIA: dict[str, str] = {
     BUSINESS: (
-        "A paper about the company, its products, customers, suppliers or partners: an "
+        "A paper about the company, its products, customers, suppliers or partners: a "
+        "presentation or selection sheet of designs or products, even when every page "
+        "repeats a salesperson's name, email and phone; an "
         "order, invoice, packing list, contract, forecast, sales, royalty or audit "
         "report, scorecard, price list, guide, policy, artwork, test report, a company's "
         "tax form or bank details, a payment or wire the company makes to a supplier, an "
@@ -115,7 +117,9 @@ CRITERIA: dict[str, str] = {
     ),
     "unsure": (
         "The text shows some person's details, amounts or accounts, and it does not make "
-        "clear whether it is that person's private paper."
+        "clear whether it is that person's private paper. A name with only a work email, "
+        "phone or fax beside it, as on the pages of a design or product presentation, is "
+        "not such a detail."
     ),
 }
 
