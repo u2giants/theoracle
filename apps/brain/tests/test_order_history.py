@@ -181,15 +181,111 @@ def test_retraction_removes_events_and_coverage(db: Any) -> None:
     assert not any(s["cases"] for s in coverage_ledger(db))
 
 
+RUN = datetime(2026, 9, 1, tzinfo=UTC)
+LATER = datetime(2026, 10, 1, tzinfo=UTC)
+
+
+def _fetch(rows: list[tuple[Any, ...]], parts: Any, invoices: Any = (), picks: Any = ()) -> Order:
+    """One order from source rows (id, line, item, line quantity, run) and their parts."""
+    src = MagicMock()
+    lines = [(i, "01", "10", ln, sku, "C", "PO", RUN, qty, "", run)
+             for i, ln, sku, qty, run in rows]
+    src.execute.side_effect = [
+        MagicMock(fetchall=lambda r=list(r): r) for r in (lines, parts, picks, invoices)
+    ]
+    (order,), _ = oh.fetch_orders(src)
+    return order
+
+
+def test_a_pre_pack_line_counts_every_item() -> None:
+    when = date(2026, 10, 2)
+    order = _fetch(
+        [("a", 1, "PACK", 300, RUN), ("b", 1, "PACK", 300, RUN), ("c", 1, "PACK", 300, RUN),
+         ("d", 2, "ALONE", 40, RUN)],
+        [("a", "X", 100, 100), ("b", "Y", 100, 100), ("c", "Z", 60, 100), ("d", "", 40, 40)],
+        invoices=[("a", "I", when), ("b", "I", when), ("c", "I", when), ("d", "J", when)],
+        picks=[("a", "T"), ("b", "T"), ("c", "T")],
+    )
+    pack, alone = order.lines
+    assert (pack["qty"], pack["ordered"], pack["shipped"]) == (300, 300, 260)
+    assert (alone["qty"], alone["ordered"], alone["shipped"]) == (40, 40, 40)
+    assert order.invoices[pack["id"]] == [("I", when)]  # one invoice, not three
+    assert order.picks[pack["id"]] == ["T"]
+    text = oh.order_document(order, {})
+    assert "line 1: item PACK" in text and "shipped 260, component ordered qty 300" in text
+    assert "pre-pack of X ordered 100 shipped 100; Y ordered 100 shipped 100; Z ordered" in text
+    assert text.count("pre-pack") == 1
+
+
+def test_a_newer_copy_replaces_the_older_one() -> None:
+    order = _fetch(
+        [("a2", 1, "PACK", 200, LATER), ("b2", 1, "PACK", 200, LATER),
+         ("a1", 1, "PACK", 200, RUN), ("old", 1, "PACK", 200, RUN)],
+        [("a2", "X", 100, 100), ("b2", "Y", 100, 100), ("a1", "X", 0, 100), ("old", "W", 0, 100)],
+    )
+    line, = order.lines
+    assert (line["ordered"], line["shipped"]) == (200, 200)  # W was replaced by Y
+    assert [p[0] for p in line["pack"]] == ["X", "Y"]
+
+
+def test_items_the_newest_run_did_not_rewrite_are_kept() -> None:
+    order = _fetch(
+        [("a2", 1, "PACK", 200, LATER), ("a1", 1, "PACK", 200, RUN), ("b1", 1, "PACK", 200, RUN)],
+        [("a2", "X", 100, 100), ("a1", "X", 0, 100), ("b1", "Y", 0, 100)],
+    )
+    line, = order.lines
+    assert (line["ordered"], line["shipped"]) == (200, 100)  # a part shipment, not a whole one
+
+
+def test_an_item_replaced_long_ago_does_not_hide_a_part_shipment() -> None:
+    first = datetime(2026, 8, 1, tzinfo=UTC)
+    order = _fetch(
+        [("a3", 1, "PACK", 200, LATER), ("a2", 1, "PACK", 200, RUN), ("b2", 1, "PACK", 200, RUN),
+         ("a1", 1, "PACK", 200, first), ("w1", 1, "PACK", 200, first)],
+        [("a3", "X", 100, 100), ("a2", "X", 0, 100), ("b2", "Y", 0, 100),
+         ("a1", "X", 0, 100), ("w1", "W", 0, 100)],
+    )
+    line, = order.lines
+    assert (line["ordered"], line["shipped"]) == (200, 100)
+    assert [p[0] for p in line["pack"]] == ["X", "Y"]
+
+
+def test_a_missing_quantity_is_not_zero() -> None:
+    order = _fetch(
+        [("a", 1, "PACK", 200, RUN), ("b", 1, "PACK", 200, RUN)],
+        [("a", "X", 100, 100), ("b", "Y", None, 100)],
+    )
+    line, = order.lines
+    assert (line["ordered"], line["shipped"]) == (200, None)
+
+
+def test_two_items_on_one_line_number_are_both_read() -> None:
+    order = _fetch(
+        [("a", 6, "SKU-A", 24, RUN), ("b", 6, "SKU-B", 18, RUN), ("c", 7, "SKU-C", 1, RUN)],
+        [("a", "", 24, 24), ("b", "", 18, 18), ("c", "", 0, 1)],
+    )
+    assert [(ln["ref"], ln["shipped"]) for ln in order.lines] == [
+        ("6:SKU-A", 24), ("6:SKU-B", 18), ("7", 0),
+    ]
+    with (
+        patch.object(oh, "_store", return_value=("source", "chunk")),
+        patch.object(oh, "upsert_event") as event,
+        patch.object(oh, "refresh_coverage"),
+        patch.object(oh, "add_object_link"),
+    ):
+        ingest_order(None, order, {})
+    keys = [c.kwargs["external_event_key"] for c in event.call_args_list]
+    assert keys == ["01-10#6:SKU-A:entered", "01-10#6:SKU-B:entered", "01-10#7:entered"]
+
+
 def test_fetch_groups_rows_and_validates_dates():
     src = MagicMock()
     rows = [
-        ("a", "01", "10", 1, "sku", "A", None, None, 1, "P"),
-        ("b", "01", "10", 2, "sku", "B", None, "unknown", 1, "P"),
+        ("a", "01", "10", 1, "sku", "A", None, None, 1, "P", RUN),
+        ("b", "01", "10", 2, "sku", "B", None, "unknown", 1, "P", RUN),
     ]
-    results = [rows, [("a", "T")], [("a", "bad", date(2150, 1, 1)),
+    results = [rows, [("b", "", 1, 2)], [("a", "T")], [("a", "bad", date(2150, 1, 1)),
                                     ("b", "valid", date(2026, 1, 1))],
-               [("b", 1, 2)],
                [("P", None, None, None, None, None, None)]]
     src.execute.side_effect = [MagicMock(fetchall=lambda r=r: r) for r in results]
     orders, production = oh.fetch_orders(src, days=12)
