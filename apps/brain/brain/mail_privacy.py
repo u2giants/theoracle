@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from typing import Any
 from uuid import UUID
@@ -28,6 +29,8 @@ from uuid import UUID
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
+
+logger = logging.getLogger(__name__)
 
 RAW_KEYS = frozenset(
     {
@@ -296,7 +299,12 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
         from brain.db import get_pool, question_connections
         from brain.intake.mail_copies import current_rights_version, result_publishable
 
-        def unavailable() -> Response:
+        path = getattr(getattr(request, "url", None), "path", "?")
+
+        def unavailable(why: str, *details: Any) -> Response:
+            # Why, never what: no response body and no error text, which can
+            # quote the evidence.
+            logger.warning("evidence withheld on %s: " + why, path, *details)
             return Response(
                 json.dumps({"detail": "evidence temporarily unavailable"}),
                 status_code=503,
@@ -313,16 +321,19 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
             with question_connections(), get_pool().connection() as conn:
                 return current_rights_version(conn)
 
-        def screen(payload: Any) -> Any:
+        def screen(payload: Any) -> tuple[Any, int | None]:
+            """The redacted payload, and the version that made it unpublishable."""
             with question_connections(), get_pool().connection() as conn:
                 payload = redact_mail(conn, payload)
-                return payload if result_publishable(conn, built_at) else None
+                if result_publishable(conn, built_at):
+                    return payload, None
+                return None, current_rights_version(conn)
 
         try:
             # Keep rights waits off the AnyIO workers used by the sync health route.
             built_at = await asyncio.to_thread(rights_version)
-        except Exception:  # noqa: BLE001 - never publish evidence with unknown rights
-            return unavailable()
+        except Exception as exc:  # noqa: BLE001 - never publish with unknown rights
+            return unavailable("rights version unreadable (%s)", type(exc).__name__)
         response = await call_next(request)
         if "application/json" not in response.headers.get("content-type", ""):
             return response
@@ -331,12 +342,19 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
             k: v for k, v in response.headers.items() if k.lower() != "content-length"
         }
         try:
-            payload = await asyncio.to_thread(screen, json.loads(body))
-            if payload is None:
-                return unavailable()
-            body = json.dumps(payload).encode("utf-8")
+            parsed = json.loads(body)
         except ValueError:
-            pass  # not JSON after all: no source references to redact
-        except Exception:  # noqa: BLE001 - never leak raw mail when the check fails
-            return unavailable()
+            # Not JSON after all: no source references to redact.
+            return Response(body, status_code=response.status_code, headers=headers)
+        try:
+            payload, moved_to = await asyncio.to_thread(screen, parsed)
+            if moved_to is not None:
+                return unavailable(
+                    "rights moved from version %s to %s while the answer was built",
+                    built_at,
+                    moved_to,
+                )
+            body = json.dumps(payload).encode("utf-8")
+        except Exception as exc:  # noqa: BLE001 - never leak raw mail on a failed check
+            return unavailable("the privacy check failed (%s)", type(exc).__name__)
         return Response(body, status_code=response.status_code, headers=headers)
