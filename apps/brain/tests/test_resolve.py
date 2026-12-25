@@ -33,6 +33,7 @@ from brain.intake import retract
 from brain.intake.retract import handle_entity_orphans, retract_or_delete_source_data
 from brain.read.pipeline import _store_chunks
 from brain.resolve import resolve as resolve_mod
+from brain.resolve import waiting
 from brain.resolve.resolve import handle_resolve, run_resolve
 from brain.visibility import _set_visibility
 
@@ -1372,6 +1373,108 @@ def test_known_names_are_linked_without_waiting_for_a_batch(
     assert {_entity_of(db, m) for m in known} == {smith}
     assert {_entity_of(db, m) for m in left} == {"None"}
     assert link() == 0
+
+
+@pytest.fixture()
+def rare_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As on the live database, where start-up has built the two indexes."""
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    for module in (waiting, resolve_mod):
+        monkeypatch.setattr(module, "rare_names_may_wait", lambda: True)
+
+
+def _mail(db: Any, text: str, tag: str) -> str:
+    source_id = _seed_text(db, text, tag)
+    db.execute("UPDATE cmap.source SET origin = 'email' WHERE id = %s", (source_id,))
+    db.commit()
+    return source_id
+
+
+def _due(db: Any) -> bool:
+    return (
+        db.execute(
+            f"SELECT 1 FROM cmap.mention m WHERE {waiting.MENTION_DUE} LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+@pytest.mark.parametrize("last_origin", ["email", "clickup", "teams_chat", None])
+def test_a_rare_name_from_email_waits_until_it_matters(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+    frontier_env,
+    rare_wait: None,
+    last_origin: str | None,
+) -> None:
+    """#768: 64% of the new names occur once, nearly all in email."""
+    fake = _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    mail = _mail(db, "0.18mm paper for Avery Gifts", "rare-mail")
+    rare = _mention(db, mail, "Metric", "0.18mm paper", _unit("paper"))
+    customer = _mention(db, mail, "Customer", "Avery Gifts", _unit("avery"))
+    stats = run_resolve()
+    assert (stats["set_aside"], stats["names_waiting"]) == (1, 1)
+    assert _entity_of(db, rare) == "None"
+    assert _entity_of(db, customer) != "None"  # once is enough for a customer
+    assert not _due(db)
+
+    # It has cost nothing, and asking again costs nothing either.
+    assert run_resolve()["names_waiting"] == 1
+    assert fake.judge_prompts == fake.describe_prompts == []
+
+    later = _mail(db, "0.18mm paper again", "rare-later")
+    db.execute(
+        "UPDATE cmap.source SET origin = %s WHERE id = %s", (last_origin, later)
+    )
+    db.commit()
+    new = [_mention(db, later, "Metric", "0.18mm paper", _unit("paper"))]
+    if last_origin == "email":
+        run_resolve()
+        assert _entity_of(db, new[0]) == "None"  # twice is still rare
+        new.append(_mention(db, later, "Metric", "0.18mm paper", _unit("paper")))
+    assert run_resolve()["names_waiting"] == 0
+    linked = {_entity_of(db, mention) for mention in (rare, *new)}
+    assert len(linked) == 1 and linked != {"None"}
+    assert db.execute(
+        "SELECT count(*) FROM cmap.mention WHERE waits_since IS NOT NULL"
+    ).fetchone() == (0,)
+
+
+def test_nothing_waits_before_its_indexes_are_built(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    for name in ("mention_due_chunk_idx", "mention_waiting_name_idx"):
+        db.execute(f"DROP INDEX IF EXISTS cmap.{name}")
+    db.commit()
+    mail = _mail(db, "0.18mm paper", "rare-no-index")
+    rare = _mention(db, mail, "Metric", "0.18mm paper", _unit("paper"))
+    run_resolve()
+    assert _entity_of(db, rare) != "None"
+
+
+def test_descriptions_wait_while_known_names_are_linked(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """A name is described again whenever its mentions double."""
+    fake = _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    monkeypatch.setattr(resolve_mod, "_known_after", [(3, "")])
+    source = _seed_text(db, "artwork log three times", "describe-later")
+    for index in range(3):
+        _mention(db, source, "System", "artwork log", _unit("x"), quote=f"q {index}")
+    assert run_resolve()["described"] == 0
+    # A text marked for rewriting does not wait (#1921).
+    db.execute("UPDATE cmap.entity SET described_at_count = 0")
+    db.commit()
+    assert run_resolve()["described"] == 1
+    db.execute("UPDATE cmap.entity SET described_at_count = NULL")
+    db.commit()
+    resolve_mod._known_after.clear()
+    assert run_resolve()["described"] == 1
+    assert len(fake.describe_prompts) == 2
 
 
 def test_a_gone_candidate_or_mention_is_skipped(db: Any, frontier_env) -> None:

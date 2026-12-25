@@ -1152,6 +1152,8 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
       the map pages read (``brain.graph.version.current_graph_version``).
     - ``backlog`` is queued and running ``cmap.job`` counts per stage (job
       kind) with the oldest queued job's age in minutes (evidence plan C3).
+    - ``names_waiting`` is how many rare names from email wait to be linked, as
+      the last finished linking run counted them (``brain.resolve.waiting``).
     - ``spend_today`` sums the model usage counters each job records in
       ``payload.usage`` for jobs queued in the New York day; ``usage`` is kept
       per counter so nothing is hidden. ``usd``, ``ai_calls`` and
@@ -1272,6 +1274,13 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
             for r in connector_rows
         ]
 
+        waiting_row = conn.execute(
+            "SELECT (payload #>> '{usage,names_waiting}')::bigint FROM cmap.job "
+            "WHERE kind = 'resolve' AND state = 'done' "
+            "AND payload #> '{usage,names_waiting}' IS NOT NULL "
+            "ORDER BY finished_at DESC LIMIT 1"
+        ).fetchone()
+
         day_row = conn.execute(
             "SELECT (now() AT TIME ZONE 'America/New_York')::date::text"
         ).fetchone()
@@ -1303,6 +1312,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
         "last_build": last_build,
         "connectors": connectors,
         "backlog": backlog,
+        "names_waiting": int(waiting_row[0]) if waiting_row is not None else None,
         "spend_today": {
             "day": str(day_row[0]),
             "timezone": "America/New_York",

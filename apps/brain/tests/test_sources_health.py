@@ -118,9 +118,17 @@ def test_health_reports_states_failed_extractions_build_and_spend(
         "SELECT (now() AT TIME ZONE 'America/New_York')::date - d, 'flat', 'm', 'p', 3, 1.5, 1 "
         "FROM generate_series(0, 1) AS d"
     )
+    # The newest finished linking run says how many rare names wait (#768).
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, attempts, created_at, finished_at) "
+        "SELECT 'resolve', jsonb_build_object('usage', jsonb_build_object("
+        "'names_waiting', 40 + d)), 'done', 1, now() - interval '9 days', "
+        "now() - make_interval(hours => d) FROM generate_series(1, 2) AS d"
+    )
     db.commit()
 
     body = client.get("/sources/health", headers=admin_headers).json()
+    assert body["names_waiting"] == 41
     assert body["sources_by_state"]["partial"] == 1
     assert body["sources_by_state"]["read"] == 0
 

@@ -44,6 +44,7 @@ from brain.function_assign import function_for_label
 from brain.insights import insight_shown_sql
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
+from brain.resolve.waiting import MENTION_DUE
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
@@ -601,12 +602,12 @@ def run_contradictions(
         if source_id is not None:
             unresolved = conn.execute(
                 "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-                "WHERE m.entity_id IS NULL AND c.source_id = %s::uuid LIMIT 1",
+                f"WHERE {MENTION_DUE} AND c.source_id = %s::uuid LIMIT 1",
                 (source_id,),
             ).fetchone()
         else:
             unresolved = conn.execute(
-                "SELECT 1 FROM cmap.mention WHERE entity_id IS NULL LIMIT 1"
+                f"SELECT 1 FROM cmap.mention m WHERE {MENTION_DUE} LIMIT 1"
             ).fetchone()
     if unresolved:
         # The immediate interview path must not wait for the debounced resolve.
