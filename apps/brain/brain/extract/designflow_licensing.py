@@ -27,7 +27,7 @@ import psycopg
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import NETWORK_LIMITS, get_pool
 from brain.extract.events import (
     EVENTS_VERSION,
     add_object_link,
@@ -356,7 +356,7 @@ def run_designflow_licensing_sync(settings: Settings | None = None) -> dict[str,
         logger.info("designflow_licensing_sync skipped: not enabled or no database URL")
         return result
     result["enabled"] = True
-    with psycopg.connect(url, connect_timeout=10) as src:
+    with psycopg.connect(url, connect_timeout=10, **NETWORK_LIMITS) as src:
         src.read_only = True
         items = fetch_items(src)
     with get_pool(cfg).connection() as conn:

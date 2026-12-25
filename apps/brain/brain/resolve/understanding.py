@@ -21,6 +21,7 @@ import logging
 import statistics
 from typing import Any
 
+from brain.db import NETWORK_LIMITS
 from brain.resolve.parties import call_json, resolve_keys
 
 logger = logging.getLogger(__name__)
@@ -247,7 +248,7 @@ def designflow_plan_rows(settings: Any = None) -> list[tuple] | None:
     if not url:
         return None
     try:
-        with psycopg.connect(url, connect_timeout=10, prepare_threshold=None) as src:
+        with psycopg.connect(url, connect_timeout=10, prepare_threshold=None, **NETWORK_LIMITS) as src:
             src.read_only = True
             for schema in ("plm", "dflow_prod"):
                 try:

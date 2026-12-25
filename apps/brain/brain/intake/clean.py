@@ -23,6 +23,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from brain.db import NETWORK_LIMITS
 from brain.read.chunk import count_tokens
 
 MIN_THREAD_TOKENS = 40
@@ -965,7 +966,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     a = ap.parse_args(argv)
     sigs = load_signatures(os.environ.get("BRAIN_INTAKE_SIGNATURES_FILE"))
-    with psycopg.connect(get_settings().database_url) as conn:
+    with psycopg.connect(get_settings().database_url, **NETWORK_LIMITS) as conn:
         counts = apply(conn, a.origin, sigs)
     print(f"# cleaned {a.origin} (signature blocks {len(sigs)})")
     for k, v in sorted(counts.items()):

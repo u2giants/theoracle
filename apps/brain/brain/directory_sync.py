@@ -30,7 +30,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool, lock_entity_writes
+from brain.db import NETWORK_LIMITS, get_pool, lock_entity_writes
 from brain.extract.normalize import normalize_name
 
 logger = logging.getLogger(__name__)
@@ -327,7 +327,7 @@ def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
         logger.info("directory_sync skipped: DFLOW_DIRECTORY_DATABASE_URL is not set")
         return result
     result["enabled"] = True
-    with psycopg.connect(cfg.dflow_directory_database_url, connect_timeout=10) as dflow:
+    with psycopg.connect(cfg.dflow_directory_database_url, connect_timeout=10, **NETWORK_LIMITS) as dflow:
         rows = fetch_directory_rows(dflow)
     pool = get_pool(cfg)
     with pool.connection() as conn:

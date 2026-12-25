@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 
 import psycopg
 from psycopg.types.json import Json
@@ -26,6 +27,19 @@ _question_pool: ConnectionPool | None = None
 _page_pool: ConnectionPool | None = None
 _USED_BY: ContextVar[str] = ContextVar("connections_used_by", default="jobs")
 logger = logging.getLogger(__name__)
+
+# For every connection to a database. On 2026-12-25 the network dropped 11 of them
+# with a statement on its way, and each job waited over 15 minutes for an answer:
+# Linux gives up only after 15 tries. Now it is an error after about a minute and
+# the job is tried again. A long query is not cut: the server's machine still
+# acknowledges.
+NETWORK_LIMITS: dict[str, Any] = {
+    "keepalives": 1,
+    "keepalives_idle": 30,  # seconds
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 60_000,  # milliseconds
+}
 # The health check logs only when the database turns unhealthy, not on every probe.
 _database_unhealthy = False
 
@@ -135,6 +149,7 @@ def get_pool(settings: Settings | None = None) -> ConnectionPool:
             raise RuntimeError("DATABASE_URL is not set")
         pool = (_SharedPool if used_by == "jobs" else ConnectionPool)(
             conninfo=cfg.database_url,
+            kwargs=NETWORK_LIMITS,
             min_size=1,
             max_size={
                 "questions": cfg.brain_db_question_pool_size,

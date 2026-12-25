@@ -27,6 +27,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from brain.config import get_settings
+from brain.db import NETWORK_LIMITS
 from brain.graph_ms import get_retry
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import (
@@ -376,7 +377,7 @@ def main(argv: list[str] | None = None) -> None:
         if a.dry_run:
             counts = run(c, people, since)
         else:
-            with psycopg.connect(settings.database_url) as conn:
+            with psycopg.connect(settings.database_url, **NETWORK_LIMITS) as conn:
                 counts = run(c, people, since, conn)
     print(
         f"tasks {counts.tasks}  items {counts.items}  tokens {counts.tokens}"

@@ -35,6 +35,7 @@ import httpx
 import psycopg
 
 from brain.config import get_settings
+from brain.db import NETWORK_LIMITS
 from brain.graph_ms import get_retry
 from brain.intake.clickup import workspace_tasks
 from brain.intake.sizing import CLICKUP, task_comments
@@ -623,7 +624,7 @@ def inspect_oracle_db(
     doc_names: set[str],
 ) -> dict[str, Any]:
     """Read-only comparison of ClickUp inventory against Oracle ``cmap.*`` tables."""
-    with psycopg.connect(database_url) as conn:
+    with psycopg.connect(database_url, **NETWORK_LIMITS) as conn:
         # Per transaction: a session setting outlives us on a shared pooler connection.
         conn.read_only = True
         intake_items_total, intake_tasks_distinct = conn.execute(

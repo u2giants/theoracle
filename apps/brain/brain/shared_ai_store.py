@@ -15,6 +15,8 @@ import psycopg
 from psycopg.abc import PQGen
 from psycopg.errors import _WaitTimeout
 
+from brain.db import NETWORK_LIMITS
+
 # Public Supabase Root 2021 CA from popcre/shared-db/scripts/certs.
 _SUPABASE_ROOT_CA = Path(__file__).with_name("supabase-root-2021.crt")
 _TIMEOUT_SECONDS = 5
@@ -53,6 +55,7 @@ def _open(database_url: str) -> _SharedConnection:
         sslmode="verify-full",
         sslrootcert=str(_SUPABASE_ROOT_CA),
         prepare_threshold=None,
+        **NETWORK_LIMITS,
     )
 
 

@@ -281,7 +281,9 @@ def test_sync_configuration(enabled, url, directory):
         assert pool.called is active
         assert oh.run_order_history_sync(cfg)["enabled"] is active
         if active:
-            connect.assert_called_once_with(url or directory, connect_timeout=10)
+            connect.assert_called_once_with(
+                url or directory, connect_timeout=10, **oh.NETWORK_LIMITS
+            )
         else:
             connect.assert_not_called()
 
