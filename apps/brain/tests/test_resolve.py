@@ -1428,6 +1428,19 @@ def test_the_orphan_job_keeps_an_entity_with_a_shared_source_waiting(
     assert _described(db) == (None, 0)
 
 
+def test_an_orphan_job_naming_sources_clears_and_queues_the_check(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    _kept, gone = _two_sources(db)
+    run_resolve()
+    handle_entity_orphans({"payload": {"source_ids": [gone]}})
+    db.commit()
+    assert _described(db) == (None, 0)
+    assert _run_orphan_jobs(db) == 1
+
+
 def test_an_entity_already_waiting_is_not_written_again(
     monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
 ) -> None:

@@ -489,10 +489,15 @@ def handle_entity_orphans(job: dict[str, Any]) -> None:
     """Job ``entity_orphans``: the deferred live-mention check, outside the withdrawal."""
     from brain.db import get_pool
 
-    ids = [str(s) for s in (job.get("payload") or {}).get("entity_ids") or []]
-    if not ids:
+    payload = job.get("payload") or {}
+    sources = [str(s) for s in payload.get("source_ids") or []]
+    ids = [str(s) for s in payload.get("entity_ids") or []]
+    if not (sources or ids):
         return
     with get_pool().connection() as conn:
+        if sources:
+            # A whole cleanup by source, which queues its own check by entity.
+            _clear_orphan_entities(conn, sources)
         # Probe once per entity, stopping at the first live mention.
         conn.execute(
             """
