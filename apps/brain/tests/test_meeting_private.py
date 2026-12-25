@@ -7,7 +7,6 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -95,13 +94,33 @@ def test_context_lines_cannot_be_marked_private() -> None:
         private.drop_private("\n".join(f"Ann: Line {n}." for n in range(41)), ask)
 
 
-def test_privacy_model_ignores_flat_setting(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(private, "stage_model", lambda *_a: "z-ai/glm-5.3-flash")
-    chat = Mock(return_value={"choices": [{"message": {"content": '{"private": []}'}}]})
-    monkeypatch.setattr(private, "stage_chat", chat)
-    private._asker(Mock())("prompt")
-    assert chat.call_args.kwargs["model"] == "meta-direct/muse-ember-1.1"
-    assert chat.call_args.kwargs["_allow_model_fallback"] is False
+def test_the_seat_on_pop_admin_chooses_among_tested_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Owner ruling #1363: POP Admin is the only place for models."""
+    from brain import llm, route_guard, seats
+    from brain.config import Settings
+
+    seat = {"private_talk": "meta-direct/muse-ember-1.1", "flat": "z-ai/glm-5.3-flash"}
+    sent: list[tuple[str, bool]] = []
+
+    def send(payload: dict[str, Any], *, _allow_model_fallback: bool, **_kwargs: Any) -> dict[str, Any]:
+        sent.append((payload["model"], _allow_model_fallback))
+        return {"choices": [{"message": {"content": '{"private": []}'}}]}
+
+    monkeypatch.setattr(seats, "_effective_seats", lambda _s: dict(seat))
+    monkeypatch.setattr(seats, "_shared_ai_seats", lambda _s: dict(seat))
+    monkeypatch.setattr(route_guard, "active_guard", lambda *_a: None)
+    monkeypatch.setattr(llm, "post_chat_json_body", send)
+    ask = private._asker(Settings(openrouter_api_key="k", brain_meta_api_key="m", straitly_api_key="s"))
+    ask("prompt")
+    assert sent == [("meta-direct/muse-ember-1.1", False)], "no untested backup"
+    seat["private_talk"] = "z-ai/glm-5.3-flash"
+    with pytest.raises(private.PrivateTalkError, match="not tested"):
+        ask("prompt")
+    assert len(sent) == 1, "an untested model is never asked"
+    monkeypatch.setattr(private, "TESTED_MODELS", private.TESTED_MODELS | {"glm-5.3-flash"})
+    ask("prompt")
+    # Ember is the backup of GLM and is tested too, so here it may take over.
+    assert sent[1:] == [("z-ai/glm-5.3-flash", True)]
 
 
 def test_only_a_checked_call_is_read(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
