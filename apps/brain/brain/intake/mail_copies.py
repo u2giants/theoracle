@@ -116,6 +116,9 @@ def require_current_report_inputs(conn: Any, built_at_version: int) -> None:
         raise RuntimeError("mail permissions changed during report generation")
 
 
+REPORT_LOCK_TIMEOUT = "5s"
+
+
 def require_current_map_report_inputs(
     conn: Any,
     built_at_versions: tuple[int, int, int],
@@ -123,7 +126,7 @@ def require_current_map_report_inputs(
     source_ids: Sequence[str] | None = None,
 ) -> None:
     built_version, built_map_version, built_global_version = built_at_versions
-    conn.execute("SET LOCAL lock_timeout = '5s'")
+    conn.execute(f"SET LOCAL lock_timeout = '{REPORT_LOCK_TIMEOUT}'")
     version, map_version, global_version = conn.execute(
         "SELECT version, map_version, global_version "
         "FROM cmap.rights_version WHERE id = 1 FOR SHARE"
