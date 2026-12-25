@@ -31,6 +31,7 @@ from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
 from brain.graph.project import run_project
 from brain.resolve.resolve import run_resolve
+from brain.visibility import source_visible_sql
 
 STALL_QUESTION = "Where does licensing approval stall and why?"
 FLOWCHART_FIXTURE = "licensing-approval-flowchart.png"
@@ -2176,7 +2177,8 @@ def test_entity_evidence_check_is_never_planned_as_a_join(
     selected = answer_mod._select_entities("Zebra?", _direction(0.0), history)
     assert [item["id"] for item in selected] == [live]
     checked = [sql for sql in statements if "WHERE m.entity_id = e.id AND" in sql]
-    end = ("'workspace'" if history else "sv.decided_at IS NOT NULL)") + " OFFSET 0)"
+    rule, _ = source_visible_sql("rs")
+    end = (rule if history else "sv.decided_at IS NOT NULL)") + " OFFSET 0)"
     assert checked and all(end in sql for sql in checked)
 
 

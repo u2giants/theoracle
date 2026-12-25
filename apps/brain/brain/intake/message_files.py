@@ -1005,7 +1005,7 @@ def store_file(
             "UPDATE cmap.source SET visibility_scope = 'workspace', "
             "quarantine_reason = NULL, map_eligible = true "
             "WHERE id = %s::uuid AND retracted_at IS NULL "
-            "AND visibility_scope = 'quarantined' "
+            "AND visibility_scope = 'quarantined' AND file_check IS DISTINCT FROM 'private' "
             "AND origin IN ('email', 'teams_chat') AND provider_item_type = %s "
             "RETURNING read_state",
             (source_id, ITEM_TYPE),
@@ -1113,19 +1113,19 @@ def withhold_private_paper(conn: Any, source_id: str, kind: str) -> None:
     A new file is removed and only the gap stays. A file read before the check
     existed is closed to everyone instead, so a wrong answer can be undone.
     """
-    from brain.intake.retract import preclear_descriptions  # noqa: PLC0415
+    from brain.intake.private_papers import VERSION  # noqa: PLC0415
+    from brain.visibility import close_private_paper  # noqa: PLC0415
 
     if not conn.execute(
         "SELECT EXISTS (SELECT 1 FROM cmap.chunk WHERE source_id = %s::uuid)", (source_id,)
     ).fetchone()[0]:
         withhold_secret_file(conn, source_id, gap=f"{GAP_PRIVATE}:{kind}")
         return
-    preclear_descriptions(conn, [source_id])  # before the source row is locked
+    close_private_paper(conn, source_id)
     conn.execute(
-        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false, "
-        "allowed_employee_ids = '{}'::uuid[], quarantine_reason = %s, "
-        "read_state = 'skipped', read_error = %s WHERE id = %s::uuid",
-        (GAP_PRIVATE, f"skipped:{GAP_PRIVATE}", source_id),
+        "UPDATE cmap.source SET file_check = 'private', file_check_version = %s, "
+        "file_check_at = now(), read_state = 'skipped', read_error = %s WHERE id = %s::uuid",
+        (VERSION, f"skipped:{GAP_PRIVATE}", source_id),
     )
 
 

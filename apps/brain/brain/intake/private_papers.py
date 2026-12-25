@@ -1,11 +1,13 @@
-"""Refuse an email file that is one person's private paper (#2047).
+"""Refuse an email or Teams file that is one person's private paper (#2047).
 
 The email's text cannot tell: "attached are your estimates" reads like a
 business forecast and carried a personal tax paper. So the file's own content is
 checked after it is opened and before any passage is stored. A number shaped
 like a social security number refuses the file without asking a model. Anything
 else is one choice by the cheap Decisions seat, and an unsure answer refuses.
-Business reports pass (owner ruling Q111).
+Business reports pass (owner ruling Q111). A file that shows a password or other
+login details is refused the same way. Text nobody can read says nothing about
+the file, so it is ``UNREADABLE``: never refused, and never passed either.
 """
 
 from __future__ import annotations
@@ -21,6 +23,15 @@ BUSINESS = "business"
 NOTHING_PERSONAL = "nothing_personal"
 KEEP = (BUSINESS, NOTHING_PERSONAL)
 IDENTITY = "person_identity"
+CHECKED_ORIGINS = ("email", "teams_chat")
+PASSED = "passed"
+PRIVATE = "private"
+UNREADABLE = "unreadable"
+KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
+VERSION = "1"  # stored with each verdict; raise it when the question changes
+BY_HAND = "hand"  # the version of a verdict a person gave; it always wins
+MIN_LETTERS = 12  # fewer say nothing about the file
+MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
 
 SSN = re.compile(
     r"(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
@@ -34,12 +45,13 @@ _CUE = re.compile(
     r"direct deposit|form 1040|\bw-?2\b|schedule k-1|taxpayer|spouse|dependent|"
     r"date of birth|\bdob\b|passport|driver'?s licen[sc]e|patient|diagnosis|physician|"
     r"medical|401 ?\(?k|retirement|beneficiary|participant|rollover|routing n|mortgage|"
-    r"borrower|工资|身份证|护照",
+    r"borrower|password|passcode|\bpwd\b|passwd|user ?name|log ?in\b|api key|"
+    r"contraseña|工资|身份证|护照|密码",
     re.IGNORECASE,
 )
 
 QUESTION = (
-    "This is text from a file attached to a company email. Oracle may keep papers about "
+    "This is text from a file attached to a company email or chat. Oracle may keep papers about "
     "the company's business and must never keep one person's private papers. Say which "
     "kind of paper this is. Judge the paper itself, not a single word in it. If it holds "
     "private details of a named person of one of these kinds, choose that kind even when "
@@ -91,6 +103,16 @@ CRITERIA: dict[str, str] = {
         "A person's own bank or card details: a direct deposit form, a personal check, or "
         "a personal bank or card statement."
     ),
+    "login_details": (
+        "A paper, note or screen that shows an actual password, passcode, access key, "
+        "secret code or token, beside or without its user name. Not a login page or guide "
+        "that only has empty fields or says a password is needed, and not a bare order, "
+        "item, tracking or drawing number."
+    ),
+    UNREADABLE: (
+        "Broken text from a bad scan or font: mostly signs, single letters or letter "
+        "salad, so no one could say what the paper is about."
+    ),
     "unsure": (
         "The text shows some person's details, amounts or accounts, and it does not make "
         "clear whether it is that person's private paper."
@@ -122,12 +144,19 @@ def excerpt(texts: list[str]) -> str:
     return "\n[...]\n".join(parts)
 
 
-def private_kind(texts: list[str]) -> str | None:
-    """The kind of private paper, or ``None`` for a business paper."""
-    if not any(re.search(r"\w", t) for t in texts):
-        return None  # nothing to store; the reader reports it as empty
+def readable(texts: list[str]) -> bool:
+    """Whether there is enough real text to judge the file by."""
+    signs = [c for t in texts for c in t if not c.isspace() and c not in "|-_.*#"]
+    letters = sum(c.isalnum() for c in signs)
+    return letters >= MIN_LETTERS and letters >= MIN_LETTER_SHARE * len(signs)
+
+
+def verdict(texts: list[str]) -> str:
+    """``PASSED``, ``UNREADABLE``, or the kind of private paper."""
     if any(SSN.search(t) for t in texts):
         return IDENTITY
+    if not any(re.search(r"\w", t) for t in texts):
+        return UNREADABLE
     from brain.config import get_settings  # noqa: PLC0415
     from brain.decisions import post_decision  # noqa: PLC0415
 
@@ -146,17 +175,103 @@ def private_kind(texts: list[str]) -> str | None:
     choice = str(((answer.get("answers") or {}).get("paper") or {}).get("choice") or "")
     if choice not in CRITERIA:
         raise PrivateCheckUnavailableError("the private paper check gave no usable answer")
-    return None if choice in KEEP else choice
+    if choice not in KEEP:
+        return choice
+    return PASSED if readable(texts) else UNREADABLE
+
+
+def check_new_text(source_id: str, texts: list[str]) -> str:
+    """The verdict on text just read; a file a person passed is not judged again."""
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT file_check FROM cmap.source WHERE id = %s::uuid AND file_check_version = %s",
+            (source_id, BY_HAND),
+        ).fetchone()
+    return PASSED if row and row[0] == PASSED else verdict(texts)
+
+
+def record_check(source_id: str, checked: str | None) -> None:
+    """Keep what the check said; ``None`` (nothing to read) means not checked."""
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.source SET file_check = %s, file_check_version = %s, "
+            "file_check_at = now() WHERE id = %s::uuid "
+            "AND file_check_version IS DISTINCT FROM %s",
+            (checked, VERSION if checked else None, source_id, BY_HAND),
+        )
+        conn.commit()
+
+
+def stored_texts(source_id: str) -> list[str]:
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT text FROM cmap.chunk WHERE source_id = %s::uuid ORDER BY ordinal",
+            (source_id,),
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def settle(source_id: str, checked: str) -> None:
+    """Store a verdict on a file that already has passages, closing a private one."""
+    from brain.db import get_pool  # noqa: PLC0415
+    from brain.intake.message_files import withhold_private_paper  # noqa: PLC0415
+
+    if checked in KEPT:
+        record_check(source_id, checked)
+        return
+    with get_pool().connection() as conn:
+        withhold_private_paper(conn, source_id, checked)
+        conn.commit()
+
+
+def closed_as_private(source_id: str) -> bool:
+    """Whether to leave a file alone; one read before the check existed is checked now."""
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT file_check, quarantine_reason FROM cmap.source WHERE id = %s::uuid "
+            "AND origin = ANY(%s) AND provider_item_type = 'attachment'",
+            (source_id, list(CHECKED_ORIGINS)),
+        ).fetchone()
+    if row is None:
+        return False
+    if row[0] == PRIVATE or row[1] == "private_paper":
+        return True
+    texts = stored_texts(source_id) if row[0] is None else []
+    if not texts:
+        return False
+    checked = verdict(texts)
+    settle(source_id, checked)
+    return checked not in KEPT
 
 
 __all__ = [
     "BUSINESS",
+    "BY_HAND",
+    "CHECKED_ORIGINS",
     "CRITERIA",
     "IDENTITY",
     "KEEP",
+    "KEPT",
+    "PASSED",
     "SSN",
+    "UNREADABLE",
+    "VERSION",
     "PrivateCheckUnavailableError",
     "PrivatePaperError",
+    "check_new_text",
+    "closed_as_private",
     "excerpt",
-    "private_kind",
+    "readable",
+    "record_check",
+    "settle",
+    "stored_texts",
+    "verdict",
 ]

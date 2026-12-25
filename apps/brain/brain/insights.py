@@ -123,7 +123,7 @@ def _step_facts(conn: Any, flows: list[dict[str, Any]]) -> dict[tuple[str, int],
     if not evidence:
         return out
     ids = sorted(evidence)
-    vis_sql, vis_params = source_visible_sql("src")
+    vis_sql, vis_params = source_visible_sql("src", unchecked_files=True)
     rows = conn.execute(
         "SELECT r.id::text, r.rel_type, fe.id::text, fe.canonical_name, fe.entity_type, "
         "       te.id::text, te.entity_type "
@@ -181,7 +181,7 @@ def _step_problems(conn: Any, step_entities: set[str]) -> dict[str, set[str]]:
     out: dict[str, set[str]] = defaultdict(set)
     if not step_entities:
         return out
-    vis_sql, vis_params = source_visible_sql("src")
+    vis_sql, vis_params = source_visible_sql("src", unchecked_files=True)
     ids = sorted(step_entities)
     for entity_id, source_id in conn.execute(
         "SELECT m.entity_id::text, c.source_id::text FROM cmap.mention m "
@@ -384,8 +384,8 @@ def _undocumented(conn: Any, flows: list[dict[str, Any]]) -> Iterable[Insight]:
 
 def open_contradictions(conn: Any, kinds: tuple[str, ...]) -> list[tuple[Any, ...]]:
     """(id, kind, summary, source a, source b, function ids) both sides readable by all."""
-    vis_a, params_a = source_visible_sql("sa")
-    vis_b, params_b = source_visible_sql("sb")
+    vis_a, params_a = source_visible_sql("sa", unchecked_files=True)
+    vis_b, params_b = source_visible_sql("sb", unchecked_files=True)
     return conn.execute(
         "SELECT k.id::text, k.kind, k.summary, sa.id::text, sb.id::text, "
         "  ARRAY(SELECT DISTINCT ef.function_id::text FROM cmap.mention m "
@@ -444,7 +444,7 @@ def _store(conn: Any, insights: list[Insight], kinds: tuple[str, ...]) -> int:
 def refresh_insights() -> dict[str, int]:
     """Recount every kind that needs no model."""
     with get_pool().connection() as conn:
-        flows = load_main_flows(conn)
+        flows = load_main_flows(conn, unchecked_files=True)
         facts = _step_facts(conn, flows)
         problems = _step_problems(conn, {e for f in facts.values() for e in f.step_entities})
         insights = [
@@ -494,7 +494,7 @@ def _parse(content: str) -> list[dict[str, Any]]:
 
 def _top_issues(conn: Any) -> list[dict[str, Any]]:
     """The most-reported issues with a clear home department and visible sources."""
-    vis_sql, vis_params = source_visible_sql("src")
+    vis_sql, vis_params = source_visible_sql("src", unchecked_files=True)
     rows = conn.execute(
         "WITH top AS (SELECT e.id, e.canonical_name, COALESCE(e.description, '') AS about, "
         "    e.source_count FROM cmap.entity e WHERE e.entity_type = 'Issue' "
