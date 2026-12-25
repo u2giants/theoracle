@@ -869,8 +869,10 @@ def _past_decisions(conn: psycopg.Connection, mention: Mention) -> dict[str, boo
 
 
 def _sample_quotes(conn: psycopg.Connection, entity_id: str) -> list[str]:
+    # Any few will do. Sorting reads every mention of the name: up to 93,000,
+    # past the statement timeout, which failed the whole run (2026-12-25).
     rows = conn.execute(
-        "SELECT quote FROM cmap.mention WHERE entity_id = %s ORDER BY id LIMIT %s",
+        "SELECT quote FROM cmap.mention WHERE entity_id = %s LIMIT %s",
         (entity_id, CANDIDATE_SAMPLE_QUOTES),
     ).fetchall()
     return [str(row[0]) for row in rows]
@@ -2216,8 +2218,9 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                                 "SELECT c.cid::text, q.quote "
                                 "FROM unnest(%s::uuid[]) AS c(cid) "
                                 "CROSS JOIN LATERAL ("
+                                # Unsorted, as in _sample_quotes.
                                 "  SELECT quote FROM cmap.mention "
-                                "  WHERE entity_id = c.cid ORDER BY id LIMIT %s"
+                                "  WHERE entity_id = c.cid LIMIT %s"
                                 ") q",
                                 (cand_ids_needed, CANDIDATE_SAMPLE_QUOTES),
                             ).fetchall()
