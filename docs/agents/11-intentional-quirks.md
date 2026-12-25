@@ -67,7 +67,7 @@ Looks like:
 The two `getAllTranscripts` addresses are the same thing, so one could be simplified into the other.
 
 Actually:
-To list a user's scheduled-meeting transcripts, call `users/{id}/onlineMeetings/getAllTranscripts(...)`, as `transcript_refs` in the hourly sweep does. `communications/onlineMeetings/getAllTranscripts` is only the tenant-wide **subscription** resource. A GET on it returns 404.
+To list a user's scheduled-meeting transcripts, call `users/{id}/onlineMeetings/getAllTranscripts(...)`, as `transcript_refs` in the meeting sweep does. `communications/onlineMeetings/getAllTranscripts` is only the tenant-wide **subscription** resource. A GET on it returns 404.
 
 Why:
 Found in production on 2026-06-24. The sweep skips a user on 400, 403 or 404, because an unlicensed account answers that way. A wrong address therefore looks like "no transcripts", with no error.

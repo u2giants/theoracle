@@ -68,6 +68,8 @@ export function MeetingsClient() {
           <CardContent className="text-sm">
             {row.state === 'failed' ? (
               <p className="text-red-700">Transcript could not be downloaded.</p>
+            ) : row.state === 'skipped' ? (
+              <p className="text-muted-foreground">{row.error ?? 'Left out of Oracle.'}</p>
             ) : row.summary ? (
               <p>{row.summary}</p>
             ) : (

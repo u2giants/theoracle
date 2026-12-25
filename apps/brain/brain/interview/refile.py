@@ -5,24 +5,27 @@ question was asked last. The reply still carries the quoted message's send time,
 and that names the right question: the last one sent to that person at or just
 before it. An answer with no such question is only reported, never guessed at.
 
-    python -m brain.interview.refile            lists what is wrong
-    python -m brain.interview.refile --apply    repairs it
-
-The wrong source is withdrawn, not deleted, and the rows as they were are printed.
+Queued by hand as an ``interview_tick`` job: ``{"mode": "refile"}`` only lists what is
+wrong, and with ``"apply": true`` it repairs it. Nothing queues it by itself and it
+messages nobody. The counts and the rows as they were are kept with the job, never in the
+log. The wrong source is withdrawn, not deleted.
 """
 
 from __future__ import annotations
 
-import json
+import logging
 import re
-import sys
 from typing import Any
+
+from psycopg.types.json import Json
 
 from brain.api.sources import ingest_bytes
 from brain.db import get_pool
 from brain.intake.retract import retract_or_delete_source_data
 from brain.interview import profile
 from brain.interview.converse import transcript_text
+
+logger = logging.getLogger(__name__)
 
 # Messages in one batch left about a second apart, each after its row was stamped.
 _WRONG = """
@@ -94,20 +97,34 @@ def refile(row: dict[str, Any]) -> str:
     return str(source["id"])
 
 
-def main(argv: list[str]) -> None:
-    """List the misfiled answers; with --apply, repair the ones that have a match."""
+def handle_refile(job: dict[str, Any]) -> None:
+    """List the misfiled answers; with ``apply``, repair the ones that have a match."""
+    payload = job.get("payload") or {}
     with get_pool().connection() as conn:
         rows = misfiled(conn)
-    for row in rows:
-        kept = {k: v for k, v in row.items() if k not in ("answer", "title", "right_question")}
-        if row["right_id"] is None:
-            kept["result"] = "no question matches; left as it is"
-        elif "--apply" in argv:
-            kept["result"] = f"refiled as source {refile(row)}"
-        else:
-            kept["result"] = "would refile"
-        print(json.dumps(kept, default=str))
+    # A retry no longer finds what the first try repaired, so it keeps that try's record.
+    stats = payload.get("stats") or {
+        "misfiled": len(rows),
+        "with_match": sum(row["right_id"] is not None for row in rows),
+        "refiled": [],
+        "rows_before": [{k: str(v) if v is not None else None for k, v in r.items()} for r in rows],
+    }
+    _save_stats(job, stats)
+    if payload.get("apply") is True:
+        for row in rows:
+            if row["right_id"] is not None:
+                stats["refiled"].append({"wrong_id": row["wrong_id"], "source_id": refile(row)})
+                _save_stats(job, stats)
+    logger.info(
+        "interview refile %s: %s misfiled, %s with a match, %s refiled",
+        job.get("id"), stats["misfiled"], stats["with_match"], len(stats["refiled"]),
+    )
 
 
-if __name__ == "__main__":
-    main(sys.argv[1:])
+def _save_stats(job: dict[str, Any], stats: dict[str, Any]) -> None:
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
+            (Json(stats), job["id"]),
+        )
+        conn.commit()

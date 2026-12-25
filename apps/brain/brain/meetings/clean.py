@@ -132,8 +132,8 @@ def clean_pending(cfg: Settings) -> dict[str, int]:
         rows = conn.execute(
             "SELECT id, raw_text FROM cmap.transcript_candidate WHERE cleaned_text IS NULL "
             "AND state <> 'failed' AND length(raw_text) > 0 "
-            "AND (clean_tried_at IS NULL OR clean_tried_at < now() - interval '6 hours') "
-            "ORDER BY meeting_at DESC NULLS LAST LIMIT %s",
+            # One that failed is tried again at the next sweep, after the untried ones.
+            "ORDER BY clean_tried_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
             (MAX_CLEANED_PER_RUN,),
         ).fetchall()
     for row_id, raw in rows:

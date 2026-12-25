@@ -491,7 +491,8 @@ def test_a_kept_description_waits_for_the_new_copys_names_to_be_linked(
     _drop_unrewritable(db, ids)
     db.commit()
     assert _texts(db) == ["old", "old"]
-    db.execute("DELETE FROM cmap.mention WHERE entity_id IS NULL")
+    # A rare name that waits for linking does not hold them for good (#768).
+    db.execute("UPDATE cmap.mention SET waits_since = now() WHERE entity_id IS NULL")
     _drop_unrewritable(db, ids)
     db.commit()
     assert _texts(db) == [None, None]
