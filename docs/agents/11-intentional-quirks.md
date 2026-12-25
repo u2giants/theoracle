@@ -352,6 +352,7 @@ reports, price quotes and other files still follow Q66.
 - `cmap.relation_fact` holds each relation's fact key and source so the status recompute does not read the mention and passage tables. Only the recompute writes it. Writers just note changes in `cmap.relation_fact_dirty` (`sql/113`). Do not make a trigger lock or update existing rows: a relation writer and resolve could deadlock that way (#1920).
 - The full relation status recompute reads about 5 GB, so start-up leaves it to a waiting or running projection job, which recomputes before it rebuilds. Do not add a minimum gap between recomputes: re-read rows from a replaced source are `current` until the next one, and a rebuild would put them in the map (#1920, #2466).
 - The business-rules passage search reads the rule sources by key and compares each passage (`passages_rules` in `brain/answer/answer.py`). Do not return it to an `ORDER BY embedding` over the whole index: rules are a few thousand passages in over a million, and the walk read 144,000 pages to return four (#1920).
+- `_origin_passage_ids` (`brain/answer/answer.py`) lists an origin's passages with `source_id = ANY(ARRAY(...))`, not a join: the planner expects far fewer sources than there are and walked the index of all 1.4 million passages. It needs `chunk_source_id_id_idx` (`sql/154`); without that index this form is the slower one (#1920).
 
 ## Private papers in email, chat and ClickUp files are refused or closed (#2047, 2026-12-25)
 

@@ -65,3 +65,30 @@ def test_reading_by_key_finds_exactly_what_the_index_walk_found(
     vectors, words = by_key
     assert len(vectors) == answer.OPERATIONAL_CAP + 1  # five of one, one of the other
     assert words
+
+
+def test_the_listing_names_each_search_only_passage_of_the_origin(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(db, "one", "order_history", "rag_only", 0.1)
+    _seed(db, "two", "order_history", "rag_only", None)
+    _seed(db, "policy", "order_history", "full", 0.0)
+    _seed(db, "mail", "email", "rag_only", 0.0)
+    expected = {
+        str(row[0])
+        for row in db.execute(
+            "SELECT c.id FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE s.origin = 'order_history' AND s.ingest_tier = 'rag_only'"
+        ).fetchall()
+    }
+
+    def listed() -> list[str] | None:
+        return answer._origin_passage_ids(
+            db, "order_history", deadline=None, strategies=None
+        )
+
+    assert len(expected) == 2
+    assert set(listed() or []) == expected
+    monkeypatch.setattr(answer, "OPERATIONAL_EXACT_MAX_PASSAGES", 1)
+    assert listed() is None
+    db.rollback()

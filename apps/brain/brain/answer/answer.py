@@ -3271,9 +3271,12 @@ def _origin_passage_ids(
     rows = _bounded_rows(
         conn,
         "passages_operational",
-        "SELECT c.id::text FROM cmap.source s "
-        "JOIN cmap.chunk c ON c.source_id = s.id "
-        "WHERE s.ingest_tier = 'rag_only' AND lower(btrim(s.origin)) = %s LIMIT %s",
+        # #1920: written as a join, the planner expected a few hundred sources,
+        # not thousands, and read the index of every passage (1.4 million rows).
+        # The array makes it look each source up (chunk_source_id_id_idx).
+        "SELECT c.id::text FROM cmap.chunk c WHERE c.source_id = ANY(ARRAY("
+        "SELECT s.id FROM cmap.source s WHERE s.ingest_tier = 'rag_only' "
+        "AND lower(btrim(s.origin)) = %s)) LIMIT %s",
         (origin, OPERATIONAL_EXACT_MAX_PASSAGES + 1),
         deadline=deadline,
         strategies=strategies,
