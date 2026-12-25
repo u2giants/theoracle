@@ -196,6 +196,13 @@ def test_a_social_security_number_refuses_without_asking(
     assert len(seen) == (0 if refused else 1)
 
 
+def test_a_carton_barcode_label_is_not_a_login(seen: list[str]) -> None:
+    assert private_papers.verdict(["W0000001:00000000001"]) == private_papers.PASSED
+    assert seen == []
+    private_papers.verdict(["W0000001:00000000001", "Password: made-up"])
+    assert len(seen) == 1
+
+
 def test_an_unknown_answer_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         decisions, "post_decision", lambda *a, **k: {"answers": {"paper": {"choice": "?"}}}

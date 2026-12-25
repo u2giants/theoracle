@@ -33,6 +33,8 @@ BY_HAND = "hand"  # the version of a verdict a person gave; it always wins
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
 
+# A carton label read as text, such as "W0000001:00000000001": it looks like a login.
+BARCODE = re.compile(r"\s*[A-Z]\d{7}:\d{11}\s*")
 SSN = re.compile(
     # Not a phone or fax typed one digit short, as in "P - 646-55-0100".
     r"(?<!\bP - )(?<!\bF - )(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
@@ -162,6 +164,8 @@ def verdict(texts: list[str]) -> str:
         return IDENTITY
     if not any(re.search(r"\w", t) for t in texts):
         return UNREADABLE
+    if all(BARCODE.fullmatch(t) for t in texts):
+        return PASSED
     from brain.config import get_settings  # noqa: PLC0415
     from brain.decisions import post_decision  # noqa: PLC0415
 
