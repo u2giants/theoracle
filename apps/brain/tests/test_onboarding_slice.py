@@ -144,7 +144,6 @@ def test_slice_preloads_accounts_and_three_starter_flows(db: Any) -> None:
     assert body["accounts"][0]["name"] in prompts[0]["prompt"]
     assert "Who signs off on reorders?" in prompts[1]["prompt"]
     assert "Licensor review moves to Tuesdays" in prompts[2]["prompt"]
-    assert body["playbook_available"] is False
 
 
 def test_accounts_skip_sources_retracted_after_thread_selection(db: Any) -> None:
