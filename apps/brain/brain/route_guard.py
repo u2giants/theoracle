@@ -279,6 +279,8 @@ def stopped_stages(provider: str, settings: Any) -> list[str]:
             guard["fallback_model"] if guard and guard["stage"] != "*"
             else seats.stage_fallback_model(settings, stage, primary_model=model)
         )
+        if backup and not open_routes(backup) and guard and guard["stage"] != "*":
+            backup = seats.backup_for_moved_stage(settings, stage, model, backup)
         if not backup or not open_routes(backup):
             stopped.append(stage)
     return stopped
@@ -292,6 +294,8 @@ def _billing_alert_text(
     if stopped:
         names = ", ".join(stage.replace("_", " ") for stage in stopped)
         now += f"No fallback model is left for: {names}. That work is waiting."
+    elif fallback == "none" and stopped is not None:
+        now = "Every stage still has another model to use."
     elif fallback == "none":
         now = "No fallback model is available, so this work is waiting."
     return "\n".join([

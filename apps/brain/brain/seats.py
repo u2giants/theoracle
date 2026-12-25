@@ -553,6 +553,27 @@ def stage_fallback_model(
     return None
 
 
+def backup_for_moved_stage(
+    settings: Settings, stage: str | None, blocked: str, used: str
+) -> str | None:
+    """The backup POP Admin names for a stage that a safety block moved to ``used``.
+
+    Only POP Admin's own choice counts here, never a runner-up from code, and
+    never the blocked model again (owner, 2026-12-25, Q135).
+    """
+    from brain.llm import _CLAUDE_VERSION_DOT, bare_model_id, has_provider_key  # noqa: PLC0415
+
+    if not stage:
+        return None
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        named = _shared_stage_fallbacks.get(stage)
+    tried = {_CLAUDE_VERSION_DOT.sub("-", bare_model_id(m)) for m in (blocked, used)}
+    if not named or _CLAUDE_VERSION_DOT.sub("-", bare_model_id(named)) in tried:
+        return None
+    return named if has_provider_key(named, settings) else None
+
+
 def frontier_model(settings: Settings) -> str | None:
     """The general frontier model: env off the shared DB, else the screen's reports seat."""
     if screen_only(settings):

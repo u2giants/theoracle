@@ -211,6 +211,8 @@ Code: `credit_calls_blocked`, `probe_refusing_accounts`, `_requeue_billing_wait`
 
 - Once a provider refuses over billing, chat calls to it stop before they are sent, also when the stage has no backup left. After 5 minutes one call tests it: a real one, or a tiny one from the main scheduler. Any answer other than a billing refusal lets all calls through.
 - The job goes back to the queue for 25 minutes with its tries unchanged, for as long as the refusal lasts. The first success closes the billing guard and queues those jobs at once. Every other error still fails after three tries.
+- Muse Ember 1.1 (owner, 2026-12-25, Q135): Meta, then the same model through OpenRouter, only on hosts that keep no text, then the backup. The order is the POP Admin model route and stage backup, not code. A stage that a safety block already moved to Ember gets only the backup POP Admin names for it (`backup_for_moved_stage`), never the blocked model; with none named its jobs wait.
+- The alert names each stage with no model left (`stopped_stages`).
 - The embedding and decision-model senders on OpenRouter do not stop early; their jobs do keep their tries.
 
 ### Provider outcomes go through one worker and one connection (popcre/shared-db#8153, 2026-12-24)

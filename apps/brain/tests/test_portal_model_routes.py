@@ -1,4 +1,6 @@
 """POP Admin Model Endpoints override provider routing (popcre/shared-db#7623)."""
+from typing import Any
+
 import httpx
 import pytest
 
@@ -175,3 +177,48 @@ def test_openrouter_own_ids_keep_their_prefix() -> None:
     strip = strip_provider_prefix
     assert strip("openrouter/auto", llm.OPENROUTER_BASE_URL) == "openrouter/auto"
     assert strip("openrouter/z-ai/glm-5.3", llm.OPENROUTER_BASE_URL) == "z-ai/glm-5.3"
+
+
+def test_muse_ember_goes_on_through_openrouter_when_meta_refuses(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Q135 (December 25, 2026): Meta, then the same model on a host that keeps no text."""
+    from brain import provider_registry, route_guard, seats
+
+    routes["muse-ember-1.1"] = "meta-direct"
+    monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _s: {"muse-ember-1.1": "openrouter"})
+    # Even without the list of such hosts the call must ask for one.
+    monkeypatch.setattr(provider_registry, "zero_retention_models", frozenset)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(route_guard, "active_guard", lambda *_a: None)
+    reported: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        route_guard, "report_billing_refusal",
+        lambda provider, _exc, _s, *, fallback_model=None: reported.append((provider, fallback_model)),
+    )
+    monkeypatch.setattr(route_guard, "billing_recovered", lambda _p: None)
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    monkeypatch.setattr(llm, "log_openrouter_call", lambda **_kw: None)
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def post(url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
+        sent.append((url, json))
+        if url.startswith(llm.META_BASE_URL):
+            return httpx.Response(402, json={"error": {"code": "billing_not_configured", "message": "Billing."}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    settings = Settings(openrouter_api_key="router", brain_meta_api_key="meta", straitly_api_key="s")
+    for _ in range(2):
+        body = llm.post_chat_with_rescue(
+            {"model": "meta-direct/muse-ember-1.1", "messages": [], "max_tokens": 4000},
+            settings=settings, stage="relations_messages", timeout=1, error_cls=RuntimeError, label="t",
+        )
+        assert llm.message_content(body) == "ok"
+    urls = [url for url, _body in sent]
+    assert [u.startswith(llm.META_BASE_URL) for u in urls] == [True, False, False], "Meta is asked once"
+    out = sent[1][1]
+    assert out["model"] == "meta/muse-ember-1.1"
+    assert out["provider"]["zdr"] is True
+    assert out["reasoning"] == {"effort": "low"} and out["max_tokens"] == 16000
+    assert reported == [("meta", "the same model through openrouter")]
