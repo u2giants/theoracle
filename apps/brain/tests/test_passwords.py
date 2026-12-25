@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -414,6 +416,23 @@ def test_a_long_token_goes_and_a_long_sentence_stays(
     assert clean_passages([sentence]) == [sentence]
 
 
+def test_old_empty_answer_is_refreshed_for_a_long_token(
+    asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "a" * (passwords.MAX_CHARS + 1)
+    line = f"access token {token}"
+    old_key = hashlib.sha256(passwords._prompt((line,)).encode()).hexdigest()
+    db = Mock()
+    db.execute.side_effect = lambda _sql, params: Mock(
+        fetchone=lambda: ([],) if params[0] == old_key else None
+    )
+    _answers(monkeypatch, {"line": 0, "value": token})
+    rows = _rows(line)
+    assert strip_passwords(rows, db)[:2] == (1, False)
+    assert rows[0]["body_text"] == f"access token {PASSWORD_REMOVED}"
+    assert db.execute.call_args.args[1][0] != old_key
+
+
 @pytest.mark.parametrize("label", ["Password: ", "the wifi password is ", "密码："])
 def test_without_an_answer_a_labelled_word_goes_too(
     monkeypatch: pytest.MonkeyPatch, label: str
@@ -423,4 +442,7 @@ def test_without_an_answer_a_labelled_word_goes_too(
     monkeypatch.setattr(
         passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "?"}}]}
     )
-    assert clean_passages([f"{label}tulip-garden"]) == [f"{label}{PASSWORD_REMOVED}"]
+    discussion = "The password is incorrect."
+    assert clean_passages([discussion, f"{label}tulip-garden", f"{label}rose garden"]) == [
+        discussion, f"{label}{PASSWORD_REMOVED}", f"{label}{PASSWORD_REMOVED}",
+    ]
