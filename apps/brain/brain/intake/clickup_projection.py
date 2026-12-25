@@ -55,14 +55,6 @@ STAGES = {"open": "Open", "custom": "Active", "done": "Done", "closed": "Closed"
 # "in progress" say nothing about the product and stay unmapped. Statuses on
 # lists that are not about products (software sprints, admin, freelancer
 # inboxes) are never mapped, whatever their name.
-JOURNEY_STAGE_NAMES = (
-    "Design",
-    "Licensing approval",
-    "Sampling",
-    "Production",
-    "Shipping",
-    "Customer",
-)
 _JOURNEY_STATUS_GROUPS: dict[str, tuple[str, ...]] = {
     "Design": (
         "idea",
