@@ -50,14 +50,20 @@ jobs:
           fi
           echo "brain=$brain" | tee -a "$GITHUB_OUTPUT"
 
-  test:
-    name: brain tests
+  # Each share runs part of the test files against its own databases;
+  # apps/brain/tests/conftest.py deals the files out. Add a number to add a share.
+  test-share:
+    name: brain test share ${{ matrix.share }}
     needs: scope
     # A failed scope job runs the tests rather than passing by being skipped.
     if: ${{ !cancelled() && needs.scope.outputs.brain != 'false' }}
     runs-on: ubuntu-latest
-    # The suite takes 7 to 15 minutes depending on the machine it lands on.
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3]
+    # The whole suite takes 11 to over 25 minutes, depending on the machine.
+    timeout-minutes: 20
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -108,6 +114,23 @@ jobs:
         env:
           DATABASE_URL: postgresql://oracle:oracle@localhost:5432/brain_test
           FALKORDB_URL: redis://localhost:6379
+          BRAIN_TEST_SHARE: ${{ strategy.job-index }}/${{ strategy.job-total }}
+
+  # The required check. It always runs, because a skipped job counts as passed,
+  # and passes without tests only when the scope job says there is nothing to test.
+  test:
+    name: brain tests
+    needs: [scope, test-share]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          SCOPE: ${{ needs.scope.result }}/${{ needs.scope.outputs.brain }}
+          SHARES: ${{ needs.test-share.result }}
+        run: |
+          echo "scope: $SCOPE, shares: $SHARES"
+          [ "$SHARES" = success ] || [ "$SCOPE/$SHARES" = success/false/skipped ]
 
   # Advisory (#2107): never add this job to the "Require brain tests" ruleset.
   # How to shrink the exemption lists: docs/agents/13-deployment.md.
