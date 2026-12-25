@@ -156,21 +156,36 @@ _INDEX_PLAN_SETTINGS = (
     "enable_indexonlyscan",
     "enable_bitmapscan",
 )
+# The change marks of this run, listed first and joined as a table. #1920: passed
+# as one array and tested with ``= ANY`` they took over 12 minutes without a
+# result once there were 700,000; joined they take seconds.
+_LIST_MARKS_SQL = (
+    "INSERT INTO relation_fact_marks (id, mention_id, relation_id, chunk_id) "
+    "SELECT id, mention_id, relation_id, chunk_id FROM cmap.relation_fact_dirty"
+)
+
+
+def _marked(column: str) -> str:
+    """The distinct rows the listed marks name in ``column``."""
+    return (
+        f"(SELECT DISTINCT {column} AS id FROM relation_fact_marks "
+        f"WHERE {column} IS NOT NULL) d"
+    )
+
+
 # Relations with no kept fact row, plus those a change mark points at.
 _STALE_FACT_SQL = (
     "INSERT INTO relation_fact_stale "
     "SELECT r.id FROM cmap.relation r WHERE NOT EXISTS ("
     "SELECT 1 FROM cmap.relation_fact f WHERE f.relation_id = r.id) "
-    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
-    "JOIN cmap.relation r ON r.id = d.relation_id WHERE d.id = ANY(%(marks)s) "
-    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
-    "JOIN cmap.relation r ON r.from_mention_id = d.mention_id "
-    "WHERE d.id = ANY(%(marks)s) "
-    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
-    "JOIN cmap.relation r ON r.to_mention_id = d.mention_id "
-    "WHERE d.id = ANY(%(marks)s) "
-    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
-    "JOIN cmap.relation r ON r.chunk_id = d.chunk_id WHERE d.id = ANY(%(marks)s)"
+    f"UNION SELECT r.id FROM {_marked('relation_id')} "
+    "JOIN cmap.relation r ON r.id = d.id "
+    f"UNION SELECT r.id FROM {_marked('mention_id')} "
+    "JOIN cmap.relation r ON r.from_mention_id = d.id "
+    f"UNION SELECT r.id FROM {_marked('mention_id')} "
+    "JOIN cmap.relation r ON r.to_mention_id = d.id "
+    f"UNION SELECT r.id FROM {_marked('chunk_id')} "
+    "JOIN cmap.relation r ON r.chunk_id = d.id"
 )
 _REFRESH_FACT_SQL = (
     "INSERT INTO cmap.relation_fact AS kept (relation_id, from_key, to_key, source_id) "
@@ -197,16 +212,19 @@ def _refresh_relation_fact(conn: Any) -> None:
     first: a mark committed later is left for the next run, and every value
     read after the listing includes the changes behind the listed marks.
     """
-    marks = [
-        row[0]
-        for row in conn.execute("SELECT id FROM cmap.relation_fact_dirty").fetchall()
-    ]
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS relation_fact_marks "
+        "(id bigint, mention_id uuid, relation_id uuid, chunk_id uuid) ON COMMIT DROP"
+    )
+    conn.execute("TRUNCATE relation_fact_marks")
+    conn.execute(_LIST_MARKS_SQL)
+    conn.execute("ANALYZE relation_fact_marks")
     conn.execute(
         "CREATE TEMP TABLE IF NOT EXISTS relation_fact_stale (id uuid) ON COMMIT DROP"
     )
     conn.execute("TRUNCATE relation_fact_stale")
     with bulk_read(conn):
-        conn.execute(_STALE_FACT_SQL, {"marks": marks})
+        conn.execute(_STALE_FACT_SQL)
         conn.execute("ANALYZE relation_fact_stale")
         count = conn.execute("SELECT count(*) FROM relation_fact_stale").fetchone()[0]
         if count:
@@ -219,8 +237,10 @@ def _refresh_relation_fact(conn: Any) -> None:
             "DELETE FROM cmap.relation_fact f WHERE NOT EXISTS ("
             "SELECT 1 FROM cmap.relation r WHERE r.id = f.relation_id)"
         )
-    if marks:
-        conn.execute("DELETE FROM cmap.relation_fact_dirty WHERE id = ANY(%s)", (marks,))
+    conn.execute(
+        "DELETE FROM cmap.relation_fact_dirty d USING relation_fact_marks m "
+        "WHERE d.id = m.id"
+    )
 
 
 def recompute_relation_status(conn: Any) -> dict[str, int]:

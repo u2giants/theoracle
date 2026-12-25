@@ -186,3 +186,59 @@ def test_relation_writer_and_rekey_run_at_once(
         writer.commit()
     _check(db)
     assert not db.execute("SELECT 1 FROM cmap.relation_fact_dirty").fetchone()
+
+
+# The stale list as it was read before: every mark id passed as one array.
+_STALE_BY_ARRAY = (
+    "SELECT r.id FROM cmap.relation r WHERE NOT EXISTS ("
+    "SELECT 1 FROM cmap.relation_fact f WHERE f.relation_id = r.id) "
+    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
+    "JOIN cmap.relation r ON r.id = d.relation_id WHERE d.id = ANY(%(marks)s) "
+    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
+    "JOIN cmap.relation r ON r.from_mention_id = d.mention_id "
+    "WHERE d.id = ANY(%(marks)s) "
+    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
+    "JOIN cmap.relation r ON r.to_mention_id = d.mention_id "
+    "WHERE d.id = ANY(%(marks)s) "
+    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
+    "JOIN cmap.relation r ON r.chunk_id = d.chunk_id WHERE d.id = ANY(%(marks)s)"
+)
+
+
+def test_joined_marks_find_the_same_stale_relations(db: Any) -> None:
+    """#1920: all three kinds of mark, repeats and marks of rows that are gone."""
+    source = _seed_text(db, "a rule", "marks")
+    chunks = [_chunk(db, source, n) for n in (1, 2, 3, 4)]
+    relations, mentions = [], []
+    for number, chunk in enumerate(chunks):
+        first = _mention(db, chunk, f"from {number}", None)
+        second = _mention(db, chunk, f"to {number}", None)
+        mentions.append((first, second))
+        relations.append(_relation(db, chunk, first, second))
+    _relation(db, chunks[0], mentions[0][0], mentions[0][1])  # never marked
+    db.commit()
+    _check(db)
+    new_relation = _relation(db, chunks[3], mentions[3][1], mentions[3][0])
+    gone = "00000000-0000-0000-0000-000000000000"
+    for column, value in (
+        ("relation_id", relations[0]),
+        ("mention_id", mentions[1][0]),  # a from side
+        ("mention_id", mentions[2][1]),  # a to side
+        ("mention_id", mentions[2][1]),  # twice
+        ("mention_id", gone),
+        ("chunk_id", chunks[3]),
+        ("chunk_id", gone),
+    ):
+        db.execute(
+            f"INSERT INTO cmap.relation_fact_dirty ({column}) VALUES (%s)", (value,)
+        )
+    marks = [r[0] for r in db.execute("SELECT id FROM cmap.relation_fact_dirty")]
+    expected = {r[0] for r in db.execute(_STALE_BY_ARRAY, {"marks": marks})}
+    assert len(expected) == 5 and new_relation in {str(i) for i in expected}
+
+    versions._refresh_relation_fact(db)
+
+    assert {r[0] for r in db.execute("SELECT id FROM relation_fact_stale")} == expected
+    assert not db.execute("SELECT 1 FROM cmap.relation_fact_dirty").fetchone()
+    db.commit()
+    _check(db)

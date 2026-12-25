@@ -164,9 +164,13 @@ def refresh_relation_status() -> None:
 
 
 def after_start_up() -> None:
-    """The slow, optional work that must not keep the API down."""
-    refresh_relation_status()
+    """The slow, optional work that must not keep the API down.
+
+    Indexes come first: a slow recompute must not hold back the searches that
+    wait for them (#1920).
+    """
     build_concurrent_indexes()
+    refresh_relation_status()
 
 
 def main() -> None:
