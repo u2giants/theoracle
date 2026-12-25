@@ -3,21 +3,21 @@
 Intake holds an email for review when two mailbox copies have another sender or
 text, but keeps only the first text; most holds also withdrew the email. This
 reads every copy again and releases an email only when all of them match what is
-stored. A second check looks up emails closed because no mailbox copy was found.
-The rest stay as they are. Reports hold item ids and fixed categories only: no
-name, address or text.
+stored, nobody deleted theirs and none is marked private. A second check looks up
+emails closed because no mailbox copy was found; it only counts. Nothing changes
+unless a job says so, and a restore can be undone. Reports hold item ids and
+fixed categories only: no name, address or text.
 """
 
 from __future__ import annotations
 
 import difflib
 import logging
-import os
 import re
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import get_ident
 from typing import Any
 from uuid import UUID
@@ -25,13 +25,16 @@ from uuid import UUID
 import httpx
 from psycopg.types.json import Json
 
-from brain.graph_ms import GRAPH, GraphPagingError, get_retry
+from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages
 from brain.intake.clean import capture_body
-from brain.intake.graph_mail import TEXT_BODY, _excluded_folder_ids, _item
-from brain.intake.mail_copies import record_occurrence, same_text
-from brain.intake.passwords import strip_passwords
+from brain.intake.graph_mail import TEXT_BODY, _excluded_folder_ids
+from brain.intake.mail_copies import _invalidate_item_sources, same_text
 from brain.intake.reopen import reopen_on_change
-from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
+from brain.intake.retract import (
+    lock_intake_source_changes,
+    queue_thread_reassembly,
+    retract_intake_item,
+)
 
 MAX_ITEMS = 300
 RELEASE_SECONDS = 900.0
@@ -65,16 +68,18 @@ def compare(a: str, b: str) -> str:
 
 
 # Held emails: still collected, or withdrawn by the hold itself (no other reason known).
+# An undone restore is never tried again.
+_NOT_UNDONE = "NOT COALESCE(i.withdrawal_evidence ? 'restore_undone', false)"
 _HELD = {
-    False: "i.restricted_review AND i.retracted_at IS NULL",
+    False: f"i.restricted_review AND i.retracted_at IS NULL AND {_NOT_UNDONE}",
     True: "i.restricted_review AND i.retracted_at IS NOT NULL "
-    "AND i.withdrawal_reason = 'unknown_legacy'",
+    f"AND i.withdrawal_reason = 'unknown_legacy' AND {_NOT_UNDONE}",
 }
 _COPIES_SQL = (
     "SELECT i.raw->'uniqueBody'->>'content', i.raw->'body'->>'content', "
-    "lower(i.author_ref), o.mailbox, o.provider_id, COALESCE(f.state, 'fresh') = 'denied' "
-    "FROM cmap.intake_item i JOIN cmap.mail_occurrence o "
-    "ON o.intake_item_id = i.id AND o.removed_at IS NULL "
+    "lower(i.author_ref), o.mailbox, o.provider_id, COALESCE(f.state, 'fresh') = 'denied', "
+    "o.removed_at IS NOT NULL "
+    "FROM cmap.intake_item i JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
     "LEFT JOIN cmap.mailbox_freshness f "
     "ON f.tenant_id = o.tenant_id AND f.mailbox = o.mailbox "
     "WHERE i.id = %s::uuid AND i.origin = 'email' AND i.drop_reason IS NULL AND "
@@ -88,10 +93,18 @@ _MISSING = (
     "WHERE t.origin = 'email' AND t.thread_key = i.thread_key AND t.verdict = 'kept' "
     "AND s.quarantine_reason = 'b1_no_mailbox_copy')"
 )
-_SELECT = "id,internetMessageId,conversationId,subject,from,sentDateTime,receivedDateTime,"
-_SELECT += "parentFolderId,uniqueBody,body"
+# The sender's "personal", "private" or "confidential" mark (PidTagSensitivity).
+_MARK_ID = "Integer 0x36"
+_MARKS = {"1": "personal", "2": "private", "3": "confidential"}
+_READ = {
+    "$select": "from,parentFolderId,uniqueBody,body",
+    "$expand": f"singleValueExtendedProperties($filter=id eq '{_MARK_ID}')",
+}
+MARK_DAYS = 300
 
-Judge = Callable[[str, Callable[[], float]], tuple[list[str], Callable[[], bool]]]
+# For one email: what keeps it closed, how its copies compare, and how to change it.
+Verdict = tuple[list[str], str, Callable[[], bool]]
+Judge = Callable[[str, Callable[[], float]], Verdict]
 
 
 class _Folders:
@@ -113,6 +126,9 @@ def _message_differences(
     """How one mailbox copy differs from what is stored."""
     capture_body(m)  # as intake stores it: dropped when it adds nothing
     found: set[str] = set()
+    marks = [str(p.get("value")) for p in m.get("singleValueExtendedProperties") or []]
+    if marks != ["0"]:
+        found.add(f"marked_{_MARKS[marks[0]]}" if marks and marks[0] in _MARKS else "mark_unknown")
     own = str((m.get("uniqueBody") or {}).get("content") or "")
     full = str((m.get("body") or {}).get("content") or own)
     address = ((m.get("from") or {}).get("emailAddress") or {}).get("address")
@@ -130,13 +146,16 @@ def _differences(
     folders: _Folders,
     copies: list[tuple[Any, ...]],
     remaining: Callable[[], float],
-) -> list[str]:
-    """How the copies differ from what is stored; empty when every one matches."""
-    if not copies:
-        return ["no_copy"]
+) -> tuple[list[str], str]:
+    """What keeps an email closed (nothing when every copy matches), and how they compare."""
     found: set[str] = set()
-    kept = 0
-    for stored, history, sender, mailbox, provider_id, denied in copies:
+    links = False
+    if all(removed for *_, removed in copies):
+        found.add("no_copy")
+    for stored, history, sender, mailbox, provider_id, denied, removed in copies:
+        if removed:
+            found.add("deleted_by_someone")
+            continue
         if denied or stored is None:
             found.add("denied" if denied else "nothing_stored")
             continue
@@ -144,19 +163,19 @@ def _differences(
             m = get_retry(
                 client,
                 f"{GRAPH}/users/{mailbox}/messages/{provider_id}",
-                params={"$select": "from,parentFolderId,uniqueBody,body"},
+                params=_READ,
                 headers=TEXT_BODY,
                 remaining=remaining,
             ).json()
-            removed = folders.removed(mailbox, m)
+            if folders.removed(mailbox, m):
+                found.add("deleted_by_someone")
         except (httpx.HTTPError, GraphPagingError, ValueError):
             found.add("unreadable")
             continue
-        kept += not removed
         found |= _message_differences(m, stored, history, sender)
-    if not found and not kept:
-        return ["removed_by_owner"]
-    return sorted(found)
+        own = str((m.get("uniqueBody") or {}).get("content") or "")
+        links |= compare(stored, own) == "links"
+    return sorted(found), "only_links" if links else "same"
 
 
 def _batch(
@@ -168,9 +187,11 @@ def _batch(
     limit: int,
     after: str | None,
     act: bool,
-    skip: Sequence[str],
+    skip: Sequence[str] = (),
+    only: Sequence[str] | None = None,
+    done: tuple[str, str] = ("would_release", "released"),
 ) -> dict[str, Any]:
-    """Judge emails in id order after ``after``; restore the proved ones only if ``act``.
+    """Judge emails in id order after ``after``; change the proved ones only if ``act``.
 
     The ids in ``skip`` stay as they are and are reported as ``skipped``.
 
@@ -179,6 +200,7 @@ def _batch(
     """
     # A mistyped id stops the job: it must never let its email through.
     left_out = {str(UUID(item)) for item in skip}
+    named = None if only is None else [str(UUID(item)) for item in only]
     deadline = time.monotonic() + RELEASE_SECONDS
 
     def remaining() -> float:
@@ -194,13 +216,15 @@ def _batch(
                 "SELECT i.id::text FROM cmap.intake_item i WHERE i.origin = 'email' "
                 f"AND i.drop_reason IS NULL AND {where} "
                 "AND (%(after)s::uuid IS NULL OR i.id > %(after)s::uuid) "
+                "AND (%(ids)s::uuid[] IS NULL OR i.id = ANY(%(ids)s::uuid[])) "
                 "ORDER BY i.id LIMIT %(n)s",
-                {"after": after, "n": max(1, min(limit, MAX_ITEMS))},
+                {"after": after, "ids": named, "n": max(1, min(limit, MAX_ITEMS))},
             ).fetchall()
         ]
     proved: list[str] = []
     held: dict[str, list[str]] = {}
-    outcome = "released" if act else "would_release"
+    proved_by: Counter[str] = Counter()
+    outcome = done[act]
     report: dict[str, Any] = {"last_id": after, outcome: proved, "held": held}
     # httpx logs each address it reads, which names the mailbox. This thread only.
     http_log = logging.getLogger("httpx")
@@ -217,13 +241,14 @@ def _batch(
                 held[item_id] = ["skipped"]
                 report["last_id"] = item_id
                 continue
-            differences, restore = judge(item_id, remaining)
-            if not differences and act and not restore():
+            differences, how, change = judge(item_id, remaining)
+            if not differences and act and not change():
                 differences = ["changed_meanwhile"]
             if differences:
                 held[item_id] = differences
             else:
                 proved.append(item_id)
+                proved_by[how] += 1
             report["last_id"] = item_id
     except TimeoutError:
         report["stopped_early"] = True
@@ -232,6 +257,12 @@ def _batch(
     report["totals"] = dict(
         Counter([outcome] * len(proved) + [kind for kinds in held.values() for kind in kinds])
     )
+    report["proved_by"] = dict(proved_by)
+    _save_report(pool, name, report)
+    return report
+
+
+def _save_report(pool: Any, name: str, report: dict[str, Any]) -> None:
     with pool.connection() as conn:
         conn.execute(
             "UPDATE cmap.connector_state SET cursor = cursor || "
@@ -239,7 +270,6 @@ def _batch(
             (name, Json(report)),
         )
         conn.commit()
-    return report
 
 
 def release_held_copies(
@@ -249,10 +279,10 @@ def release_held_copies(
     limit: int = 50,
     after: str | None = None,
     withdrawn: bool = False,
-    act: bool = True,
+    act: bool = False,
     skip: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Release held emails whose every copy still matches what is stored.
+    """Release held emails whose every copy still matches what is stored, only if ``act``.
 
     With ``withdrawn``, the ones the hold also withdrew. A released email is
     stamped ``held_copy_released`` in its evidence, so the release can be found
@@ -261,14 +291,11 @@ def release_held_copies(
     copies_sql = _COPIES_SQL + _HELD[withdrawn] + _COPIES_ORDER
     folders = _Folders(client)
 
-    def judge(
-        item_id: str, remaining: Callable[[], float]
-    ) -> tuple[list[str], Callable[[], bool]]:
+    def judge(item_id: str, remaining: Callable[[], float]) -> Verdict:
         with pool.connection() as conn:
             copies = conn.execute(copies_sql, (item_id,)).fetchall()
-        return _differences(client, folders, copies, remaining), lambda: _release(
-            pool, item_id, copies, copies_sql
-        )
+        found, how = _differences(client, folders, copies, remaining)
+        return found, how, lambda: _release(pool, item_id, copies, copies_sql)
 
     name = "withdrawn_copy_release" if withdrawn else "held_copy_release"
     return _batch(pool, name, _HELD[withdrawn], judge, limit=limit, after=after, act=act, skip=skip)
@@ -300,121 +327,210 @@ def _release(pool: Any, item_id: str, proved: list[tuple[Any, ...]], copies_sql:
     return True
 
 
+def undo_release(
+    pool: Any,
+    *,
+    limit: int = 50,
+    after: str | None = None,
+    act: bool = False,
+    ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Hold restored emails again and hide what was rebuilt from them, only if ``act``.
+
+    Finds them by their stamp, or takes ``ids`` from an earlier report: a later
+    removal of a mailbox copy can erase the stamp. Withdraws each one as a new
+    hold does, so its conversation leaves search, answers and reports at once and
+    is rebuilt from its other emails.
+    """
+    where = "i.retracted_at IS NULL AND NOT i.restricted_review"
+    if ids is None:
+        where += " AND i.withdrawal_evidence ? 'held_copy_released'"
+
+    def hold_again(item_id: str) -> bool:
+        with pool.connection() as conn:
+            lock_intake_source_changes(conn)
+            row = conn.execute(
+                "UPDATE cmap.intake_item i SET restricted_review = true, withdrawal_evidence = "
+                "COALESCE(i.withdrawal_evidence, '{}'::jsonb) - 'held_copy_released' "
+                "|| jsonb_build_object('restore_undone', now()) "
+                f"WHERE i.id = %s::uuid AND {where} RETURNING i.external_id",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            _invalidate_item_sources(conn, item_id)
+            retract_intake_item(conn, "email", row[0])
+            conn.commit()
+        return True
+
+    def judge(item_id: str, remaining: Callable[[], float]) -> Verdict:
+        del remaining
+        return [], "restored", lambda: hold_again(item_id)
+
+    return _batch(
+        pool, "restore_undo", where, judge,
+        limit=limit, after=after, act=act, only=ids, done=("would_undo", "undone"),
+    )
+
+
+def _mailboxes(conn: Any) -> dict[str, str]:
+    """The mailboxes Oracle collects and may read, by lower-case address."""
+    return {
+        str(email).lower(): str(email)
+        for (email,) in conn.execute(
+            "SELECT r.email FROM cmap.intake_roster r "
+            "LEFT JOIN cmap.mailbox_freshness f ON f.mailbox = r.email "
+            "WHERE r.active AND 'email' = ANY(r.origins) AND r.email <> '' "
+            "AND COALESCE(f.state, 'fresh') <> 'denied' AND NOT EXISTS ("
+            "SELECT 1 FROM public.employees e "
+            "WHERE e.id = r.employee_id AND e.disabled_at IS NOT NULL)"
+        ).fetchall()
+    }
+
+
+def _addresses(message: dict[str, Any], *fields: str) -> set[str]:
+    people: list[Any] = []
+    for field in fields:
+        value = message.get(field) or []
+        people += value if isinstance(value, list) else [value]
+    found = {str(((p or {}).get("emailAddress") or {}).get("address") or "").lower() for p in people}
+    return found - {""}
+
+
 def find_missing_copies(
     pool: Any,
     client: httpx.Client,
     *,
     limit: int = 20,
     after: str | None = None,
-    act: bool = False,
     skip: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Look up emails closed for having no mailbox copy, by their message id.
+    """Count emails closed for having no mailbox copy that a mailbox does hold.
 
-    Asks the collected mailboxes the email names, or all of them when it names
-    none. One found outside Junk and Deleted that matches what is stored counts;
-    ``act`` records that copy and reopens the conversation.
+    Looks each up by its message id in the collected mailboxes it names, or in
+    all of them when it names none. Changes nothing.
     """
     folders = _Folders(client)
     with pool.connection() as conn:
-        owners = {
-            str(email).lower(): (str(email), str(employee))
-            for email, employee in conn.execute(
-                "SELECT r.email, r.employee_id FROM cmap.intake_roster r "
-                "LEFT JOIN cmap.mailbox_freshness f ON f.mailbox = r.email "
-                "WHERE r.active AND 'email' = ANY(r.origins) AND r.email <> '' "
-                "AND COALESCE(f.state, 'fresh') <> 'denied' AND NOT EXISTS ("
-                "SELECT 1 FROM public.employees e "
-                "WHERE e.id = r.employee_id AND e.disabled_at IS NOT NULL)"
-            ).fetchall()
-        }
+        owners = _mailboxes(conn)
 
-    def judge(
-        item_id: str, remaining: Callable[[], float]
-    ) -> tuple[list[str], Callable[[], bool]]:
+    def judge(item_id: str, remaining: Callable[[], float]) -> Verdict:
         with pool.connection() as conn:
-            raw, sender, key = conn.execute(
-                "SELECT raw, lower(author_ref), thread_key FROM cmap.intake_item "
-                "WHERE id = %s::uuid",
+            raw, sender = conn.execute(
+                "SELECT raw, lower(author_ref) FROM cmap.intake_item WHERE id = %s::uuid",
                 (item_id,),
             ).fetchone()
-        people = [raw.get("from"), *(raw.get("toRecipients") or []), *(raw.get("ccRecipients") or [])]
-        named = {
-            str(((p or {}).get("emailAddress") or {}).get("address") or "").lower() for p in people
-        }
-        boxes = [owners[box] for box in sorted(named & owners.keys())]
-        found: set[str] = set() if boxes else {"names_no_mailbox"}
+        named = sorted(_addresses(raw, "from", "toRecipients", "ccRecipients") & owners.keys())
+        stored = str((raw.get("uniqueBody") or {}).get("content") or "")
+        history = (raw.get("body") or {}).get("content")
         message_id = str(raw["internetMessageId"]).replace("'", "''")
-        for mailbox, employee in boxes or [owners[box] for box in sorted(owners)]:
+        found: set[str] = set()
+        matched = False
+        for box in named or sorted(owners):
             try:
                 messages = get_retry(
                     client,
-                    f"{GRAPH}/users/{mailbox}/messages",
-                    params={
-                        "$filter": f"internetMessageId eq '{message_id}'",
-                        "$select": _SELECT,
-                    },
+                    f"{GRAPH}/users/{owners[box]}/messages",
+                    params={**_READ, "$filter": f"internetMessageId eq '{message_id}'"},
                     headers=TEXT_BODY,
                     remaining=remaining,
                 ).json()["value"]
                 for m in messages:
-                    if folders.removed(mailbox, m):
-                        found.add("removed_by_owner")
+                    if folders.removed(owners[box], m):
+                        found.add("deleted_by_someone")
                         continue
-                    stored = str((raw.get("uniqueBody") or {}).get("content") or "")
-                    history = (raw.get("body") or {}).get("content")
                     differs = _message_differences(m, stored, history, sender)
-                    if not differs:
-                        return [], lambda m=m, mailbox=mailbox, employee=employee: _reopen(
-                            pool, item_id, key, mailbox, employee, m
-                        )
                     found |= differs
+                    matched |= not differs
             except (httpx.HTTPError, GraphPagingError, ValueError, KeyError):
                 found.add("unreadable")
-        return sorted(found | {"not_found"}), lambda: False
+        if not matched:
+            found |= {"not_found"} if named else {"names_no_mailbox", "not_found"}
+        return sorted(found), "copy_found", lambda: False
 
-    return _batch(pool, "missing_copy_lookup", _MISSING, judge, limit=limit, after=after, act=act, skip=skip)
+    return _batch(
+        pool, "missing_copy_lookup", _MISSING, judge,
+        limit=limit, after=after, act=False, skip=skip, done=("found", "found"),
+    )
 
 
-def _reopen(
-    pool: Any, item_id: str, key: str, mailbox: str, employee: str, m: dict[str, Any]
-) -> bool:
-    """Record the copy just found and rebuild its conversation."""
-    strip_passwords([m])  # before the lock: it may ask a model
-    it = _item(m)
+def count_marked_mail(pool: Any, client: httpx.Client) -> dict[str, Any]:
+    """Count mail its sender marked personal, private or confidential.
+
+    By mark, direction and month, and whether Oracle uses the email today. Reads
+    addresses and dates only. A mailbox that does not even return normal mail for
+    the same question is ``no_answer``: its zero would prove nothing.
+    """
+    since = (datetime.now(UTC) - timedelta(days=MARK_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    deadline = time.monotonic() + RELEASE_SECONDS
     with pool.connection() as conn:
-        lock_intake_source_changes(conn)
-        if conn.execute(
-            f"SELECT 1 FROM cmap.intake_item i WHERE i.id = %s::uuid AND {_MISSING}", (item_id,)
-        ).fetchone() is None:
-            return False
-        recorded = record_occurrence(
-            conn,
-            tenant_id=os.environ.get("AZURE_TENANT_ID") or "default",
-            mailbox=mailbox,
-            provider_id=str(m["id"]),
-            internet_id=m.get("internetMessageId"),
-            thread_key=key,
-            sender=it.author_ref,
-            subject=m.get("subject"),
-            sent_at=it.sent_at,
-            body_text=it.body_text,
-            folder_id=m.get("parentFolderId"),
-            allowed_employee_ids=[employee],
-            observed_at=datetime.now(UTC),
-            raw=m,
+        owners = _mailboxes(conn)
+    staff = {box.rsplit("@", 1)[-1] for box in owners}
+    seen: dict[str, str] = {}
+    no_answer = 0
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private mark count reached its time limit")
+        return left
+
+    def marked(mailbox: str, value: str, top: int) -> Any:
+        return graph_pages(
+            client,
+            f"{GRAPH}/users/{mailbox}/messages",
+            {
+                "$filter": f"receivedDateTime ge {since} and singleValueExtendedProperties/"
+                f"Any(ep: ep/id eq '{_MARK_ID}' and ep/value eq '{value}')",
+                "$select": "id,internetMessageId,from,toRecipients,ccRecipients,receivedDateTime",
+                "$top": top,
+            },
+            remaining=remaining,
         )
-        if recorded != item_id:
-            conn.rollback()
-            return False
-        # The hidden version stays closed; without its hash a new one is built.
-        conn.execute(
-            "UPDATE cmap.source s SET sha256 = s.sha256 || ':b1-set-aside', "
-            "quarantine_reason = 'b1_no_mailbox_copy_superseded' FROM cmap.intake_thread t "
-            "WHERE t.source_id = s.id AND t.origin = 'email' AND t.thread_key = %s "
-            "AND s.quarantine_reason = 'b1_no_mailbox_copy'",
-            (key,),
-        )
-        queue_thread_reassembly(conn, "email", key)
-        conn.commit()
-    return True
+
+    http_log = logging.getLogger("httpx")
+    thread = get_ident()
+
+    def hide(record: logging.LogRecord) -> bool:
+        return record.thread != thread
+
+    http_log.addFilter(hide)
+    try:
+        for mailbox in owners.values():
+            try:
+                if next(iter(marked(mailbox, "0", 1)), None) is None:
+                    no_answer += 1
+                    continue
+                for value, mark in _MARKS.items():
+                    for m in marked(mailbox, value, 100):
+                        inside = {a.rsplit("@", 1)[-1] in staff for a in _addresses(m, "from")}
+                        to = _addresses(m, "toRecipients", "ccRecipients")
+                        direction = "incoming"
+                        if inside == {True}:
+                            all_staff = all(a.rsplit("@", 1)[-1] in staff for a in to)
+                            direction = "internal" if all_staff else "outgoing"
+                        seen[str(m.get("internetMessageId") or m["id"])] = (
+                            f"{mark} {direction} {str(m['receivedDateTime'])[:7]}"
+                        )
+            except (httpx.HTTPError, GraphPagingError, ValueError, KeyError, TimeoutError):
+                no_answer += 1
+    finally:
+        http_log.removeFilter(hide)
+    with pool.connection() as conn:
+        used = {
+            r[0]
+            for r in conn.execute(
+                "SELECT external_id FROM cmap.intake_item WHERE origin = 'email' "
+                "AND external_id = ANY(%s) AND retracted_at IS NULL AND drop_reason IS NULL "
+                "AND NOT restricted_review",
+                (list(seen),),
+            ).fetchall()
+        }
+    report: dict[str, Any] = {
+        "mailboxes": len(owners),
+        "no_answer": no_answer,
+        "in_oracle": dict(Counter(kind for ref, kind in seen.items() if ref in used)),
+        "not_in_oracle": dict(Counter(kind for ref, kind in seen.items() if ref not in used)),
+    }
+    _save_report(pool, "private_mark_count", report)
+    return report
