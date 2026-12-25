@@ -21,6 +21,7 @@ from typing import Any
 
 import psycopg
 
+from brain import entity_vector
 from brain.config import get_settings
 from brain.db import get_pool
 
@@ -134,6 +135,7 @@ def keep_signatures_cached() -> None:
         conn.execute(
             "SELECT count(*) FROM cmap.passage_signature WHERE bit_count(bits) >= 0"
         ).fetchone()
+        entity_vector.keep_signatures_cached(conn)
 
 
 def ready(conn: Any) -> bool:
