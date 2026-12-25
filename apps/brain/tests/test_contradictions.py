@@ -1594,3 +1594,30 @@ def test_one_loop_is_told_once(
     monkeypatch.setattr(cx, "_post_chat", FakeClassifier("same"))
     assert cx.run_contradictions()["cycles"] == 1
     assert cx.run_contradictions()["cycles"] == 0
+
+
+def test_a_private_paper_is_never_compared(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source closed to everyone reaches no model and no summary (#2399)."""
+    a, b = _seed_entity(db, "Name a"), _seed_entity(db, "Name b")
+    papers = [_seed_source(db, f"Paper {n}", "2026-03-01") for n in range(2)]
+    for n, paper in enumerate(papers):
+        _seed_relation(db, paper, a, b, f"Claim {n}", f"Quote {n}")
+        _seed_relation(db, paper, b, a, f"Order {n}", f"Order {n}", rel_type="PRECEDES")
+    _seed_relation(db, papers[0], a, b, "Order back", "Order back", rel_type="PRECEDES")
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = '{}' "
+        "WHERE id = %s",
+        (papers[0],),
+    )
+    db.commit()
+    fake = _fake_classifier(monkeypatch, "true contradiction")
+    for source in (None, *papers):
+        assert cx.run_contradictions(source_id=source)["compared"] == 0
+    assert fake.prompts == [] and _contradictions(db) == []
+    # One that closes between the search and the comparison is left out too.
+    rel_a, rel_b = ({"id": r[0]} for r in db.execute(
+        "SELECT id::text FROM cmap.relation WHERE rel_type = 'OWNS'"
+    ).fetchall())
+    assert cx._with_words(db, rel_a, rel_b) is None

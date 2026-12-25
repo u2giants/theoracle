@@ -43,7 +43,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
-from brain.resolve.waiting import names_are_due
+from brain.resolve.waiting import SOURCE_OPEN, names_are_due
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql, written_from_visible_sql
@@ -235,7 +235,9 @@ def classify_pair(
 
 def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
     """Current, entity-resolved relations a pair or a loop can be made of, without
-    their words: only pairs that are compared need those (``_with_words``)."""
+    their words: only pairs that are compared need those (``_with_words``).
+
+    A source closed to everyone (a private paper) is never compared."""
     rows = conn.execute(
         "SELECT r.id::text, r.rel_type, r.stance, fm.entity_id::text, tm.entity_id::text, "
         "fm.entity_type, tm.entity_type, c.source_id::text, s.effective_date, "
@@ -246,7 +248,7 @@ def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str,
         "JOIN cmap.chunk c ON c.id = r.chunk_id "
         "JOIN cmap.source s ON s.id = c.source_id "
         f"WHERE {where} AND r.status = 'current' AND r.valid_to IS NULL "
-        "AND r.retracted_at IS NULL AND s.retracted_at IS NULL "
+        f"AND r.retracted_at IS NULL AND {SOURCE_OPEN} "
         "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
         # What candidate_pairs groups by; the rest of the map is in no pair.
         "AND (r.rel_type = ANY(%s) OR r.stance IN ('policy', 'practice') "
@@ -337,7 +339,7 @@ def _with_words(
             "SELECT r.id::text, r.description, r.quote, s.title FROM cmap.relation r "
             "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source s ON s.id = c.source_id "
             "WHERE r.id = ANY(%s::uuid[]) AND r.status = 'current' AND r.valid_to IS NULL "
-            "AND r.retracted_at IS NULL AND s.retracted_at IS NULL",
+            f"AND r.retracted_at IS NULL AND {SOURCE_OPEN}",
             ([rel_a["id"], rel_b["id"]],),
         ).fetchall()
     }
