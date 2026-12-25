@@ -237,6 +237,28 @@ def test_items_the_newest_run_did_not_rewrite_are_kept() -> None:
     assert (line["ordered"], line["shipped"]) == (200, 100)  # a part shipment, not a whole one
 
 
+def test_an_item_replaced_long_ago_does_not_hide_a_part_shipment() -> None:
+    first = datetime(2026, 8, 1, tzinfo=UTC)
+    order = _fetch(
+        [("a3", 1, "PACK", 200, LATER), ("a2", 1, "PACK", 200, RUN), ("b2", 1, "PACK", 200, RUN),
+         ("a1", 1, "PACK", 200, first), ("w1", 1, "PACK", 200, first)],
+        [("a3", "X", 100, 100), ("a2", "X", 0, 100), ("b2", "Y", 0, 100),
+         ("a1", "X", 0, 100), ("w1", "W", 0, 100)],
+    )
+    line, = order.lines
+    assert (line["ordered"], line["shipped"]) == (200, 100)
+    assert [p[0] for p in line["pack"]] == ["X", "Y"]
+
+
+def test_a_missing_quantity_is_not_zero() -> None:
+    order = _fetch(
+        [("a", 1, "PACK", 200, RUN), ("b", 1, "PACK", 200, RUN)],
+        [("a", "X", 100, 100), ("b", "Y", None, 100)],
+    )
+    line, = order.lines
+    assert (line["ordered"], line["shipped"]) == (200, None)
+
+
 def test_two_items_on_one_line_number_are_both_read() -> None:
     order = _fetch(
         [("a", 6, "SKU-A", 24, RUN), ("b", 6, "SKU-B", 18, RUN), ("c", 7, "SKU-C", 1, RUN)],

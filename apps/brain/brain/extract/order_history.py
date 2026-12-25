@@ -137,8 +137,9 @@ def _current_lines(rows: list[tuple[Any, ...]], parts: Parts) -> list[list[tuple
     """The source rows that make up each order line now, one list per line and item.
 
     A pre-pack line has a row per item. A sync run can rewrite only the items that
-    changed, so items missing from the newest run are taken from the run before when
-    they bring the pack to exactly the line's quantity. Otherwise they were replaced.
+    changed, so items missing from the newest run are taken from the runs before it,
+    latest first, until the pack is exactly the line's quantity. If it never is, they
+    were replaced.
     """
     copies: dict[tuple[Any, ...], list[tuple[Any, ...]]] = defaultdict(list)
     for row in rows:
@@ -150,15 +151,23 @@ def _current_lines(rows: list[tuple[Any, ...]], parts: Parts) -> list[list[tuple
             same = sorted((r for r in found if r[4] == sku), key=lambda r: r[10], reverse=True)
             now = [r for r in same if r[10] == newest]
             seen = {item for r in now for item, _, _ in parts.get(r[0], [])}
-            older = []
+            total = sum(n or 0 for r in now for _, _, n in parts.get(r[0], []))
+            older: list[tuple[Any, ...]] = []
             for r in same[len(now):]:
+                if total == now[0][8]:
+                    break
                 items = {item for item, _, _ in parts.get(r[0], [])}
                 if items and not items & seen:
                     older.append(r)
                     seen |= items
-            whole = sum(n or 0 for r in now + older for _, _, n in parts.get(r[0], []))
-            out.append(now + older if older and whole == now[0][8] else now)
+                    total += sum(n or 0 for _, _, n in parts[r[0]])
+            out.append(now + older if total == now[0][8] else now)
     return out
+
+
+def _total(amounts: list[Any]) -> Any:
+    """The sum, or None (not proved) when any item's quantity is missing."""
+    return None if None in amounts else sum(amounts)
 
 
 def fetch_orders(
@@ -200,8 +209,8 @@ def fetch_orders(
         }
         found = sorted((p for r in group for p in parts.get(r[0], [])), key=lambda p: p[0])
         if found:
-            line["shipped"] = sum(p[1] or 0 for p in found)
-            line["ordered"] = sum(p[2] or 0 for p in found)
+            line["shipped"] = _total([p[1] for p in found])
+            line["ordered"] = _total([p[2] for p in found])
             line["pack"] = [p for p in found if p[0]]
         order.lines.append(line)
         by_id.update({r[0]: (order, line) for r in group})
