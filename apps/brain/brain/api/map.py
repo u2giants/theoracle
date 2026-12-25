@@ -691,7 +691,7 @@ def get_entity(
             "WHERE (fm.entity_id = %s OR tm.entity_id = %s) "
             "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
             f"AND r.retracted_at IS NULL AND {vis_sql} "
-            "ORDER BY r.rel_type, s.title",
+            "ORDER BY r.rel_type, s.title, r.id",  # id last: ties must not swap on reload
             [key, key, *vis_params],
         ).fetchall()
         other_ids = {

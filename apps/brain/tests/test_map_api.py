@@ -149,6 +149,27 @@ def test_entity_neighbours_quote_the_transcript(
             assert quote["quote"] in texts[quote["chunk_id"]]
 
 
+def test_tied_relations_keep_one_order(
+    seeded: dict[str, Any], db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    """Relations equal on type and source title come back by id, whatever order
+    the rows are stored in (the "Mark as wrong" list swapped on reload)."""
+    for n in (3, 2, 1):
+        db.execute(
+            "INSERT INTO cmap.relation (id, chunk_id, from_mention_id, to_mention_id, "
+            "rel_type, description, stance, confidence, quote) "
+            "SELECT %s::uuid, r.chunk_id, r.from_mention_id, r.to_mention_id, 'OWNS', "
+            "r.description, r.stance, r.confidence, %s FROM cmap.relation r "
+            "JOIN cmap.mention m ON m.id = r.from_mention_id "
+            "WHERE m.entity_id = %s AND r.rel_type = 'PERFORMS' ORDER BY r.id LIMIT 1",
+            (f"00000000-0000-4000-8000-00000000000{n}", f"tied {n}", seeded["jessica_id"]),
+        )
+    db.commit()
+    body = client.get(f"/entities/{seeded['jessica_id']}", headers=user_headers).json()
+    (neighbour,) = body["neighbours"]["OWNS"]
+    assert [q["quote"] for q in neighbour["quotes"]] == ["tied 1", "tied 2", "tied 3"]
+
+
 def test_source_chunks_in_order(
     seeded: dict[str, Any], client: TestClient, user_headers: dict[str, str]
 ) -> None:
