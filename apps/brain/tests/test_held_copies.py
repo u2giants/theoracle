@@ -11,7 +11,9 @@ import httpx
 import pytest
 
 from brain import storage as storage_mod
+from brain.db import run_sql
 from brain.intake import collect, held_copies, ingest, mail_copies
+from brain.migrate import SQL_DIR
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
 PRIVATE = ("Priya", "zebra", "example.test", "box-", "secret-host", "Subjectline")
@@ -693,3 +695,34 @@ def test_a_later_source_does_not_prove_the_earlier_one(
     _run(mode="withdrawn_copy_release")
     report = _saved(db, "withdrawn_copy_release")
     assert report["held"] == ({} if before else {item: ["no_source_then"]})
+
+
+def test_the_queries_do_not_read_whole_tables(db: Any) -> None:
+    """#2271: both ran into the time limit on the live database."""
+    # Start-up leaves CONCURRENTLY files to a background step; build it here.
+    run_sql(SQL_DIR / "149_mail_occurrence_every_copy_index.sql")
+
+    def plan(sql: str, params: Any) -> str:
+        rows = db.execute("EXPLAIN " + sql, params).fetchall()
+        return "\n".join(r[0] for r in rows)
+
+    # Without a sort, only a plan that is free to walk the id index would do so.
+    db.execute("SET LOCAL enable_sort = off")
+    chosen = plan(
+        held_copies._chosen_sql(held_copies._HELD[False]), {"after": None, "ids": None, "n": 300}
+    )
+    assert "intake_item_pkey" not in chosen
+    db.execute(
+        "WITH i AS (INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, "
+        "body_text, raw, content_hash) SELECT 'email', n::text, n::text, now(), 'x', '{}', 'h' "
+        "FROM generate_series(1, 3000) n RETURNING id, external_id) "
+        "INSERT INTO cmap.mail_occurrence (tenant_id, mailbox, provider_id, intake_item_id) "
+        "SELECT 'tenant-test', 'box', external_id, id FROM i"
+    )
+    db.execute("ANALYZE cmap.mail_occurrence")
+    copies = plan(
+        held_copies._COPIES_SQL + held_copies._HELD[False] + held_copies._COPIES_ORDER,
+        ("00000000-0000-4000-8000-000000000001",),
+    )
+    assert "mail_occurrence_every_copy_idx" in copies
+    db.rollback()
