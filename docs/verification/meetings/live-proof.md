@@ -30,6 +30,14 @@ dashboard. `docs/deployment.md` says none is expected there. Not checked: what t
 
 Teams meetings that Microsoft transcribes do not need the recorder; the hourly collection lists them.
 
+## Fluff removal
+
+Production, read-only checks, 2026-12-25 (plan row 2.2, owner Q113). After the release at 2:47 AM EST the hourly
+`meeting_sweep` filled `cleaned_text` for all 21 transcripts that have text, with no `clean_error`. The last was written by
+3:57 AM EST. The cleaned copies keep 85% of the characters on average (66% to 93%), and none is empty. `raw_text` did not
+change: one checksum over all 21 was the same before and after. The model comparison is in
+[evals/bakeoffs/2026-12-24-meeting-fluff.md](../../../evals/bakeoffs/2026-12-24-meeting-fluff.md).
+
 ## Permissions
 
 Oracle's Microsoft app (`8a8695bd`) lost both transcript permissions on 2026-12-14. The owner approved
