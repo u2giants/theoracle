@@ -924,6 +924,23 @@ def _verify_support_inner(
     pieces: list[str] = []
     dropped = 0
     kept_calc_ids: list[str] = []
+    # A calculation whose sources cannot be shown takes its sentence with it.
+    calc_ids = {index: calc.CALC_MARKER.findall(slices[index][0]) for index in sorted(calc_ok)}
+    references = (
+        {
+            item["id"]: item
+            for item in _build_calculation_references(
+                [cid for ids in calc_ids.values() for cid in ids],
+                verified_at,
+                calc.visible_source_ids(_EMPLOYEE_ID.get()),
+            )
+        }
+        if calc_ids
+        else {}
+    )
+    unshown = {index for index, ids in calc_ids.items() if not references.keys() >= set(ids)}
+    calc_ok -= unshown
+    calc_failed |= unshown
     unknowns = list(result.get("unknowns") or [])
     if calc_failed:
         unknowns = ["Could not verify a calculation."]
@@ -973,13 +990,7 @@ def _verify_support_inner(
             f"the remaining details.\n\n{verified_md}"
         )
     result["answer_md"] = verified_md
-    result["calculations"] = (
-        _build_calculation_references(
-            kept_calc_ids, verified_at, calc.visible_source_ids(_EMPLOYEE_ID.get())
-        )
-        if kept_calc_ids
-        else []
-    )
+    result["calculations"] = [references[cid] for cid in dict.fromkeys(kept_calc_ids)]
     result["supported_share"] = supported_share_of(verified_md, result["citations"])
     result["unknowns"] = list(
         dict.fromkeys(
