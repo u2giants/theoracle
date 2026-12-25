@@ -266,3 +266,54 @@ def test_muse_through_openrouter_stops_at_the_daily_amount(
     assert reported == [route_guard.MUSE_DAILY_STOP]
     call("openrouter/z-ai/glm-5.3-flash")
     assert sent == ["meta/muse-ember-1.1", "z-ai/glm-5.3-flash"], "other models go on"
+
+
+@pytest.mark.parametrize("status", [401, 402])
+def test_second_meta_key_takes_over_when_only_the_first_is_refused(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    """Q135: both Meta keys, then OpenRouter."""
+    from brain import provider_registry, route_guard
+
+    routes["muse-ember-1.1"] = "meta-direct"
+    monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _s: {"muse-ember-1.1": "openrouter"})
+    monkeypatch.setattr(llm, "meta_backup_api_key", lambda _s: "second")
+    monkeypatch.setattr(provider_registry, "zero_retention_models", frozenset)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(route_guard, "active_guard", lambda *_a: None)
+    reported: list[str] = []
+    monkeypatch.setattr(
+        route_guard, "report_billing_refusal", lambda provider, *_a, **_k: reported.append(provider))
+    monkeypatch.setattr(route_guard, "billing_recovered", lambda _p: None)
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    monkeypatch.setattr(llm, "log_openrouter_call", lambda **_kw: None)
+    monkeypatch.setattr(llm.ai_cost, "muse_openrouter_today", lambda: 0.0)
+    refused = {"first"}
+    sent: list[str] = []
+
+    def post(url: str, *, headers: dict[str, str], **_kwargs: Any) -> httpx.Response:
+        key = headers["Authorization"].removeprefix("Bearer ")
+        sent.append(key)
+        if key in refused:
+            return httpx.Response(status, json={"error": {"message": "invalid_api_key or billing"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    settings = Settings(openrouter_api_key="router", brain_meta_api_key="first")
+
+    def call() -> None:
+        llm.post_chat_with_rescue(
+            {"model": "meta-direct/muse-ember-1.1", "messages": []}, settings=settings,
+            stage="relations_messages", timeout=1, error_cls=RuntimeError, label="t",
+        )
+
+    call()
+    call()
+    assert sent == ["first", "second", "second"], "a refused key is not asked again at once"
+    assert reported == [], "nothing stopped, so nobody is alerted"
+    if status == 402:
+        refused.add("second")
+        call()
+        call()
+        assert sent[3:] == ["second", "router", "router"]
+        assert reported == ["meta"]
