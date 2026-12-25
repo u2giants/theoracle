@@ -86,10 +86,12 @@ def refile(row: dict[str, Any]) -> str:
             "answer_source_id = %s WHERE id = %s",
             (answer, row["answered_at"], source["id"], row["right_id"]),
         )
-        # Nobody has answered this one yet.
+        # Nobody has answered this one yet. Its documents may not be known: then it
+        # is hidden, not shown to everyone (#2342).
         conn.execute(
             "UPDATE cmap.open_question SET state = 'open', answer = NULL, answered_at = NULL, "
-            "asked_at = NULL, answer_source_id = NULL WHERE id = %s",
+            "asked_at = NULL, answer_source_id = NULL, "
+            "source_ids = COALESCE(source_ids, '{}') WHERE id = %s",
             (row["wrong_id"],),
         )
         retract_or_delete_source_data(conn, [row["source_id"]])

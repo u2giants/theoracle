@@ -1355,6 +1355,23 @@ def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None
     }
     assert set(_shown(db, EMPLOYEE_ID, person)) == {"Known?", "Moved?"}
 
+    # An answered question that was reopened later, without a list (147).
+    for question, state in (("Reopened?", "open"), ("Answered?", "answered")):
+        db.execute(
+            "INSERT INTO cmap.open_question (question, why, entity_ids, state) "
+            "VALUES (%s, 'Gone report', ARRAY[%s::uuid], %s)",
+            (question, person, state),
+        )
+    db.commit()
+    for _ in range(2):
+        run_sql(SQL_DIR / "147_reopened_question_sources.sql")
+    after = dict(
+        db.execute("SELECT question, source_ids::text[] FROM cmap.open_question").fetchall()
+    )
+    db.commit()
+    assert after == {**stored, "Reopened?": [], "Answered?": None}
+    assert "Reopened?" not in _shown(db, EMPLOYEE_ID, person)
+
 
 def test_a_question_of_unknown_origin_takes_the_documents_of_its_conflict(
     db: Any, monkeypatch: pytest.MonkeyPatch

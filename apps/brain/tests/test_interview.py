@@ -1035,6 +1035,10 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
     assert "1 refiled" in caplog.text and "item library" not in caplog.text
     right = batch["Is there a design library?"]
     assert _states(db) == {**before, wrong: "open", right: "answered"}
+    # Nobody knows which documents it came from, so it is hidden (#2342).
+    assert db.execute(
+        "SELECT source_ids FROM cmap.open_question WHERE id = %s", (wrong,)
+    ).fetchone() == ([],)
     answer, new_source = db.execute(
         "SELECT answer, answer_source_id::text FROM cmap.open_question WHERE id = %s", (right,)
     ).fetchone()
