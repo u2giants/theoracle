@@ -147,6 +147,8 @@ def test_a_claimed_figure_must_be_in_the_evidence(claim, kept):
         ("It takes 21 days.", "It took 12 days", False),
         ("40% are late.", "PO 40, 12% late", False),
         ("It cost $40.", "40 orders", False),
+        ("It cost $5 million.", "It cost $5k", False),
+        ("It cost $5 thousand.", "It cost $5k", True),
     ],
 )
 def test_figures_are_compared_as_numbers(claim, evidence, kept):
@@ -158,6 +160,7 @@ def test_figures_are_compared_as_numbers(claim, evidence, kept):
     [
         ("12 of 2000 customer orders", True),
         ("$40", True),
+        ("below 2,000 units", True),
         ("By 2026 customer orders declined", False),
         ("Section 4.2 and PO 4512 for orders", False),
     ],

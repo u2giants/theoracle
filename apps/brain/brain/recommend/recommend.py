@@ -103,13 +103,25 @@ def _figures(text: str) -> set[str]:
     return found
 
 
+def _amounts(text: str) -> set[str]:
+    """Money compared with its scale: "$5k" is "5k", never "$5 million"."""
+    found = set()
+    for match in _MONEY.finditer(text):
+        scale = re.search(r"(k|thousand|m|million|bn)$", match.group(), re.IGNORECASE)
+        letter = scale.group().lower() if scale else ""
+        letter = {"thousand": "k", "million": "m"}.get(letter, letter)
+        found |= {figure + letter for figure in _figures(match.group())}
+    return found
+
+
 def _has_numbers(texts: list[str]) -> bool:
     """True when any evidence text carries a measured count, time or amount.
 
-    A lone "2026" may be a date, so on its own it proves no measurement."""
+    A lone "2026" may be a date, so on its own it proves no measurement;
+    "2,000" is never a date."""
     return any(
         pattern is not _COUNT
-        or any(not _YEAR.fullmatch(figure) for figure in _figures(match.group()))
+        or any(not _YEAR.fullmatch(raw) for raw in re.findall(_NUMBER, match.group()))
         for text in texts
         for pattern in (_PERCENT, _MONEY, _COUNT)
         for match in pattern.finditer(text)
@@ -131,15 +143,14 @@ def _scrub_claim(text: str, evidence: list[str]) -> str:
     measurement."""
     source = "\n".join(evidence)
 
-    def known(pattern: re.Pattern[str]) -> set[str]:
-        return _figures(" ".join(match.group() for match in pattern.finditer(source)))
-
+    percents = _figures(" ".join(m.group() for m in _PERCENT.finditer(source)))
     spelled = {_NUMBER_WORDS[word.lower()] for word in _SPELLED.findall(source)}
     counts = _figures(source) | spelled
 
     def drop(pattern: re.Pattern[str], allowed: set[str], text: str) -> str:
         def one(match: re.Match[str]) -> str:
-            if _figures(match.group()) <= allowed:
+            read = _amounts if pattern is _MONEY else _figures
+            if read(match.group()) <= allowed:
                 return match.group()
             if pattern is not _COUNT_ADJECTIVE:
                 return UNMEASURED
@@ -147,8 +158,8 @@ def _scrub_claim(text: str, evidence: list[str]) -> str:
 
         return pattern.sub(one, text)
 
-    text = drop(_PERCENT, known(_PERCENT), text)
-    text = drop(_MONEY, known(_MONEY), text)
+    text = drop(_PERCENT, percents, text)
+    text = drop(_MONEY, _amounts(source), text)
     return drop(_COUNT, counts, drop(_COUNT_ADJECTIVE, counts, text))
 
 
