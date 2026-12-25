@@ -155,6 +155,8 @@ class Settings(BaseSettings):
     # Workers on the intake backfill lane: each loads one person's history, so
     # widening the roster no longer waits one person at a time (#768).
     brain_intake_backfill_workers: int = Field(default=1, ge=1, le=6)
+    # Documents of one process pass that wait for the model at the same time (#520).
+    brain_process_pass_parallel: int = Field(default=4, ge=1, le=8)
     # Parallelism inside a single resolve batch (#768): wave size, concurrent
     # frontier judge/describe HTTP calls, and concurrent 64-text embed batches.
     brain_resolve_judge_workers: int = Field(default=64, ge=1, le=64)
