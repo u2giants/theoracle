@@ -47,19 +47,21 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import Any
 
 import httpx
 from psycopg import Error as PostgresError
 from psycopg.errors import QueryCanceled
+from psycopg_pool import PoolTimeout
 
 from brain import passage_index
 from brain.answer import calc, lexical
@@ -3089,6 +3091,153 @@ class _ChunkRetrieval:
     is_operational_lookup: bool = False
 
 
+_GraphPart = tuple[list[str], list[dict[str, Any]], float]
+BESIDE_SEARCHES = 4
+BESIDE_CONNECT_S = 0.5
+_BESIDE_POOL = ThreadPoolExecutor(
+    max_workers=BESIDE_SEARCHES, thread_name_prefix="answer-beside"
+)
+_BESIDE_SLOTS = BoundedSemaphore(BESIDE_SEARCHES)
+
+
+def _second_connection_free() -> bool:
+    """A connection for the searches, with one still left for the graph step.
+
+    A pool that cannot say has none.
+    """
+    stats = getattr(get_pool(), "get_stats", dict)()
+    spare = (
+        stats.get("pool_available", 0)
+        + stats.get("pool_max", 0)
+        - stats.get("pool_size", 0)
+    )
+    return not stats.get("requests_waiting", 0) and spare >= 2
+
+
+class _SearchBeside:
+    """The passage search of one answer, started before the graph step (#1920).
+
+    ``future`` is None when no second connection or worker is free: the search
+    then runs after the graph step, as it did.
+    """
+
+    def __init__(self, search: Callable[[Future[_GraphPart]], Any]) -> None:
+        self.graph: Future[_GraphPart] = Future()
+        self.future: Future[Any] | None = None
+        if _second_connection_free() and _BESIDE_SLOTS.acquire(blocking=False):
+            self.future = _BESIDE_POOL.submit(
+                contextvars.copy_context().run, search, self.graph
+            )
+            self.future.add_done_callback(lambda _: _BESIDE_SLOTS.release())
+
+    def graph_found(self, source_ids: list[str], nodes: list[dict[str, Any]]) -> None:
+        self.graph.set_result((source_ids, nodes, time.monotonic()))
+
+    def prefetched(self, started: float) -> tuple[Future[Any], float] | None:
+        return None if self.future is None else (self.future, started)
+
+    def __enter__(self) -> _SearchBeside:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        # The graph step raised: stop the search instead of leaving it waiting.
+        if not self.graph.done():
+            self.graph.set_exception(AnswerError("the graph step did not finish"))
+
+
+def _search_beside(
+    graph: Future[_GraphPart],
+    vector: list[float],
+    include_history: bool,
+    function_ids: list[str] | None,
+    question: str,
+    strategies: list[str],
+    retrieval: _ChunkRetrieval,
+) -> list[dict[str, Any]]:
+    """``_select_chunks`` on its own connection while the graph step runs."""
+    try:
+        with get_pool().connection(timeout=BESIDE_CONNECT_S) as conn:
+            return _select_chunks(
+                vector,
+                [],
+                include_history,
+                function_ids,
+                question,
+                strategies,
+                retrieval=retrieval,
+                graph=graph,
+                conn=conn,
+            )
+    except PoolTimeout:
+        # Taken since the check: one after another, as without this.
+        source_ids, nodes, _ = graph.result(timeout=ANSWER_BUDGET_S)
+        return _select_chunks(
+            vector,
+            source_ids,
+            include_history,
+            function_ids,
+            question,
+            strategies,
+            nodes=nodes,
+            retrieval=retrieval,
+        )
+
+
+def _search_deadline(graph: Future[_GraphPart] | None, started: float) -> float:
+    """When a passage search must have ended.
+
+    Beside the graph step the time limit counts from when that step ends, as it
+    does one after another, so no search gets less than before.
+    """
+    if graph is None:
+        return started + CHUNK_SEARCH_S
+    part = graph.result() if graph.done() else None
+    return (part[2] if part else time.monotonic()) + CHUNK_SEARCH_S
+
+
+def _open_statements(
+    conn: Any, deadline: Callable[[], float], strategies: list[str] | None
+) -> Callable[[str, list[Any]], list[Any]]:
+    """How the signature search runs each of its statements."""
+
+    def run(sql: str, params: list[Any]) -> list[Any]:
+        return _bounded_rows(
+            conn,
+            "passages_open",
+            sql,
+            params,
+            deadline=deadline(),
+            strategies=strategies,
+            setup=("SET LOCAL work_mem = '64MB'",),
+        )
+
+    return run
+
+
+def _merge_arms(
+    arm_rows: dict[str, list[Any]],
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """The passages of the vector arms and their distances, in one order.
+
+    Whenever each statement ran, an earlier arm takes a passage two of them found.
+    """
+    hits: list[dict[str, Any]] = []
+    distances: dict[str, float] = {}
+    for name in (
+        "passages_authoritative",
+        "passages_linked",
+        "passages_rules",
+        "passages_open",
+    ):
+        for row in sorted(arm_rows.get(name, []), key=lambda row: (row[13], row[0])):
+            item = _chunk_row(row)
+            if item["id"] in distances:
+                continue
+            distances[item["id"]] = float(row[13])
+            hits.append(item)
+    return hits, distances
+
+
 def _select_chunks(
     vector: list[float],
     source_ids: list[str],
@@ -3099,6 +3248,8 @@ def _select_chunks(
     *,
     nodes: list[dict[str, Any]] | None = None,
     retrieval: _ChunkRetrieval | None = None,
+    graph: Future[_GraphPart] | None = None,
+    conn: Any = None,
 ) -> list[dict[str, Any]]:
     """Hybrid lexical + vector chunk retrieval, fused by RRF (#768 Step 5.1).
 
@@ -3111,10 +3262,15 @@ def _select_chunks(
     Retracted sources never appear. For operational lookups, targeted hits
     join the primary hits under the same authority ranking. Fired arm names
     are appended to ``strategies`` when given.
+
+    With ``graph`` (#1920) the searches that need only the question run while
+    the graph step does; ``source_ids`` and ``nodes`` are taken from it for the
+    linked search and everything after. The same statements run and their rows
+    are merged in the same order, so the result is the same.
     """
-    deadline = time.monotonic() + CHUNK_SEARCH_S
-    vector_hits: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    started = time.monotonic()
+
+    deadline = partial(_search_deadline, graph, started)
     superseded_sql, where, function_params = _retrieval_filters(
         include_history, function_ids
     )
@@ -3128,6 +3284,20 @@ def _select_chunks(
     floor_sql = " AND 1 - (c.embedding <=> %s::vector) >= %s"
     tail = " ORDER BY c.embedding <=> %s::vector LIMIT %s"
     vec = vector_literal(vector)
+
+    def linked(sources: list[str]) -> tuple[str, str, list[Any]]:
+        return (
+            "passages_linked",
+            columns
+            + "WHERE c.embedding IS NOT NULL AND c.source_id = ANY(%s::uuid[])"
+            + where
+            + floor_sql
+            + tail,
+            [vec, sources]
+            + function_params
+            + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
+        )
+
     queries: list[tuple[str, str, list[Any]]] = [
         (
             "passages_authoritative",
@@ -3139,20 +3309,6 @@ def _select_chunks(
             [vec] + function_params + [vec, SIMILARITY_FLOOR, vec, 10],
         )
     ]
-    if source_ids:
-        queries.append(
-            (
-                "passages_linked",
-                columns
-                + "WHERE c.embedding IS NOT NULL AND c.source_id = ANY(%s::uuid[])"
-                + where
-                + floor_sql
-                + tail,
-                [vec, source_ids]
-                + function_params
-                + [vec, SIMILARITY_FLOOR, vec, CHUNKS_RESTRICTED],
-            )
-        )
     # #768 C1-BR: the closest POP business rules always get a seat, so
     # thousands of emails cannot crowd the policy out.
     queries.append(
@@ -3171,6 +3327,8 @@ def _select_chunks(
             [vec] + function_params + [SIMILARITY_FLOOR, POLICY_CHUNKS],
         )
     )
+    if source_ids and graph is None:
+        queries.insert(1, linked(source_ids))
     open_tier = " AND s.ingest_tier != 'rag_only'" if question else ""
     queries.append(
         (
@@ -3184,8 +3342,7 @@ def _select_chunks(
             [vec] + function_params + [vec, SIMILARITY_FLOOR, vec, CHUNKS_UNRESTRICTED],
         )
     )
-    distances: dict[str, float] = {}
-    with get_pool().connection() as conn:
+    with get_pool().connection() if conn is None else nullcontext(conn) as conn:
         _configure_hnsw_scan(conn)
         by_text = (
             get_settings().brain_passage_signature_search_enabled
@@ -3193,18 +3350,13 @@ def _select_chunks(
             and passage_index.ready(conn)
         )
         also_in: dict[str, list[dict[str, str]]] = {}
-        for name, sql, params in queries:
+        arm_rows: dict[str, list[Any]] = {}
+
+        def run(name: str, sql: str, params: list[Any]) -> None:
+            limit = deadline()
             if name == "passages_open" and by_text:
-                rows, also_in = passage_index.search(
-                    lambda sql, params: _bounded_rows(
-                        conn,
-                        "passages_open",
-                        sql,
-                        params,
-                        deadline=deadline,
-                        strategies=strategies,
-                        setup=("SET LOCAL work_mem = '64MB'",),
-                    ),
+                arm_rows[name], others = passage_index.search(
+                    _open_statements(conn, deadline, strategies),
                     vector,
                     vec=vec,
                     columns=columns,
@@ -3214,21 +3366,48 @@ def _select_chunks(
                     floor=SIMILARITY_FLOOR,
                     limit=CHUNKS_UNRESTRICTED,
                 )
+                also_in.update(others)
             elif name == "passages_linked":
-                rows = _linked_rows(
-                    conn, sql, params, deadline=deadline, strategies=strategies
+                arm_rows[name] = _linked_rows(
+                    conn, sql, params, deadline=limit, strategies=strategies
                 )
             else:
-                rows = _bounded_rows(
-                    conn, name, sql, params, deadline=deadline, strategies=strategies
+                arm_rows[name] = _bounded_rows(
+                    conn, name, sql, params, deadline=limit, strategies=strategies
                 )
-            for row in sorted(rows, key=lambda row: (row[13], row[0])):
-                item = _chunk_row(row)
-                if item["id"] in seen:
-                    continue
-                seen.add(item["id"])
-                distances[item["id"]] = float(row[13])
-                vector_hits.append(item)
+
+        for query in queries:
+            run(*query)
+        lexical_hits: list[dict[str, Any]] = []
+        fired: list[str] = []
+        named_hits: list[dict[str, Any]] = []
+        if question:
+            lexical_hits, fired = _lexical_arms(
+                conn,
+                question,
+                superseded_sql,
+                where,
+                function_params,
+                vec=vec,
+                deadline=deadline(),
+                strategies=strategies,
+                by_text=vector if by_text else None,
+                scoped=function_ids is not None,
+            )
+            named_hits = _named_document_hits(
+                conn,
+                question,
+                vec,
+                include_history,
+                function_ids,
+                deadline=deadline(),
+                strategies=strategies,
+            )
+        if graph is not None:
+            source_ids, nodes, _ = graph.result(timeout=ANSWER_BUDGET_S)
+            if source_ids:
+                run(*linked(source_ids))
+        vector_hits, distances = _merge_arms(arm_rows)
         # After every arm: an earlier one may have taken the passage first.
         for item in vector_hits:
             if item["id"] in also_in:
@@ -3238,21 +3417,6 @@ def _select_chunks(
         # edge-source hit above a closer open-corpus chunk, double-counting
         # authority (already applied as a multiplier in ``_fuse``). The sort
         # itself runs just before ``_fuse``, after the vector-only return.
-        lexical_hits: list[dict[str, Any]] = []
-        fired: list[str] = []
-        if question:
-            lexical_hits, fired = _lexical_arms(
-                conn,
-                question,
-                superseded_sql,
-                where,
-                function_params,
-                vec=vec,
-                deadline=deadline,
-                strategies=strategies,
-                by_text=vector if by_text else None,
-                scoped=function_ids is not None,
-            )
         matching_rules = _matching_rules(conn, function_ids, nodes or [])
         if strategies is not None:
             if vector_hits:
@@ -3260,15 +3424,6 @@ def _select_chunks(
             strategies.extend(name for name in fired if name not in strategies)
         if not question:
             return order_by_authority_rules(vector_hits, matching_rules)
-        named_hits = _named_document_hits(
-            conn,
-            question,
-            vec,
-            include_history,
-            function_ids,
-            deadline=deadline,
-            strategies=strategies,
-        )
         if strategies is not None and named_hits:
             strategies.append("named_document")
         full_count = len(
@@ -3320,7 +3475,7 @@ def _select_chunks(
                 operational_origins,
                 conn,
                 include_general=is_op_lookup,
-                deadline=deadline,
+                deadline=deadline(),
                 strategies=strategies,
             )
             if operational_vectors or operational_lexical:
@@ -4318,25 +4473,33 @@ def _local_answer(
         )
     if is_journey_question(question):
         early["journey"] = _prefetch(journey_items)
-    # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
-    nodes, edges = _optional(
-        "graph_context",
-        lambda: _graph_context(entities, settings, vector, universe_ids),
-        ([], []),
-        strategies,
-        time.monotonic(),
-    )
-    # Strongest links first (``edges`` is ranked): the linked search works
-    # through them in that order, so a slow database still returns the best.
-    edge_sources = list(
-        dict.fromkeys(
-            ref["source_id"]
-            for edge in edges
-            for ref in edge["source_refs"]
-            if ref["source_id"]
-        )
-    )
     retrieval = _ChunkRetrieval()
+    # #1920: the passage searches that need only the question start now and run
+    # beside the graph step.
+    with _SearchBeside(
+        lambda graph: _search_beside(
+            graph, vector, include_history, function_ids, question, strategies, retrieval
+        )
+    ) as beside:
+        # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
+        nodes, edges = _optional(
+            "graph_context",
+            lambda: _graph_context(entities, settings, vector, universe_ids),
+            ([], []),
+            strategies,
+            time.monotonic(),
+        )
+        # Strongest links first (``edges`` is ranked): the linked search works
+        # through them in that order, so a slow database still returns the best.
+        edge_sources = list(
+            dict.fromkeys(
+                ref["source_id"]
+                for edge in edges
+                for ref in edge["source_refs"]
+                if ref["source_id"]
+            )
+        )
+        beside.graph_found(edge_sources, nodes)
     arms_started = time.monotonic()
     chunks = _optional(
         "chunks",
@@ -4353,6 +4516,7 @@ def _local_answer(
         [],
         strategies,
         arms_started,
+        beside.prefetched(arms_started),
     )
     ceiling = settings.brain_answer_context_tokens
 
