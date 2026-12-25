@@ -32,12 +32,9 @@ import httpx
 from brain.config import Settings
 from brain.extract import relations as rel
 from brain.extract.flat import ENTITY_TYPES
-from brain.llm import (
-    is_non_retryable_exception,
-    message_content,
-    post_chat_with_rescue,
-)
+from brain.llm import is_non_retryable_exception, message_content
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -103,23 +100,21 @@ def _ask(
     """One JSON call to ``stage``'s model; a cut-off reply is asked again with more room."""
     for max_tokens in (rel.MAX_TOKENS, rel.TRUNCATION_RETRY_MAX_TOKENS):
         counters.take_frontier_call()
-        body = post_chat_with_rescue(
-            {
-                "model": stage_model(counters.settings, stage),
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0,
-                "max_tokens": max_tokens,
-                "response_format": {"type": "json_object"},
-                # Default reasoning can use the whole budget and return nothing.
-                "reasoning": {"effort": "low"},
-                # Company documents: only hosts that do not keep or train on the text.
-                "provider": {"data_collection": "deny"},
-            },
-            settings=counters.settings,
+        body = stage_chat(
+            stage,
+            [{"role": "user", "content": prompt}],
+            counters.settings,
+            model=stage_model(counters.settings, stage),
+            temperature=0,
+            max_tokens=max_tokens,
+            response_format={"type": "json_object"},
+            # Default reasoning can use the whole budget and return nothing.
+            reasoning={"effort": "low"},
+            # Company documents: only hosts that do not keep or train on the text.
+            extra={"provider": {"data_collection": "deny"}},
             timeout=180.0,
             error_cls=rel.RelationsError,
             label="relations pairs",
-            stage=stage,
         )
         rel._bump_usage(body, counters)
         if rel._finish_reason(body) != "length":

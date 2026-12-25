@@ -184,7 +184,7 @@ def _person_names(conn: psycopg.Connection, entity_id: str, canonical: str) -> s
 def reachable_employees(conn: psycopg.Connection, cap: int) -> dict[str, Target]:
     """Employees the bot may write to now, keyed by employee_id.
 
-    Reachable = not paused, and asked fewer than ``cap`` questions sent in the
+    Reachable = unpaused by hand (no flags row means paused), and asked fewer than ``cap`` questions sent in the
     last 7 days (skipped ones included, from ``cmap.interview_send``). The
     conversation reference is optional: without one the web layer opens the
     chat at first send (measured 2026-11-04: 11 Teams-licensed employees kept
@@ -199,7 +199,7 @@ def reachable_employees(conn: psycopg.Connection, cap: int) -> dict[str, Target]
         LEFT JOIN cmap.teams_conversation tc ON tc.employee_id = e.id
         LEFT JOIN cmap.employee_flags f ON f.employee_id = e.id
         WHERE e.disabled_at IS NULL AND e.name IS NOT NULL
-          AND NOT COALESCE(f.interviews_paused, false)
+          AND NOT COALESCE(f.interviews_paused, true)
           AND (SELECT count(*) FROM cmap.interview_send s
                WHERE s.employee_id = e.id AND s.sent_at > now() - interval '7 days') < %s
         """,

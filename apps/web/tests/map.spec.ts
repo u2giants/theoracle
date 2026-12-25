@@ -1515,7 +1515,7 @@ test('an employee says what is wrong with an answer', async ({ page, context }) 
   await page.getByRole('button', { name: 'Ask', exact: true }).click();
   const feedback = page.getByTestId('answer-feedback');
   await feedback.getByRole('button', { name: 'Out of date' }).click({ timeout: 60_000 });
-  await feedback.getByLabel('Which statement?').selectOption('The clerk owns the log.');
+  await feedback.getByLabel('Which statement?').selectOption({ index: 1 });
   await feedback.getByLabel('What is right?').fill('Ann owns it since May.');
   await page.screenshot({ path: resolve(SHOTS, '36-answer-feedback.png'), fullPage: true });
   await feedback.getByRole('button', { name: 'Send' }).click();
@@ -1523,8 +1523,7 @@ test('an employee says what is wrong with an answer', async ({ page, context }) 
   expect(sent).toEqual({
     kind: 'out_of_date',
     note: 'Ann owns it since May.',
-    chunk_id: 'k1',
-    quote: 'The clerk owns the log.',
+    citation: 1,
   });
 });
 

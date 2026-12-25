@@ -482,6 +482,9 @@ def test_replace_chunks_preserves_other_sources(
         for (chunk_id, text), chunk in zip(pairs, replacement, strict=True)
     ]
     assert evidence(target, target_chunk) == ([], [], [])
+    from brain.resolve.resolve import refresh_marked_counts
+
+    refresh_marked_counts()  # counted after the clean-up, not inside it (#1920)
     assert db.execute(
         "SELECT id, mention_count, source_count FROM cmap.entity WHERE id = ANY(%s)",
         ([shared, exclusive],),

@@ -463,23 +463,26 @@ def complain(db: Any, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         "SELECT chunk_id::text FROM cmap.mention WHERE id = %s", (clerk,)
     ).fetchone()[0]
     db.commit()
-    citation = {"source_id": src, "chunk_id": chunk, "quote": "The Clerk  owns the log."}
+    citations = [
+        {"source_id": src, "chunk_id": chunk, "quote": quote}
+        for quote in ("The Clerk  owns the log.", "The log is kept for a year")
+    ]
     monkeypatch.setattr(
         api_answer, "answer_question",
-        lambda *_a, **_k: {"answer_md": "The clerk [1].", "citations": [dict(citation)],
+        lambda *_a, **_k: {"answer_md": "The clerk [1].", "citations": [dict(c) for c in citations],
                            "answered": True},
     )
 
     def _complain(
         headers: dict[str, str], kind: str = "wrong", note: str = "Ann does",
-        quote: str = citation["quote"],
+        citation: int | None = 1,
     ) -> Any:
         turn = client.post(
             "/answer", json={"question": "Who owns the log?"}, headers=headers
         ).json()["turn_id"]
         response = client.post(
             f"/answer/turns/{turn}/feedback", headers=headers,
-            json={"kind": kind, "note": note, **({"chunk_id": chunk, "quote": quote} if quote else {})},
+            json={"kind": kind, "note": note, "citation": citation},
         )
         return turn, response
 
@@ -506,7 +509,7 @@ def test_feedback_creates_review_item(
     (note,) = client.get("/corrections/notes", headers=admin_headers).json()["notes"]
     assert note["id"] == response.json()["note_id"]
     assert note["what_is_wrong"] == (
-        "This is out of date: the answer to “Who owns the log?” (it says: “The Clerk  owns the log.”)"
+        "This is out of date: the answer to “Who owns the log?” (about: Clerk owns Approval log)"
     )
     assert note["correction_text"] == "It moved to Ann in May."
     kinds = [r[0] for r in db.execute("SELECT kind FROM cmap.job").fetchall()]
@@ -542,11 +545,11 @@ def test_owner_feedback_creates_contradiction(
         "ON CONFLICT (employee_id) DO UPDATE SET job_title = 'Clerk'"
     )
     db.commit()
-    said = "Employees say this is no longer right: “Clerk owns the log”"
+    said = "Employees say this is no longer right: Clerk owns Approval log"
     try:
         # Pointing at nothing, or at another statement, discredits nothing.
-        complain(user_headers, quote="")
-        complain(user_headers, quote="The log is kept for a year")
+        for citation in (None, 2, 3):
+            complain(user_headers, citation=citation)
         assert _disputes(db, complain.chunk) == (False, [])
         _, response = complain(user_headers)
         assert _disputes(db, complain.chunk) == (True, [f"Which is right today? {said}"])

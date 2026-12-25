@@ -296,7 +296,7 @@ def test_correction_note_queues_ai_triage_and_supports_practice_apply(
     user_headers: dict[str, str],
     monkeypatch: Any,
 ) -> None:
-    from brain import correction_triage
+    from brain import correction_triage, llm
     from brain.seats import clear_cache as clear_seat_cache
 
     db.execute(
@@ -354,7 +354,7 @@ def test_correction_note_queues_ai_triage_and_supports_practice_apply(
             ]
         }
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", fake_chat_json)
+    monkeypatch.setattr(llm, "post_chat_json_body", fake_chat_json)
     correction_triage.handle_triage_correction_note({"payload": {"note_id": note["id"]}})
 
     notes_after = client.get("/corrections/notes", headers=admin_headers).json()["notes"]
@@ -403,7 +403,7 @@ def test_correction_triage_falls_back_when_primary_provider_fails(
     user_headers: dict[str, str],
     monkeypatch: Any,
 ) -> None:
-    from brain import correction_triage
+    from brain import correction_triage, llm
     from brain.seats import clear_cache as clear_seat_cache
 
     for stage, model in (
@@ -454,7 +454,7 @@ def test_correction_triage_falls_back_when_primary_provider_fails(
             ]
         }
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", flaky_chat_json)
+    monkeypatch.setattr(llm, "post_chat_json_body", flaky_chat_json)
     result = correction_triage.triage_correction_note(note_id)
     assert tried == ["openai/gpt-6-luna", "z-ai/glm-5.3-flash"]
     assert result["suggested_action"] == "apply_ideal_policy"
@@ -527,7 +527,7 @@ def test_retriage_failure_returns_502_persists_error_and_hides_from_non_admin(
     user_headers: dict[str, str],
     monkeypatch: Any,
 ) -> None:
-    from brain import correction_triage
+    from brain import llm
     from brain.seats import clear_cache as clear_seat_cache
 
     db.execute(
@@ -566,7 +566,7 @@ def test_retriage_failure_returns_502_persists_error_and_hides_from_non_admin(
             ]
         }
 
-    monkeypatch.setattr(correction_triage, "post_chat_json_body", failing_chat_json)
+    monkeypatch.setattr(llm, "post_chat_json_body", failing_chat_json)
     resp = client.post(f"/corrections/notes/{note_id}/triage", headers=admin_headers)
     assert resp.status_code == 502
     assert "invalid suggested_action" in resp.json()["detail"]

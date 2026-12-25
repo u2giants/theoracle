@@ -18,8 +18,9 @@ import re
 from typing import Any
 
 from brain.config import get_settings
-from brain.llm import has_provider_key, message_content, post_chat_with_rescue
+from brain.llm import has_provider_key, message_content
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -218,9 +219,13 @@ def _call_model(messages: list[dict[str, str]]) -> str:
     model = stage_model(settings, "interview_helper")
     if not has_provider_key(model, settings):
         return ""
-    body = post_chat_with_rescue(
-        {"model": model, "messages": messages, "max_tokens": 300, "temperature": 0.2},
-        settings=settings,
+    body = stage_chat(
+        "interview_helper",
+        messages,
+        settings,
+        model=model,
+        max_tokens=300,
+        temperature=0.2,
         timeout=MODEL_TIMEOUT_SECONDS,
         error_cls=RuntimeError,
         label="teams follow-up",

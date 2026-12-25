@@ -132,23 +132,33 @@ def test_closing_never_reopens_a_settled_question(
     assert (state,) in states
 
 
-def test_closing_leaves_a_question_live_with_someone_else(
-    db: Any, enabled: None, sent: list[dict[str, Any]]
+@pytest.mark.parametrize("first_to_close", ["asker", "colleague"])
+def test_a_referred_question_belongs_to_the_colleague(
+    db: Any, enabled: None, sent: list[dict[str, Any]], first_to_close: str
 ) -> None:
-    _open(db, sent)
+    """#2192: only the conversation of the person asked last releases it."""
+    colleague = "00000000-0000-4000-8000-0000000000a1"
+    _open(db, sent, n=1)
     first = _conv(db)[0]
-    other = conv_mod.open_conversation(
-        db, "00000000-0000-4000-8000-0000000000a1", "en"
-    )
+    second = conv_mod.open_conversation(db, colleague, "en")
     db.execute(
         "INSERT INTO cmap.interview_turn (conversation_id, seq, direction, kind, "
         "text, question_id) SELECT %s, 1, 'out', 'question', 'again', id "
-        "FROM cmap.open_question WHERE state = 'asked'",
-        (other,),
+        "FROM cmap.open_question",
+        (second,),
     )
-    conv_mod.close_conversation(db, first, "done")
-    states = [r[0] for r in db.execute("SELECT state FROM cmap.open_question").fetchall()]
-    assert states.count("asked") == 1
+    db.execute("UPDATE cmap.open_question SET target_employee_id = %s", (colleague,))
+    db.commit()
+    query = "SELECT state, skipped_by::text[] FROM cmap.open_question"
+    if first_to_close == "asker":
+        conv_mod.close_conversation(db, first, "done")
+        assert db.execute(query).fetchall() == [("asked", [])]
+        conv_mod.close_conversation(db, second, "done")
+    else:
+        conv_mod.close_conversation(db, second, "done")
+        assert db.execute(query).fetchall() == [("open", [colleague])]
+        conv_mod.close_conversation(db, first, "done")
+    assert db.execute(query).fetchall() == [("open", [colleague])]
 
 
 @pytest.mark.parametrize("reason", ["done", "unusable", "send_failed"])

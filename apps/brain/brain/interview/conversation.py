@@ -288,8 +288,9 @@ def close_conversation(conn: Any, conversation_id: str, reason: str) -> None:
     """Close a conversation; its questions still in flight go back to ``open``.
 
     Whatever the reason (#2104): a question left ``asked`` with no live
-    conversation is never sent again. Someone who ended the talk, stayed silent or gave no
-    usable reply is not sent the same question again.
+    conversation is never sent again. A question since referred to a colleague
+    is theirs, and only their conversation releases it (#2192). Someone who
+    ended the talk, stayed silent or gave no usable reply is not sent it again.
     """
     conv = get_conversation(conn, conversation_id)
     if conv is None or conv["state"] == "closed":
@@ -303,13 +304,15 @@ def close_conversation(conn: Any, conversation_id: str, reason: str) -> None:
         "UPDATE cmap.open_question q SET state = 'open', asked_at = NULL, "
         "target_employee_id = NULL, skipped_by = CASE WHEN %s "
         "  THEN array_append(q.skipped_by, %s::uuid) ELSE q.skipped_by END "
-        "WHERE q.state = 'asked' "
+        "WHERE q.state = 'asked' AND q.target_employee_id = %s::uuid "
         "AND q.id IN (SELECT question_id FROM cmap.interview_turn "
-        "  WHERE conversation_id = %s) "
-        "AND NOT EXISTS (SELECT 1 FROM cmap.interview_turn t "
-        "  JOIN cmap.interview_conversation c ON c.id = t.conversation_id "
-        "  WHERE t.question_id = q.id AND c.state <> 'closed')",
-        (reason in {"done", "unusable", "no_answer"}, conv["employee_id"], conversation_id),
+        "  WHERE conversation_id = %s)",
+        (
+            reason in {"done", "unusable", "no_answer"},
+            conv["employee_id"],
+            conv["employee_id"],
+            conversation_id,
+        ),
     )
     conn.commit()
 

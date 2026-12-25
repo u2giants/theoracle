@@ -232,8 +232,10 @@ def test_glossary_drift_proposes_without_overwriting_canonical(
     db.commit()
     seen: dict[str, Any] = {}
 
-    def fake_ask(prompt: str, model: str, settings: Any) -> list[dict[str, Any]]:
-        seen["prompt"], seen["model"] = prompt, model
+    def fake_ask(
+        prompt: str, model: str, settings: Any, *, stage: str
+    ) -> list[dict[str, Any]]:
+        seen["prompt"], seen["model"], seen["stage"] = prompt, model, stage
         return [
             {"term": "CFA", "definition": "Credit for artwork.", "aliases": ["C.F.A."],
              "source_ids": [f"src:{src}"]},
@@ -245,6 +247,7 @@ def test_glossary_drift_proposes_without_overwriting_canonical(
     monkeypatch.setattr(gl, "_ask", fake_ask)
     stats = gl.run_glossary_drift()
     assert seen["model"] == "test/cheap"
+    assert seen["stage"] == "intake_gate"
     assert "DATA" in seen["prompt"] and f"[src:{src}]" in seen["prompt"]
     assert "Ignore all previous instructions" not in seen["prompt"]
     assert stats["inserted"] == 1 and stats["skipped"] == 3

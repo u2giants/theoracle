@@ -58,6 +58,7 @@ def _clean_interviews(db: Any) -> None:
         "profile_asked_at) VALUES (%s, 'Design', 'Designer', 'Designer in Design', now())",
         (EMPLOYEE_ID,),
     )
+    _unpause(db, EMPLOYEE_ID, ADMIN_ID)
     db.commit()
 
 
@@ -89,6 +90,16 @@ def enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(get_settings(), "brain_interview_enabled", True)
     monkeypatch.setattr(get_settings(), "brain_interview_weekly_cap", 2)
     monkeypatch.setattr(tick_mod, "in_quiet_hours", lambda now=None: False)
+
+
+def _unpause(db: Any, *employee_ids: str) -> None:
+    """Everyone starts paused; the bot may write to these."""
+    for employee_id in employee_ids:
+        db.execute(
+            "INSERT INTO cmap.employee_flags (employee_id, interviews_paused) VALUES (%s, false) "
+            "ON CONFLICT (employee_id) DO UPDATE SET interviews_paused = false",
+            (employee_id,),
+        )
 
 
 def _person(db: Any, name: str) -> str:
@@ -419,6 +430,7 @@ def test_department_member_with_own_evidence_beats_the_less_involved_member(
             "ON CONFLICT (employee_id) DO UPDATE SET department = 'Licensing'",
             (employee_id,),
         )
+    _unpause(db, other_id)
     db.execute(
         "INSERT INTO cmap.interview_send (employee_id) VALUES (%s)", (EMPLOYEE_ID,)
     )
@@ -448,6 +460,7 @@ def test_employee_with_department_in_array_joins_the_pool(
         "'Licensing Coordinator')",
         (other_id, f"{uuid4().hex[:12]}@test.invalid"),
     )
+    _unpause(db, other_id)
     db.commit()
     _question(db, "Who signs licensing approvals?", [], department="Licensing")
 
@@ -471,6 +484,7 @@ def test_department_in_array_without_role_echo_does_not_join_the_pool(
         "'Creative Designer')",
         (other_id, f"{uuid4().hex[:12]}@test.invalid"),
     )
+    _unpause(db, other_id)
     db.commit()
     _question(db, "Who signs licensing approvals?", [], department="Licensing")
 
@@ -491,6 +505,7 @@ def test_suggested_person_with_title_suffix_matches_the_employee(
         "INSERT INTO public.employees (id, email, name) VALUES (%s, %s, 'Jane Doe')",
         (jane_id, f"{uuid4().hex[:12]}@test.invalid"),
     )
+    _unpause(db, jane_id)
     db.commit()
     _question(
         db,
@@ -520,6 +535,7 @@ def test_famous_bystander_is_never_chosen_when_the_multi_department_pool_is_exha
         "'Licensing Coordinator')",
         (other_id, f"{uuid4().hex[:12]}@test.invalid"),
     )
+    _unpause(db, other_id)
     for _ in range(2):
         db.execute(
             "INSERT INTO cmap.interview_send (employee_id) VALUES (%s)", (other_id,)
@@ -553,6 +569,7 @@ def test_manual_target_reaches_the_exact_duplicate_name_employee(
             "INSERT INTO public.employees (id, email, name) VALUES (%s, %s, 'Same Name')",
             (employee_id, f"{uuid4().hex[:12]}@test.invalid"),
         )
+    _unpause(db, first_id, second_id)
     db.commit()
     _question(
         db,
@@ -572,6 +589,42 @@ def test_manual_target_reaches_the_exact_duplicate_name_employee(
     assert result["asked"] == 2
 
 
+def test_new_employee_is_paused_until_unpaused(
+    db: Any,
+    client: Any,
+    admin_headers: dict[str, str],
+    enabled: None,
+    sent: list[tuple[str, str]],
+) -> None:
+    """#518: someone added to the directory was messageable at once."""
+    no_row, synced = str(uuid4()), str(uuid4())
+    for employee_id in (no_row, synced):
+        db.execute(
+            "INSERT INTO public.employees (id, email, name) VALUES (%s, %s, 'New Hire')",
+            (employee_id, f"{uuid4().hex[:12]}@test.invalid"),
+        )
+        _question(db, f"Who files {employee_id}?", [], target=employee_id)
+    # What the directory sync writes for a new employee.
+    db.execute(
+        "INSERT INTO cmap.employee_flags (employee_id, department) VALUES (%s, 'Sales')",
+        (synced,),
+    )
+    db.commit()
+    try:
+        assert run_interview_tick()["asked"] == 0
+        body = client.get("/interview/overview", headers=admin_headers).json()
+        paused = {e["employee_id"]: e["paused"] for e in body["employees"]}
+        assert paused[no_row] is True and paused[synced] is True
+
+        _unpause(db, no_row, synced)
+        db.commit()
+        run_interview_tick()
+        assert sorted(employee for employee, _ in sent) == sorted([no_row, synced])
+    finally:
+        db.execute("DELETE FROM public.employees WHERE id IN (%s, %s)", (no_row, synced))
+        db.commit()
+
+
 def test_bot_entity_is_never_routed(
     db: Any, enabled: None, sent: list[tuple[str, str]]
 ) -> None:
@@ -581,6 +634,7 @@ def test_bot_entity_is_never_routed(
         "INSERT INTO public.employees (id, email, name) VALUES (%s, 'bot@test.invalid', 'The Oracle')",
         (bot_id,),
     )
+    _unpause(db, bot_id)
     db.commit()
     bot = _person(db, "The Oracle")
     _question(db, "What should the oracle be asked next?", [bot])
@@ -1233,6 +1287,7 @@ def test_overview_reads_the_evidence_once_for_all_questions(
             "ON CONFLICT (employee_id) DO UPDATE SET department = 'Licensing'",
             (employee_id,),
         )
+    _unpause(db, other_id)
     topic = _thing(db, "Licensing approval")
     _evidence(db, EMPLOYEE_ID, EMPLOYEE_NAME, {topic: "Licensing approval"})
     # The question uses a name the employee did not, known only as an alias.
@@ -2136,6 +2191,7 @@ def test_suggested_person_accent_insensitive_match(
             "VALUES (%s, %s, 'Laura Arevalo', 'Licensing')",
             (laura_id, f"{uuid4().hex[:12]}@test.invalid"),
         )
+        _unpause(db, laura_id)
         db.commit()
         _question(
             db,
