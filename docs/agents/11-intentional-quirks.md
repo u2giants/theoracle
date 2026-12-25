@@ -398,3 +398,13 @@ Code: `strip_passwords`, `contains_secret`, `apps/brain/brain/intake/passwords.p
 - A cheap word check picks the lines to ask about, so most messages cost nothing.
 - When the model cannot be reached the read fails and is tried again. When it answers but the answer is unusable, `_suspects` removes what the word check itself points at: one message must not stop a mailbox. That can cost a real number, so it must stay rare, and a re-read never saves such a guess over the stored message.
 - Its errors never quote the reply, because the reply holds the password.
+
+## Private talk is cut from a conversation, not from the stored message (Q126, 2026-12-25)
+
+Code: `drop_private`, `check_stored`, `apps/brain/brain/intake/private_talk.py`, `_withdraw_uncut`, `153_private_check.sql`
+
+- The cut happens when a conversation becomes a source, for email, Teams chats and ClickUp notes. `cmap.intake_item` keeps the full message, so a wrong cut can be undone. Nobody can open these messages (`mail_privacy`).
+- `cmap.private_check` keeps each answer by the hash of its question: line numbers and kinds, never text. This saves money, and it keeps an unchanged conversation at the same version. A change to the prompt asks everything again, at the full price.
+- The older versions still hold the private lines, so they are withdrawn without `replaced_by`. Facts, descriptions and reports built on them go too, until the clean version has been read.
+- `cmap.worker_setting.private_talk_since` decides which conversations are checked: those with a message collected after it. Moving it back reaches the stored ones. Run `check_private_messages` first: it asks the questions with a money limit and changes no source.
+- A stretch the model gives no usable answer for is removed whole and asked about again next time. When $30 of a month is spent, intake stops: unchecked messages are never stored as sources.

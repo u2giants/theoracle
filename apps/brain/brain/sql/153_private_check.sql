@@ -1,0 +1,14 @@
+-- Private talk leaves email, Teams chats and ClickUp notes (Albert, Q126, 2026-12-25, #520).
+-- What the model answered for one stretch of a conversation: line numbers, never text.
+CREATE TABLE IF NOT EXISTS cmap.private_check (
+  question_sha256 text PRIMARY KEY,
+  marks jsonb NOT NULL,
+  usd real NOT NULL DEFAULT 0,
+  stored boolean NOT NULL DEFAULT false,    -- asked by the job for stored conversations
+  checked_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS private_check_new_idx ON cmap.private_check (checked_at) WHERE NOT stored;
+-- Conversations with a message collected after this are checked. Move it back to
+-- reach the stored ones.
+ALTER TABLE cmap.worker_setting ADD COLUMN IF NOT EXISTS private_talk_since timestamptz
+  NOT NULL DEFAULT now();

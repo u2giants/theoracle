@@ -39,7 +39,12 @@ from brain.db import get_pool, insert_job
 from brain.intake.clean import _SECRET, thread_evidence
 from brain.intake.gate import gate_pending_threads, without_erased_quotes
 from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
-from brain.intake.retract import lock_intake_source_changes, thread_source_ids
+from brain.intake.private_talk import applies, drop_private
+from brain.intake.retract import (
+    lock_intake_source_changes,
+    retract_or_delete_source_data,
+    thread_source_ids,
+)
 from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget
 from brain.llm_batch import is_openai_batch_model
@@ -394,6 +399,26 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def stored_turns(conn: Any, origin: str, key: str, now: datetime) -> list[dict[str, Any]]:
+    """The stored conversation as Oracle would read it, before the two checks."""
+    rows = _items(conn, origin, key)
+    return _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
+
+
+def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
+    """Withdraw every other version: they still hold the private lines.
+
+    No ``replaced_by``: descriptions and reports written from those lines go now.
+    """
+    ids = [i for i in thread_source_ids(conn, origin, key) if i != keep]
+    live = conn.execute(
+        "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) AND retracted_at IS NULL",
+        (ids,),
+    ).fetchall()
+    if live:
+        retract_or_delete_source_data(conn, [row[0] for row in live])
+
+
 def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
     if tier == "transactional_routine":
         return "rag_only", False
@@ -480,9 +505,15 @@ def ingest_thread(
     outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted' or 'capped'.
     """
     messages = origin in ("email", "teams_chat")
+    # Both checks ask their questions before the lock; below they find the answers kept.
+    rows = _items(conn, origin, key)
     if messages:
-        # Asks its questions before the lock; the call below finds the answers kept.
-        strip_passwords(_items(conn, origin, key))
+        strip_passwords(rows)
+    check_private = applies(conn, origin, [r["collected_at"] for r in rows])
+    if check_private:
+        turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
+        if drop_private(conn, turns, origin) is None:
+            return "capped", 0
     lock_intake_source_changes(conn)
     thread = conn.execute(
         "SELECT verdict, source_id FROM cmap.intake_thread "
@@ -498,8 +529,22 @@ def ingest_thread(
     if messages:
         _strip_stored(conn, rows)
     turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
+    cut_lines = 0
+    if check_private:
+        private = drop_private(conn, turns, origin)
+        if private is None:
+            return "capped", 0
+        turns, cut_lines = private
+        if not turns:
+            _withdraw_uncut(conn, origin, key, None)
+            return "empty", 0
     rendered = json.dumps(turns, ensure_ascii=False, indent=0)
     data = rendered.encode("utf-8")
+    if cut_lines:
+        # Marked, so it is never taken for an older version with the same words.
+        data = json.dumps(
+            {"private_lines_removed": cut_lines, "turns": turns}, ensure_ascii=False, indent=0
+        ).encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, raw_map_eligible = _source_routing_for_tier(tier)
     if origin == "email":
@@ -611,6 +656,8 @@ def ingest_thread(
             "WHERE origin = %s AND thread_key = %s",
             (existing_id, origin, key),
         )
+        if cut_lines:
+            _withdraw_uncut(conn, origin, key, existing_id)
         return "unchanged", passages
     text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)
     passages = estimate_passages(text_tokens)
@@ -655,6 +702,8 @@ def ingest_thread(
         "WHERE origin = %s AND thread_key = %s",
         (source_id, origin, key),
     )
+    if cut_lines:
+        _withdraw_uncut(conn, origin, key, source_id)
     return outcome, passages
 
 

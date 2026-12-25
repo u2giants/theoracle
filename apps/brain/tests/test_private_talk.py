@@ -1,0 +1,220 @@
+"""Private talk never reaches Oracle; the business around it does. Every line here is invented."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from brain.intake import ingest, private_talk
+from brain.intake.private_talk import PrivateTalkError, drop_private, questions
+from tests.test_intake_screen import T0
+
+PRIVATE = "Pat is out for knee surgery."
+PAPER = "Here is my tax return."
+LINK = "https://example.test/sign/123"
+
+
+@pytest.fixture()
+def asked(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """A model that knows the invented private lines; the questions it was sent."""
+    prompts: list[str] = []
+
+    def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        found = [
+            {"first": int(n), "last": int(n), "kind": kind}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", prompt.split("<<<\n")[1], re.M)
+            for text, kind in ((PRIVATE, "health"), (PAPER, "tax"))
+            if text in line
+        ]
+        content = json.dumps({"private": found})
+        return {"choices": [{"message": {"content": content}}], "usage": {"cost": 0.001}}
+
+    monkeypatch.setattr(private_talk, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(private_talk, "stage_chat", chat)
+    return prompts
+
+
+def _turns(*texts: str) -> list[dict[str, Any]]:
+    return [{"speaker": "Kim", "text": text, "timestamp": T0.isoformat()} for text in texts]
+
+
+def _texts(conn: Any, *texts: str) -> list[str]:
+    result = drop_private(conn, _turns(*texts), "email")
+    assert result is not None
+    return [turn["text"] for turn in result.turns]
+
+
+def test_only_the_private_line_goes(db: Any, asked: list[str]) -> None:
+    mail = f"Hi all,\n{PRIVATE} PO 4471 ships Friday.\n\nThanks"
+    untouched = "Two  spaces\n\nand a blank line"
+    assert _texts(db, mail, untouched) == ["Hi all,\nPO 4471 ships Friday.\nThanks", untouched]
+    db.rollback()
+
+
+def test_a_message_left_empty_goes_and_a_wholly_private_one_gives_nothing(
+    db: Any, asked: list[str]
+) -> None:
+    assert _texts(db, PRIVATE, "Ship it") == ["Ship it"]
+    note = "[1 attached file(s) read separately]"
+    assert _texts(db, PRIVATE, f"{PRIVATE}\n{note}") == []
+    db.rollback()
+
+
+def test_the_link_to_a_private_paper_goes_too(db: Any, asked: list[str]) -> None:
+    assert _texts(db, f"{PAPER}\nSign at {LINK}\nBye", f"Artwork: {LINK}") == [
+        "Bye",
+        f"Artwork: {LINK}",
+    ]
+    db.rollback()
+
+
+def test_an_answer_is_kept_and_never_asked_twice(db: Any, asked: list[str]) -> None:
+    turns = _turns(*[f"Line {n} about PO {uuid4()}" for n in range(50)], PRIVATE)
+    first = drop_private(db, turns, "teams_chat")
+    assert len(asked) == 2 and first is not None and first.lines == 1
+    assert drop_private(db, turns, "teams_chat") == first
+    assert len(asked) == 2
+    kept = db.execute(
+        "SELECT marks FROM cmap.private_check WHERE question_sha256 = ANY(%s)",
+        ([q.sha for q in questions(turns, "teams_chat")],),
+    ).fetchall()
+    assert sorted(kept, key=str) == [({"50": "health"},), ({},)]  # no text
+    db.rollback()
+
+
+def test_no_answer_stops_and_an_unusable_one_loses_the_stretch(
+    db: Any, asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def down(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise PrivateTalkError("no route")
+
+    text = f"PO {uuid4()}"
+    monkeypatch.setattr(private_talk, "stage_chat", down)
+    with pytest.raises(PrivateTalkError):
+        drop_private(db, _turns(text), "email")
+    monkeypatch.setattr(
+        private_talk, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "no"}}]}
+    )
+    assert _texts(db, text) == []
+    sha = questions(_turns(text), "email")[0].sha
+    count = "SELECT count(*) FROM cmap.private_check WHERE question_sha256 = %s"
+    assert db.execute(count, (sha,)).fetchone()[0] == 0  # asked again next time
+    db.rollback()
+
+
+def test_the_month_has_a_limit(
+    db: Any, asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 0.0)
+    assert drop_private(db, _turns(f"PO {uuid4()}"), "email") is None
+    assert asked == []
+    db.rollback()
+
+
+@pytest.fixture()
+def chat(db: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[bytes]]:
+    key = f"synthetic-{uuid4()}"
+    saved: list[bytes] = []
+
+    class Store:
+        def upload(self, _path: str, data: bytes, _type: str) -> None:
+            saved.append(data)
+
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", Store)
+    db.execute(
+        "INSERT INTO cmap.worker_setting (id) VALUES (true) ON CONFLICT DO NOTHING"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict) "
+        "VALUES ('teams_chat', %s, 't', 'kept')",
+        (key,),
+    )
+    for n, text in enumerate((f"PO {key} ships Friday", PRIVATE)):
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, "
+            "raw, content_hash) VALUES ('teams_chat', %s, %s, %s, %s, '{}', 'h')",
+            (f"{key}-{n}", key, T0, text),
+        )
+    return key, saved
+
+
+def _since(db: Any, when: str) -> None:
+    db.execute("UPDATE cmap.worker_setting SET private_talk_since = %s WHERE id", (when,))
+
+
+def test_a_stored_chat_gets_a_clean_version_and_the_old_one_is_withdrawn(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, saved = chat
+    _since(db, "infinity")
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
+    assert PRIVATE.encode() in saved[0] and asked == []  # stored ones wait for their turn
+
+    _since(db, "-infinity")
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
+    assert PRIVATE.encode() not in saved[1] and b"ships Friday" in saved[1]
+    sources = db.execute(
+        "SELECT s.retracted_at IS NOT NULL, s.id = t.source_id FROM cmap.source s "
+        "JOIN cmap.intake_thread t ON t.thread_key = s.external_ref "
+        "WHERE s.external_ref = %s",
+        (key,),
+    ).fetchall()
+    assert sorted(sources) == [(False, True), (True, False)]
+    # The message itself stays, so the cut can be undone.
+    stored = "SELECT count(*) FROM cmap.intake_item WHERE thread_key = %s AND body_text = %s"
+    assert db.execute(stored, (key, PRIVATE)).fetchone()[0] == 1
+
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "unchanged"
+    assert len(asked) == 1 and len(saved) == 2
+    db.rollback()
+
+
+def test_a_wholly_private_chat_keeps_no_source(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, saved = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    db.execute(
+        "UPDATE cmap.intake_item SET drop_reason = 'noise' WHERE external_id = %s", (f"{key}-0",)
+    )
+    _since(db, "-infinity")
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0) == ("empty", 0)
+    assert len(saved) == 1
+    live = "SELECT count(*) FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL"
+    assert db.execute(live, (key,)).fetchone()[0] == 0
+    db.rollback()
+
+
+def test_the_stored_job_counts_and_changes_no_source(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, saved = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    db.execute(
+        "UPDATE cmap.intake_thread SET ended_at = '2999-01-01' WHERE thread_key = %s", (key,)
+    )
+    db.commit()
+    cfg = ingest.get_settings()
+
+    def render(conn: Any, origin: str, thread: str) -> list[dict[str, Any]]:
+        return ingest.stored_turns(conn, origin, thread, T0)
+
+    report = private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render)
+    assert report["stopped"] == "limit" and report["usd"] == 0.001
+    assert report["kinds"] == {"health": 1} and len(report["cut_threads"]) == 1
+    assert report["counts"]["cut_conversations"] == 1 and report["counts"]["left_out"] == 0
+    assert len(saved) == 1
+    # A second count is free, and the money limit stops before any reading.
+    assert private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render)["usd"] == 0
+    assert private_talk.check_stored(cfg, {"max_usd": 0}, render)["stopped"] == "money"
+    db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
+    db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
+    db.commit()
