@@ -388,7 +388,7 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   about pay as well, because a staff sheet can hold only names, dates and amounts under any sheet name. More than
   `MAX_PARTS` parts is `too_long`: refused, never passed unseen. After the check changes, raise `VERSION`;
   `check_stored_files --again tables` (or `all`) judges the stored files again.
-- Bills and payment slips for one person's own work are refused too, until the owner decides on freelancers (Q157).
+- Bills and payment slips for one person's own work are refused too, and so is a contract that states what one freelancer charges, also under a one-person company's name (owner ruling Q157). A supplier or factory that is not one person passes.
 - Email and chat conversations themselves are not covered. Of the ClickUp files,
   the switch above hides only `unreadable` ones that nobody looked at (`file_check_version = 'hand'`).
 - `cmap.worker_setting.hide_refused_files` is off by default. On, a file whose email did not allow it (owner

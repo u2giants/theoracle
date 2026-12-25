@@ -142,9 +142,12 @@ CRITERIA: dict[str, str] = {
         "commission report of one salesperson, or one person's expense report that also "
         "lists that person's salary or bonus."
     ),
-    # Stays out until the owner decides on freelancers (Q157).
+    # What one freelancer charges is private (owner ruling Q157).
     "person_work_bill": (
-        "A bill for one person's own work, or proof that it was paid: an invoice, receipt, "
+        "What one freelancer charges, by the hour, month, artwork or project: a contract with "
+        "a contractor, designer or assistant that states the fee or rate, a price quote or list "
+        "of one such person, "
+        "a bill for one person's own work, or proof that it was paid: an invoice, receipt, "
         "bank wire, transfer or PayPal slip where the one who is paid is a private person, a "
         "freelancer, or a business that carries that person's name, for design work, sales "
         "work, services, hours or a month. Not a bill from or a payment to a factory, "
