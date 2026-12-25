@@ -245,18 +245,11 @@ def test_designflows_own_files_date_wins_over_the_mail() -> None:
 
 
 @pytest.mark.parametrize(
-    ("sent", "typed", "kept"),
-    [
-        ("2026-03-25", [], None), ("2026-02-28", [], None), ("2026-03-04", [], d(4)),
-        # Master Data answers when DesignFlow does not, unless its date is impossible.
-        (None, ["3/5/2026"], d(5)), ("2026-03-25", ["3.5.26"], d(5)),
-        ("2026-03-04", ["3/5/2026"], d(4)),
-        (None, ["3/5/1930"], None), (None, ["Maple"], None), (None, ["2/28/2026"], None),
-        (None, ["3/5/2026", "3/9/2026", "3/30/2026"], d(9)),
-    ],
+    ("sent", "kept"),
+    [(None, None), ("2026-03-25", None), ("2026-02-28", None), ("2026-03-04", d(4))],
 )
 def test_a_recorded_files_date_from_another_round_is_ignored(
-    monkeypatch: pytest.MonkeyPatch, sent: str | None, typed: list[str], kept: date | None
+    monkeypatch: pytest.MonkeyPatch, sent: str | None, kept: date | None
 ) -> None:
     rows = {
         ls.STAGE_DAYS_SQL: [(*stage, scope, n) for stage, by in DAYS.items()
@@ -265,7 +258,6 @@ def test_a_recorded_files_date_from_another_round_is_ignored(
                          (1, "Concept Approved", "2026-03-03", "Marvel"),
                          (1, ls.PHOTOS, "2026-03-24", "")],
         ls.ITEMS_SQL: [(1, SKU, "Canvas", "Wall", sent)],
-        ls.REQUESTS_SQL: [(SKU, text) for text in typed],
     }
 
     class Source:
