@@ -166,14 +166,19 @@ def _since(db: Any, when: str) -> None:
     db.execute("UPDATE cmap.worker_setting SET private_talk_since = %s WHERE id", (when,))
 
 
+@pytest.mark.parametrize("withdrawn", [False, True])
 def test_a_message_given_back_is_checked_however_old_it_is(
-    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], withdrawn: bool
 ) -> None:
+    """The evidence is what ``held_copies._release`` writes for each of its two groups."""
     key, saved = chat
+    evidence: dict[str, Any] = {"held_copy_released": "2026-12-25"}
+    if withdrawn:
+        evidence |= {"restored_retractions": ["2026-12-13T00:00:00+00:00"], "prior_reason": None}
     db.execute(
         "UPDATE cmap.intake_item SET collected_at = '2000-01-01', "
-        "withdrawal_evidence = '{\"held_copy_released\": \"2026-12-25\"}' WHERE thread_key = %s",
-        (key,),
+        "withdrawal_evidence = %s::jsonb WHERE thread_key = %s",
+        (json.dumps(evidence), key),
     )
     _since(db, "now")
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
