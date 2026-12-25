@@ -273,7 +273,7 @@ def test_pdfium_uses_one_lock_but_releases_it_for_vision(monkeypatch) -> None:
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         def read_picture(*args, **kwargs):
-            assert not pdfium_lock.locked()
+            # Times out if this reader still holds the lock; another page may hold it briefly.
             executor.submit(dates.file_metadata_date, "pdf", data).result(timeout=5)
             compact = executor.submit(
                 _extract_oversized_pdf_markdown, "artwork.ai", data
