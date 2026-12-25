@@ -5160,13 +5160,15 @@ def _write_trace(row: dict[str, Any]) -> None:
     try:
         with get_pool().connection() as conn:
             ids = row["source_ids"]
+            # Withdrawn ones are locked too: an erasure may be under way (#2437).
             live = {
-                str(found[0])
-                for found in conn.execute(
-                    "SELECT id FROM cmap.source WHERE id = ANY(%s::uuid[]) "
-                    "AND retracted_at IS NULL ORDER BY id FOR SHARE",
+                str(source_id)
+                for source_id, in_use in conn.execute(
+                    "SELECT id, retracted_at IS NULL FROM cmap.source "
+                    "WHERE id = ANY(%s::uuid[]) ORDER BY id FOR SHARE",
                     (ids,),
                 ).fetchall()
+                if in_use
             }
             gone = [source_id for source_id in ids if source_id not in live]
             if gone and permanently_gone(conn, gone):
