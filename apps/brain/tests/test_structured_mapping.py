@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from psycopg.types.json import Json
 
+from brain import llm
 from brain.directory_sync import apply_directory, seed_directory_entities
 from brain.extract import flat
 from brain.extract.structured import (
@@ -109,7 +110,7 @@ def _no_llm(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     ):
         monkeypatch.setattr(flat, name, boom)
     monkeypatch.setattr(flat, "embed_texts", boom)
-    monkeypatch.setattr(flat, "post_chat_with_rescue", boom)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", boom)
     return calls
 
 

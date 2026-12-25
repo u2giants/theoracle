@@ -183,7 +183,7 @@ def test_chat_applies_registry_only_on_openrouter(monkeypatch, caplog):
     settings = Settings(openrouter_api_key="test", brain_openai_api_key="test")
     for model in ("anthropic/test", "openai-api/test"):
         llm.post_chat_with_rescue(
-            {"model": model, "messages": []}, settings=settings, timeout=1,
+            {"model": model, "messages": []}, stage=None, settings=settings, timeout=1,
             error_cls=ValueError, label="test",
         )
     assert applied == [("text",)]
@@ -222,7 +222,9 @@ def test_chat_cold_start_only_defers_openrouter(monkeypatch, model, direct_key, 
         brain_meta_api_key="test", brain_straitly_api_key="test",
     )
     payload = {"model": model, "messages": []}
-    options = {"settings": settings, "timeout": 1, "error_cls": ValueError, "label": "test"}
+    options = {
+        "settings": settings, "timeout": 1, "error_cls": ValueError, "label": "test", "stage": None,
+    }
     if expected is None:
         with pytest.raises(ValueError, match="temporarily unavailable"):
             llm.post_chat_with_rescue(payload, **options)
@@ -486,6 +488,7 @@ def test_chat_proceeds_when_apply_to_payload_hits_unexpected_directive_bug(monke
     settings = Settings(openrouter_api_key="test")
     llm.post_chat_with_rescue(
         {"model": "anthropic/test", "messages": []},
+        stage=None,
         settings=settings,
         timeout=1,
         error_cls=ValueError,
