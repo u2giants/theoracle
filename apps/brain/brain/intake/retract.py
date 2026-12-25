@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import psycopg
@@ -160,17 +161,27 @@ def lock_intake_source_changes(conn: Any) -> None:
 
 
 def retract_or_delete_source_data(
-    conn: Any, source_ids: list[str], *, hard_delete: bool = False
+    conn: Any,
+    source_ids: list[str],
+    *,
+    hard_delete: bool = False,
+    replaced_by: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Suppress everything derived from ``source_ids`` inside the caller's transaction.
 
     Returns the storage paths of hard-deleted sources; the caller deletes those
     objects only after its commit. The caller commits.
+
+    ``replaced_by`` (old id -> new id) names sources that only gave way to
+    another copy. Where everyone may read the new one, reports and descriptions
+    keep their text and are marked to be rewritten. Every other withdrawal
+    blanks them.
     """
     ids = [str(s) for s in dict.fromkeys(source_ids) if s]
     if not ids:
         return []
-    preclear_descriptions(conn, ids)
+    kept = {} if hard_delete else _readable_replacements(conn, ids, replaced_by or {})
+    preclear_descriptions(conn, [i for i in ids if i not in kept])
     # Share one cleanup budget across all sources and nested file quarantines
     # in this transaction. A timeout must abort the withdrawal too: after a
     # hard delete the mentions needed to retry cleanup no longer exist.
@@ -230,10 +241,12 @@ def retract_or_delete_source_data(
         "WHERE id = ANY(%(ids)s::uuid[])",
         p,
     )
+    _record_replacements(conn, ids, kept)
     # #1921: no report keeps text built from a retracted source, any origin.
-    from brain.intake.mail_copies import drop_reports_for_sources
+    from brain.intake.mail_copies import drop_reports_for_sources, keep_replaced_reports
 
-    drop_reports_for_sources(conn, ids)
+    keep_replaced_reports(conn, kept)  # first: a refill must see the new copy
+    drop_reports_for_sources(conn, [i for i in ids if i not in kept])
     # Keep only the remote cleanup receipt for an attachment being read.
     conn.execute(
         "UPDATE cmap.job SET payload = payload #- '{attachment_vision_batch,results}', "
@@ -258,7 +271,7 @@ def retract_or_delete_source_data(
         pass
     conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{budget}ms",))
     started = time.monotonic()
-    _clear_orphan_entities(conn, ids)
+    _clear_orphan_entities(conn, ids, kept)
     remaining = budget - math.ceil((time.monotonic() - started) * 1000)
     conn.execute(
         "SELECT set_config('statement_timeout', %s, true), "
@@ -470,6 +483,58 @@ SHARED_SOURCE_SQL = (
 )
 
 
+def _readable_replacements(
+    conn: Any, ids: list[str], replaced_by: Mapping[str, str]
+) -> dict[str, str]:
+    """The replacements whose new copy is stored and everyone may read."""
+    pairs = {
+        str(old): str(new)
+        for old, new in replaced_by.items()
+        if str(old) in ids and new and str(new) not in ids
+    }
+    if not pairs:
+        return {}
+    shared = {
+        r[0]
+        for r in conn.execute(
+            "SELECT s.id::text FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) AND "
+            + SHARED_SOURCE_SQL,
+            (sorted(set(pairs.values())),),
+        ).fetchall()
+    }
+    return {old: new for old, new in pairs.items() if new in shared}
+
+
+def forget_replacements(conn: Any, source_ids: list[str]) -> None:
+    """Drop what these sources name as their replacement, and pointers to them."""
+    conn.execute(
+        "UPDATE cmap.source SET replaced_by = NULL WHERE replaced_by IS NOT NULL "
+        "AND (id = ANY(%s::uuid[]) OR replaced_by = ANY(%s::uuid[]))",
+        (source_ids, source_ids),
+    )
+
+
+def _record_replacements(conn: Any, ids: list[str], kept: dict[str, str]) -> None:
+    """A replaced source names its newest copy (#1921); read-time checks use it.
+
+    Every other withdrawal forgets it.
+    """
+    gone = [i for i in ids if i not in kept]
+    if gone:
+        forget_replacements(conn, gone)
+    for old, new in kept.items():
+        # Current again, if it was itself replaced earlier.
+        conn.execute(
+            "UPDATE cmap.source SET replaced_by = NULL WHERE id = %s::uuid", (new,)
+        )
+        conn.execute(
+            "UPDATE cmap.source SET replaced_by = %(new)s::uuid "
+            "WHERE (id = %(old)s::uuid OR replaced_by = %(old)s::uuid) "
+            "AND id <> %(new)s::uuid",
+            {"old": old, "new": new},
+        )
+
+
 def preclear_descriptions(conn: Any, ids: list[str]) -> None:
     """Clear a large source's descriptions before its withdrawal takes any lock.
 
@@ -497,14 +562,17 @@ def preclear_descriptions(conn: Any, ids: list[str]) -> None:
         return
     from brain.db import get_pool  # noqa: PLC0415
 
+    # The caller's transaction waits idle while this works; a limit left on a
+    # pooled connection must not end it (#1921).
+    conn.execute("SET LOCAL idle_in_transaction_session_timeout = 0")
     try:
         with get_pool().connection() as side:
             for start in range(0, len(entities), PRECLEAR_SLICE):
                 part = entities[start : start + PRECLEAR_SLICE]
                 side.execute("SET LOCAL lock_timeout = '5s'")
                 side.execute(
-                    "UPDATE cmap.entity SET description = NULL, described_at_count = 0 "
-                    "WHERE id = ANY(%s::uuid[]) "
+                    "UPDATE cmap.entity SET description = NULL, described_at_count = 0, "
+                    "rewrite_sources = NULL WHERE id = ANY(%s::uuid[]) "
                     "AND (description IS NOT NULL OR described_at_count > 0)",
                     (part,),
                 )
@@ -519,7 +587,9 @@ def preclear_descriptions(conn: Any, ids: list[str]) -> None:
         logger.warning("description pre-clearing stopped early", exc_info=True)
 
 
-def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
+def _clear_orphan_entities(
+    conn: Any, ids: list[str], replaced_by: Mapping[str, str] | None = None
+) -> None:
     """Every entity a retracted source mentions loses its description.
 
     A description blends quotes without recording which, so one live mention
@@ -529,25 +599,51 @@ def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
     entities with no shared source left: they wait for nothing. Clearing a
     description rewrites the entity's search indexes, so an entity already
     waiting is not written again.
+
+    For a replaced source (old -> new) the description stays, marked to be
+    rewritten; ``rewrite_sources`` keeps both, so losing either still clears it.
     """
+    kept = replaced_by or {}
+    for old, new in kept.items():
+        conn.execute(
+            "UPDATE cmap.entity e SET rewrite_sources = ARRAY(SELECT DISTINCT x FROM "
+            "unnest(COALESCE(e.rewrite_sources, '{}') || "
+            "ARRAY[%(old)s, %(new)s]::uuid[]) x) "
+            "WHERE e.id IN ("
+            "SELECT m.entity_id FROM cmap.chunk c "
+            "JOIN cmap.mention m ON m.chunk_id = c.id "
+            "WHERE c.source_id = %(old)s::uuid AND m.entity_id IS NOT NULL "
+            "UNION SELECT w.id FROM cmap.entity w WHERE w.rewrite_sources IS NOT NULL "
+            "AND %(old)s::uuid = ANY(w.rewrite_sources)) "
+            "AND e.description IS NOT NULL",
+            {"old": old, "new": new},
+        )
+    gone = [i for i in ids if i not in kept]
+    if not gone:
+        return
     rows = conn.execute(
         """
         WITH affected AS MATERIALIZED (
-            SELECT DISTINCT m.entity_id
+            SELECT m.entity_id
             FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
             WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL
+            UNION
+            SELECT w.id FROM cmap.entity w
+            WHERE w.rewrite_sources IS NOT NULL AND w.rewrite_sources && %(ids)s::uuid[]
         ), cleared AS (
-            UPDATE cmap.entity e SET description = NULL, described_at_count = 0
+            UPDATE cmap.entity e
+            SET description = NULL, described_at_count = 0, rewrite_sources = NULL
             FROM affected
             WHERE e.id = affected.entity_id
-            AND (e.description IS NOT NULL OR e.described_at_count > 0)
+            AND (e.description IS NOT NULL OR e.described_at_count > 0
+                 OR e.rewrite_sources IS NOT NULL)
         ), dropped AS (
             DELETE FROM cmap.translation t USING affected
             WHERE t.kind = 'entity' AND t.ref_id = affected.entity_id
         )
         SELECT entity_id::text FROM affected
         """,
-        {"ids": ids},
+        {"ids": gone},
     ).fetchall()
     # The ids, not the sources: a hard delete takes the mentions with it. In
     # slices, so that no one job outgrows its statement limit.

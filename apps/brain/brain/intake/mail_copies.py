@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -415,7 +415,7 @@ def _clear_reports(conn: Any, where: str, params: tuple[Any, ...] = ()) -> int:
         str(row[0])
         for row in conn.execute(
             "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
-            "content_hash = NULL, incomplete = true "
+            "content_hash = NULL, incomplete = true, rewrite_sources = NULL "
             "WHERE (content_hash IS NOT NULL OR report_md IS NOT NULL "
             f"OR findings IS NOT NULL){where} RETURNING id::text",
             params,
@@ -437,6 +437,35 @@ def _refill_reports(conn: Any, withdrawn: Sequence[str] = ()) -> None:
     compose_fallbacks(conn, frozenset(str(sid) for sid in withdrawn))
 
 
+# A report rests on what it cites and, while it waits to be rewritten, on what
+# its text was first written from.
+_RESTS_ON = "source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]"
+
+
+def keep_replaced_reports(conn: Any, replaced_by: Mapping[str, str]) -> None:
+    """A replaced source's reports keep their text and wait to be rewritten (#1921).
+
+    They cite the new copy, so withdrawing it blanks them, and remember the old
+    one, so erasing that still does. A report with unknown lineage is blanked.
+    """
+    if not replaced_by:
+        return
+    for old, new in replaced_by.items():
+        conn.execute(
+            "UPDATE cmap.community SET "
+            "source_ids = array_append(array_remove(array_remove("
+            "source_ids, %(new)s::uuid), %(old)s::uuid), %(new)s::uuid), "
+            "rewrite_sources = ARRAY(SELECT DISTINCT x FROM unnest("
+            "COALESCE(rewrite_sources, '{}') || ARRAY[%(old)s, %(new)s]::uuid[]) x), "
+            "findings = replace(findings::text, %(old_id)s, %(new_id)s)::jsonb "
+            "WHERE source_ids IS NOT NULL AND (%(old)s::uuid = ANY(source_ids) "
+            "OR %(old)s::uuid = ANY(rewrite_sources))",
+            {"old": old, "new": new, "old_id": old, "new_id": new},
+        )
+    if _clear_reports(conn, " AND source_ids IS NULL"):
+        _refill_reports(conn, list(replaced_by))
+
+
 def drop_reports_for_sources(conn: Any, source_ids: Sequence[str]) -> int:
     """Remove retracted sources from every report, whatever their origin.
 
@@ -447,7 +476,7 @@ def drop_reports_for_sources(conn: Any, source_ids: Sequence[str]) -> int:
     if not ids:
         return 0
     cleared = _clear_reports(
-        conn, " AND (source_ids IS NULL OR source_ids && %s::uuid[])", (ids,)
+        conn, f" AND (source_ids IS NULL OR {_RESTS_ON})", (ids, ids)
     )
     if cleared:
         _refill_reports(conn, ids)
@@ -482,15 +511,15 @@ def invalidate_reports(
         cleared_communities = bool(
             _clear_reports(
                 conn,
-                " AND (source_ids IS NULL OR source_ids && %s::uuid[])",
-                (scoped_ids,),
+                f" AND (source_ids IS NULL OR {_RESTS_ON})",
+                (scoped_ids, scoped_ids),
             )
         )
     else:
         # Outside the map, but a disagreement or flow in a report may rest on it.
         if scoped_ids:
             cleared_communities = bool(
-                _clear_reports(conn, " AND source_ids && %s::uuid[]", (scoped_ids,))
+                _clear_reports(conn, f" AND ({_RESTS_ON})", (scoped_ids, scoped_ids))
             )
         if clear_legacy_communities:
             cleared_communities |= bool(
