@@ -2097,6 +2097,7 @@ def _store(
     source_ids: Sequence[str] | None = None,
     cut: bool = False,
     waiting: Iterable[str] = (),
+    cleared: Iterable[str] = (),
 ) -> tuple[str, int]:
     """Write one report, updating its stable row in place when there is one.
 
@@ -2138,15 +2139,17 @@ def _store(
     row = conn.execute(
         "INSERT INTO cmap.community (id, level, parent_id, title, report_md, "
         "findings, entity_ids, graph_version, content_hash, incomplete, function_id, "
-        "source_ids, rewrite_sources) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s::uuid[]) "
+        "source_ids, rewrite_sources, cleared_ids) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s::uuid[], "
+        "%s::uuid[]) "
         "ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, "
         "title = EXCLUDED.title, report_md = EXCLUDED.report_md, "
         "findings = EXCLUDED.findings, entity_ids = EXCLUDED.entity_ids, "
         "graph_version = EXCLUDED.graph_version, "
         "content_hash = EXCLUDED.content_hash, incomplete = EXCLUDED.incomplete, "
         "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids, "
-        "rewrite_sources = EXCLUDED.rewrite_sources "
+        "rewrite_sources = EXCLUDED.rewrite_sources, "
+        "cleared_ids = EXCLUDED.cleared_ids "
         "RETURNING id",
         (
             community_id,
@@ -2162,6 +2165,7 @@ def _store(
             function_id,
             stored_sources,
             waiting or None,
+            sorted(set(cleared).intersection(stored_sources)) or None,
         ),
     ).fetchone()
     community_id = str(row[0])
@@ -2855,12 +2859,14 @@ def _parse_row(row: Any) -> dict[str, Any]:
         "incomplete": bool(row[6]),
         # Set while the text waits to be rewritten from a replaced source.
         "rewrite": frozenset(str(item) for item in row[8] or []),
+        # Closed sources in the lineage that this text was asked about.
+        "cleared": frozenset(str(item) for item in row[9] or []),
     }
 
 
 _ROW_COLUMNS = (
     "id::text, title, report_md, findings, entity_ids, content_hash, incomplete, "
-    "source_ids::text[], rewrite_sources::text[]"
+    "source_ids::text[], rewrite_sources::text[], cleared_ids::text[]"
 )
 
 
@@ -2878,7 +2884,7 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     out = []
     for row in rows:
         parsed = _parse_row(row)
-        parsed["function_id"] = str(row[9]) if row[9] is not None else None
+        parsed["function_id"] = str(row[10]) if row[10] is not None else None
         out.append(parsed)
     return out
 
@@ -3256,6 +3262,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         "texts_checked": 0,
         "texts_reworded": 0,
         "texts_left_out": 0,
+        "topics_left_closed": 0,
         "open_questions": 0,
         "open_questions_retired": 0,
         "cluster_ids_reused": 0,
@@ -3274,6 +3281,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             *,
             row_id: str | None = None,
             batch: bool = False,
+            cleared: Iterable[str] = (),
         ) -> bool:
             """Lock a report's sources, or roll back if one was withdrawn.
 
@@ -3290,7 +3298,10 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 conn.execute("SAVEPOINT report_inputs")
                 try:
                     require_current_map_report_inputs(
-                        conn, rights_versions, source_ids=report_source_ids
+                        conn,
+                        rights_versions,
+                        source_ids=report_source_ids,
+                        cleared=list(cleared),
                     )
                     conn.execute("RELEASE SAVEPOINT report_inputs")
                     return True
@@ -3323,9 +3334,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             *,
             row_id: str | None = None,
             batch: bool = False,
+            cleared: Iterable[str] = (),
         ) -> bool:
             """Commit, or roll back and return False (see ``hold_inputs``)."""
-            if not hold_inputs(report_source_ids, row_id=row_id, batch=batch):
+            if not hold_inputs(
+                report_source_ids, row_id=row_id, batch=batch, cleared=cleared
+            ):
                 return False
             conn.commit()
             return True
@@ -3567,7 +3581,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     previous
                     and previous["has_text"]
                     and previous["source_ids"] is not None
-                    and previous["source_ids"] <= tracked_sources
+                    and previous["source_ids"] <= tracked_sources | previous["cleared"]
                 )
         ask_items = sorted(
             (c for c in clusters if c["selected"] and not c["reuse"]),
@@ -3597,6 +3611,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     (run_started,),
                 ).fetchall()
             } - forgotten
+            # A source closed to the company mid-build is forgotten the same way.
+            closed = conn.execute(
+                "SELECT id::text FROM cmap.source WHERE visibility_scope <> 'workspace'"
+            ).fetchall()
+            dead |= tracked_sources.intersection(str(row[0]) for row in closed)
             if not dead:
                 return
             forgotten.update(dead)
@@ -3871,13 +3890,15 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cluster["summary"] is None
                 and cluster["selected"]
                 and cluster["stored"]
-                and cluster["previous"]["source_ids"] <= tracked_sources
+                and cluster["previous"]["source_ids"]
+                <= tracked_sources | cluster["previous"]["cleared"]
             ):
                 # Not rewritten this run: its stored text still rests only on
                 # live sources, so parents may use it until it is rewritten.
                 previous = cluster["previous"]
                 cluster["summary"] = _summary_of(previous)
                 cluster["stale"] = cluster["kept"] = True
+                cluster["cleared"] = previous["cleared"]
                 cluster["source_ids"] = sorted(
                     set(cluster["source_ids"]) | previous["source_ids"]
                 )
@@ -3927,8 +3948,21 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 if cluster["summary"] is not None and cluster["row_id"] in shown
             ]
             # The parent carries the lineage of every child text it reads, so a
-            # later withdrawal of any of it reaches the parent.
-            l1_source_ids = sorted(set(l1_source_ids).union(*shown.values()))
+            # later withdrawal of any of it reaches the parent. A child it does
+            # not read adds nothing: its closed source would refuse the parent.
+            read = [c["row_id"] for c in reportable if c["summary"] is not None]
+            cleared = frozenset().union(
+                *(c.get("cleared", ()) for c in reportable if c["summary"] is not None)
+            )
+            if not retried:
+                stats["topics_left_closed"] += sum(
+                    c["summary"] is None
+                    and not shown.get(c["row_id"], set()) <= tracked_sources
+                    for c in reportable
+                )
+            l1_source_ids = sorted(
+                set(l1_source_ids).union(*(shown.get(row, ()) for row in read))
+            )
             complete = len(available) == len(reportable) and not any(
                 c["stale"] or c.get("awaiting") for c in reportable
             )
@@ -3958,12 +3992,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     }
                 )
                 conn.execute(
-                    "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
-                    "WHERE id = %s",
-                    (graph_version, l1_source_ids, function_id),
+                    "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[], "
+                    "cleared_ids = %s::uuid[] WHERE id = %s",
+                    (graph_version, l1_source_ids, sorted(cleared) or None, function_id),
                 )
                 level1_rows[function_id] = function_id
-                if not commit_report(l1_source_ids, row_id=function_id):
+                if not commit_report(l1_source_ids, row_id=function_id, cleared=cleared):
                     if again:
                         pending.insert(0, (function_id, True))
                         continue
@@ -4019,7 +4053,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 conn, [(report, ())], source_texts, valid_sources, cfg, stats
             )
             report["handoffs"] = function_handoffs
-            if not hold_inputs(l1_source_ids, row_id=function_id):
+            if not hold_inputs(l1_source_ids, row_id=function_id, cleared=cleared):
                 if again:
                     pending.insert(0, (function_id, True))
                     continue
@@ -4042,6 +4076,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cut=context_incomplete,
                 title_override=function_name,
                 source_ids=l1_source_ids,
+                cleared=cleared,
                 waiting=_waiting_on(conn, list(shown)),
             )
             l1_source_ids = sorted(
@@ -4065,7 +4100,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 seen_questions,
                 departments=departments,
             )
-            if not commit_report(l1_source_ids):
+            if not commit_report(l1_source_ids, cleared=cleared):
                 seen_questions.intersection_update(asked)  # rolled back with it
                 if again:
                     pending.insert(0, (function_id, True))
@@ -4100,11 +4135,20 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             current_inputs: list[tuple[int, dict[str, Any]]] = []
             input_sources: set[str] = set()
             input_rows: list[str] = []
+            company_cleared: set[str] = set()
+            for cluster in clusters:
+                company_cleared |= cluster.get("cleared", frozenset())
             for count, summary in level1_summaries:
                 stored = _stored_row(conn, summary["row_id"])
-                if stored is None or not stored["has_text"]:
+                if (
+                    stored is None
+                    or not stored["has_text"]
+                    or not set(stored["source_ids"] or ())
+                    <= tracked_sources | stored["cleared"]
+                ):
                     partial_function = True
                     continue
+                company_cleared |= stored["cleared"]
                 input_sources.update(stored["source_ids"] or ())
                 input_rows.append(summary["row_id"])
                 current_inputs.append(
@@ -4136,9 +4180,13 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 company_inputs = []
                 for topic_id in topic_ids:
                     topic = topics.get(topic_id)
-                    if topic is None or not topic["source_ids"] <= tracked_sources:
+                    if (
+                        topic is None
+                        or not topic["source_ids"] <= tracked_sources | topic["cleared"]
+                    ):
                         missing_inputs = True
                         continue
+                    company_cleared |= topic["cleared"]
                     input_sources.update(topic["source_ids"])
                     input_rows.append(topic_id)
                     company_inputs.append(_summary_of(topic))
@@ -4184,11 +4232,18 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 company_row = existing_company["row_id"]
                 kept_sets.add(frozenset(entity_ids))
                 conn.execute(
-                    "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[] "
-                    "WHERE id = %s",
-                    (graph_version, company_source_ids, company_row),
+                    "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[], "
+                    "cleared_ids = %s::uuid[] WHERE id = %s",
+                    (
+                        graph_version,
+                        company_source_ids,
+                        sorted(company_cleared.intersection(company_source_ids)) or None,
+                        company_row,
+                    ),
                 )
-                if commit_report(company_source_ids, row_id=company_row):
+                if commit_report(
+                    company_source_ids, row_id=company_row, cleared=company_cleared
+                ):
                     stats["reports_reused"] += 1
                 elif not retried and frontier.calls_left() > 0:
                     continue
@@ -4221,7 +4276,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     return current["row_id"] if current else None
 
                 old_row = existing_company["row_id"] if existing_company else None
-                if not hold_inputs(company_source_ids, row_id=old_row):
+                if not hold_inputs(
+                    company_source_ids, row_id=old_row, cleared=company_cleared
+                ):
                     if not retried and frontier.calls_left() > 0:
                         continue
                     company_row = company_fallback(
@@ -4242,6 +4299,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         cut=context_incomplete,
                         source_ids=company_source_ids,
                         waiting=_waiting_on(conn, input_rows),
+                        cleared=company_cleared,
                     )
                     company_source_ids = sorted(
                         set(company_source_ids)
@@ -4266,7 +4324,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         seen_questions,
                         departments=departments,
                     )
-                    if commit_report(company_source_ids, row_id=company_row):
+                    if commit_report(
+                        company_source_ids, row_id=company_row, cleared=company_cleared
+                    ):
                         stats["findings_dropped"] += dropped
                         stats["open_questions"] += open_questions
                     else:

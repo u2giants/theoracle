@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from brain.api import map as map_api
 from brain.db import get_pool, insert_job
 from brain.intake import ingest, private_reports
 from brain.intake.private_talk import PrivateTalkError
@@ -390,3 +391,42 @@ def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
     # It keeps the closed source in its list, and is not asked about it twice.
     assert (shown, cleared) == (text, [source]) and _shown(db, report)[1] == [source]
     assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == 1
+
+
+def _cards() -> list[str]:
+    """The reports the map's department cards show."""
+    found = map_api.get_function_cards(None)["functions"]
+    return [card["report_id"] for card in found if card["report_id"]]
+
+
+@pytest.mark.parametrize("text,kept", [(ORDINARY, True), (RETOLD, False)])
+def test_a_held_or_blanked_report_never_reaches_a_card(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str],  # noqa: F811
+    text: str, kept: bool,
+) -> None:
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, text, 1)
+    assert _waiting(db) == 1 and _cards() == []
+    _run(db)
+    assert _cards() == ([report] if kept else [])
+
+
+def test_a_report_on_a_closed_source_reaches_a_card_only_once_kept(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    source = _current(db, key)
+    report = _report(db, source, ORDINARY, 1)
+    db.commit()
+    assert _cards() == [report]
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false, "
+        "quarantine_reason = 'private_paper' WHERE id = %s",
+        (source,),
+    )
+    db.commit()
+    assert _cards() == []  # closed, not asked about yet
+    _ask_closed_job(db, write=True)
+    assert _cards() == [report]

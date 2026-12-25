@@ -245,6 +245,42 @@ def test_function_cards_carry_counts_and_top_issues(
     )
 
 
+def test_a_department_card_keeps_its_newest_text_after_a_newer_build(
+    seeded: dict[str, Any], db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    """#1921: a build that writes no department report must not empty the cards."""
+
+    def cards() -> dict[str, str]:
+        body = client.get("/map/functions", headers=user_headers).json()
+        return {c["key"]: c["summary"] for c in body["functions"] if c["summary"]}
+
+    before = cards()
+    assert before
+    db.execute("UPDATE cmap.community SET graph_version = graph_version - 1 WHERE level = 1")
+    db.commit()
+    assert cards() == before
+
+    # Not once something it rests on is closed to the company.
+    db.execute(
+        "UPDATE cmap.community SET source_ids = ARRAY[%s::uuid] WHERE level = 1",
+        (seeded["transcript_id"],),
+    )
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s",
+        (seeded["transcript_id"],),
+    )
+    db.commit()
+    assert cards() == {}
+
+    # Unless the text was asked about that source and kept.
+    db.execute(
+        "UPDATE cmap.community SET cleared_ids = ARRAY[%s::uuid] WHERE level = 1",
+        (seeded["transcript_id"],),
+    )
+    db.commit()
+    assert cards() == before
+
+
 def test_function_cards_read_the_stored_name_counts(
     seeded_with_issues: dict[str, Any],
     db: Any,

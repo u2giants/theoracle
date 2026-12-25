@@ -123,7 +123,9 @@ def require_current_map_report_inputs(
     built_at_versions: tuple[int, int, int],
     *,
     source_ids: Sequence[str] | None = None,
+    cleared: Sequence[str] = (),
 ) -> None:
+    """``cleared``: closed sources the text read was asked about (#1921)."""
     built_version, built_map_version, built_global_version = built_at_versions
     conn.execute(f"SET LOCAL lock_timeout = '{REPORT_LOCK_TIMEOUT}'")
     version, map_version, global_version = conn.execute(
@@ -148,9 +150,9 @@ def require_current_map_report_inputs(
     valid = conn.execute(
         "SELECT s.id FROM cmap.source s "
         "WHERE s.id = ANY(%s::uuid[]) AND s.retracted_at IS NULL "
-        "AND s.visibility_scope = 'workspace' "
+        "AND (s.visibility_scope = 'workspace' OR s.id = ANY(%s::uuid[])) "
         "AND ((s.map_eligible AND %s) OR s.rights_version <= %s) FOR SHARE",
-        (unique_ids, unchanged, built_version),
+        (unique_ids, sorted(cleared), unchanged, built_version),
     ).fetchall()
     if len(valid) != len(unique_ids):
         raise ReportInputsWithdrawn(
