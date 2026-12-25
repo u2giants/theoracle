@@ -84,3 +84,55 @@ def test_withheld_answer_names_its_reason_and_no_content(
     assert got.status_code == 503 and SECRET not in got.text
     assert logged in caplog.text and "/ask" in caplog.text
     assert SECRET not in caplog.text
+
+
+def _ask_twice(
+    monkeypatch: pytest.MonkeyPatch, versions: list[int]
+) -> tuple[Any, list[int]]:
+    """A question whose answer is produced through ``again_if_rights_moved``."""
+    made: list[int] = []
+
+    def produce() -> str:
+        made.append(1)
+        return f"answer {len(made)}"
+
+    monkeypatch.setattr(brain_db, "get_pool", _Pool)
+    monkeypatch.setattr(
+        mail_copies, "current_rights_version", lambda c: versions.pop(0)
+    )
+    monkeypatch.setattr(mail_privacy, "redact_mail", _same)
+
+    def answer(request: Any) -> JSONResponse:
+        return JSONResponse({"answer": mail_privacy.again_if_rights_moved(produce)})
+
+    app = Starlette(routes=[Route("/ask", answer)])
+    app.add_middleware(mail_privacy.MailPrivacyMiddleware)
+    return TestClient(app).get("/ask"), made
+
+
+def test_rights_that_stay_put_ask_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    got, made = _ask_twice(monkeypatch, [7, 7, 7])
+    assert got.json() == {"answer": "answer 1"} and len(made) == 1
+
+
+def test_rights_that_move_once_ask_again_and_publish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    got, _ = _ask_twice(monkeypatch, [7, 8, 8])
+    assert got.status_code == 200 and got.json() == {"answer": "answer 2"}
+
+
+def test_rights_that_move_again_withhold_with_a_clear_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    got, made = _ask_twice(monkeypatch, [7, 8, 9, 9])
+    assert got.status_code == 503 and len(made) == 2
+    assert got.json() == {"detail": mail_privacy.NOT_SHOWN}
+
+
+def test_no_second_try_when_the_first_took_too_long(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mail_privacy, "ASK_AGAIN_WITHIN_S", -1.0)
+    got, made = _ask_twice(monkeypatch, [7, 8, 8])
+    assert got.status_code == 503 and len(made) == 1
