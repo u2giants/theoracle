@@ -15,14 +15,18 @@ import hashlib
 import logging
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from psycopg.types.json import Json
 
 from brain.answer import lexical
 from brain.answer.answer import HISTORY_TURNS, answer_question
+from brain.config import get_settings
 from brain.db import get_pool, question_connections
 from brain.feedback import cited_facts
+from brain.llm import message_content, parse_json_reply
+from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,9 @@ CUT_SHORT_WARNING = (
     "evidence than usual. Ask again later for a fuller answer."
 )
 LOG_DAYS = 90
+PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "full_question.md"
+# A person is waiting, and the words as typed still get an answer.
+REWRITE_SECONDS = 8.0
 LOG_TURNS = 1000
 SAME_QUESTION = 0.6
 
@@ -110,6 +117,43 @@ def history_of(
     return turns
 
 
+def _parse_full(content: str) -> str:
+    reply = parse_json_reply(content)
+    text = reply.get("question") if isinstance(reply, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("no question in the reply")
+    return text.strip()
+
+
+def full_question(question: str, history: list[dict[str, str]]) -> str:
+    """A follow-up in words that stand alone, so the search knows what "those" are.
+
+    Sources are found with the question alone; the conversation only reaches the
+    model that writes the answer. Any failure returns the words as typed.
+    """
+    if not history:
+        return question
+    said = "\n".join(f"{turn['role']}: {turn['content'][:1500]}" for turn in history)
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    prompt = prompt.replace("{{history}}", said).replace("{{question}}", question)
+    try:
+        body = stage_chat(
+            "flat",
+            [{"role": "user", "content": prompt}],
+            get_settings(),
+            max_tokens=1000,
+            reasoning={"effort": "low"},
+            response_format={"type": "json_object"},
+            timeout=REWRITE_SECONDS,
+            error_cls=ValueError,
+            label="full question",
+        )
+        return _parse_full(message_content(body))
+    except Exception as exc:  # noqa: BLE001 - never costs the person their answer
+        logger.warning("follow-up searched as typed: %s", type(exc).__name__)
+        return question
+
+
 def _note_gap(conn: Any, question: str, function_id: str | None) -> str:
     """The gap for this question; a dismissed one stays dismissed."""
     same = " ".join(question.casefold().split()).rstrip("?？!. ")
@@ -128,9 +172,12 @@ def _note_gap(conn: Any, question: str, function_id: str | None) -> str:
 
 
 def record_turn(
-    conversation_id: str, question: str, result: dict[str, Any]
+    conversation_id: str, question: str, result: dict[str, Any], asked: str | None = None
 ) -> dict[str, str]:
-    """Log one question with its answer; an unanswered one becomes a gap."""
+    """Log one question with its answer; an unanswered one becomes a gap.
+
+    ``asked`` is the follow-up in full: a gap is read without its conversation.
+    """
     citations = [
         {**c, "chunk_id": _uuid(c.get("chunk_id"))} for c in result.get("citations") or []
     ]
@@ -144,7 +191,8 @@ def record_turn(
     with question_connections(), get_pool().connection() as conn:
         gap_id = None
         if is_unknown(result):
-            gap_id = _note_gap(conn, question, functions[0] if len(functions) == 1 else None)
+            only = functions[0] if len(functions) == 1 else None
+            gap_id = _note_gap(conn, asked or question, only)
         row = conn.execute(
             "INSERT INTO cmap.conversation_turn (conversation_id, question, answer_md, answered, "
             "source_ids, cited_facts, function_ids, supported_share, trace_id, gap_id) VALUES "
@@ -199,7 +247,8 @@ def refresh_unanswered() -> dict[str, int]:
             conn.commit()
         # Not "web": nobody is waiting, so other jobs and live questions go on.
         result = answer_question(
-            question, "auto", history, surface="recheck", employee_id=employee_id
+            full_question(question, history), "auto", history,
+            surface="recheck", employee_id=employee_id,
         )
         known = bool(result.get("answered", True))
         filled += known
