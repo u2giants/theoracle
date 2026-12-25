@@ -136,11 +136,11 @@ def _brain_env() -> None:
 @pytest.fixture(autouse=True)
 def _clean_cmap() -> None:
     """Empty the intake tables so every test starts from zero sources."""
+    from brain import versions
     from brain.answer.answer import flush_traces
-    from brain.graph import project as graph_project
 
     flush_traces()
-    graph_project._last_status_recompute = None
+    versions._recomputed_at = None
     from brain import llm as _llm
 
     _llm._credit_out_until.clear()

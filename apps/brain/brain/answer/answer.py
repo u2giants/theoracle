@@ -3745,7 +3745,12 @@ def _flow_items(
             ).fetchall()
         else:
             flows = []
-        main = {f["id"]: f for f in load_main_flows(conn)}
+        # Only the flows in scope: looking up every process's evidence took
+        # 35 s for a question about one department (#1920).
+        main = {
+            f["id"]: f
+            for f in load_main_flows(conn, flow_ids=[str(r[0]) for r in flows])
+        }
         single_jobs = {
             str(r[0])
             for r in conn.execute(

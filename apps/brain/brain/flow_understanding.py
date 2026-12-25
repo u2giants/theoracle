@@ -362,10 +362,13 @@ def load_main_flows(
     performers: list[str] | None = None,
     *,
     unchecked_files: bool = False,
+    flow_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Repeatable processes with their main steps, traceable to live sources.
 
     ``performers`` keeps only processes with a step done by one of them.
+    ``flow_ids`` reads only those: every step's evidence is looked up, which for
+    all processes is thousands of pages (#1920).
     ``unchecked_files`` is for code that stores what it finds (``source_visible_sql``).
 
     A step whose every source is withdrawn or hidden from this employee is left
@@ -377,9 +380,10 @@ def load_main_flows(
         "FROM cmap.process_flow f LEFT JOIN cmap.function fn ON fn.id = f.function_id "
         f"WHERE f.scope = 'process' AND {CURRENT_FLOW_SQL} "
         "AND (%s::uuid IS NULL OR f.id = %s::uuid) "
+        "AND (%s::uuid[] IS NULL OR f.id = ANY(%s::uuid[])) "
         "AND (%s::text[] IS NULL OR EXISTS (SELECT 1 FROM jsonb_array_elements(f.main_steps) s "
         "  WHERE s->>'performer_id' = ANY(%s::text[]))) ORDER BY f.title, f.id",
-        (flow_id, flow_id, performers, performers),
+        (flow_id, flow_id, flow_ids, flow_ids, performers, performers),
     ).fetchall()
     all_steps = [s for r in rows for s in (r[4] or [])]
     sources = evidence_sources(

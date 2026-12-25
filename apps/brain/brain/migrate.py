@@ -14,7 +14,7 @@ import psycopg
 from brain.config import get_settings
 from brain.db import _CONCURRENT_INDEX, get_pool, run_sql
 from brain.graph.project import bulk_read
-from brain.versions import recompute_relation_status
+from brain.versions import recompute_if_due, recompute_relation_status
 
 logger = logging.getLogger(__name__)
 
@@ -151,14 +151,18 @@ def refresh_relation_status() -> None:
     #1920: at start-up this held the API down for 12 minutes, planned as
     millions of one-row index probes. ``bulk_read`` reads sequentially and
     bounds the statement; a failure is logged and the next projection
-    recomputes.
+    recomputes. Skipped when a project job has already done it (#1920).
     """
-    try:
+
+    def run() -> None:
         with get_pool().connection() as conn:
             with bulk_read(conn):
                 counts = recompute_relation_status(conn)
             conn.commit()
         logger.info("relation status after start-up: %s", counts)
+
+    try:
+        recompute_if_due(lambda last: last is None, run)
     except psycopg.Error:
         logger.exception("relation status recompute after start-up failed")
 

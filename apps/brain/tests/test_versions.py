@@ -19,10 +19,12 @@ from conftest import fake_embeddings
 from fastapi.testclient import TestClient
 from psycopg.types.json import Json
 
+from brain import migrate, versions
 from brain.answer import answer as answer_mod
 from brain.answer.answer import answer_question
 from brain.config import get_settings
 from brain.embed import vector_literal
+from brain.graph import project as graph_project
 from brain.graph.project import connect as connect_graph
 from brain.graph.project import run_project
 from brain.read.pipeline import handle_read_source
@@ -721,3 +723,25 @@ def test_recomputes_run_one_at_a_time(db: Any) -> None:
     with psycopg.connect(get_settings().database_url) as other:
         other.execute("SET LOCAL lock_timeout = '1s'")
         recompute_relation_status(other)
+
+
+def test_one_full_recompute_serves_start_up_and_the_job_after_it(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1920: each full recompute reads gigabytes, so a fresh one is not redone."""
+    runs: list[str] = []
+    for module, name in ((migrate, "start-up"), (graph_project, "job")):
+        monkeypatch.setattr(
+            module,
+            "recompute_relation_status",
+            lambda conn, name=name: runs.append(name) or {},
+        )
+    migrate.refresh_relation_status()
+    graph_project._maybe_recompute_relation_status(db)
+    assert runs == ["start-up"]
+
+    # Past the minimum gap a routine job refreshes again only when it is due.
+    versions._recomputed_at -= graph_project.STATUS_RECOMPUTE_INTERVAL_SECONDS
+    graph_project._maybe_recompute_relation_status(db)
+    migrate.refresh_relation_status()
+    assert runs == ["start-up", "job"]
