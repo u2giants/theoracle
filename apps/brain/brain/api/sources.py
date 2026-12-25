@@ -42,6 +42,7 @@ from brain.chain import steps_without_success
 from brain.config import ENTITY_VECTOR_DIR, get_settings
 from brain.db import MAIN_LANE, enqueue_job, get_pool, insert_job, lock_entity_writes
 from brain.intake.retract import retract_or_delete_source_data
+from brain.llm import decisions_wait_for_midnight
 from brain.meetings.sweep import stage_recall_transcript
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import (
@@ -1152,7 +1153,8 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
       only after a successful projection, plus ``map_version`` — the version
       the map pages read (``brain.graph.version.current_graph_version``).
     - ``backlog`` is queued and running ``cmap.job`` counts per stage (job
-      kind) with the oldest queued job's age in minutes (evidence plan C3).
+      kind) with the oldest queued job's age in minutes (evidence plan C3);
+      ``waits_for_midnight`` marks one that waits on purpose (#520).
     - ``steps_without_success`` names the whole-company steps that did not finish
       once in the last day (``brain.chain.steps_without_success``).
     - ``names_waiting`` is how many rare names from email wait to be linked, as
@@ -1163,6 +1165,8 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
       ``not_priced_calls`` cover every AI call of the day (``brain.ai_cost``).
     """
     del user
+    # Asked first: it may need a connection of its own.
+    decisions_waiting = decisions_wait_for_midnight(get_settings())
     pool = get_pool()
     with pool.connection() as conn:
         state_rows = conn.execute(
@@ -1245,6 +1249,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
                 "queued": int(r[1]),
                 "running": int(r[2]),
                 "oldest_queued_minutes": r[3],
+                "waits_for_midnight": r[0] == "decisions" and decisions_waiting,
             }
             for r in conn.execute(
                 "SELECT kind, count(*) FILTER (WHERE state = 'queued'), "
