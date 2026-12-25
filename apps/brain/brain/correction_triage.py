@@ -17,6 +17,7 @@ from brain.llm import (
     strip_provider_prefix,
 )
 from brain.provider_registry import ProviderRegistryUnavailable
+from brain.route_guard import _norm_model
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 
@@ -192,7 +193,15 @@ def triage_correction_note(
     triage: dict[str, str] | None = None
     last_exc: Exception | None = None
     failures: list[str] = []
+    failed_backups: set[str] = set()
     for stage, model in models:
+        if _norm_model(model) in failed_backups:
+            continue  # it already failed as an earlier candidate's backup
+        sent: set[str] = set()
+
+        def note_sent(body: dict[str, Any], sent: set[str] = sent) -> None:
+            sent.add(_norm_model(str(body.get("model") or "")))
+
         try:
             body = stage_chat(
                 stage,
@@ -205,11 +214,13 @@ def triage_correction_note(
                 error_cls=CorrectionTriageError,
                 label="correction_triage",
                 parse=_parse_triage,
+                before_send=note_sent,
             )
             triage = _parse_triage(message_content(body))
             break
         except _FALLBACK_EXCEPTIONS as exc:
             last_exc = exc
+            failed_backups |= sent - {_norm_model(model)}
             failures.append(_format_failure(model, exc))
             logger.warning(
                 "correction triage candidate model %r failed for %s: %s",
