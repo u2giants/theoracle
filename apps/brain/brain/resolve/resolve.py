@@ -1304,16 +1304,18 @@ def _describe(  # noqa: C901 - over the limit before the check existed
     doubles, running frontier calls and embeddings in parallel batches outside
     the entity write lock. An entity whose description a withdrawal cleared
     (``described_at_count = 0``) goes first, whatever its mention count, then
-    one an incomplete topic report of the newest version waits on, then one kept
+    one a current incomplete topic report waits on, then one kept
     from a replaced source (``rewrite_sources``). Only quotes a shared report may
     rest on are read (#1921).
     """
     with _describe_conn(conn) as rconn:
-        # Topic reports only: the company report lists nearly every entity.
+        # Topic reports only: the company report lists nearly every entity. Two
+        # versions: while a build runs, most current reports are still in the last.
         rows = rconn.execute(
             "WITH awaited AS (SELECT DISTINCT unnest(entity_ids) AS awaited_id "
-            "FROM cmap.community WHERE level = 0 AND incomplete AND graph_version = "
-            "(SELECT max(graph_version) FROM cmap.community WHERE level = 0)) "
+            "FROM cmap.community WHERE level = 0 AND incomplete AND graph_version >= "
+            "(SELECT min(newest.v) FROM (SELECT DISTINCT graph_version AS v "
+            "FROM cmap.community WHERE level = 0 ORDER BY v DESC LIMIT 2) newest)) "
             "SELECT id::text, entity_type, mention_count, canonical_name, description "
             "FROM cmap.entity LEFT JOIN awaited ON awaited_id = id "
             "WHERE described_at_count = 0 OR (NOT %s AND (rewrite_sources IS NOT NULL "

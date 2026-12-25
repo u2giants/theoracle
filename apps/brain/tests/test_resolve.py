@@ -502,12 +502,13 @@ def test_a_description_an_incomplete_report_waits_on_is_written_first(
         row[0] for row in db.execute("SELECT id FROM cmap.entity ORDER BY id").fetchall()
     ]
     db.execute("UPDATE cmap.entity SET description = NULL, described_at_count = 0")
-    # An older version's report no longer counts.
-    for version, entity_id in ((1, first), (2, last)):
+    # A build is writing version 3: the report that waits is still in version 2.
+    # Version 1 is older than both and no longer counts.
+    for version, entity_id, waits in ((1, first, True), (2, last, True), (3, last, False)):
         db.execute(
             "INSERT INTO cmap.community (level, entity_ids, graph_version, incomplete) "
-            "VALUES (0, %s, %s, true)",
-            ([entity_id], version),
+            "VALUES (0, %s, %s, %s)",
+            ([entity_id], version, waits),
         )
     db.commit()
     monkeypatch.setenv("BRAIN_MAX_FRONTIER_CALLS_PER_JOB", "1")
