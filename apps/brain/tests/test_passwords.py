@@ -352,3 +352,8 @@ def test_a_clickup_source_is_read_without_the_password(
     )
     assert PW not in texts
     assert f"DB_PASSWORD={PASSWORD_REMOVED}" in texts and "DB_NAME=postgres" in texts
+
+
+def test_api_keys_in_a_sentence_are_asked_about(asked: list[str]) -> None:
+    text = f"API keys in the code: the system key ({PW} for the ERP) must be changed"
+    assert clean_passages([text]) == [text.replace(PW, PASSWORD_REMOVED)]
