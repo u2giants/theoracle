@@ -29,7 +29,7 @@ from brain.embed import vector_literal
 from brain.extract.flat import handle_classify_extract
 from brain.extract.normalize import normalize_name
 from brain.graph.project import _load_entities
-from brain.intake.retract import retract_or_delete_source_data
+from brain.intake.retract import handle_entity_orphans, retract_or_delete_source_data
 from brain.read.pipeline import _store_chunks
 from brain.resolve import resolve as resolve_mod
 from brain.resolve.resolve import handle_resolve, run_resolve
@@ -1385,18 +1385,84 @@ def test_withdrawal_clears_a_shared_description_and_rewrites_it_from_live_quotes
     assert description and count
 
 
+def _run_orphan_jobs(db: Any) -> int:
+    jobs = db.execute(
+        "DELETE FROM cmap.job WHERE kind = 'entity_orphans' RETURNING payload"
+    ).fetchall()
+    db.commit()
+    for (payload,) in jobs:
+        handle_entity_orphans({"payload": payload})
+    db.commit()
+    return len(jobs)
+
+
+@pytest.mark.parametrize("hard_delete", [False, True])
 def test_withdrawing_the_only_source_leaves_nothing_waiting(
-    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, hard_delete: bool
 ) -> None:
     fake = _fake(monkeypatch, names={"System": "Artwork Log"})
     fake_embeddings(monkeypatch)
     kept, gone = _two_sources(db)
     run_resolve()
-    retract_or_delete_source_data(db, [kept, gone])
+    retract_or_delete_source_data(db, [kept, gone], hard_delete=hard_delete)
     db.commit()
+    # The withdrawal only clears; its job decides there is nothing to wait for.
+    assert _described(db) == (None, 0)
+    assert _descriptions_translated(db) == 0
+    assert _run_orphan_jobs(db) == 1
     assert _described(db) == (None, None)
     run_resolve()
     assert len(fake.describe_prompts) == 1
+
+
+def test_the_orphan_job_keeps_an_entity_with_a_shared_source_waiting(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    _kept, gone = _two_sources(db)
+    run_resolve()
+    retract_or_delete_source_data(db, [gone])
+    db.commit()
+    assert _run_orphan_jobs(db) == 1
+    assert _described(db) == (None, 0)
+
+
+def test_a_timed_out_cleanup_rolls_the_whole_withdrawal_back(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """A source is never left withdrawn while its descriptions stay in use."""
+    _fake(monkeypatch, names={"System": "Artwork Log"})
+    fake_embeddings(monkeypatch)
+    _kept, gone = _two_sources(db)
+    run_resolve()
+    before = _described(db)
+    db.execute(
+        "CREATE OR REPLACE FUNCTION cmap.slow_1921() RETURNS trigger LANGUAGE plpgsql "
+        "AS 'BEGIN PERFORM pg_sleep(1); RETURN NEW; END'"
+    )
+    db.execute(
+        "CREATE TRIGGER slow_1921 BEFORE UPDATE ON cmap.entity "
+        "FOR EACH ROW EXECUTE FUNCTION cmap.slow_1921()"
+    )
+    db.commit()
+    try:
+        with pytest.raises(psycopg.errors.QueryCanceled), db.transaction():
+            db.execute("SET LOCAL cmap.orphan_ms = '50'")
+            retract_or_delete_source_data(db, [gone])
+    finally:
+        db.rollback()
+        db.execute("DROP TRIGGER slow_1921 ON cmap.entity")
+        db.execute("DROP FUNCTION cmap.slow_1921()")
+        db.commit()
+    assert db.execute(
+        "SELECT retracted_at IS NULL FROM cmap.source WHERE id = %s", (gone,)
+    ).fetchone() == (True,)
+    assert _described(db) == before
+    assert _descriptions_translated(db)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'entity_orphans'"
+    ).fetchone() == (0,)
 
 
 @pytest.mark.parametrize("hard_delete", [False, True])

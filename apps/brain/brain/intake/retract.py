@@ -452,50 +452,64 @@ def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
 
     A description blends quotes without recording which, so one live mention
     elsewhere proves nothing about it (#1921). ``described_at_count = 0`` marks
-    an entity with a shared source left as waiting for a new one; an entity
-    with none also loses its name translations.
+    it as waiting for a new one; entity translations are of descriptions only.
+    Only this cheap part runs inside the withdrawal. The job queued with it
+    finds the entities with no shared source left, which wait for nothing.
     """
-    # One timed statement. Probe for a live mention once per affected entity,
-    # stopping at the first match instead of scanning all live mentions.
-    conn.execute(
+    rows = conn.execute(
         """
         WITH affected AS MATERIALIZED (
             SELECT DISTINCT m.entity_id
             FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
             WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL
-        ), state AS MATERIALIZED (
-            SELECT a.entity_id, live.found IS NOT NULL AS has_live FROM affected a
-            LEFT JOIN LATERAL (
-                SELECT true AS found FROM cmap.mention m
-                JOIN cmap.chunk c ON c.id = m.chunk_id
-                JOIN cmap.source s ON s.id = c.source_id
-                WHERE m.entity_id = a.entity_id AND """
-        + SHARED_SOURCE_SQL
-        + """
-                LIMIT 1
-            ) live ON true
         ), cleared AS (
-            UPDATE cmap.entity e SET description = NULL,
-                described_at_count = CASE WHEN state.has_live THEN 0 END
-            FROM state
-            WHERE e.id = state.entity_id
+            UPDATE cmap.entity e SET description = NULL, described_at_count = 0
+            FROM affected
+            WHERE e.id = affected.entity_id
             AND (e.description IS NOT NULL OR e.described_at_count IS NOT NULL)
+        ), dropped AS (
+            DELETE FROM cmap.translation t USING affected
+            WHERE t.kind = 'entity' AND t.ref_id = affected.entity_id
         )
-        DELETE FROM cmap.translation t USING state
-        WHERE t.kind = 'entity' AND t.ref_id = state.entity_id
-        AND (t.field = 'description' OR NOT state.has_live)
+        SELECT entity_id::text FROM affected
         """,
         {"ids": ids},
-    )
+    ).fetchall()
+    if rows:
+        # The ids, not the sources: a hard delete takes the mentions with it.
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload) VALUES ('entity_orphans', %s)",
+            (Json({"entity_ids": [r[0] for r in rows]}),),
+        )
 
 
 def handle_entity_orphans(job: dict[str, Any]) -> None:
-    """Job ``entity_orphans``: the deferred orphan cleanup, outside the intake lock."""
+    """Job ``entity_orphans``: the deferred live-mention check, outside the withdrawal."""
     from brain.db import get_pool
 
-    ids = [str(s) for s in (job.get("payload") or {}).get("source_ids") or []]
+    ids = [str(s) for s in (job.get("payload") or {}).get("entity_ids") or []]
     if not ids:
         return
     with get_pool().connection() as conn:
-        _clear_orphan_entities(conn, ids)
+        # Probe once per entity, stopping at the first live mention.
+        conn.execute(
+            """
+            WITH dead AS MATERIALIZED (
+                SELECT a.entity_id FROM unnest(%(ids)s::uuid[]) AS a(entity_id)
+                LEFT JOIN LATERAL (
+                    SELECT true AS found FROM cmap.mention m
+                    JOIN cmap.chunk c ON c.id = m.chunk_id
+                    JOIN cmap.source s ON s.id = c.source_id
+                    WHERE m.entity_id = a.entity_id AND """
+            + SHARED_SOURCE_SQL
+            + """
+                    LIMIT 1
+                ) live ON true
+                WHERE live.found IS NULL
+            )
+            UPDATE cmap.entity e SET described_at_count = NULL FROM dead
+            WHERE e.id = dead.entity_id AND e.described_at_count = 0
+            """,
+            {"ids": ids},
+        )
         conn.commit()
