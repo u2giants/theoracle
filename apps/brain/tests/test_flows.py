@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -962,3 +963,31 @@ def test_a_sweep_that_leaves_documents_queues_the_next(
     assert run({}) == 0
     assert run({"runs_per_day": 7}) == 1
     assert run({"runs_per_day": 7}) == 0
+
+
+def test_a_flow_without_its_own_process_goes_to_the_closest_name(db: Any) -> None:
+    ids = {}
+    for name in ("approval", "dg", "sample approval", "sample approval by the buyer"):
+        ids[name] = db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
+            "VALUES ('Process', %s, '') RETURNING id::text",
+            (name,),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang) "
+            "VALUES (%s, 'Process', %s, 'en')",
+            (ids[name], name),
+        )
+    db.commit()
+    context = SimpleNamespace(title="", entities=[], entity_by_key={})
+
+    def process(title: str) -> str | None:
+        return process_pass_mod._attribute_process({"title": title}, context, db)
+
+    assert process("Sample approval") == ids["sample approval"]
+    assert process("Sample approval by the") == ids["sample approval by the buyer"]
+    assert process("Approval") == ids["approval"]
+    # Neither letters inside a word ("edge") nor one shared word is a match.
+    for title in ("Introduction to edge home", "Urgent approval", "Resample approval"):
+        assert process(title) is None, title
+    db.commit()
