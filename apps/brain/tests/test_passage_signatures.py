@@ -14,6 +14,7 @@ from brain import passage_index, worker
 from brain.answer import answer as A
 from brain.config import get_settings
 from brain.embed import vector_literal
+from brain.intake.retract import retract_or_delete_source_data
 
 ALICE = "11111111-1111-4111-8111-111111111111"
 SHARED = "The warehouse releases a shipment only after the deposit clears."
@@ -426,6 +427,23 @@ def test_word_search_through_signatures_keeps_permissions(
 def test_closest_texts_of_the_whole_brain_are_distinct_and_nearest_first(db: Any) -> None:
     for tag, text, theta in (("a", SHARED, 0.0), ("b", SHARED, 0.0), ("c", OTHER, 0.5)):
         _passage(db, text, f"closest-{tag}", theta)
+    vector = _direction(0.0)
+
+    found = passage_index.closest_texts(db, vector, vec=vector_literal(vector), limit=4)
+
+    assert found == [SHARED, OTHER]
+
+
+@pytest.mark.parametrize("hard_delete", [False, True])
+def test_closest_texts_never_return_a_withdrawn_source(db: Any, hard_delete: bool) -> None:
+    """The withdrawn texts are the nearest ones and must not take result places."""
+    withdrawn = [
+        _passage(db, f"Withdrawn note number {n}.", f"gone-{n}", 0.0) for n in range(4)
+    ]
+    _passage(db, SHARED, "kept-a", 0.5)
+    _passage(db, OTHER, "kept-b", 0.8)
+    retract_or_delete_source_data(db, withdrawn, hard_delete=hard_delete)
+    db.commit()
     vector = _direction(0.0)
 
     found = passage_index.closest_texts(db, vector, vec=vector_literal(vector), limit=4)

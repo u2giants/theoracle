@@ -170,8 +170,12 @@ def closest_texts(conn: Any, vector: list[float], *, vec: str, limit: int) -> li
 
     No permission filter: for background work that reads the whole brain.
     """
+    # A withdrawn text keeps its vector but no passage: it must not take a place.
     rows = conn.execute(
-        "WITH ranked AS MATERIALIZED (" + _CLOSEST_SQL + " LIMIT %s) "
+        "WITH ranked AS MATERIALIZED (SELECT n.key, n.distance FROM ("
+        + _CLOSEST_SQL
+        + ") n WHERE EXISTS (SELECT 1 FROM cmap.chunk_passage cp WHERE cp.key = n.key) "
+        "ORDER BY n.distance, n.key LIMIT %s) "
         "SELECT one.text FROM ranked r CROSS JOIN LATERAL "
         "(SELECT c.text FROM cmap.chunk_passage cp JOIN cmap.chunk c ON c.id = cp.chunk_id "
         "WHERE cp.key = r.key LIMIT 1) one ORDER BY r.distance, r.key",
