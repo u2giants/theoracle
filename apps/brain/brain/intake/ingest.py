@@ -428,6 +428,8 @@ def _strip_stored(conn: Any, origin: str, key: str, rows: list[dict[str, Any]]) 
     is never saved: it can hold a real number. The log says which messages were
     cut, so one can be fetched again from Teams or Outlook.
     """
+    if origin not in ("email", "teams_chat"):
+        return
     before = [(r["body_text"], r["raw"]) for r in rows]
     removed = strip_passwords(rows, conn)
     if not removed.values or removed.guessed:
@@ -599,7 +601,6 @@ def ingest_thread(
     outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted', 'capped', or
     'waiting' when this month's money for the private-talk check is gone.
     """
-    messages = origin in ("email", "teams_chat")
     check_private, checked, private = _ask_ahead(
         conn, origin, key, title, now, force_private_check
     )
@@ -617,8 +618,7 @@ def ingest_thread(
     rows = _items(conn, origin, key)
     if not any(r["drop_reason"] is None for r in rows):
         return "empty", 0
-    if messages:
-        _strip_stored(conn, origin, key, rows)
+    _strip_stored(conn, origin, key, rows)
     turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
     cut_lines = 0
     if check_private:

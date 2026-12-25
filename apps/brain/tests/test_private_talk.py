@@ -475,9 +475,10 @@ def test_one_waiting_chat_does_not_hold_up_the_others(
         return ("waiting" if len(seen) == 1 else "unchanged"), 0
 
     monkeypatch.setattr(ingest, "ingest_thread", one)
+    settings = ingest.get_settings().model_copy(update={"brain_intake_max_usd": 5.0})
     try:
         counts = ingest.run(
-            ingest.get_settings(), "teams_chat", thread_prefix=prefix, run_gate=False
+            settings, "teams_chat", thread_prefix=prefix, run_gate=False
         )
         assert (counts["waiting"], counts["unchanged"]) == (1, 1)
         assert "stopped_at_cap" not in counts

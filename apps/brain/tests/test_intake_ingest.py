@@ -118,6 +118,7 @@ def test_ingest_rejects_a_retracted_hash_without_item_retraction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(ingest, "applies", lambda *_: False)
+    monkeypatch.setattr(ingest, "_must_check", lambda *_: False)
     conn = Mock()
     conn.execute.return_value.fetchone.side_effect = [
         ("kept", None),
@@ -139,6 +140,7 @@ def test_ingest_reassembles_without_deleting_the_retracted_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(ingest, "applies", lambda *_: False)
+    monkeypatch.setattr(ingest, "_must_check", lambda *_: False)
     conn = Mock()
     conn.execute.return_value.fetchone.side_effect = [
         ("kept", "latest-source"),
@@ -884,6 +886,7 @@ def test_never_ingested_kept_threads_come_first(db: Any) -> None:
 
 def test_forwarded_history_counts_toward_spend(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ingest, "applies", lambda *_: False)
+    monkeypatch.setattr(ingest, "_must_check", lambda *_: False)
     conn = Mock()
     conn.execute.return_value.fetchone.side_effect = [("kept", None), (False,), None]
     raw = {"body": {"content": "FYI\nFrom: Buyer\nSent: Monday\n" + "approved " * 900}}
