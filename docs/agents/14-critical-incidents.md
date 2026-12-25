@@ -118,7 +118,7 @@ Recovery:
 Set Vercel Production `TRIGGER_SECRET_KEY` to the **prod** secret key + redeployed `apps/web`; re-triggered the same transcript in prod via the Trigger MCP → resolved 2/2.
 
 Rule added to prevent recurrence:
-Vercel's `TRIGGER_SECRET_KEY` MUST be the prod-environment secret key. Any `tasks.trigger()` from the web app dispatches to the key's environment; a dev key silently drops production work.
+Vercel's `TRIGGER_SECRET_KEY` MUST be the prod-environment secret key. Any `tasks.trigger()` from the web app dispatches to the key's environment; a dev key silently drops production work. (Retired: Trigger.dev and its workers were removed in #398, 2026-11-04.)
 
 ### 2026-06-09 Entra secret rotation broke Supabase Microsoft login
 

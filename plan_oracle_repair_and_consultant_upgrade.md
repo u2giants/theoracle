@@ -462,7 +462,7 @@ Shown on a new `W/map/insights` page and used by reports and recommendations in 
 - Secrets: 1Password vault `vibe_coding` (never values in chat, code, logs): OpenRouter key (item `62ieeyycs4ierflalbbbt5pq5i`), brain shared token (`BRAIN_SHARED_TOKEN`, used by the web proxy and by B3's workflow as a GitHub Actions secret — check `gh secret list` before adding), Supabase and Teams bot credentials. Load the `secrets-to-1password` skill before any secret handling.
 - Local run: `cd apps/brain && docker compose -f compose.dev.yaml up -d && uv sync && uv run python -m brain` ; web: `pnpm --filter web dev`. Tests as in §10.
 - Environment variables are documented in `docs/configuration.md` and `plan_oracle_company_map.md` §12; every variable this plan adds (`BRAIN_ANSWER_CONTEXT_TOKENS`, spend ceiling, staleness horizons, briefing switch) must be added to `B/config.py`, `apps/brain/deploy/compose.coolify.yaml`, and `docs/configuration.md` in the same PR.
-- Other MCP servers available: `trigger` (legacy workers; not used by this plan), `recall-ai` (meeting bot, read-only).
+- Other MCP servers available: `recall-ai` (meeting bot, read-only).
 
 ---
 

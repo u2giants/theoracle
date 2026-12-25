@@ -7,6 +7,8 @@ read-when: checking product intent or resolving a conflict between code and the 
 
 # MASTER DEVELOPMENT SPECIFICATION: “THE ORACLE”
 
+> **Trigger.dev is retired.** Oracle stopped using it in #398 (2026-11-04); background work now runs in `apps/brain`. Mentions of Trigger.dev, `apps/workers` or worker deploys below are historical: do not follow them.
+
 **Project:** POP Creations / Spruce Line Enterprise Knowledge Graph  
 **Author:** Albert H. / Lead Architect  
 **Status:** V4.1 Enterprise Architecture, Authentication, RLS & Production Readiness  
