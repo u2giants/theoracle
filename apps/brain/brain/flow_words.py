@@ -363,7 +363,10 @@ def _same_evidence(conn: Any, evidence_id: str, chunk_id: str) -> str | None:
             "quote, entity_id) SELECT %(chunk)s, m.entity_type, m.surface_name, "
             "m.normalized_name, COALESCE(r.quote, m.quote), m.entity_id FROM cmap.mention m "
             "LEFT JOIN cmap.relation r ON r.id = %(old)s "
-            "WHERE m.id = COALESCE(r.from_mention_id, %(old)s) AND m.entity_id IS NOT NULL "
+            # A subquery, so that the index is used: comparing with r.from_mention_id
+            # read all 4.3 million linked mentions, about 70 seconds a step (#768).
+            "WHERE m.id = COALESCE((SELECT from_mention_id FROM cmap.relation "
+            "WHERE id = %(old)s), %(old)s) AND m.entity_id IS NOT NULL "
             "RETURNING id::text",
             {"old": evidence_id, "chunk": chunk_id},
         ).fetchone()
