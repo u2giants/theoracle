@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import struct
 import threading
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -392,6 +393,7 @@ class EntityVectorCache:
         if not to_fetch:
             return
 
+        started = time.monotonic()
         use_halfvec = True
         for start in range(0, len(to_fetch), PART_ROWS):
             # A full load is 75 chunks; let a question in flight go first.
@@ -435,6 +437,13 @@ class EntityVectorCache:
             # A name without a vector is not saved: it may get one later
             # without a new version.
             self._save([(eid, *live_entities[eid], vec) for eid, vec in fetched.items()])
+        logger.info(
+            "entity vectors: %d of %d loaded from the database in %.0f s; %d parts on disk",
+            len(to_fetch),
+            len(live_entities),
+            time.monotonic() - started,
+            self.files.part_count() if self.files is not None else 0,
+        )
 
     def add_vectors(
         self, entries: Iterable[tuple[str, str, Any, np.ndarray]]
