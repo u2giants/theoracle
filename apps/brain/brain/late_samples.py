@@ -184,6 +184,11 @@ class Sample:
     factory: str | None = None
     files_sent: date | None = None  # DesignFlow's own "sent to vendor" date
 
+    def __post_init__(self) -> None:
+        # Files dated after the photos, or before the submission, belong to another round.
+        if self.files_sent and not self.submitted <= self.files_sent <= self.photos:
+            self.files_sent = None
+
 
 @dataclass
 class Reading:
@@ -507,8 +512,12 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
             "actual": _days(sample.revisions, sample.submitted, sample.photos), "allowed": 0,
         },
     }
+    # Only the days our files took count toward the deadline: files sent at once leave
+    # the factory no spare days to hide in.
+    files_days = FILES_ALLOWED_DAYS
     if files:
         waited = max(0, (files - ready).days)
+        files_days = min(waited, FILES_ALLOWED_DAYS)
         no_order = order is None or order > files
         unexplained = no_order and waited > FILES_UNEXPLAINED_DAYS
         spans[UNEXPLAINED_WAIT if unexplained else "files_sent"] = {
@@ -524,7 +533,7 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
             "actual": (sample.photos - (sample.submitted if beside else ready)).days,
             "allowed": FILES_ALLOWED_DAYS + making_allowed,
         }
-    allowed = review_allowed + FILES_ALLOWED_DAYS + making_allowed
+    allowed = review_allowed + files_days + making_allowed
     total = (sample.photos - sample.submitted).days
     if total <= allowed:
         return Verdict("on_time", total - allowed, spans)

@@ -41,7 +41,7 @@ def read(files: date | None = None, **over: Any) -> ls.Reading:
 
 def test_factory_over_its_days_is_named() -> None:
     verdict = ls.judge(sample(d(24)), read(d(4)), DAYS)
-    assert (verdict.step, verdict.late_days) == ("factory", 10)
+    assert (verdict.step, verdict.late_days) == ("factory", 13)
     assert verdict.spans["factory"] == {"actual": 20, "allowed": 6}
 
 
@@ -78,6 +78,13 @@ def test_files_within_the_agreed_days_are_shown_and_not_called_late() -> None:
     verdict = ls.judge(sample(d(24)), read(sent), DAYS)
     assert verdict.step == "factory"
     assert verdict.spans["files_sent"] == {"actual": 4, "allowed": 4}
+
+
+def test_files_sent_at_once_leave_the_factory_no_spare_days() -> None:
+    late = ls.judge(sample(d(13)), read(d(3)), DAYS)  # 10 days for a stage of 6
+    assert (late.step, late.late_days) == ("factory", 3)
+    # The same photos are on time when our files took the 4 days.
+    assert ls.judge(sample(d(13)), read(d(7)), DAYS).step == "on_time"
 
 
 def test_a_long_files_wait_with_no_order_blames_nobody() -> None:
@@ -236,6 +243,14 @@ def test_designflows_own_files_date_wins_over_the_mail() -> None:
     assert ls.judge(recorded, read(None), DAYS).step == "files_sent"
 
 
+@pytest.mark.parametrize("sent", [d(25), d(28, 2)])
+def test_a_recorded_files_date_from_another_round_is_ignored(sent: date) -> None:
+    item = sample(d(24), files_sent=sent)
+    assert item.files_sent is None  # so it also counts as not recorded
+    assert ls.judge(item, read(None), DAYS).step == "cause_not_known"
+    assert ls.judge(item, read(d(4)), DAYS).step == "factory"
+
+
 def test_unlisted_product_type_and_reason_are_dropped() -> None:
     passage = line("3.4.2026 Kim: Acme says the printer is busy", d(4))
     reply = {
@@ -321,6 +336,13 @@ def test_refresh_without_mail_says_not_known(db: Any, model: list[str]) -> None:
 
 
 # ------------------------------------------------------------- the pattern
+
+
+@pytest.mark.parametrize("step", ["files_sent", "our_revision"])
+def test_our_own_slow_steps_are_told_to_get_shorter(step: str) -> None:
+    spans = [{"actual": n, "allowed": 4} for n in (6, 7, 9)]
+    told = ls._suggestion(step, "all", "all samples", spans)
+    assert told == "Shorten this step: it usually takes 7 days, against 4."
 
 
 def store(db: Any, n: int, factory_days: int, batch: int | None = None) -> None:
