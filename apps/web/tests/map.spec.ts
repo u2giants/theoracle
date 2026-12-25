@@ -1536,3 +1536,22 @@ test('a job page shows its steps with sources and can be printed', async ({ page
   await expect(job.getByRole('button', { name: 'Print or save as PDF' })).toBeHidden();
   await page.screenshot({ path: resolve(SHOTS, '37-playbook.png'), fullPage: true });
 });
+
+test('the meetings page lists late to-dos and says which call was left out', async ({
+  page,
+  context,
+}) => {
+  seed();
+  await signIn(context);
+  await page.goto('/map/meetings');
+  const todos = page.getByTestId('commitments');
+  await expect(todos).toContainText('Past the promised day (1)', { timeout: 60_000 });
+  await expect(todos.getByTestId('commitment').first()).toHaveText(
+    'Send the spring line sheet · Ann · said Dec 1, 2026 · due Dec 4, 2026',
+  );
+  await expect(todos).toContainText('Check the case pack · nobody named');
+  const call = page.getByTestId('meeting-row');
+  await expect(call).toContainText('Left out: too much private talk');
+  await expect(call).not.toContainText('A private summary.');
+  await page.screenshot({ path: resolve(SHOTS, '38-meetings.png'), fullPage: true });
+});

@@ -5,7 +5,7 @@ calls that user organized, stores each new transcript once (keyed by its Graph
 id), adds a one-paragraph summary via the configured ``flat`` seat and keeps a
 copy with the fluff removed (``clean.py``). Private
 talk is then taken out and Oracle reads the rest (``private.py``; Albert, Q115,
-2026-12-24).
+2026-12-24). ``commitments.py`` keeps the to-dos.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from brain.db import get_pool
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
 from brain.llm import message_content
 from brain.meetings.clean import clean_pending
+from brain.meetings.commitments import follow_pending
 from brain.meetings.private import read_pending
 from brain.read.transcript import TranscriptError, parse_turns
 from brain.seats import stage_model
@@ -266,6 +267,7 @@ def run_sweep(settings: Settings | None = None) -> dict[str, int]:
     counts.update(summarize_pending(cfg))
     counts.update(clean_pending(cfg))
     counts.update(read_pending(cfg))
+    counts.update(follow_pending(cfg))
     if missing:
         raise RuntimeError(
             f"meeting transcripts not collected: Oracle's Microsoft app lacks {', '.join(missing)}"
