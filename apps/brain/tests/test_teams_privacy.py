@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -127,6 +128,29 @@ def test_answers_use_a_teams_file_without_quoting_or_naming_it(
 def test_disagreement_lines_name_only_the_system(teams: dict[str, str], db: Any) -> None:
     (line,) = cx.disagreement_lines(db, [teams["entity"]])
     assert line.endswith(f"(Teams file or chat vs {OPEN_TITLE})")
+
+
+def test_a_long_page_is_checked_in_short_lookups(teams: dict[str, str], db: Any) -> None:
+    """Thousands of ids in one lookup made the live conflicts page fail."""
+
+    class Recorder:
+        sizes: list[int] = []
+
+        def execute(self, sql: str, params: Any) -> Any:
+            self.sizes += [len(ids) for ids in params]
+            return db.execute(sql, params)
+
+    rows = [{"id": str(uuid4()), "summary": "x"} for _ in range(1200)]
+    # Its own id is a statement's, so it is not looked up as a source or passage.
+    rows += [{"id": str(uuid4()), "source_id": teams["open"], "quote": "q"}] * 2
+    rows += [{"source_id": teams["file"], "quote": FILE_TEXT}]
+    rows += [{"id": teams["chunk"], "text": FILE_TEXT}, {"id": teams["chat"], "title": "t"}]
+    out = redact_mail(Recorder(), {"rows": rows})["rows"]
+    assert [bool(r.get("raw_withheld")) for r in out] == [False] * 1202 + [True] * 3
+    assert FILE_TEXT not in json.dumps(out)
+    assert max(Recorder.sizes) <= 500
+    # 1200 plain ids, the chat, the passage id and the two named sources; one passage.
+    assert sum(Recorder.sizes) - 2 == 1200 + 4 + 1
 
 
 def test_policy_title_of_a_decision_is_withheld(teams: dict[str, str], db: Any) -> None:
