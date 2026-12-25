@@ -71,6 +71,19 @@ def test_batch_without_a_listed_batch_rate_is_half_price() -> None:
     assert price == ai_cost._Price(5e-8, 5e-9, 2.5e-7)
 
 
+def test_a_job_limit_uses_the_list_price_when_the_reply_has_no_figure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = [{"tag": "meta", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]
+    asked: list[str] = []
+    monkeypatch.setattr(ai_cost, "list_endpoints", lambda key: asked.append(key) or listed)
+    direct = "meta-direct/muse-ember-1.1"
+    assert ai_cost.reply_cost(_reply(), direct) == pytest.approx(0.0012)
+    assert asked == ["meta/muse-ember-1.1"]
+    assert ai_cost.reply_cost(_reply(cost=0.5), direct) == 0.5
+    assert ai_cost.reply_cost({}, direct) is None
+
+
 def test_a_call_with_no_known_price_is_counted_apart_never_as_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
