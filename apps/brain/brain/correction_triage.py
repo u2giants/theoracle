@@ -11,6 +11,7 @@ import httpx
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.llm import (
+    mark_non_retryable,
     message_content,
     parse_json_reply,
     resolve_provider,
@@ -192,6 +193,15 @@ def triage_correction_note(
     triage: dict[str, str] | None = None
     last_exc: Exception | None = None
     failures: list[str] = []
+    sent_by: dict[str, str] = {}
+
+    def skip_previous_attempts(payload: dict[str, Any]) -> None:
+        # Keep same-stage retries and JSON repairs, but let a later stage
+        # go straight to its own backup if its primary was already sent.
+        target = payload["model"]
+        if sent_by.setdefault(target, stage) != stage:
+            raise mark_non_retryable(CorrectionTriageError(f"already tried {target}"))
+
     for stage, model in models:
         try:
             body = stage_chat(
@@ -204,6 +214,7 @@ def triage_correction_note(
                 timeout=45.0,
                 error_cls=CorrectionTriageError,
                 label="correction_triage",
+                before_send=skip_previous_attempts,
                 parse=_parse_triage,
             )
             triage = _parse_triage(message_content(body))
