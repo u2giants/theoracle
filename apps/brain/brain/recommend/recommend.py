@@ -53,8 +53,10 @@ NO_CHANGE_DEFAULT = (
 MEASURE_FIRST = "the metric must be measured first"
 UNMEASURED = "an unmeasured amount"
 
+_NUMBER = r"\d+(?:[.,]\d+)*"
+_RANGE = rf"(?:{_NUMBER}\s*(?:-|–|to|(?:out\s+)?of)\s*)?"
 _PERCENT = re.compile(
-    r"[-+~]?\d+(?:[.,]\d+)?\s*(?:%|percent\b|per\s+cent\b)", re.IGNORECASE
+    rf"[-+~]?{_RANGE}{_NUMBER}\s*(?:%|percent\b|per\s+cent\b)", re.IGNORECASE
 )
 _MONEY = re.compile(
     r"[$€£]\s?\d[\d,.]*(?:\s?(?:k|m|bn|million|thousand)\b)?", re.IGNORECASE
@@ -63,25 +65,12 @@ _MONEY = re.compile(
 # Section numbers ("4.2") and node ids ("n1") are not measurements. Up to two
 # describing words may sit before the unit, but not a joining word: "PO 4512
 # for orders" counts nothing.
-_NUMBER = r"\d+(?:[.,]\d+)*"
-_RANGE = rf"(?:{_NUMBER}\s*(?:-|–|to|(?:out\s+)?of)\s*)?"
 _UNIT = (
     r"(?:days?|hours?|hrs?|weeks?|months?|years?|minutes?|mins?|"
     r"units?|pieces?|pcs|orders?)"
 )
-# "2026" is a year when a date word leads to it ("in 2026 customer orders
-# fell"), and a count otherwise ("2026 late orders").
-_DATE_WORDS = (
-    "in since during until year q1 q2 q3 q4 january february march april may june "
-    "july august september october november december"
-).split()
-_NOT_YEAR = (
-    r"(?:(?!(?:19|20)\d\d\b)|"
-    + "".join(rf"(?<!\b{word}\s)" for word in _DATE_WORDS)
-    + ")"
-)
 _COUNT = re.compile(
-    rf"\b{_NOT_YEAR}{_RANGE}{_NUMBER}(?:[\s-]*"
+    rf"\b{_RANGE}{_NUMBER}(?:[\s-]*"
     r"(?:(?!(?:a|an|and|are|as|at|by|for|from|had|has|in|is|of|on|or|per|says?|"
     r"the|to|was|were|with)\b)[a-z]+[\s-]+){0,2}"
     rf"{_UNIT}|\s*(?:times|x|k))\b",
@@ -93,12 +82,49 @@ _COUNT_ADJECTIVE = re.compile(
 )
 
 
+_YEAR = re.compile(r"(?:19|20)\d\d")
+# A source may spell out what the answer writes in digits ("two weeks").
+_NUMBER_WORDS = {
+    word: str(value)
+    for value, word in enumerate(
+        "one two three four five six seven eight nine ten eleven twelve".split(), 1
+    )
+}
+_SPELLED = re.compile(rf"\b(?:{'|'.join(_NUMBER_WORDS)})\b", re.IGNORECASE)
+
+
+def _figures(text: str) -> set[str]:
+    """The numbers written in one text: "1,200 of 3.0" -> {"1200", "3"}."""
+    found = set()
+    for raw in re.findall(_NUMBER, text):
+        whole, dot, decimals = raw.replace(",", "").partition(".")
+        decimals = decimals.rstrip("0")
+        found.add(whole + (dot + decimals if decimals else ""))
+    return found
+
+
+def _amounts(text: str) -> set[str]:
+    """Money compared with its scale: "$5k" is "5k", never "$5 million"."""
+    found = set()
+    for match in _MONEY.finditer(text):
+        scale = re.search(r"(k|thousand|m|million|bn)$", match.group(), re.IGNORECASE)
+        letter = scale.group().lower() if scale else ""
+        letter = {"thousand": "k", "million": "m"}.get(letter, letter)
+        found |= {figure + letter for figure in _figures(match.group())}
+    return found
+
+
 def _has_numbers(texts: list[str]) -> bool:
-    """True when any evidence text carries a measured count, time or amount."""
+    """True when any evidence text carries a measured count, time or amount.
+
+    A lone "2026" may be a date, so on its own it proves no measurement;
+    "2,000" is never a date."""
     return any(
-        pattern.search(text)
+        pattern is not _COUNT
+        or any(not _YEAR.fullmatch(raw) for raw in re.findall(_NUMBER, match.group()))
         for text in texts
         for pattern in (_PERCENT, _MONEY, _COUNT)
+        for match in pattern.finditer(text)
     )
 
 
@@ -108,15 +134,33 @@ def _scrub(text: str) -> str:
     return _MONEY.sub(UNMEASURED, text)
 
 
-def _scrub_claim(text: str) -> str:
-    """Also remove invented counts and time spans from a statement of fact.
+def _scrub_claim(text: str, evidence: list[str]) -> str:
+    """Remove each figure from a statement of fact that its evidence lacks.
 
+    The numbers are compared, not the wording around them (#2111). A percentage
+    or money amount must be one in the evidence too: "PO 40" does not prove 40%.
     Not used on what we propose to do: "try it for 4 weeks" is a plan, not a
     measurement."""
-    text = _COUNT_ADJECTIVE.sub(
-        lambda match: "an unmeasured" if match.group(1) else "unmeasured", _scrub(text)
-    )
-    return _COUNT.sub(UNMEASURED, text)
+    source = "\n".join(evidence)
+
+    percents = _figures(" ".join(m.group() for m in _PERCENT.finditer(source)))
+    spelled = {_NUMBER_WORDS[word.lower()] for word in _SPELLED.findall(source)}
+    counts = _figures(source) | spelled
+
+    def drop(pattern: re.Pattern[str], allowed: set[str], text: str) -> str:
+        def one(match: re.Match[str]) -> str:
+            read = _amounts if pattern is _MONEY else _figures
+            if read(match.group()) <= allowed:
+                return match.group()
+            if pattern is not _COUNT_ADJECTIVE:
+                return UNMEASURED
+            return "an unmeasured" if match.group(1) else "unmeasured"
+
+        return pattern.sub(one, text)
+
+    text = drop(_PERCENT, percents, text)
+    text = drop(_MONEY, _amounts(source), text)
+    return drop(_COUNT, counts, drop(_COUNT_ADJECTIVE, counts, text))
 
 
 def _source_ids(raw: Any, valid: set[str]) -> list[str]:
@@ -213,13 +257,14 @@ def _experiment(raw: Any, numbers_in_data: bool) -> dict[str, Any]:
 
 
 def _normalise(
-    result: dict[str, Any], valid_sources: set[str], numbers_in_data: bool
+    result: dict[str, Any], valid_sources: set[str], evidence: list[str]
 ) -> dict[str, Any] | None:
     """Coerce the model answer into the ``cmap.recommendation`` columns.
 
     The plan's shape rules are enforced in code, not only in the prompt: one
-    explanation is "the data is incomplete", one option is "no change", and
-    when the evidence has no numbers no percentage or money figure survives
+    explanation is "the data is incomplete", one option is "no change", and a
+    figure stated as fact survives only when the evidence shows it. When the
+    evidence has no numbers no percentage or money figure survives anywhere
     and the experiment says the metric must be measured first.
     """
     problem = str(result.get("problem") or "").strip()
@@ -229,14 +274,16 @@ def _normalise(
     options = _options(result.get("options"))
     if len(explanations) < MIN_EXPLANATIONS or len(options) < MIN_OPTIONS:
         return None
+    numbers_in_data = _has_numbers(evidence)
     experiment = _experiment(result.get("experiment"), numbers_in_data)
+    problem = _scrub_claim(problem, evidence)
+    for item in explanations:
+        item["hypothesis"] = _scrub_claim(item["hypothesis"], evidence)
+    for item in options:
+        item["risk"] = _scrub_claim(item["risk"], evidence)
     if not numbers_in_data:
-        problem = _scrub_claim(problem)
-        for item in explanations:
-            item["hypothesis"] = _scrub_claim(item["hypothesis"])
         for item in options:
             item["option"] = _scrub(item["option"])
-            item["risk"] = _scrub_claim(item["risk"])
         experiment["change"] = _scrub(experiment["change"])
         experiment["metric"] = _scrub(experiment["metric"])
     return {
@@ -464,7 +511,7 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         if _duplicate_index(result.get("duplicate_of"), len(existing_problems)):
             stats["duplicates"] += 1
             continue
-        rec = _normalise(result, set(titles), _has_numbers(evidence))
+        rec = _normalise(result, set(titles), evidence)
         if rec is None:
             stats["failed"] += 1
             continue

@@ -243,20 +243,28 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
             ).fetchall()
         }
         facts = RoutingFacts(conn)
+        # A question can list 280,000 entities, and routing needs only those somebody
+        # has spoken about. Asking the index for them never opens the lists (#1920).
+        spoken_about: dict[str, list[str]] = dict(
+            conn.execute(
+                "SELECT q.id::text, array_agg(e.id::text) FROM unnest(%s::uuid[]) e(id) "
+                "JOIN cmap.open_question q ON q.entity_ids @> ARRAY[e.id] "
+                "AND q.state IN ('open', 'asked') GROUP BY q.id",
+                ([entity_id for entity_id, _, _ in facts.evidence],),
+            ).fetchall()
+        )
         questions = []
         for row in conn.execute(
             "SELECT id::text, question, why, "
-            # A company-wide question lists every entity (280,000), and a routed one
-            # needs only those somebody has spoken about.
-            "CASE WHEN department IS NULL THEN entity_ids ELSE ARRAY("
-            "SELECT unnest(entity_ids) INTERSECT SELECT unnest(%s::uuid[])) END, "
+            # Without a department the people it lists are candidates too.
+            "CASE WHEN department IS NULL THEN entity_ids END, "
             "target_employee_id::text, state, "
             "asked_at, answer, answered_at, answer_source_id::text, skipped_by, created_at, "
             "suggested_person, department, priority "
             f"FROM cmap.open_question q WHERE {shown_sql} ORDER BY "
             "CASE state WHEN 'open' THEN 0 WHEN 'asked' THEN 1 ELSE 2 END, "
             "COALESCE(answered_at, asked_at, created_at) DESC LIMIT 500",
-            [[entity_id for entity_id, _, _ in facts.evidence], *shown_params],
+            shown_params,
         ).fetchall():
             (
                 qid,
@@ -283,7 +291,7 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
                     conn,
                     {
                         "question": question,
-                        "entity_ids": entity_ids,
+                        "entity_ids": entity_ids or spoken_about.get(qid),
                         "target_employee_id": target,
                         "skipped_by": skipped,
                         "suggested_person": person,
