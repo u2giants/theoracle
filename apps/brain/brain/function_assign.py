@@ -832,8 +832,12 @@ def entity_counts(conn: Any) -> dict[str, dict[str, int]]:
 
 def _store_entity_counts(conn: Any) -> None:
     """Keep the counts for the map page, which would take ten seconds (#1920)."""
+    # Lock before counting so a concurrent admin invalidation cannot be overwritten.
+    functions = conn.execute(
+        "SELECT id::text FROM cmap.function ORDER BY id FOR NO KEY UPDATE"
+    ).fetchall()
     counts = entity_counts(conn)
-    for (function_id,) in conn.execute("SELECT id::text FROM cmap.function").fetchall():
+    for (function_id,) in functions:
         conn.execute(
             "UPDATE cmap.function SET entity_counts = %s WHERE id = %s",
             (Json(counts.get(function_id, {})), function_id),
