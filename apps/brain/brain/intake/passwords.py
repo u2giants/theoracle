@@ -54,7 +54,9 @@ _SHAPE = re.compile(
 )
 _HAS_DIGIT = re.compile(r"\S*\d\S*")
 _LABELLED = re.compile(
-    r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|密码|口令|contrase[nñ]a)\s*(?:[:=：]|\bis\b)\s*(\S+)",
+    r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|密码|口令|contrase[nñ]a)\s*"
+    r"(?:[:=：]|\bis\b(?!\s+(?:incorrect|wrong|invalid|expired|missing|not working)[.!?]*\s*$))"
+    r"\s*(\S.*)",
     re.IGNORECASE,
 )
 # Provider ids, dates and links: a code such as "2026" must not break them.
@@ -111,7 +113,12 @@ def _suspects(lines: tuple[str, ...]) -> list[tuple[int, str]]:
     """
     out: list[tuple[int, str]] = []
     for n, line in enumerate(lines):
-        out += [(n, match[1]) for match in _LABELLED.finditer(line)]
+        if match := _LABELLED.search(line):
+            value = match[1].rstrip()
+            # A long paragraph would be discarded below. Keep its leading token.
+            if len(value) > MAX_CHARS:
+                value = value.split(maxsplit=1)[0]
+            out.append((n, value))
         if any(_WORD.search(near) for near in lines[max(0, n - 2) : n + 1]):
             out += [(n, word) for word in _HAS_DIGIT.findall(line)]
         elif _CODE_ALONE.fullmatch(line):
@@ -140,7 +147,8 @@ def _kept(conn: Any, lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...
 
     Kept as places in the text, never as the value itself.
     """
-    sha = hashlib.sha256(_prompt(lines).encode("utf-8")).hexdigest()
+    # Earlier saved marks omitted tokens longer than MAX_CHARS.
+    sha = hashlib.sha256(b"password-v2:" + _prompt(lines).encode("utf-8")).hexdigest()
     row = conn.execute(
         "SELECT marks FROM cmap.private_check WHERE question_sha256 = %s", (sha,)
     ).fetchone()
