@@ -11,9 +11,8 @@ and the chunk locator then carries ``visual: true``.
 from __future__ import annotations
 
 import io
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
-from typing import Any, NamedTuple
+from functools import partial
+from typing import NamedTuple
 
 import pypdfium2 as pdfium
 from PIL import Image
@@ -21,11 +20,11 @@ from PIL import Image
 from brain.read.chunk import Chunk, window_chunks
 from brain.read.pdfium_lock import pdfium_lock
 from brain.read.picture_secrets import PictureSecretError
+from brain.read.together import PICTURES_TOGETHER, Reading, read_together
 from brain.read.vision import (
     VisionError,
     build_visual_text,
     note_unreadable,
-    start_read_notes,
     visual_read,
 )
 
@@ -43,8 +42,6 @@ GRAPHIC_OBJECT_TYPES = (
 )
 RENDER_DPI = 150
 MAX_PDF_PAGES = 200
-# Each page waits a minute or more for its half-price batch answer (#2047).
-PAGES_TOGETHER = 8
 MAX_RENDER_DIM = 12_000
 MAX_RENDER_PIXELS = 50_000_000
 # Keep whitespace controls used for line and paragraph breaks.
@@ -125,43 +122,6 @@ def _new_lines(vision_text: str, native: str) -> str:
     return "\n".join(kept)
 
 
-def _read_mixed_page(
-    png: bytes,
-    native: str,
-    locator: dict[str, object],
-    usage: dict[str, int] | None,
-) -> str:
-    """Read a page that has real text and a diagram: text first, then vision.
-
-    The native text is always kept. If the vision reader fails, the page still
-    reads as its text and the gap is recorded as an unreadable region rather
-    than failing a document whose text is fine.
-    """
-    try:
-        visual = visual_read(
-            png, "image/png", usage=usage, locator=dict(locator), optional=True
-        )
-    except VisionError as exc:
-        note_unreadable(
-            dict(locator),
-            f"A picture or drawing on this page could not be read ({exc}).",
-        )
-        return native
-    locator["visual"] = True
-    described = dict(visual)
-    described["page_text"] = _new_lines(str(visual.get("page_text") or ""), native)
-    return build_visual_text(described, native)
-
-
-class _PictureRead(NamedTuple):
-    """One page's text, with what its own thread counted and noted."""
-
-    text: str
-    locator: dict[str, object]
-    usage: dict[str, int]
-    notes: list[dict[str, Any]]
-
-
 class _Page(NamedTuple):
     number: int
     native: str
@@ -169,53 +129,55 @@ class _Page(NamedTuple):
     needs_vision: bool
 
 
-def _read_picture_page(page: _Page) -> _PictureRead:
-    """Read one page's picture. Runs in its own thread and context."""
-    assert page.png is not None
-    notes = start_read_notes()
-    usage: dict[str, int] = {}
+def _page_chunks(page: _Page, read: Reading | Exception | None) -> list[Chunk]:
+    """Chunk one page from its own text and what the vision reader answered.
+
+    A page with real text and a diagram always keeps its text. If the vision
+    reader fails there, the gap is recorded as an unreadable region rather than
+    failing a document whose text is fine.
+    """
     locator: dict[str, object] = {"page": page.number}
-    if page.needs_vision:
-        visual = visual_read(page.png, "image/png", usage=usage, locator=dict(locator))
-        text = build_visual_text(visual, page.native)
-        locator["visual"] = True
-    else:
-        text = _read_mixed_page(page.png, page.native, locator, usage)
-    return _PictureRead(text, locator, usage, notes)
+    if read is None:
+        return window_chunks(page.native, locator)
+    if isinstance(read, Exception):
+        if page.needs_vision or not isinstance(read, VisionError):
+            raise read
+        note_unreadable(
+            locator, f"A picture or drawing on this page could not be read ({read})."
+        )
+        return window_chunks(page.native, locator)
+    locator["visual"] = True
+    if not page.needs_vision:
+        read = {
+            **read,
+            "page_text": _new_lines(str(read.get("page_text") or ""), page.native),
+        }
+    return window_chunks(build_visual_text(read, page.native), locator)
 
 
 def _read_pages(pages: list[_Page], usage: dict[str, int] | None) -> list[Chunk]:
-    """Read these pages' pictures at the same time; chunks stay in page order."""
-    with ThreadPoolExecutor(max_workers=PAGES_TOGETHER, thread_name_prefix="pdf-page") as pool:
-        # A copied context keeps the password check and the job's pricing tier.
-        reads = [
-            pool.submit(copy_context().run, _read_picture_page, page)
-            if page.png is not None
-            else None
-            for page in pages
-        ]
-    chunks: list[Chunk] = []
-    failure: Exception | None = None
-    for page, read in zip(pages, reads, strict=True):
-        if read is None:
-            chunks.extend(window_chunks(page.native, {"page": page.number}))
-            continue
-        try:
-            done = read.result()
-        except PictureSecretError:
-            raise  # withholds the whole file, whatever else went wrong
-        except Exception as exc:  # noqa: BLE001 - raised below, once every page is seen
-            failure = failure or exc
-            continue
-        for note in done.notes:
-            note_unreadable(note["locator"], note["note"])
-        if usage is not None:
-            for key, count in done.usage.items():
-                usage[key] = usage.get(key, 0) + count
-        chunks.extend(window_chunks(done.text, done.locator))
-    if failure is not None:
-        raise failure
-    return chunks
+    """Read these pages' pictures together; chunks stay in page order."""
+    reads = iter(
+        read_together(
+            [
+                partial(
+                    visual_read,
+                    page.png,
+                    "image/png",
+                    locator={"page": page.number},
+                    optional=not page.needs_vision,
+                )
+                for page in pages
+                if page.png is not None
+            ],
+            usage,
+        )
+    )
+    return [
+        chunk
+        for page in pages
+        for chunk in _page_chunks(page, None if page.png is None else next(reads))
+    ]
 
 
 def read_pdf(
@@ -273,7 +235,7 @@ def read_pdf(
                     + (" (scanned or low-text page)" if needs_vision else " (diagram)"),
                 )
             waiting.append(_Page(page_number + 1, native, png, needs_vision))
-            if sum(page.png is not None for page in waiting) == PAGES_TOGETHER:
+            if sum(held.png is not None for held in waiting) == PICTURES_TOGETHER:
                 chunks.extend(_read_pages(waiting, usage))
                 waiting = []
         chunks.extend(_read_pages(waiting, usage))

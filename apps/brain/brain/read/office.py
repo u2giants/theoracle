@@ -25,6 +25,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, timedelta
+from functools import partial
 from threading import BoundedSemaphore
 from typing import Any
 
@@ -42,6 +43,7 @@ from brain.read.detect import (
     MAX_OFFICE_UNCOMPRESSED_BYTES,
     is_xlsx_media_part,
 )
+from brain.read.together import PICTURES_TOGETHER, read_together
 from brain.read.vision import VisionError, build_visual_text, visual_read
 from brain.read.xlsx_compaction import WorksheetCompactionError, compact_worksheet
 
@@ -362,10 +364,14 @@ def _picture_text(
         payload, media_type = _vision_image(package.read(target))
         return build_visual_text(visual_read(payload, media_type, usage=usage))
     except (OfficeReadError, VisionError) as exc:
-        logger.warning("office picture could not be read: %s", exc)
-        if usage is not None:
-            usage["picture_gaps"] = usage.get("picture_gaps", 0) + 1
-        return PICTURE_GAP
+        return _picture_gap(exc, usage)
+
+
+def _picture_gap(exc: Exception, usage: dict[str, int] | None) -> str:
+    logger.warning("office picture could not be read: %s", exc)
+    if usage is not None:
+        usage["picture_gaps"] = usage.get("picture_gaps", 0) + 1
+    return PICTURE_GAP
 
 
 # --------------------------------------------------------------------------
@@ -1047,13 +1053,38 @@ def _slide_pictures(package: _Package, part: str) -> list[str]:
     return pictures
 
 
+def _pictures_text(
+    package: _Package, targets: list[str], usage: dict[str, int] | None
+) -> dict[str, str]:
+    """Read these pictures together, a few in memory at a time."""
+    texts: dict[str, str] = {}
+    for start in range(0, len(targets), PICTURES_TOGETHER):
+        calls: dict[str, Callable[..., dict[str, Any]]] = {}
+        for target in targets[start : start + PICTURES_TOGETHER]:
+            try:
+                calls[target] = partial(visual_read, *_vision_image(package.read(target)))
+            except OfficeReadError as exc:
+                texts[target] = _picture_gap(exc, usage)
+        reads = read_together(list(calls.values()), usage)
+        for target, read in zip(calls, reads, strict=True):
+            if isinstance(read, VisionError):
+                texts[target] = _picture_gap(read, usage)
+            elif isinstance(read, Exception):
+                raise read
+            else:
+                texts[target] = build_visual_text(read)
+    return texts
+
+
 def read_pptx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     """Read a PPTX into per-slide chunks; pictures go through the vision reader.
 
     A picture that cannot be read is noted in the slide text as
-    ``PICTURE_GAP``; the rest of the deck is still read.
+    ``PICTURE_GAP``; the rest of the deck is still read. A picture used on
+    several slides, such as a logo, is read once.
     """
     package = _Package(data)
+    slides: list[tuple[list[str], list[str]]] = []
     chunks: list[Chunk] = []
     try:
         package.require_type(
@@ -1062,9 +1093,7 @@ def read_pptx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
         )
         presentation = package.xml("ppt/presentation.xml")
         seen: set[str] = set()
-        for index, slide in enumerate(
-            presentation.findall("p:sldIdLst/p:sldId", NS), 1
-        ):
+        for slide in presentation.findall("p:sldIdLst/p:sldId", NS):
             part = package.target("ppt/presentation.xml", slide.get(_R_ID, ""))
             if part in seen:
                 raise OfficeReadError("duplicate slide target")
@@ -1077,10 +1106,15 @@ def read_pptx(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
                 if kind.endswith("/notesSlide"):
                     for node in package.xml(notes).iter(f"{{{NS['a']}}}p"):
                         lines.append(_paragraph_text(node))
+            slides.append((lines, _slide_pictures(package, part)))
+        pictures = _pictures_text(
+            package, list(dict.fromkeys(p for _, used in slides for p in used)), usage
+        )
+        for index, (lines, used) in enumerate(slides, 1):
             locator: dict[str, Any] = {"slide": index}
-            for picture in _slide_pictures(package, part):
-                lines.append(_picture_text(package, picture, usage))
+            if used:
                 locator["visual"] = True
+            lines += [pictures[picture] for picture in used]
             text = "\n".join(line for line in lines if line.strip())
             chunks.extend(window_chunks(text, locator))
     finally:

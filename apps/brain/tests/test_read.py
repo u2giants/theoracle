@@ -316,6 +316,97 @@ def test_pdf_pictures_are_read_together_and_kept_in_page_order(monkeypatch) -> N
     assert usage == {"vision_calls": 4}
 
 
+def test_pdf_failed_page_is_asked_again_alone_and_the_others_are_kept(monkeypatch) -> None:
+    from brain.read import pdf
+    from brain.read.vision import VisionError
+
+    asked: list[int] = []
+
+    def read_picture(png, media_type, *, locator, **kwargs):
+        asked.append(locator["page"])
+        if locator["page"] == 2 and asked.count(2) <= failures:
+            raise VisionError("no answer")
+        return {"page_text": f"Picture {locator['page']}."}
+
+    monkeypatch.setattr(pdf, "PAGE_VISION_MIN_CHARS", 10_000)
+    monkeypatch.setattr(pdf, "visual_read", read_picture)
+    data = (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes()
+
+    failures = 1
+    chunks = read_pdf(data)
+    assert [chunk.locator["page"] for chunk in chunks] == [1, 2, 3]
+    assert "Picture 2." in chunks[1].text
+    assert sorted(asked) == [1, 2, 2, 3] and asked[-1] == 2
+
+    # Still no answer: the file fails, it is never shown as read with a page missing.
+    asked.clear()
+    failures = 2
+    with pytest.raises(VisionError):
+        read_pdf(data)
+    assert sorted(asked) == [1, 2, 2, 3]
+
+
+def test_no_database_connection_is_held_while_pages_wait(
+    client, admin_headers, storage, monkeypatch, db
+) -> None:
+    from conftest import fake_embeddings
+
+    from brain.db import get_pool
+    from brain.read import pdf
+    from brain.read.pipeline import handle_read_source
+
+    held: list[int] = []
+
+    def read_picture(png, media_type, *, locator, **kwargs):
+        stats = get_pool().get_stats()
+        held.append(stats["pool_size"] - stats["pool_available"])
+        return {"page_text": f"Picture {locator['page']}."}
+
+    fake_embeddings(monkeypatch)
+    monkeypatch.setattr(pdf, "PAGE_VISION_MIN_CHARS", 10_000)
+    monkeypatch.setattr(pdf, "visual_read", read_picture)
+    data = (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes()
+    response = client.post(
+        "/sources",
+        headers=admin_headers,
+        files={"file": ("procedure.pdf", data, "application/octet-stream")},
+    )
+    assert response.status_code == 200, response.text
+    handle_read_source({"id": None, "payload": {"source_id": response.json()["id"]}})
+    assert held == [0, 0, 0]
+
+
+def test_slide_pictures_are_read_together_and_a_failed_one_leaves_a_gap(monkeypatch) -> None:
+    import threading
+
+    from brain.read import office
+    from brain.read.vision import VisionError
+
+    together = threading.Barrier(2)
+    asked: list[bytes] = []
+
+    class Package:
+        def read(self, target: str) -> bytes:
+            return target.encode()
+
+    def read_picture(data, media_type, *, usage):
+        asked.append(data)
+        if asked.count(data) == 1:
+            together.wait(timeout=10)  # breaks unless both are out at once
+        if data == b"bad":
+            raise VisionError("no answer")
+        usage["vision_calls"] = 1
+        return {"page_text": data.decode()}
+
+    monkeypatch.setattr(office, "_vision_image", lambda data: (data, "image/png"))
+    monkeypatch.setattr(office, "visual_read", read_picture)
+    usage: dict[str, int] = {}
+    texts = office._pictures_text(Package(), ["bad", "good"], usage)
+    assert texts["bad"] == PICTURE_GAP and "good" in texts["good"]
+    assert usage == {"vision_calls": 1, "picture_gaps": 1}
+    assert sorted(asked) == [b"bad", b"bad", b"good"]
+
+
 def test_pdf_password_page_withholds_the_file_even_when_another_page_fails(monkeypatch) -> None:
     from brain.read import pdf
     from brain.read.picture_secrets import PictureSecretError
