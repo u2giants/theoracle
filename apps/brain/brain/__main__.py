@@ -9,6 +9,7 @@ import uvicorn
 
 from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
+from brain.entity_vector import run_backfill as run_entity_vector_backfill
 from brain.main import app
 from brain.migrate import after_start_up, migrate
 from brain.passage_index import run_backfill
@@ -134,6 +135,15 @@ def main() -> None:
             target=run_backfill,
             args=(stop, is_draining),
             name="brain-passage-index",
+            daemon=True,
+        )
+    )
+    # The one-time fill of the narrow entity vector copy (#1920).
+    workers.append(
+        threading.Thread(
+            target=run_entity_vector_backfill,
+            args=(stop, is_draining),
+            name="brain-entity-vector",
             daemon=True,
         )
     )
