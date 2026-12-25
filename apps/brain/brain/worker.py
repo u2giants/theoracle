@@ -59,6 +59,7 @@ from brain.intake.ingest import (
     handle_intake_ingest,
     maybe_queue_intake,
 )
+from brain.intake.private_reports import handle_check_held_reports
 from brain.intake.private_talk import handle_check_private_messages
 from brain.intake.retract import handle_entity_orphans
 from brain.interview import conversation as conversation_mod
@@ -140,6 +141,7 @@ HANDLERS: dict[str, Handler] = {
     "count_private_descriptions": handle_count_private_descriptions,
     "check_private_messages": handle_check_private_messages,
     "cut_private_messages": handle_cut_private_messages,
+    "check_held_reports": handle_check_held_reports,
 }
 
 # Kinds whose permanent failure must still get the employee a reply (#604).
@@ -299,6 +301,9 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "count_private_descriptions",
     "check_private_messages",
     "cut_private_messages",
+    # Reports wait off view for it. It shares the cut's worker, so it runs after
+    # a cut run has finished and asks each report once about all of its lines.
+    "check_held_reports",
 )
 
 

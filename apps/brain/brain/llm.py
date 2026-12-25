@@ -942,7 +942,7 @@ OLD_WORK_KINDS = (
 )
 NEW_MESSAGE_KINDS = (
     "read_source", "classify_extract", "relations", "intake_ingest", "meeting_sweep",
-    "cut_private_messages",
+    "cut_private_messages", "check_held_reports",
 )
 KEY_LEFT_SECONDS = 60.0
 _key_left_lock = threading.Lock()
