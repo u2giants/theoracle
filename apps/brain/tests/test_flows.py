@@ -355,7 +355,7 @@ def test_fixture_approval_flow_ordered(
             "title": "Licensing approval flow",
             "trigger": "Design submits a concept package",
             "outcome": "The Buyer creates the purchase order",
-            "process_key": _pick(entities, "Licensing approval flow")["key"],
+            "process_key": "",
             "steps": list(reversed(steps)),
         }
 

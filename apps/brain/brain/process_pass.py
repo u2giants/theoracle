@@ -180,13 +180,12 @@ def parse_process_json(content: str) -> dict[str, Any]:
 
 @dataclass
 class EntityInfo:
-    """One extracted entity with its verbatim quotes from this source."""
+    """One extracted entity of this source."""
 
     key: str
     entity_id: str
     entity_type: str
     name: str
-    quotes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -315,12 +314,10 @@ def _load_context(conn: Any, source_id: str) -> SourceContext:
         (source_id, list(INVENTORY_TYPES)),
     ).fetchall()
     groups: dict[str, dict[str, Any]] = {}
-    for _mention_id, entity_type, surface, quote, entity_id, _chunk_id in mentions:
-        group = groups.setdefault(
-            str(entity_id),
-            {"entity_type": str(entity_type), "name": str(surface), "quotes": []},
+    for _mention_id, entity_type, surface, _quote, entity_id, _chunk_id in mentions:
+        groups.setdefault(
+            str(entity_id), {"entity_type": str(entity_type), "name": str(surface)}
         )
-        group["quotes"].append(str(quote))
     # Deterministic key order: reading order of each entity's first quote.
     first_seen: dict[str, tuple[int, int, str, str]] = {}
     for _mention_id, entity_type, surface, quote, entity_id, chunk_id in mentions:
@@ -343,7 +340,6 @@ def _load_context(conn: Any, source_id: str) -> SourceContext:
                 entity_id=entity_id,
                 entity_type=str(group["entity_type"]),
                 name=str(group["name"]),
-                quotes=list(dict.fromkeys(group["quotes"])),
             )
         )
 
@@ -542,8 +538,8 @@ def _call_model(context: SourceContext, settings: Settings) -> dict[str, Any]:
             {
                 "key": item.key,
                 "type": item.entity_type,
+                # Its quotes stand in the evidence, once.
                 "name": item.name,
-                "quotes": item.quotes,
             }
             for item in context.entities
         ],
@@ -1112,11 +1108,11 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
 
 def _leave_former_flow(conn: Any, source_id: str, process_entity_id: str | None) -> None:
     """Take a source read before out of the flow it no longer belongs to."""
-    row = conn.execute(
-        "SELECT read_notes->'process_pass'->>'process_entity_id' FROM cmap.source WHERE id = %s",
-        (source_id,),
-    ).fetchone()
-    if row and row[0] and row[0] != process_entity_id:
+    if conn.execute(
+        "SELECT 1 FROM cmap.process_flow WHERE %s::uuid = ANY(sources) "
+        "AND process_entity_id IS DISTINCT FROM %s::uuid LIMIT 1",
+        (source_id, process_entity_id),
+    ).fetchone():
         forget_flow_words(conn, [source_id])
 
 
@@ -1298,7 +1294,9 @@ def run_process_pass(
             process_entity_id = (
                 _attribute_process(payload, context, conn) if about_work else None
             )
-            _leave_former_flow(conn, target, process_entity_id)
+            # Work whose name was not found keeps the place it had.
+            if process_entity_id or not about_work:
+                _leave_former_flow(conn, target, process_entity_id)
             if process_entity_id is None:
                 _record_process_notes(
                     conn,

@@ -62,6 +62,7 @@ def test_process_pass_prompt_contract() -> None:
     text = (PROMPTS_DIR / "process_pass.md").read_text(encoding="utf-8")
     assert '"process_key"' in text  # never asked for until #520: the code had to guess
     assert '{"about": "other"}' in text
+    assert "a standing rule in the middle of a conversation" in text.lower()
     assert '"steps"' in text
     assert '"evidence"' in text
     assert "{{outline}}" in text
