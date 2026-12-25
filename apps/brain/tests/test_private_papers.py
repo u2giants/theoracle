@@ -31,7 +31,7 @@ PAPERS = {
     "person_employment": "Performance improvement plan. Employee: Jane Sample. Final warning",
     "person_identity": "Passport of Jane Sample, born 1 January 1980",
     "person_bank": "Direct deposit form for Jane Sample, routing number and account number",
-    "login_details": "Mailbox setup. User: sample@example.com Password: made-up-77",
+    "login_details": "Mailbox of sample@example.com, to get in type made-up-77 at the prompt",
     "unsure": "Jane Sample 4,120.55 paid from account ending 11",
 }
 REPORTS = {
@@ -72,12 +72,13 @@ def _read(
         "'p/paper.txt', 'paper-sha', 1, 'queued', %s, 'attachment') RETURNING id::text",
         (origin,),
     ).fetchone()[0]
-    db.execute(
-        "INSERT INTO cmap.message_file (origin, message_ref, thread_key, file_ref, surface, "
-        "name_key, sha256, status, source_id) VALUES (%s, 'm1', 't1', 'f1', 'attachment', "
-        "'x.txt', 'paper-sha', 'ready', %s::uuid)",
-        (origin, sid),
-    )
+    if origin in private_papers.CHECKED_ORIGINS:
+        db.execute(
+            "INSERT INTO cmap.message_file (origin, message_ref, thread_key, file_ref, surface, "
+            "name_key, sha256, status, source_id) VALUES (%s, 'm1', 't1', 'f1', 'attachment', "
+            "'x.txt', 'paper-sha', 'ready', %s::uuid)",
+            (origin, sid),
+        )
     db.commit()
     handle_read_source({"id": None, "payload": {"source_id": sid}})
     return sid
@@ -221,7 +222,8 @@ def _stored(db: Any, text: str | None, n: int = 0, **cols: Any) -> str:
     ).fetchone()[0]
     if text is not None:
         db.execute(
-            "INSERT INTO cmap.chunk (source_id, ordinal, text) VALUES (%s::uuid, 0, %s)",
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s::uuid, 0, '{}'::jsonb, %s, 5)",
             (sid, text),
         )
     db.commit()
