@@ -545,6 +545,9 @@ def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
     return "full", True
 
 
+Audience = tuple[str, list[str] | None, str | None]  # scope, who, reason
+
+
 def email_visibility(
     conn: Any,
     key: str,
@@ -607,6 +610,29 @@ def _hidden_by_shared_text(
     ).fetchone()[0]
 
 
+def _next_audience(
+    conn: Any, origin: str, key: str, old_source: Any, closed: bool, given: Audience
+) -> Audience:
+    """Who may use the conversation's next version, from what the caller gave."""
+    if closed:
+        return "restricted", [], PRIVATE_PAPER
+    if origin == "email":
+        return email_visibility(conn, key, *given)
+    if origin == "clickup" and given[0] == "workspace" and old_source:
+        # The hourly run does not know a task's permission, so an audience that
+        # was already narrowed stays as it is. One closed as private opens cut.
+        held = conn.execute(
+            "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason "
+            "FROM cmap.source WHERE id = %s AND (visibility_scope = 'restricted' "
+            "OR (visibility_scope = 'quarantined' AND retracted_at IS NULL)) "
+            "AND (quarantine_reason IS DISTINCT FROM %s OR retracted_at IS NOT NULL)",
+            (old_source, PRIVATE_PAPER),
+        ).fetchone()
+        if held is not None:
+            return held[0], held[1], held[2]
+    return given
+
+
 def ingest_thread(
     conn: Any,
     origin: str,
@@ -667,24 +693,10 @@ def ingest_thread(
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, raw_map_eligible = _source_routing_for_tier(tier)
     closed = check_private and _stays_closed(conn, old_source, cut_lines)
-    if closed:
-        visibility_scope, allowed_employee_ids, quarantine_reason = "restricted", [], PRIVATE_PAPER
-    elif origin == "email":
-        visibility_scope, allowed_employee_ids, quarantine_reason = email_visibility(
-            conn, key, visibility_scope, allowed_employee_ids, quarantine_reason
-        )
-    elif origin == "clickup" and visibility_scope == "workspace" and old_source:
-        # The hourly run does not know a task's permission, so an audience that
-        # was already narrowed stays as it is. One closed as private opens cut.
-        held = conn.execute(
-            "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason "
-            "FROM cmap.source WHERE id = %s AND (visibility_scope = 'restricted' "
-            "OR (visibility_scope = 'quarantined' AND retracted_at IS NULL)) "
-            "AND (quarantine_reason IS DISTINCT FROM %s OR retracted_at IS NOT NULL)",
-            (old_source, PRIVATE_PAPER),
-        ).fetchone()
-        if held is not None:
-            visibility_scope, allowed_employee_ids, quarantine_reason = held
+    visibility_scope, allowed_employee_ids, quarantine_reason = _next_audience(
+        conn, origin, key, old_source, closed,
+        (visibility_scope, allowed_employee_ids, quarantine_reason),
+    )
     scope, allowed, qreason = normalize_visibility(
         visibility_scope, allowed_employee_ids, quarantine_reason
     )
