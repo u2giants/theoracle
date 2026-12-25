@@ -26,7 +26,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -645,6 +645,64 @@ def _next_audience(
     return given
 
 
+def store_version(
+    conn: Any,
+    data: bytes,
+    *,
+    origin: str,
+    key: str | None,
+    title: str | None,
+    day: date | None,
+    routing: tuple[str, bool],
+    audience: Audience,
+) -> str:
+    """Store a rendered conversation as a new source; the caller queues its reading."""
+    source_id = str(uuid.uuid4())
+    storage_path = f"cmap/{source_id}/thread.json"
+    storage_mod.get_storage().upload(storage_path, data, "application/json")
+    conn.execute(
+        "INSERT INTO cmap.source (id, kind, title, original_filename, storage_path, sha256, "
+        "bytes, effective_date, date_origin, origin, external_ref, read_state, ingest_tier, map_eligible, "
+        "visibility_scope, allowed_employee_ids, quarantine_reason) "
+        "VALUES (%s, 'transcript', %s, 'thread.json', %s, %s, %s, %s, 'message_record', "
+        "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s)",
+        (
+            source_id,
+            (safe_title(title) or f"{origin} thread")[:300],
+            storage_path,
+            hashlib.sha256(data).hexdigest(),
+            len(data),
+            day,
+            origin,
+            key,
+            *routing,
+            *audience,
+        ),
+    )
+    return source_id
+
+
+def _link_version(conn: Any, source_id: str, old_source: Any) -> None:
+    """Record that ``source_id`` took the place of the conversation's version before it.
+
+    Also when it was stored earlier: without the link nothing leads to the version
+    before it any more, and it stays open (#520). A version that is current again
+    is superseded by none of the later ones.
+    """
+    if old_source is None or str(old_source) == source_id:
+        return
+    conn.execute(
+        "DELETE FROM cmap.source_version "
+        "WHERE supersedes_source_id = %s AND origin = 'intake_update'",
+        (source_id,),
+    )
+    conn.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now()) ON CONFLICT DO NOTHING",
+        (source_id, str(old_source)),
+    )
+
+
 def ingest_thread(
     conn: Any,
     origin: str,
@@ -806,6 +864,7 @@ def ingest_thread(
             "WHERE origin = %s AND thread_key = %s",
             (existing_id, origin, key),
         )
+        _link_version(conn, existing_id, old_source)
         if check_private:
             _settle_versions(conn, origin, key, existing_id, cut_lines)
         return "unchanged", passages
@@ -813,40 +872,19 @@ def ingest_thread(
     passages = estimate_passages(text_tokens)
     if can_afford is not None and not can_afford(passages):
         return "capped", passages
-    source_id = str(uuid.uuid4())
-    storage_path = f"cmap/{source_id}/thread.json"
-    storage_mod.get_storage().upload(storage_path, data, "application/json")
     started = safe_time(rows[0]["sent_at"], rows[0]["collected_at"], now)
-    conn.execute(
-        "INSERT INTO cmap.source (id, kind, title, original_filename, storage_path, sha256, "
-        "bytes, effective_date, date_origin, origin, external_ref, read_state, ingest_tier, map_eligible, "
-        "visibility_scope, allowed_employee_ids, quarantine_reason) "
-        "VALUES (%s, 'transcript', %s, 'thread.json', %s, %s, %s, %s, 'message_record', "
-        "%s, %s, 'queued', %s, %s, %s, %s::uuid[], %s)",
-        (
-            source_id,
-            (safe_title(title) or f"{origin} thread")[:300],
-            storage_path,
-            sha,
-            len(data),
-            started.astimezone(EASTERN).date(),
-            origin,
-            key,
-            ingest_tier,
-            map_eligible,
-            scope,
-            allowed,
-            qreason,
-        ),
+    source_id = store_version(
+        conn,
+        data,
+        origin=origin,
+        key=key,
+        title=title,
+        day=started.astimezone(EASTERN).date(),
+        routing=(ingest_tier, map_eligible),
+        audience=(scope, allowed, qreason),
     )
-    outcome = "created"
-    if old_source is not None:
-        conn.execute(
-            "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
-            "VALUES (%s, %s, 'intake_update', now()) ON CONFLICT DO NOTHING",
-            (source_id, str(old_source)),
-        )
-        outcome = "versioned"
+    _link_version(conn, source_id, old_source)
+    outcome = "created" if old_source is None else "versioned"
     conn.execute(
         "UPDATE cmap.intake_thread SET verdict = 'kept', source_id = %s, updated_at = now() "
         "WHERE origin = %s AND thread_key = %s",
@@ -984,29 +1022,37 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
     """Cut the private lines a finished ``check_private_messages`` job found.
 
     Payload: ``{"from_job": <its id>}``. Each run takes the next ``CUT_PER_JOB``
-    conversations and queues the run after it.
+    conversations and queues the run after it. After a check of old copies
+    (``brain.intake.old_copies``) it settles those instead.
     """
+    from brain.intake import old_copies  # noqa: PLC0415  (it imports this module)
+
     payload = job.get("payload") or {}
     start = int(payload.get("start") or 0)
     now = datetime.now(UTC)
     counts: dict[str, int] = {}
     with get_pool().connection() as conn:
         row = conn.execute(
-            "SELECT payload->'report'->'cut_threads' FROM cmap.job WHERE id = %s AND kind = %s "
+            "SELECT payload->'report' FROM cmap.job WHERE id = %s AND kind = %s "
             "AND state = 'done'",
             (payload["from_job"], PRIVATE_CHECK_KIND),
         ).fetchone()
         if row is None or row[0] is None:
             raise ValueError("from_job is not a finished check_private_messages job")
-        for thread_id in row[0][start : start + CUT_PER_JOB]:
-            outcome = _cut_one(conn, thread_id, now)
+        covered = row[0].get("covered") or {}
+        found = [*covered, *row[0]["cut_threads"]]
+        for one in found[start : start + CUT_PER_JOB]:
+            if row[0].get("old_copies"):
+                outcome = old_copies.settle(conn, one, covered=one in covered)
+            else:
+                outcome = _cut_one(conn, one, now)
             counts[outcome] = counts.get(outcome, 0) + 1
-        end = min(start + CUT_PER_JOB, len(row[0]))
-        if end < len(row[0]):
+        end = min(start + CUT_PER_JOB, len(found))
+        if end < len(found):
             insert_job(conn, CUT_KIND, {"from_job": payload["from_job"], "start": end})
         conn.execute(
             "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
-            (Json({"report": {**counts, "end": end, "of": len(row[0])}}), job["id"]),
+            (Json({"report": {**counts, "end": end, "of": len(found)}}), job["id"]),
         )
         conn.commit()
     logger.info("%s: %s", CUT_KIND, counts)
