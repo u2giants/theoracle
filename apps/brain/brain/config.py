@@ -12,6 +12,9 @@ from functools import lru_cache
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Inside brain_import_dir, the volume that survives a release (#2314).
+ENTITY_VECTOR_DIR = ".entity-vectors"
+
 
 class Settings(BaseSettings):
     """One settings object per process, filled from the environment."""

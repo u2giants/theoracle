@@ -446,7 +446,7 @@ def seed_interviews(db: Any, jessica_id: str) -> dict[str, Any]:
 
 def seed_recommendations(db: Any) -> dict[str, Any]:
     """Step 13 page: two cards, the licensing one backed by more sources."""
-    db.execute("TRUNCATE cmap.recommendation")
+    db.execute("TRUNCATE cmap.recommendation CASCADE")
     sources = [
         str(row[0])
         for row in db.execute("SELECT id FROM cmap.source ORDER BY title").fetchall()

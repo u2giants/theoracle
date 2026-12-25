@@ -2092,6 +2092,17 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
             )
         logger.info("intake_collect: %s", report)
         return
+    if payload.get("mode") == "held_copy_check":
+        # Read only (#2271): nothing queues this by itself and it changes no email.
+        from brain.graph_ms import GraphAuth
+        from brain.intake.held_copies import check_held_copies
+
+        with httpx.Client(auth=GraphAuth(), timeout=30) as client:
+            report = check_held_copies(
+                get_pool(get_settings()), client, list(payload.get("item_ids") or [])
+            )
+        logger.info("intake_collect: %s", report)
+        return
     if payload.get("mode") == "merge_email_conversations":
         logger.info(
             "intake_collect: %s",

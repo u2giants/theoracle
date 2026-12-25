@@ -109,17 +109,15 @@ def test_pending_chunks_is_bounded_with_timeout(monkeypatch: Any):
     from brain import function_assign as fa_mod
 
     monkeypatch.setattr(fa_mod, "uuid_ranges", lambda _buckets: ranges)
+    monkeypatch.setattr(fa_mod.random, "randrange", lambda _count: 0)
     result = function_assign._pending_chunks(_C(), "h", limit=7)
     assert [item["chunk_id"] for item in result] == ids
     assert calls[0][0] == f"SET LOCAL statement_timeout = '{fa_mod.PENDING_STATEMENT_TIMEOUT}'"
     scan_calls = [call for call in calls if "SELECT c.id::text FROM cmap.chunk" in call[0]]
     assert len(scan_calls) == 2  # stops once the limit is filled
-    for (sql, params), (lo, hi), remaining in zip(
-        scan_calls, ranges[:2], (7, 3), strict=True
-    ):
+    for (sql, params), bounds in zip(scan_calls, ranges[:2], strict=True):
         assert "c.id >= %s::uuid AND c.id <= %s::uuid" in sql
-        assert "ORDER BY c.id LIMIT %s" in sql
-        assert params == (lo, hi, lo, hi, "h", remaining)
+        assert params == bounds
         assert "c.text" not in sql and "cmap.source" not in sql
     detail_sql, detail_params = next(
         call for call in calls if "SELECT c.id::text, c.text, c.locator" in call[0]

@@ -38,6 +38,11 @@ NOTED = (
 )
 # An answer cut short by time or budget says nothing about what is known.
 _CUT_SHORT = ("skipped_", "answer_budget")
+# The same words the web Ask page shows.
+CUT_SHORT_WARNING = (
+    "Some evidence could not be checked in time, so this answer rests on less "
+    "evidence than usual. Ask again later for a fuller answer."
+)
 LOG_DAYS = 90
 LOG_TURNS = 1000
 SAME_QUESTION = 0.6
@@ -57,11 +62,15 @@ def _uuid(value: Any) -> str | None:
         return None
 
 
+def cut_short(result: dict[str, Any]) -> bool:
+    """True when some searches were skipped for time or budget."""
+    fired = result.get("strategies_fired") or []
+    return any(s.startswith(_CUT_SHORT) or s.endswith("_timeout") for s in fired)
+
+
 def is_unknown(result: dict[str, Any]) -> bool:
     """True when the Oracle does not know, not when it merely ran out of time."""
-    fired = result.get("strategies_fired") or []
-    cut_short = any(s.startswith(_CUT_SHORT) or s.endswith("_timeout") for s in fired)
-    return not result.get("answered", True) and not cut_short
+    return not result.get("answered", True) and not cut_short(result)
 
 
 def open_conversation(conversation_id: str | None, employee_id: str) -> str:
