@@ -294,8 +294,6 @@ def _billing_alert_text(
     if stopped:
         names = ", ".join(stage.replace("_", " ") for stage in stopped)
         now += f"No fallback model is left for: {names}. That work is waiting."
-    elif fallback == "none" and stopped is not None:
-        now = "Every stage still has another model to use."
     elif fallback == "none":
         now = "No fallback model is available, so this work is waiting."
     return "\n".join([
