@@ -5,11 +5,13 @@ the Oracle says which one: the factory, the licensor's approval, or our files.
 
 DesignFlow records when a design was submitted and approved and when the sample
 photos came; its stage lists say how many days each step may take. It does not
-record when the factory got our files. Staff type the day they asked for the sample
-on the Master Data sheet; where that is blank or impossible the factory mail tells, so
-one bounded model call per item reads it. Every date must be shown by words that are in the
-mail, or it is dropped. Code, not the model, then names the step. When the dates
-cannot tell our files from the factory, the cause is "not known".
+record when the factory got our files. The factory mail does, so one bounded
+model call per item reads it. Every date must be shown by words that are in the
+mail, or it is dropped. Where mail gives no date, the day staff asked for the sample,
+typed on the Master Data sheet, stands in: the request goes out with the files (same
+day for 267 of 367 samples with both dates, within a week for 349). It never replaces
+a mailed date. Code, not the model, then names the step. When the dates cannot tell
+our files from the factory, the cause is "not known".
 
 A pattern counts batches, not items: items of one licensor approved and
 photographed on the same days were one job.
@@ -190,7 +192,8 @@ class Sample:
     ordered: date | None = None
     merch: str = ""  # category | MG01 | MG02
     factory: str | None = None
-    files_sent: date | None = None  # recorded in DesignFlow, or else in Master Data
+    files_sent: date | None = None  # recorded in DesignFlow
+    requested: date | None = None  # typed in Master Data; used when mail gives no files date
 
     def __post_init__(self) -> None:
         # Files dated after the photos, or before the submission, belong to another round.
@@ -300,7 +303,7 @@ def read_designflow(settings: Settings, since: date) -> tuple[list[Sample], Stag
     for sample in samples:
         # A typing error (another year) or another round's date falls outside this round.
         this_round = [on for on in requested[sample.sku] if sample.submitted <= on <= sample.photos]
-        sample.files_sent = sample.files_sent or max(this_round, default=None)
+        sample.requested = max(this_round, default=None)
         sample.ordered = ordered.get(sample.sku)
         sample.factory = factories.get(sample.sku)
     return samples, dict(days)
@@ -507,7 +510,7 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
         return Verdict("not_judged")
     review_allowed = int(review + (again or 0) * (sample.submissions - 1))
     making_allowed = int(sampling)
-    files = sample.files_sent or reading.files_sent
+    files = sample.files_sent or reading.files_sent or sample.requested
     # Only a customer's order excuses a wait, and only when our files came after it.
     # Asking the factory late is our own delay.
     ready, order = sample.approved, sample.ordered
@@ -581,7 +584,7 @@ def _stored(conn: Any) -> dict[int, tuple[str, Reading]]:
 def _save(conn: Any, sample: Sample, reading: Reading, verdict: Verdict, read_hash: str) -> None:
     raw = {
         "product_type": reading.product_type,
-        "files_recorded": sample.files_sent is not None,
+        "files_recorded": (sample.files_sent or sample.requested) is not None,
         "files_sent": reading.files_sent and reading.files_sent.isoformat(),
         "reason": reading.reason, "proof": reading.proof,
     }
