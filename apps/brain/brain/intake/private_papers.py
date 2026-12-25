@@ -36,7 +36,7 @@ MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
 
 # A carton label read as text, such as "W0000001:00000000001": it looks like a login.
-BARCODE = re.compile(r"\s*[A-Z]\d{7}:\d{11}\s*")
+BARCODE = re.compile(r"\s*[A-Z]\d{7}:\d{11,12}\s*")
 SSN = re.compile(
     # Not a phone or fax typed one digit short, as in "P - 646-55-0100".
     r"(?<!\bP - )(?<!\bF - )(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
