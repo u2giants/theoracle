@@ -250,6 +250,10 @@ def billing_recovered(provider: str) -> None:
         logger.debug("could not close billing guard for %s", provider, exc_info=True)
 
 
+# Not an account: today's spending stop on Muse models through OpenRouter (Q135).
+MUSE_DAILY_STOP = "openrouter muse daily stop"
+
+
 def stopped_stages(provider: str, settings: Any) -> list[str]:
     """Stages with no model left to call while ``provider`` refuses over billing.
 
@@ -262,6 +266,7 @@ def stopped_stages(provider: str, settings: Any) -> list[str]:
         return [
             name for url, key in llm.provider_chain(model, settings)
             if key and (name := llm.provider_name(url)) != provider and url not in llm._credit_out_until
+            and not (provider == MUSE_DAILY_STOP and name == "openrouter" and "muse-" in model.lower())
         ]
 
     stopped = []
@@ -296,6 +301,11 @@ def _billing_alert_text(
         now += f"No fallback model is left for: {names}. That work is waiting."
     elif fallback == "none":
         now = "No fallback model is available, so this work is waiting."
+    if guard["provider"] == MUSE_DAILY_STOP:
+        return "\n".join([
+            f"Oracle reached today's spending stop for Muse through OpenRouter. {now}",
+            _sanitize(message), f"Time: {when}.", "It goes on by itself after midnight in New York.",
+        ])
     return "\n".join([
         f"{guard['provider']} is refusing Oracle's calls because of billing. {now}",
         f"Error: {_sanitize(message)}", f"Time: {when}.",

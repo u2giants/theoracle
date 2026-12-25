@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     ai_key_encryption_secret: str | None = None
     falkordb_url: str = "redis://localhost:6379"
     openrouter_api_key: str | None = None
+    # Dollars per New York day for Meta's Muse models through OpenRouter, which
+    # stand in while Meta refuses our account (Q135). Twice the expected day.
+    brain_muse_openrouter_daily_stop_usd: float = 60.0
     # Straitly AI gateway key for non-OpenAI, non-Anthropic models
     # (GLM, DeepSeek, Qwen, Gemini, etc.). BRAIN_STRAITLY_API_KEY overrides
     # STRAITLY_API_KEY when set.

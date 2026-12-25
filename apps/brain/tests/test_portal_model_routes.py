@@ -222,3 +222,47 @@ def test_muse_ember_goes_on_through_openrouter_when_meta_refuses(
     assert out["provider"]["zdr"] is True
     assert out["reasoning"] == {"effort": "low"} and out["max_tokens"] == 16000
     assert reported == [("meta", "the same model through openrouter")]
+
+
+def test_muse_through_openrouter_stops_at_the_daily_amount(
+    routes: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import provider_registry, route_guard
+
+    routes["muse-ember-1.1"] = "openrouter"
+    monkeypatch.setattr(provider_registry, "zero_retention_models", frozenset)
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(route_guard, "active_guard", lambda *_a: None)
+    reported: list[str] = []
+    recovered: list[str] = []
+    monkeypatch.setattr(
+        route_guard, "report_billing_refusal", lambda provider, *_a, **_k: reported.append(provider))
+    monkeypatch.setattr(route_guard, "billing_recovered", recovered.append)
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    monkeypatch.setattr(llm, "log_openrouter_call", lambda **_kw: None)
+    sent: list[str] = []
+
+    def post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
+        sent.append(json["model"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    spent = {"usd": 9.99}
+    monkeypatch.setattr(llm.ai_cost, "muse_openrouter_today", lambda: spent["usd"])
+    settings = Settings(openrouter_api_key="router", brain_muse_openrouter_daily_stop_usd=10)
+
+    def call(model: str) -> Any:
+        return llm.post_chat_with_rescue(
+            {"model": model, "messages": []}, settings=settings, stage="relations_messages",
+            timeout=1, error_cls=RuntimeError, label="t", _allow_model_fallback=False,
+        )
+
+    call("meta-direct/muse-ember-1.1")
+    assert route_guard.MUSE_DAILY_STOP in recovered and not reported
+    spent["usd"] = 10.0
+    with pytest.raises(RuntimeError, match="today's stop") as stopped:
+        call("meta-direct/muse-ember-1.1")
+    assert llm.is_billing_refusal(stopped.value), "the job waits with its tries intact"
+    assert reported == [route_guard.MUSE_DAILY_STOP]
+    call("openrouter/z-ai/glm-5.3-flash")
+    assert sent == ["meta/muse-ember-1.1", "z-ai/glm-5.3-flash"], "other models go on"
