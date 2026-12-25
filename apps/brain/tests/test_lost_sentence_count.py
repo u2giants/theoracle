@@ -317,3 +317,56 @@ def test_no_stop_is_left_alone(monkeypatch: pytest.MonkeyPatch, draft: str) -> N
 )
 def test_a_rewrite_keeps_its_place(original: str, rewritten: str, fitted: str) -> None:
     assert answer_mod._fit_rewrite(original, rewritten) == fitted
+
+
+def test_the_two_fixed_lines_stand_and_claim_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    draft = f"{FACT} Root cause: not found in the records.\n\n- {FACT} **Ross**: not found in the records."
+    result = _check(monkeypatch, draft)
+    assert result["answer_md"] == draft
+    assert result["supported_share"] == 1.0
+    assert result["unknowns"] == []
+
+
+def test_a_fixed_line_goes_with_its_problem(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _check(
+        monkeypatch, f"{FACT}\n\nThe robot jams. [1] Root cause: not found in the records."
+    )
+    assert result["answer_md"] == FACT
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Ross fined us $500: not found in the records, but true.",
+        "The robot jams. Root cause: not found in the records",
+        "2026: not found in the records.",
+    ],
+)
+def test_no_claim_passes_as_a_fixed_line(line: str) -> None:
+    assert not answer_mod._NOT_FOUND.fullmatch(line)
+
+
+def test_a_rewrite_sees_the_question_and_the_text_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def ask(prompt: str, _settings: Any, field: str) -> tuple[str, int]:
+        if field == "sentence":
+            seen.append(prompt)
+        return ("not" if field == "support" and "robot" in prompt.split("EVIDENCE")[0] else "supported"), 1
+
+    monkeypatch.setattr(answer_mod, "_flat_ask", ask)
+    monkeypatch.setattr(answer_mod, "_read_texts", lambda *_: ((), ()))
+    monkeypatch.setattr(answer_mod, "_check_calculations", lambda *_: (set(), set()))
+    token = answer_mod._QUESTION.set("When do we invoice?")
+    try:
+        answer_mod._verify_support(
+            {"answer_md": f"{FACT} The robot signs it. [1]", "citations": [{"quote": QUOTE}]},
+            SimpleNamespace(),  # type: ignore[arg-type]
+            {},
+        )
+    finally:
+        answer_mod._QUESTION.reset(token)
+    assert len(seen) == 1
+    assert f"QUESTION:\nWhen do we invoice?\n\nTEXT BEFORE:\n{FACT}\n\nSENTENCE:\nThe robot" in seen[0]

@@ -183,6 +183,9 @@ LEXICAL_CANDIDATE_POOL = 60
 # Per-query bound on the graph store (ms); on failure the answer degrades.
 GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
+# What a rewrite must fit: the question asked, and the draft before each sentence.
+_QUESTION: ContextVar[str] = ContextVar("answer_question", default="")
+_BEFORE: ContextVar[dict[str, str] | None] = ContextVar("text_before", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
 # C2/#768: one end-to-end answer budget, well under the web's 300 s cap. Every
 # stage checks the time left, stops adding work and answers from what it has;
@@ -661,6 +664,10 @@ _GAP = re.compile(
     r"\s+(?:determine|tell|say|verify|confirm|answer)\b)",
     re.I,
 )
+# The two fixed lines the writer may state without a source: they claim nothing.
+_NOT_FOUND = re.compile(
+    r"[\s*_-]*[^\W\d][^\n:.\[\]]{0,40}:[\s*_]*not found in the records[.*_\s]*", re.I
+)
 # Opens by pointing at the sentence before it.
 _POINTS_BACK = re.compile(r"\s*(?:That|This|These|Those|They|It|The same)\b")
 _FILLER = frozenset(
@@ -748,9 +755,12 @@ def _rewrite_sentence(
     sentence: str, quotes: list[str], settings: Settings
 ) -> tuple[str | None, int]:
     """One rewrite attempt of a sentence against its evidence; None on failure."""
-    prompt = _render_support(
-        SUPPORT_REWRITE_PROMPT_PATH.read_text(encoding="utf-8"), sentence, quotes
+    template = (
+        SUPPORT_REWRITE_PROMPT_PATH.read_text(encoding="utf-8")
+        .replace("{{question}}", _QUESTION.get() or "(none)")
+        .replace("{{before}}", (_BEFORE.get() or {}).get(sentence) or "(none)")
     )
+    prompt = _render_support(template, sentence, quotes)
     return _flat_ask(prompt, settings, "sentence")
 
 
@@ -815,7 +825,11 @@ def supported_share_of(answer_md: str, citations: list[dict[str, Any]]) -> float
     check did not run). Bare list and citation markers stay out of the count.
     This is what B2's ``supported_sentence_share`` seam reads.
     """
-    sentences = [s for s, _sep in _support_slices(answer_md) if _has_factual_content(s)]
+    sentences = [
+        s
+        for s, _sep in _support_slices(answer_md)
+        if _has_factual_content(s) and not _NOT_FOUND.fullmatch(s)
+    ]
     if not sentences:
         return 0.0
     kept = len(citations)
@@ -988,6 +1002,20 @@ PARTLY_VERIFIED = (
 )
 NOT_FULLY_ANSWERED = "The records do not fully answer this question.\n\n"
 GAP_PREFIX = "Not answered: "
+
+
+BEFORE_CHARS = 600
+
+
+def _texts_before(slices: list[tuple[str, str]], wanted: set[int]) -> dict[str, str]:
+    """The draft just before each sentence, so a rewrite fits where it will stand."""
+    out: dict[str, str] = {}
+    text = ""
+    for index, (sentence, separator) in enumerate(slices):
+        if index in wanted:
+            out.setdefault(sentence, text.strip())
+        text = (text + sentence.replace(UNCITED_TAG, "") + separator)[-BEFORE_CHARS:]
+    return out
 
 
 def _unknown_line(topic: str) -> str:
@@ -1260,9 +1288,13 @@ def _verify_support_inner(
             continue
         planned.append((index, sentence, quotes))
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
-    verdicts, adopted, tokens, failed, rechecks = _check_and_rewrite(
-        planned, copied, calc_ok, withheld, shown, settings
-    )
+    before = _BEFORE.set(_texts_before(slices, {index for index, *_ in planned}))
+    try:
+        verdicts, adopted, tokens, failed, rechecks = _check_and_rewrite(
+            planned, copied, calc_ok, withheld, shown, settings
+        )
+    finally:
+        _BEFORE.reset(before)
     pieces: list[str] = []
     lost = uncited = 0
     kept_calc_ids: list[str] = []
@@ -1306,17 +1338,19 @@ def _verify_support_inner(
                 pieces[-1] = pieces[-1].rstrip() + separator
             before_cut = before_cut and "\n" not in separator
             continue
+        bare = sentence.removesuffix(UNCITED_TAG).rstrip()
+        fixed_line = UNCITED_TAG in sentence and bool(_NOT_FOUND.fullmatch(bare))
         # One that fails its own check is left out below, and counted there.
-        orphan = (
-            before_cut
-            and index not in calc_ok
-            and (index in adopted or verdicts.get(index) == "supported")
-            and _POINTS_BACK.match(sentence)
+        passed = index in adopted or verdicts.get(index) == "supported"
+        orphan = before_cut and index not in calc_ok and (
+            fixed_line or (passed and _POINTS_BACK.match(sentence))
         )
         count = len(pieces)
         if index in repeats or orphan:
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
+        elif fixed_line:
+            pieces.append(bare + separator)
         elif index in adopted:
             pieces.append(adopted[index] + separator)
         elif index in calc_failed or index in copied or (
@@ -1707,6 +1741,7 @@ def _finalize_citations(
             texts_by_source.setdefault(source_id, []).append(text)
     kept: list[dict[str, Any]] = []
     old_to_new: dict[int, int] = {}
+    findings_refused = 0
     with get_pool().connection() as conn:
         for index, cite in enumerate(raw_citations, start=1):
             chunk_id = str(cite.get("chunk_id") or "")
@@ -1742,6 +1777,7 @@ def _finalize_citations(
             if bind_findings:
                 finding = _shown_finding(finding, texts_by_source[source_id])
                 if not finding:
+                    findings_refused += 1
                     continue
             try:
                 uuid.UUID(source_id)
@@ -1776,6 +1812,11 @@ def _finalize_citations(
                 }
             )
             old_to_new[index] = len(kept)
+        # A refused citation leaves its sentence without a source, and so out.
+        logger.info(
+            "citation check: given=%d kept=%d finding_not_shown=%d",
+            len(raw_citations), len(kept), findings_refused,
+        )
         marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
         answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
         if bind_findings:
@@ -6047,6 +6088,7 @@ def _answer_question_inner(
         raise AnswerError("unknown lens")
     token = _LENS.set(lens)
     emp_token = _EMPLOYEE_ID.set(employee_id)
+    question_token = _QUESTION.set(text)
     calc.reset()
     try:
         result = _answer_core(
@@ -6054,6 +6096,7 @@ def _answer_question_inner(
         )
         result = _state_offered_numbers(text, result, cfg, counters)
     finally:
+        _QUESTION.reset(question_token)
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)
     if lens is not None:
