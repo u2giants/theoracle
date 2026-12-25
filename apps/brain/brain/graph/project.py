@@ -760,6 +760,8 @@ def run_project(settings: Settings | None = None) -> dict[str, int]:
     _create_nodes(graph, _sanitize_rows(nodes))
     _create_edges(graph, _sanitize_rows(edges))
     _create_object_links(graph, _sanitize_rows(object_links))
+    # Deleted with the graph, so a failed or partial rebuild stays unmarked.
+    graph.query("CREATE (:ProjectionReady)")
     with get_pool().connection() as conn:
         version = _record_version(conn, len(nodes), len(edges))
     return {
