@@ -244,11 +244,27 @@ def test_designflows_own_files_date_wins_over_the_mail() -> None:
     assert ls.judge(recorded, read(None), DAYS).step == "files_sent"
 
 
+def test_a_sample_request_date_only_stands_in_when_mail_gives_no_files_date() -> None:
+    asked = sample(d(24), requested=d(20))
+    assert ls.judge(asked, read(None), DAYS).step == "files_sent"
+    assert ls.judge(asked, read(d(4)), DAYS).step == "factory"  # the mailed day wins
+
+
 @pytest.mark.parametrize(
-    ("sent", "kept"), [("2026-03-25", None), ("2026-02-28", None), ("2026-03-04", d(4))]
+    ("sent", "typed", "kept", "asked"),
+    [
+        ("2026-03-25", [], None, None), ("2026-02-28", [], None, None),
+        ("2026-03-04", [], d(4), None), ("2026-03-04", ["3/5/2026"], d(4), d(5)),
+        (None, ["3/5/2026"], None, d(5)), ("2026-03-25", ["3.5.26"], None, d(5)),
+        # An impossible request date is refused.
+        (None, ["3/5/1930"], None, None), (None, ["Maple"], None, None),
+        (None, ["2/28/2026"], None, None),
+        (None, ["3/5/2026", "3/9/2026", "3/30/2026"], None, d(9)),
+    ],
 )
 def test_a_recorded_files_date_from_another_round_is_ignored(
-    monkeypatch: pytest.MonkeyPatch, sent: str, kept: date | None
+    monkeypatch: pytest.MonkeyPatch, sent: str | None, typed: list[str], kept: date | None,
+    asked: date | None,
 ) -> None:
     rows = {
         ls.STAGE_DAYS_SQL: [(*stage, scope, n) for stage, by in DAYS.items()
@@ -257,6 +273,7 @@ def test_a_recorded_files_date_from_another_round_is_ignored(
                          (1, "Concept Approved", "2026-03-03", "Marvel"),
                          (1, ls.PHOTOS, "2026-03-24", "")],
         ls.ITEMS_SQL: [(1, SKU, "Canvas", "Wall", sent)],
+        ls.REQUESTS_SQL: [(SKU, text) for text in typed],
     }
 
     class Source:
@@ -273,8 +290,8 @@ def test_a_recorded_files_date_from_another_round_is_ignored(
     monkeypatch.setattr(ls.psycopg, "connect", lambda *_, **__: Source())
     settings: Any = SimpleNamespace(order_history_database_url="db")
     ((item,), _) = ls.read_designflow(settings, d(1))
-    assert (item.files_sent, item.merch) == (kept, "Wall")
-    if kept:
+    assert (item.files_sent, item.requested, item.merch) == (kept, asked, "Wall")
+    if kept or asked:
         return
     assert ls.judge(item, read(None), DAYS).step == "cause_not_known"
     assert ls.judge(item, read(d(4)), DAYS).step == "factory"
