@@ -11,7 +11,7 @@ Rules:
   files are not stored and become a visible gap on ``cmap.message_file``.
 - Links are never followed except tenant SharePoint/OneDrive files, which are
   read through Graph under the collector's existing authorization, and only
-  when Microsoft shows the sender (or the whole company) may open them (#2080).
+  when Microsoft shows the whole company may open them (#2080).
 - An email's files are read only when the email's own text passes the check in
   ``email_files`` (#2047, owner ruling Q66).
 - Identical bytes are stored once; every message carrying them is a separate
@@ -144,7 +144,7 @@ GAP_SHORT_LINK = (
 )
 GAP_NOT_RELEVANT = "not_relevant"  # stored as "not_relevant:<reason>"
 GAP_UNJUDGED = "relevance_unchecked"  # retried like fetch_failed
-GAP_NOT_SHARED = "sender_access_not_proven"  # Oracle could open it; the sender may not
+GAP_NOT_SHARED = "sender_access_not_proven"  # company access not proven (legacy gap name)
 
 
 @dataclass
@@ -531,12 +531,13 @@ def file_audience(
     meta: dict[str, Any],
     sender: str | None,
     *,
+    shared_url: str | None = None,
     raise_refusal: bool = False,
     remaining: Callable[[], float] | None = None,
 ) -> str | None:
     """Who Microsoft shows may open the item in ``meta`` (#2080).
 
-    ``"company"``: a live link open to the whole company, or a grant to all staff.
+    ``"company"``: a live company-wide link in the message or a direct all-staff grant.
     ``"sender"``: ``sender`` (a Microsoft user id) owns the drive or is named on
     the item. ``None``: neither is shown, which includes access through a group,
     because Graph does not say who is in it. Oracle's own right to read a file
@@ -559,14 +560,18 @@ def file_audience(
         ):
             if not _grant_live(grant):
                 continue
-            if (grant.get("link") or {}).get("scope") in ("organization", "anonymous"):
-                return "company"
+            link = grant.get("link")
+            if link is not None and link.get("scope") in ("organization", "anonymous"):
+                # A file path alone does not prove possession of a sharing link.
+                if shared_url and link.get("webUrl") == shared_url:
+                    return "company"
+                continue
             for who in [
                 grant.get("grantedToV2") or {},
                 *(grant.get("grantedToIdentitiesV2") or []),
             ]:
                 login = str((who.get("siteUser") or {}).get("loginName") or "")
-                if _ALL_STAFF_LOGIN.match(login):
+                if link is None and _ALL_STAFF_LOGIN.match(login):
                     return "company"
                 user = str((who.get("user") or {}).get("id") or "").casefold()
                 named = named or bool(wanted and user == wanted)
@@ -1182,13 +1187,6 @@ def capture_message(  # noqa: C901 - over the limit before the check existed
             counts["gap"] += 1
         return True
 
-    sender: str | None = None
-    if origin == "teams_chat":
-        found = conn.execute(
-            "SELECT author_ref FROM cmap.intake_item WHERE id = %s::uuid", (item_id,)
-        ).fetchone()
-        conn.commit()  # no open transaction while Graph answers
-        sender = found[0] if found else None
     refs: list[FileRef] | None = None
     whole = FileRef("*", "message", "")
     try:
@@ -1222,7 +1220,9 @@ def capture_message(  # noqa: C901 - over the limit before the check existed
                 if ref.surface in ("link", "reference"):
                     # Check, judge and download one and the same item.
                     ref.metadata = shared_meta(client, str(ref.url))
-                    if file_audience(client, ref.metadata, sender) is None:
+                    if file_audience(
+                        client, ref.metadata, None, shared_url=ref.url
+                    ) != "company":
                         gap = GAP_NOT_SHARED
                 if gap is None and ref.surface == "link":
                     gap = _judge_link(conn, ref, raw, item_id, thread_key, judge)
@@ -1482,6 +1482,7 @@ def count_file_access(
                         client,
                         shared_meta(client, str(ref.url)),
                         sender,
+                        shared_url=ref.url,
                         raise_refusal=True,
                         remaining=remaining,
                     )

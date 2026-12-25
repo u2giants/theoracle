@@ -23,6 +23,19 @@ LINK = "https://contoso.sharepoint.com/:x:/s/Sales/EabcDEF123?e=xyz"
 NAMED = "https://contoso.sharepoint.com/sites/Sales/Shared%20Documents/PO%204471%20costing.pdf"
 
 
+STAFF = {
+    "roles": ["read"],
+    "grantedToV2": {
+        "siteUser": {"loginName": "c:0-.f|rolemanager|spo-grid-all-users/tenant"}
+    },
+}
+ORG_LINK = {
+    "id": "p-org",
+    "roles": ["read"],
+    "link": {"scope": "organization", "webUrl": NAMED},
+}
+
+
 class FakeShares:
     """Graph /shares metadata and the tenant download URL; records every request."""
 
@@ -209,7 +222,7 @@ def test_relevant_link_is_read_and_retracted_with_its_message(
         seen["context"], seen["name"] = context, name
         return True, "company_operations"
 
-    shares = FakeShares()
+    shares = FakeShares(grants=[STAFF])
     with shares.client() as client:
         counts = message_files.capture_message(db, client, row, judge=judge)
     db.commit()
@@ -233,7 +246,7 @@ def test_irrelevant_link_is_skipped_with_reason_and_never_downloaded(
     db: Any, storage: Any
 ) -> None:
     row = _chat(db, "m2", f"<p>lol look {NAMED}</p>", "lol look", T0)
-    shares = FakeShares(name="beach day.jpg")
+    shares = FakeShares(name="beach day.jpg", grants=[STAFF])
     with shares.client() as client:
         counts = message_files.capture_message(
             db, client, row, judge=lambda c, n: (False, "personal")
@@ -247,7 +260,7 @@ def test_irrelevant_link_is_skipped_with_reason_and_never_downloaded(
 
 def test_unjudged_link_is_retried_not_read(db: Any, storage: Any) -> None:
     row = _chat(db, "m3", f"<p>{NAMED}</p>", "", T0)
-    shares = FakeShares()
+    shares = FakeShares(grants=[STAFF])
     with shares.client() as client:
         counts = message_files.capture_message(db, client, row, judge=lambda c, n: None)
     db.commit()
@@ -298,7 +311,7 @@ def test_sweep_requeues_denied_links_once(
     db.execute("UPDATE cmap.intake_item SET files_scanned_at = now()")
     db.commit()
     monkeypatch.setattr(teams_links, "judge_relevance", lambda c, n: (True, "business"))
-    shares = FakeShares()
+    shares = FakeShares(grants=[STAFF])
 
     def handler(request: httpx.Request) -> httpx.Response:
         if still_denied and request.url.host == "contoso.sharepoint.com":
@@ -327,7 +340,7 @@ def test_short_link_is_a_known_gap(db: Any, storage: Any) -> None:
 
 def test_short_link_read_when_graph_resolves_it(db: Any, storage: Any) -> None:
     row = _chat(db, "m8", f"<p>{LINK}</p>", "", T0)
-    shares = FakeShares(shares_ok=True)
+    shares = FakeShares(shares_ok=True, grants=[STAFF])
     with shares.client() as client:
         counts = message_files.capture_message(
             db, client, row, judge=lambda c, n: (True, "company_operations")
@@ -344,7 +357,7 @@ def test_business_event_names_reach_chat_judgment() -> None:
 def test_link_screens_graph_name_before_download(db: Any) -> None:
     url = "https://contoso.sharepoint.com/sites/Sales/_layouts/15/Doc.aspx?id=1"
     row = _chat(db, "renamed", url, "see attached", T0)
-    shares = FakeShares(name="Jane resume.pdf", shares_ok=True)
+    shares = FakeShares(name="Jane resume.pdf", shares_ok=True, grants=[STAFF])
     with shares.client() as client:
         counts = message_files.capture_message(db, client, row)
     assert counts["skipped"] == 1 and shares.downloads == 0
@@ -403,7 +416,7 @@ def test_sweep_requeues_denied_references_once(
         (message_files.GAP_DENIED,),
     )
     db.commit()
-    shares = FakeShares()
+    shares = FakeShares(grants=[STAFF])
 
     def handler(request: httpx.Request) -> httpx.Response:
         if still_denied and request.url.host == "contoso.sharepoint.com":
@@ -497,7 +510,7 @@ def test_edited_message_is_read_again_and_loses_removed_files(db: Any, storage: 
         return rows
 
     store(f"<p>{NAMED}</p>", [])
-    with FakeShares().client() as client:
+    with FakeShares(grants=[STAFF]).client() as client:
         message_files.capture_message(
             db, client, pending()[0], judge=lambda c, n: (True, "company_operations")
         )
@@ -515,8 +528,6 @@ def test_edited_message_is_read_again_and_loses_removed_files(db: Any, storage: 
 
 
 # ---------------------------------------------------------------- who may open it (#2080)
-
-ORG_LINK = {"id": "p-org", "roles": ["read"], "link": {"scope": "organization"}}
 
 
 def _named(user: str, pid: str = "p-user", **extra: Any) -> dict[str, Any]:
@@ -560,8 +571,9 @@ def test_link_to_restricted_file_is_not_stored(db: Any, storage: Any) -> None:
     _refused(db, storage, shares)
 
 
-def test_link_to_private_file_is_not_stored(db: Any, storage: Any) -> None:
-    shares = FakeShares(owner="emp-3")
+@pytest.mark.parametrize("owner", ["emp-1", "emp-3"])
+def test_link_to_private_file_is_not_stored(db: Any, storage: Any, owner: str) -> None:
+    shares = FakeShares(owner=owner)
     assert _capture(db, "r2", shares)["gap"] == 1
     _refused(db, storage, shares)
 
@@ -586,7 +598,8 @@ def test_reference_attachment_checks_permission(db: Any, storage: Any) -> None:
     assert _capture(db, "r4", shares, reference=True)["gap"] == 1
     _refused(db, storage, shares)
     named = FakeShares(grants=[_named("EMP-1")], owner="emp-3")
-    assert _capture(db, "r5", named, reference=True)["ready"] == 1
+    assert _capture(db, "r5", named, reference=True)["gap"] == 1
+    _refused(db, storage, named)
 
 
 def test_company_wide_link_is_stored(db: Any, storage: Any) -> None:
@@ -614,10 +627,21 @@ def test_permission_error_retries_then_gap(
     assert shares.downloads == 0 and storage.list() == []
 
 
-def _audience(shares: FakeShares, sender: str | None = "emp-1") -> str | None:
+def _audience(
+    shares: FakeShares, sender: str | None = "emp-1", shared_url: str | None = NAMED
+) -> str | None:
     meta = {"id": "i1", "parentReference": {"driveId": "d1"}}
     with shares.client() as client:
-        return message_files.file_audience(client, meta, sender)
+        return message_files.file_audience(client, meta, sender, shared_url=shared_url)
+
+
+@pytest.mark.parametrize("scope", ["organization", "anonymous"])
+def test_company_link_requires_the_url_in_the_message(scope: str) -> None:
+    grant = {**ORG_LINK, "link": {"scope": scope, "webUrl": LINK}}
+    shares = FakeShares(grants=[grant], owner=None)
+    assert _audience(shares, shared_url=LINK) == "company"
+    assert _audience(shares, shared_url=NAMED) is None
+    assert _audience(shares, shared_url=None) is None
 
 
 def test_permission_pages_are_all_read() -> None:
@@ -632,7 +656,8 @@ def test_permission_pages_are_all_read() -> None:
     "grant",
     [
         {},
-        {"id": "p", "link": {"scope": "organization"}},  # no roles
+        {"id": "p", "link": ORG_LINK["link"]},  # no roles
+        {**ORG_LINK, "link": {"scope": "organization"}},  # no URL
         {"id": "p", "roles": ["read"], "link": {"scope": "users"}},
         {"id": "p", "roles": ["read"], "link": {"scope": "existingAccess"}},
         {"id": "p", "roles": ["read"], "link": {"scope": "something-new"}},
@@ -646,7 +671,7 @@ def test_permission_pages_are_all_read() -> None:
         {**ORG_LINK, "expirationDateTime": "2020-01-01T00:00:00Z"},
         {**ORG_LINK, "expirationDateTime": "soon"},
         {**ORG_LINK, "hasPassword": True},
-        {**ORG_LINK, "link": {"scope": "organization", "preventsDownload": True}},
+        {**ORG_LINK, "link": {**ORG_LINK["link"], "preventsDownload": True}},
         _named("emp-1", expirationDateTime="2020-01-01T00:00:00Z"),
     ],
 )
@@ -656,13 +681,7 @@ def test_unclear_permission_fails_closed(grant: dict[str, Any]) -> None:
 
 
 def test_file_audience_cases() -> None:
-    staff = {
-        "roles": ["read"],
-        "grantedToV2": {
-            "siteUser": {"loginName": "c:0-.f|rolemanager|spo-grid-all-users/tenant"}
-        },
-    }
-    assert _audience(FakeShares(grants=[staff], owner=None)) == "company"
+    assert _audience(FakeShares(grants=[STAFF], owner=None)) == "company"
     live = {**ORG_LINK, "expirationDateTime": "0001-01-01T00:00:00Z"}
     assert _audience(FakeShares(grants=[live], owner=None)) == "company"
     link = {
@@ -698,7 +717,7 @@ def test_access_check_job_counts_and_changes_no_file(
     """Files read before #2080: counted by who may open them, never altered."""
     from brain.intake import collect
 
-    _capture(db, "c1", FakeShares())
+    _capture(db, "c1", FakeShares(grants=[STAFF]))
     before = (_files(db), storage.list())
     db.commit()
     refused = FakeShares()  # the sender's own drive, but Graph will not list it
@@ -728,7 +747,7 @@ def test_access_count_stops_at_its_time_limit(
 ) -> None:
     from brain.db import get_pool
 
-    _capture(db, "c2", FakeShares())
+    _capture(db, "c2", FakeShares(grants=[STAFF]))
     monkeypatch.setattr(message_files, "ACCESS_COUNT_SECONDS", -1)
     shares = FakeShares()
     with shares.client() as client:
