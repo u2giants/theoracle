@@ -236,6 +236,16 @@ class WorkerCoverageTest(unittest.TestCase):
         self.assertNotIn("decisions", excluded)
 
 
+class DecisionsHelpersTest(unittest.TestCase):
+    def test_only_the_set_number_of_relations_workers_help(self):
+        """#520: relations workers stay relations workers; 0 switches helping off."""
+        for helpers in (0, 2, 4):
+            with self.subTest(helpers=helpers):
+                kinds = [worker.relations_worker_kinds(n, helpers) for n in range(6)]
+                self.assertEqual(helpers, sum("decisions" in k for k in kinds))
+                self.assertTrue(all("relations" in k for k in kinds))
+
+
 class ClassifyNeverStarvesTest(unittest.TestCase):
     def test_something_takes_classify_extract_before_new_reads(self):
         """#1921: an endless read backlog must not starve classification."""

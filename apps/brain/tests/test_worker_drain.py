@@ -407,6 +407,29 @@ def test_readers_take_relations_and_fresh_intake(db: Any) -> None:
     assert other is not None and other["kind"] == "relations"
 
 
+def test_decisions_helpers_take_relations_first_and_never_a_held_job(db: Any) -> None:
+    """#520: a job held for later (private papers) is not taken by a helper either."""
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, lane, created_at, run_after) VALUES "
+        "('decisions', '{\"n\": \"held\"}', %s, now() - interval '3 days', now() + interval '1 day'), "
+        "('decisions', '{\"n\": \"free\"}', %s, now() - interval '2 days', now()), "
+        "('relations', '{}', %s, now(), now()), ('read_source', '{}', %s, now(), now())",
+        (MAIN_LANE,) * 4,
+    )
+    db.commit()
+    kinds = worker.DECISIONS_HELPER_KINDS
+    first = worker.claim_next_job(MAIN_LANE, kinds=kinds)
+    second = worker.claim_next_job(MAIN_LANE, kinds=kinds)
+    assert first is not None and first["kind"] == "relations"
+    assert second is not None and second["payload"] == {"n": "free"}
+    assert worker.claim_next_job(MAIN_LANE, kinds=kinds) is None
+    # The same sign of life as every other running job (#2516).
+    marks = db.execute(
+        "SELECT DISTINCT worker_id FROM cmap.job WHERE state = 'running'"
+    ).fetchall()
+    assert marks == [(worker.heartbeat.PROCESS_ID,)]
+
+
 def test_intake_ingest_claimed_before_older_read_backlog(db: Any) -> None:
     """#768: new mail becomes sources ahead of an older read_source backlog."""
     db.execute(

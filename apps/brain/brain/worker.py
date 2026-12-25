@@ -316,6 +316,8 @@ def claim_next_job(
         priority_kinds: tuple[str, ...] = ("read_source",)
     elif kinds == CLASSIFY_READER_KINDS:
         priority_kinds = ("classify_extract",)
+    elif kinds == DECISIONS_HELPER_KINDS:
+        priority_kinds = RELATIONS_KINDS
     else:
         priority_kinds = PRIORITY_KINDS
     priority_order = "(kind = ANY(%s)) DESC, " if prefer_priority else ""
@@ -809,6 +811,9 @@ READER_KINDS: tuple[str, ...] = ("read_source", "classify_extract")
 # source ever reached relations.
 CLASSIFY_READER_KINDS: tuple[str, ...] = ("classify_extract", "read_source")
 RELATIONS_KINDS: tuple[str, ...] = ("relations",)
+# A relations worker with nothing of its own to do takes a decisions job: one
+# worker alone needed three days for the backlog of 2026-12-25 (#520).
+DECISIONS_HELPER_KINDS: tuple[str, ...] = (*RELATIONS_KINDS, "decisions")
 # Linking has its own worker: on the main worker it waited behind a 45-minute
 # intake run after the 2026-12-08 release (#768).
 LINKER_KINDS: tuple[str, ...] = ("resolve",)
@@ -848,6 +853,11 @@ def scheduled_worker_kinds(readers: int) -> tuple[str, ...]:
     if readers:
         return tuple(k for k in SCHEDULED_KINDS if k != "intake_ingest")
     return SCHEDULED_KINDS
+
+
+def relations_worker_kinds(n: int, decisions_helpers: int) -> tuple[str, ...]:
+    """What relations worker ``n`` claims; the first ``decisions_helpers`` also help."""
+    return DECISIONS_HELPER_KINDS if n < decisions_helpers else RELATIONS_KINDS
 
 
 def main_worker_excludes(readers: int, relations_workers: int) -> tuple[str, ...]:

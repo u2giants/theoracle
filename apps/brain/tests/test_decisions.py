@@ -6,6 +6,7 @@ Synthetic fixtures only: no real names, emails or company records.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -17,6 +18,8 @@ import psycopg
 import pytest
 from conftest import fake_embeddings
 
+from brain import db as db_mod
+from brain import worker
 from brain.config import get_settings
 from brain.extract import decisions as dec
 from brain.intake.retract import retract_or_delete_source_data
@@ -360,6 +363,86 @@ def test_billing_refusal_stops_the_source_at_once(monkeypatch) -> None:
     with pytest.raises(dec.DecisionsError, match="over billing"):
         dec.extract_source("source")
     assert call.call_count == 1
+
+
+def _queue_decisions(db: Any, count: int, attempts: int = 0) -> None:
+    for n in range(count):
+        source_id = _source(db, f"helper-{n}")
+        _chunk(db, source_id, EXCEPTION_TEXT)
+        db.execute(
+            "INSERT INTO cmap.job (kind, payload, attempts) VALUES ('decisions', %s, %s)",
+            (json.dumps({"source_id": source_id}), attempts),
+        )
+    db.commit()
+
+
+@pytest.mark.parametrize("message", [
+    "decisions call not sent: today's stop of $36 for Muse through OpenRouter is reached",
+    "decisions call not sent: provider meta refuses calls over billing (HTTP 402)",
+])
+def test_a_helper_puts_a_refused_job_back_with_its_tries(models, db, monkeypatch, message) -> None:
+    """#520: the daily stop and a billing refusal, in a relations worker too."""
+    _queue_decisions(db, 1, attempts=2)
+    stop = threading.Event()
+
+    def refused(*_args: Any) -> None:
+        stop.set()
+        error = dec.DecisionsError(message)
+        error.http_status = 402  # type: ignore[attr-defined]
+        raise error
+
+    monkeypatch.setattr(dec, "_FUNCTIONS_READY_SQL", "true")
+    monkeypatch.setattr(dec, "call_model", refused)
+    monkeypatch.setattr(worker, "jobs_should_wait", lambda: False)
+    worker.run_worker(stop, kinds=worker.DECISIONS_HELPER_KINDS)
+    state, attempts, wait = db.execute(
+        "SELECT state, attempts, extract(epoch FROM run_after - now()) FROM cmap.job"
+    ).fetchone()
+    assert (state, attempts) == ("queued", 2)
+    assert 1400 <= wait <= 1500
+
+
+def test_five_decisions_jobs_at_once_need_one_connection_each(models, db, monkeypatch) -> None:
+    """#520: the main worker and four helpers stay inside the job pool.
+
+    With a single connection to share, a job that needed a second one while it
+    held the first would never finish.
+    """
+    _queue_decisions(db, 5)
+    together = threading.Barrier(5)
+
+    def answer(*_args: Any) -> tuple[list[dict[str, Any]], str]:
+        together.wait(timeout=20)  # all five wait for the model at the same time
+        return [_item()], "test/model"
+
+    monkeypatch.setattr(dec, "_FUNCTIONS_READY_SQL", "true")
+    monkeypatch.setattr(dec, "call_model", answer)
+    monkeypatch.setattr(worker, "jobs_should_wait", lambda: False)
+    with db_mod._SharedPool(
+        conninfo=str(get_settings().database_url), kwargs=db_mod.NETWORK_LIMITS,
+        min_size=1, max_size=1, timeout=20,
+        configure=db_mod._configure_connection, reset=db_mod._restore_session,
+    ) as single:
+        monkeypatch.setattr(db_mod, "_pool", single)
+        stop = threading.Event()
+        workers = [
+            threading.Thread(target=worker.run_worker, args=(stop, "main", worker.DECISIONS_HELPER_KINDS))
+            for _ in range(5)
+        ]
+        for thread in workers:
+            thread.start()
+        try:
+            for _ in range(300):
+                left = db.execute("SELECT count(*) FROM cmap.job WHERE state <> 'done'").fetchone()[0]
+                db.commit()
+                if not left or stop.wait(0.1):
+                    break
+        finally:
+            stop.set()
+            for thread in workers:
+                thread.join(timeout=30)
+    assert db.execute("SELECT DISTINCT state, attempts FROM cmap.job").fetchall() == [("done", 1)]
+    assert len(_records(db)) == 5
 
 
 def test_unquoted_decision_dropped(models, db, monkeypatch) -> None:
