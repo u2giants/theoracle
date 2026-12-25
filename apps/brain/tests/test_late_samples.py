@@ -57,6 +57,22 @@ def test_licensor_and_our_revision_are_named() -> None:
     assert ls.judge(ours, read(d(18)), DAYS).step == "our_revision"
 
 
+def test_every_cause_the_owner_asked_about_can_be_named() -> None:
+    """Owner ruling 2026-12-24 (docs/owner-rulings.md, #2197): Oracle must say whether the
+    factory, the licensor or our own design files and changes held a sample up. Never answer
+    a review finding by removing one of these causes; change the allowed days instead."""
+    ours = sample(d(24), approved=d(18), submissions=2,
+                  reviews=[(d(1), d(3)), (d(17), d(18))], revisions=[(d(3), d(17))])
+    named = {
+        ls.judge(sample(d(24)), read(d(4)), DAYS).step,
+        ls.judge(sample(d(24), approved=d(18)), read(d(18)), DAYS).step,
+        ls.judge(sample(d(28)), read(d(23)), DAYS).step,
+        ls.judge(ours, read(d(18)), DAYS).step,
+    }
+    assert named == {"factory", "licensor_approval", "files_sent", "our_revision"}
+    assert named <= set(ls.STEP_WORDS)  # and each can be told to a person
+
+
 def test_files_within_the_agreed_days_are_shown_and_not_called_late() -> None:
     sent = d(3) + timedelta(days=ls.FILES_ALLOWED_DAYS)
     verdict = ls.judge(sample(d(24)), read(sent), DAYS)
