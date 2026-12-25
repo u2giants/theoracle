@@ -1,20 +1,17 @@
-"""In-memory alias, lexical, and entity-vector indexes for fast entity linking (#768)."""
+"""In-memory alias and lexical indexes, and nearest entities, for entity linking (#768)."""
 
 from __future__ import annotations
 
 import logging
 import struct
-import threading
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import psycopg
 
-from brain.config import Settings, get_settings
 from brain.extract.normalize import normalize_name
-from brain.questions import pause_job_thread
 from brain.text_util import simplified_fold
 
 logger = logging.getLogger(__name__)
@@ -171,9 +168,6 @@ class ResolveIndex:
         self.alias_map: dict[tuple[str, str], str] = {}
         self.compact_map: dict[tuple[str, str], list[str]] = defaultdict(list)
         self.entity_meta: dict[str, tuple[str, str, str | None]] = {}
-        # (type, described_at_count): a name's vector changes only when it is
-        # described. Recounts and renames must not reload it (#1920).
-        self.entity_vector_version: dict[str, tuple[str, Any]] = {}
         self.entity_counts: dict[str, int] = defaultdict(int)
         self.person_entities: list[tuple[str, str]] = []
         self.entity_keys: dict[str, set[str]] = defaultdict(set)
@@ -183,15 +177,14 @@ class ResolveIndex:
     def load(cls, conn: psycopg.Connection) -> ResolveIndex:
         index = cls()
         entities = conn.execute(
-            "SELECT id::text, entity_type, canonical_name, description, described_at_count "
+            "SELECT id::text, entity_type, canonical_name, description "
             "FROM cmap.entity"
         ).fetchall()
-        for eid, etype, name, desc, described_at_count in entities:
+        for eid, etype, name, desc in entities:
             eid_s = str(eid)
             et_s = str(etype)
             name_s = str(name)
             index.entity_meta[eid_s] = (et_s, name_s, desc)
-            index.entity_vector_version[eid_s] = (et_s, described_at_count)
             index.entity_counts[et_s] += 1
             if et_s == "Person":
                 index.person_entities.append((eid_s, name_s))
@@ -324,152 +317,39 @@ def fetch_mention_vectors(
     return out
 
 
-class EntityVectorCache:
-    """Process-wide normalized float16 matrix of entity embeddings per ``entity_type``."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._by_id: dict[str, tuple[str, Any, np.ndarray | None]] = {}
-        self._type_dirty: set[str] = set()
-        self._type_matrices: dict[str, tuple[list[str], np.ndarray]] = {}
-
-    def sync(
-        self, conn: psycopg.Connection, live_entities: dict[str, tuple[str, Any]]
-    ) -> None:
-        """Incrementally drop deleted entities and fetch new or re-described embeddings."""
-        with self._lock:
-            stale = [eid for eid in self._by_id if eid not in live_entities]
-            for eid in stale:
-                etype, _, _ = self._by_id.pop(eid)
-                self._type_dirty.add(etype)
-
-            to_fetch = [
-                eid
-                for eid, (etype, version) in live_entities.items()
-                if eid not in self._by_id
-                or self._by_id[eid][0] != etype
-                or self._by_id[eid][1] != version
-            ]
-
-        if not to_fetch:
-            return
-
-        fetched: dict[str, np.ndarray] = {}
-        chunk_size = 5000
-        use_halfvec = True
-        for start in range(0, len(to_fetch), chunk_size):
-            # A full load is 75 chunks; let a question in flight go first.
-            pause_job_thread()
-            batch = to_fetch[start : start + chunk_size]
-            if use_halfvec:
-                try:
-                    with conn.cursor(binary=True) as cur:
-                        cur.execute(
-                            "SELECT id::text, embedding::halfvec FROM cmap.entity "
-                            "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
-                            (batch,),
-                        )
-                        for eid, buf in cur.fetchall():
-                            vec = parse_halfvec_binary(buf)
-                            if vec is not None:
-                                fetched[str(eid)] = vec.astype(np.float16)
-                    continue
-                except psycopg.Error:
-                    conn.rollback()
-                    use_halfvec = False
-            rows = conn.execute(
-                "SELECT id::text, embedding::text FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
-                (batch,),
-            ).fetchall()
-            for eid, raw in rows:
-                vec = _parse_text_vector(str(raw))
-                if vec is not None:
-                    fetched[str(eid)] = vec.astype(np.float16)
-
-        with self._lock:
-            for eid in to_fetch:
-                meta = live_entities.get(eid)
-                if meta is None:
-                    continue
-                etype, version = meta
-                vec_f16 = fetched.get(eid)
-                old = self._by_id.get(eid)
-                if old is not None and old[0] != etype:
-                    self._type_dirty.add(old[0])
-                self._by_id[eid] = (etype, version, vec_f16)
-                self._type_dirty.add(etype)
-
-    def add_vectors(
-        self, entries: Iterable[tuple[str, str, Any, np.ndarray]]
-    ) -> None:
-        with self._lock:
-            for eid, etype, version, vec in entries:
-                self._by_id[eid] = (etype, version, vec.astype(np.float16))
-                self._type_dirty.add(etype)
-
-    def _matrix_for(self, entity_type: str) -> tuple[list[str], np.ndarray] | None:
-        with self._lock:
-            if entity_type not in self._type_dirty and entity_type in self._type_matrices:
-                return self._type_matrices[entity_type]
-            items = [
-                (eid, entry[2])
-                for eid, entry in self._by_id.items()
-                if entry[0] == entity_type and entry[2] is not None
-            ]
-            self._type_dirty.discard(entity_type)
-            if not items:
-                self._type_matrices.pop(entity_type, None)
-                return None
-            ids = [eid for eid, _ in items]
-            mat = np.stack([vec for _, vec in items], axis=0).astype(np.float32)
-            self._type_matrices[entity_type] = (ids, mat)
-            return ids, mat
-
-    def shortlist_batch(
-        self, entity_type: str, mention_vecs: np.ndarray, k: int
-    ) -> list[list[str]]:
-        """Return top-``k`` entity IDs per row in ``mention_vecs`` by cosine."""
-        if mention_vecs.size == 0:
-            return []
-        pair = self._matrix_for(entity_type)
-        if pair is None:
-            return [[] for _ in range(mention_vecs.shape[0])]
-        ids, mat = pair
-        scores = mention_vecs @ mat.T
-        n_entities = len(ids)
-        take = min(k, n_entities)
-        out: list[list[str]] = []
-        if take == n_entities:
-            for row in scores:
-                order = np.argsort(-row, kind="stable")
-                out.append([ids[i] for i in order])
-            return out
-        top_idx = np.argpartition(-scores, kth=take - 1, axis=1)[:, :take]
-        for row_idx, idxs in enumerate(top_idx):
-            row_scores = scores[row_idx, idxs]
-            order = np.argsort(-row_scores, kind="stable")
-            out.append([ids[int(idxs[j])] for j in order])
-        return out
+# Entries the binary index offers per name; exact distance then ranks them.
+# On nine production names 400 held 222 of the 225 nearest, 200 held 215
+# (2026-12-24).
+NEAREST_POOL = 400
 
 
-_VECTOR_CACHES: dict[str, EntityVectorCache] = {}
-_VECTOR_CACHE_LOCK = threading.Lock()
+def nearest_entities(
+    conn: psycopg.Connection, mention_id: str, entity_type: str, k: int
+) -> list[tuple[str, str, Any]]:
+    """The ``k`` entities of one type nearest a mention: id, name, description.
 
-
-def drop_entity_vector_caches() -> None:
-    """A re-embed rewrites vectors without changing their version."""
-    with _VECTOR_CACHE_LOCK:
-        _VECTOR_CACHES.clear()
-
-
-def get_entity_vector_cache(settings: Settings | None = None) -> EntityVectorCache:
-    """Process-wide entity embedding cache keyed by configured database URL."""
-    cfg = settings if settings is not None else get_settings()
-    key = cfg.database_url or ""
-    with _VECTOR_CACHE_LOCK:
-        cache = _VECTOR_CACHES.get(key)
-        if cache is None:
-            cache = EntityVectorCache()
-            _VECTOR_CACHES[key] = cache
-        return cache
+    Only a few hundred of a run's 5,000 names get this far. Loading every
+    entity vector for them took 18-50 minutes, and each restart began again
+    (#1920). The binary index picks the pool, as it does for questions.
+    """
+    with conn.transaction():
+        conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+        conn.execute(f"SET LOCAL hnsw.ef_search = {NEAREST_POOL}")
+        rows = conn.execute(
+            "WITH v AS MATERIALIZED ("
+            "SELECT embedding FROM cmap.mention WHERE id = %(mention)s"
+            "), pool AS MATERIALIZED ("
+            "SELECT e.id, e.canonical_name, e.description, e.embedding "
+            "FROM cmap.entity e WHERE e.entity_type = %(type)s AND e.embedding IS NOT NULL "
+            "ORDER BY binary_quantize(e.embedding)::bit(1024) "
+            "<~> binary_quantize((SELECT embedding FROM v))::bit(1024) LIMIT %(pool)s"
+            ") SELECT id::text, canonical_name, description FROM pool "
+            "ORDER BY embedding <=> (SELECT embedding FROM v), id LIMIT %(k)s",
+            {
+                "mention": mention_id,
+                "type": entity_type,
+                "pool": NEAREST_POOL,
+                "k": k,
+            },
+        ).fetchall()
+    return [(str(row[0]), str(row[1]), row[2]) for row in rows]

@@ -1356,8 +1356,6 @@ def test_a_gone_candidate_or_mention_is_skipped(db: Any, frontier_env) -> None:
             (gone_mention, kept_id, False, "gone mention"),
             (linked, kept_id, True, "both exist"),
         ],
-        {},
-        MagicMock(),
         MagicMock(),
         None,
         set(),
@@ -1618,8 +1616,6 @@ def test_a_gone_mention_leaves_no_record_or_alias(db: Any, frontier_env) -> None
             (gone("room booking"), [mention(follower, "room booking")]),
         ],
         [],
-        {},
-        MagicMock(),
         MagicMock(),
         None,
         set(),
@@ -1648,7 +1644,7 @@ def test_a_mention_linked_meanwhile_is_left_alone(db: Any, frontier_env) -> None
     )
     stats: dict[str, int] = {}
     resolve_mod._commit_wave(
-        [], [(leader, [])], [], {}, MagicMock(), MagicMock(), None, set(), stats
+        [], [(leader, [])], [], MagicMock(), None, set(), stats
     )
     db.commit()
     assert stats == {}

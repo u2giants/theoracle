@@ -8,10 +8,9 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from brain import reembed
 from brain.config import get_settings
 from brain.resolve import parties, resolve
-from brain.resolve.index import EntityVectorCache, ResolveIndex, get_entity_vector_cache
+from brain.resolve.index import nearest_entities
 
 
 class _Result:
@@ -82,51 +81,59 @@ def test_an_item_withdrawn_between_the_two_reads_keeps_no_text() -> None:
     assert parties._SCANNED == {}
 
 
-class _Vectors:
-    def __init__(self) -> None:
-        self.asked: list[list[str]] = []
+def test_the_nearest_entities_come_from_the_index_in_exact_order(db: Any) -> None:
+    """#1920: linking asks for one name's neighbours instead of loading them all."""
+    rng = np.random.default_rng(7)
 
-    def cursor(self, binary: bool = False) -> Any:
-        outer = self
+    def vec() -> str:
+        return "[" + ",".join(f"{x:.5f}" for x in rng.normal(size=1024)) + "]"
 
-        class _Cursor:
-            def __enter__(self) -> Any:
-                return self
+    source = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+        "VALUES ('text', 't', 'near/t', 'sha-near', 1) RETURNING id"
+    ).fetchone()[0]
+    chunk = db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 't', 1) RETURNING id",
+        (source,),
+    ).fetchone()[0]
+    mention = db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
+        "quote, embedding) VALUES (%s, 'System', 'X', 'x', 'q', %s::vector) RETURNING id::text",
+        (chunk, vec()),
+    ).fetchone()[0]
+    for n in range(120):
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, embedding) "
+            "VALUES (%s, %s, %s::vector)",
+            ("System" if n % 2 else "Vendor", f"E{n}", None if n == 1 else vec()),
+        )
+    exact = [
+        row[0]
+        for row in db.execute(
+            "SELECT id::text FROM cmap.entity WHERE entity_type = 'System' "
+            "AND embedding IS NOT NULL ORDER BY embedding <=> "
+            "(SELECT embedding FROM cmap.mention WHERE id = %s) LIMIT 25",
+            (mention,),
+        ).fetchall()
+    ]
+    assert [row[0] for row in nearest_entities(db, mention, "System", 25)] == exact
 
-            def __exit__(self, *exc: Any) -> None:
-                return None
+    db.execute("SET LOCAL enable_seqscan = off")
+    db.execute("SET LOCAL enable_bitmapscan = off")
+    db.execute("SET LOCAL enable_sort = off")
+    asked: list[Any] = []
 
-            def execute(self, sql: str, params: Any) -> None:
-                outer.asked.append(list(params[0]))
+    class _Explain:
+        transaction = db.transaction
 
-            def fetchall(self) -> list[Any]:
-                return []
+        def execute(self, sql: str, params: Any = None) -> Any:
+            if params is not None:
+                asked.append(db.execute("EXPLAIN " + sql, params).fetchall())
+            return db.execute(sql, params)
 
-        return _Cursor()
-
-
-def test_a_vector_is_loaded_again_only_when_the_name_is_described() -> None:
-    cache, conn = EntityVectorCache(), _Vectors()
-    cache.sync(conn, {"e1": ("Person", None), "e2": ("Person", 3)})
-    cache.add_vectors([("e2", "Person", 3, np.ones(4, dtype=np.float32))])
-    cache.sync(conn, {"e1": ("Person", None), "e2": ("Person", 3)})
-    assert conn.asked == [["e1", "e2"]]
-    cache.sync(conn, {"e1": ("Person", 2), "e2": ("Person", 3)})
-    assert conn.asked[-1] == ["e1"]
-
-
-def test_names_created_by_linking_are_not_loaded_again(db) -> None:
-    """What linking puts in the cache must match what the next load expects."""
-    db.execute(
-        "INSERT INTO cmap.entity (entity_type, canonical_name) VALUES ('Person', 'Ann')"
-    )
-    index = ResolveIndex.load(db)
-    (eid,), = [(e,) for e in index.entity_vector_version]
-    assert index.entity_vector_version[eid] == ("Person", None)
-    cache, conn = EntityVectorCache(), _Vectors()
-    cache.add_vectors([(eid, "Person", None, np.ones(4, dtype=np.float32))])
-    cache.sync(conn, index.entity_vector_version)
-    assert conn.asked == []
+    assert [row[0] for row in nearest_entities(_Explain(), mention, "System", 25)] == exact
+    assert "entity_embedding_bq_hnsw_idx" in str(asked)
 
 
 class _Mentions:
@@ -178,14 +185,3 @@ def test_a_failed_batch_is_taken_again_by_its_retry(monkeypatch: pytest.MonkeyPa
         with pytest.raises(RuntimeError):
             resolve.run_resolve(get_settings())
     assert taken == [["0001", "0250"], ["0001", "0250"]]
-
-
-def test_a_full_re_embed_drops_the_cached_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A new embedding model rewrites vectors without changing their version."""
-    monkeypatch.setattr(reembed, "run_reembed", lambda *a, **k: {})
-    monkeypatch.setattr(reembed, "_merge_payload", lambda *a: None)
-    before = get_entity_vector_cache()
-    reembed.handle_reembed({"id": 1, "payload": {"missing_only": True}})
-    assert get_entity_vector_cache() is before
-    reembed.handle_reembed({"id": 2, "payload": {}})
-    assert get_entity_vector_cache() is not before

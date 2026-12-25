@@ -78,10 +78,9 @@ from brain.lang import detect_language
 from brain.llm import is_non_retryable_exception
 from brain.questions import pause_job_thread
 from brain.resolve.index import (
-    EntityVectorCache,
     ResolveIndex,
     fetch_mention_vectors,
-    get_entity_vector_cache,
+    nearest_entities,
 )
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -728,18 +727,7 @@ def _shortlist(
         ).fetchall()
     if not mention.has_embedding:
         return []
-    # The mention's vector is a scalar subquery so the entity embedding index
-    # can order the scan (a joined column cannot); the iterative scan may
-    # return rows slightly out of order, so they are re-sorted.
-    return conn.execute(
-        "WITH near AS MATERIALIZED ("
-        "SELECT e.id, e.canonical_name, e.description, "
-        "e.embedding <=> (SELECT embedding FROM cmap.mention WHERE id = %s) AS distance "
-        "FROM cmap.entity e WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
-        "ORDER BY distance LIMIT %s"
-        ") SELECT id, canonical_name, description FROM near ORDER BY distance",
-        (mention.id, mention.entity_type, SHORTLIST_K),
-    ).fetchall()
+    return nearest_entities(conn, mention.id, mention.entity_type, SHORTLIST_K)
 
 
 def _past_decisions(conn: psycopg.Connection, mention: Mention) -> dict[str, bool]:
@@ -1102,7 +1090,6 @@ def _describe_conn(
 def _describe(  # noqa: C901 - over the limit before the check existed
     conn: psycopg.Connection | None,
     frontier: _Frontier,
-    vec_cache: EntityVectorCache | None = None,
 ) -> int:
     """Rewrite description and canonical name for entities with ≥3 mentions.
 
@@ -1303,21 +1290,6 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                         )
                 wconn.commit()
 
-            if vec_cache is not None and updated_rows:
-                vec_by_id = dict(zip(eids_u, vectors, strict=True))
-                cache_entries = []
-                for uid, utype, ucount in updated_rows:
-                    raw_v = vec_by_id.get(str(uid))
-                    if raw_v is not None:
-                        arr = np.asarray(raw_v, dtype=np.float32)
-                        norm = float(np.linalg.norm(arr))
-                        if norm:
-                            cache_entries.append(
-                                (str(uid), str(utype), ucount, arr / norm)
-                            )
-                if cache_entries:
-                    vec_cache.add_vectors(cache_entries)
-
             # An empty answer leaves its entity waiting, so it is not progress.
             written += sum(1 for row in updated_rows if row[2])
         if cap_exc is not None:
@@ -1438,9 +1410,7 @@ def _commit_wave(
     assignments: list[tuple[Mention, str, str]],
     new_items: list[tuple[Mention, list[Mention]]],
     decision_rows: list[tuple[str, str, bool, str]],
-    mention_vecs: dict[str, np.ndarray],
     index: ResolveIndex,
-    vec_cache: EntityVectorCache,
     corrections: Corrections,
     touched: set[str],
     stats: dict[str, int],
@@ -1546,7 +1516,7 @@ def _commit_wave(
                     ),
                 )
 
-            created_meta: list[tuple[Mention, list[Mention], str, str, str, Any]] = []
+            created_meta: list[tuple[Mention, str, str, str]] = []
             if remaining_new:
                 ords = list(range(len(remaining_new)))
                 etypes = [m.entity_type for m, _ in remaining_new]
@@ -1567,19 +1537,17 @@ def _commit_wave(
                     "AS q(ord, entity_type, canonical_name, description, mention_id) "
                     "LEFT JOIN cmap.mention m ON m.id = q.mention_id "
                     "ORDER BY q.ord "
-                    "RETURNING id::text, described_at_count",
+                    "RETURNING id::text",
                     (ords, etypes, cnames, descs, mids),
                 ).fetchall()
-                for (leader, followers), cname, desc, (new_id, dcount) in zip(
+                for (leader, followers), cname, desc, (new_id,) in zip(
                     remaining_new, cnames, descs, inserted, strict=True
                 ):
                     new_id_s = str(new_id)
                     kept_assignments.append((leader, "new", new_id_s))
                     for f in followers:
                         kept_assignments.append((f, "alias", new_id_s))
-                    created_meta.append(
-                        (leader, followers, new_id_s, cname, desc, dcount)
-                    )
+                    created_meta.append((leader, new_id_s, cname, desc))
 
             if kept_assignments:
                 conn.execute(
@@ -1623,14 +1591,8 @@ def _commit_wave(
             release_entity_write_lock(conn)
 
     # Update in-memory caches and stats only after commit succeeded.
-    vec_entries: list[tuple[str, str, Any, np.ndarray]] = []
-    for leader, _followers, new_id_s, cname, desc, dcount in created_meta:
+    for leader, new_id_s, cname, desc in created_meta:
         index.add_entity(new_id_s, leader.entity_type, cname, desc)
-        mvec = mention_vecs.get(leader.id)
-        if mvec is not None:
-            vec_entries.append((new_id_s, leader.entity_type, dcount, mvec))
-    if vec_entries:
-        vec_cache.add_vectors(vec_entries)
 
     for m, rule, eid in kept_assignments:
         touched.add(eid)
@@ -1703,8 +1665,6 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
         if not mentions:
             return 0
         index = ResolveIndex.load(conn)
-        vec_cache = get_entity_vector_cache(cfg)
-        vec_cache.sync(conn, index.entity_vector_version)
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
         phase2_pairs = list(
@@ -1757,9 +1717,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                 deterministic[start : start + 1000],
                 [],
                 [],
-                {},
                 index,
-                vec_cache,
                 corrections,
                 touched,
                 stats,
@@ -1902,25 +1860,18 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                     else:
                         regular_items.append((leader, followers))
 
-                # Vector shortlist per entity_type for regular items with stored embeddings.
-                vec_by_type: dict[str, tuple[list[int], list[np.ndarray]]] = {}
-                for pos, (leader, _) in enumerate(regular_items):
-                    mv = mention_vecs.get(leader.id)
-                    if mv is not None:
-                        bucket = vec_by_type.setdefault(
-                            leader.entity_type, ([], [])
-                        )
-                        bucket[0].append(pos)
-                        bucket[1].append(mv)
+                # Vector shortlist for regular items with stored embeddings.
                 shortlists_by_pos: dict[int, list[str]] = {}
-                for vec_etype, (v_positions, v_rows) in vec_by_type.items():
-                    batch_shortlists = vec_cache.shortlist_batch(
-                        vec_etype, np.stack(v_rows, axis=0), SHORTLIST_K
-                    )
-                    for pos, cids in zip(
-                        v_positions, batch_shortlists, strict=True
-                    ):
-                        shortlists_by_pos[pos] = cids
+                with get_pool().connection() as sconn:
+                    for pos, (leader, _) in enumerate(regular_items):
+                        if leader.has_embedding:
+                            pause_job_thread()
+                            shortlists_by_pos[pos] = [
+                                row[0]
+                                for row in nearest_entities(
+                                    sconn, leader.id, leader.entity_type, SHORTLIST_K
+                                )
+                            ]
 
                 # Score name_part_items and regular_items via batched name_vectors_for.
                 score_mentions: list[Mention] = []
@@ -2164,9 +2115,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                 wave_assignments,
                 wave_new,
                 wave_decisions,
-                mention_vecs,
                 index,
-                vec_cache,
                 corrections,
                 touched,
                 stats,
@@ -2236,9 +2185,8 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
         _walk_after.update(walked)
         raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
-    vec_cache = get_entity_vector_cache(cfg)
     try:
-        stats["described"] = _describe(None, frontier, vec_cache=vec_cache)
+        stats["described"] = _describe(None, frontier)
     except FrontierCapReached as exc:
         stats["described"] = exc.described
         # The names are linked and what was described is saved. Failing here also
