@@ -2002,6 +2002,19 @@ def _claim_sibling_message_jobs(
     return claimed_jobs
 
 
+@dataclass
+class _SiblingJob:
+    """One borrowed sibling job whose windows ride in the primary batch."""
+
+    job_id: Any
+    source_id: str
+    resuming: bool
+    chunk_ids: list[str]
+    drops: dict[str, int]
+    generation: tuple[str | None]
+    claimed: _IdentityIndex
+
+
 def _finish_sibling_job(job_id: Any, *, requeue: bool = False) -> None:
     with get_pool().connection() as conn:
         if requeue:
@@ -2017,6 +2030,14 @@ def _finish_sibling_job(job_id: Any, *, requeue: bool = False) -> None:
                 (job_id,),
             )
         conn.commit()
+
+
+def _settle_sibling(
+    open_siblings: dict[str, Any], job_id: Any, *, requeue: bool
+) -> None:
+    """Finish or requeue a borrowed job and take it off the open list."""
+    _finish_sibling_job(job_id, requeue=requeue)
+    open_siblings.pop(str(job_id), None)
 
 
 def _failed_last(
@@ -2210,17 +2231,12 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                 drops_by_chunk: dict[str, dict[str, int]] = {
                     cid: primary_drops for cid, _w in pending
                 }
-                sibling_meta: list[
-                    tuple[
-                        Any, str, bool, list[str], dict[str, int], tuple[str | None], _IdentityIndex
-                    ]
-                ] = []
+                siblings: list[_SiblingJob] = []
                 for sib_jid, sib_sid, first_chunk in sibling_jobs:
                     _sk, sib_chunks = _load_chunks(sib_sid)
                     sib_generation = (sib_chunks[0][0] if sib_chunks else None,)
                     if sib_generation[0] != first_chunk:
-                        _finish_sibling_job(sib_jid, requeue=False)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                        _settle_sibling(unsettled_siblings, sib_jid, requeue=False)
                         continue
                     sib_mentions = _load_mentions(sib_sid)
                     sib_done = _load_done(sib_sid, prompt_hash)
@@ -2228,12 +2244,10 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     if window_cap is not None and (
                         len(combined_pending) + len(sib_pending) > window_cap
                     ):
-                        _finish_sibling_job(sib_jid, requeue=True)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                        _settle_sibling(unsettled_siblings, sib_jid, requeue=True)
                         continue
                     if not sib_done and not _still_current(sib_sid, sib_generation):
-                        _finish_sibling_job(sib_jid, requeue=False)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                        _settle_sibling(unsettled_siblings, sib_jid, requeue=False)
                         continue
                     sib_claimed = _load_identity_index(sib_sid, sib_done, prompt_hash)
                     sib_drops = dict.fromkeys(DROP_REASONS, 0)
@@ -2243,15 +2257,15 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                         claimed_map[scid] = sib_claimed
                         drops_by_chunk[scid] = sib_drops
                         sib_cids.append(scid)
-                    sibling_meta.append(
-                        (
-                            sib_jid,
-                            sib_sid,
-                            bool(sib_done),
-                            sib_cids,
-                            sib_drops,
-                            sib_generation,
-                            sib_claimed,
+                    siblings.append(
+                        _SiblingJob(
+                            job_id=sib_jid,
+                            source_id=sib_sid,
+                            resuming=bool(sib_done),
+                            chunk_ids=sib_cids,
+                            drops=sib_drops,
+                            generation=sib_generation,
+                            claimed=sib_claimed,
                         )
                     )
 
@@ -2278,44 +2292,33 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                 if b_cap is not None:
                     cap_error = b_cap
 
-                for (
-                    sib_jid,
-                    sib_sid,
-                    sib_resuming,
-                    sib_cids,
-                    sib_drops,
-                    sib_generation,
-                    sib_claimed,
-                ) in sibling_meta:
-                    if any(scid in rem_ids for scid in sib_cids):
-                        _finish_sibling_job(sib_jid, requeue=True)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                for sib in siblings:
+                    if any(scid in rem_ids for scid in sib.chunk_ids):
+                        _settle_sibling(unsettled_siblings, sib.job_id, requeue=True)
                         continue
                     _record_drop_reasons(
-                        sib_sid,
-                        sib_drops,
-                        resuming=sib_resuming,
-                        generation=sib_generation,
+                        sib.source_id,
+                        sib.drops,
+                        resuming=sib.resuming,
+                        generation=sib.generation,
                     )
-                    sib_state = finish_source(sib_sid, generation=sib_generation)
+                    sib_state = finish_source(sib.source_id, generation=sib.generation)
                     if sib_state is None:
-                        _finish_sibling_job(sib_jid, requeue=False)
-                        unsettled_siblings.pop(str(sib_jid), None)
+                        _settle_sibling(unsettled_siblings, sib.job_id, requeue=False)
                         continue
                     if sib_state == "read":
-                        _drop_stale(sib_claimed)
+                        _drop_stale(sib.claimed)
                     source_chain_ended(
-                        sib_sid,
+                        sib.source_id,
                         failed=(sib_state == "failed"),
-                        resolve=_resolve_interview_answer(sib_sid),
-                        generation=sib_generation,
+                        resolve=_resolve_interview_answer(sib.source_id),
+                        generation=sib.generation,
                     )
                     if sib_state != "failed":
                         any_sibling_succeeded = True
-                        after_source_relations(sib_sid)
-                        _after_decisions(sib_sid)
-                    _finish_sibling_job(sib_jid, requeue=False)
-                    unsettled_siblings.pop(str(sib_jid), None)
+                        after_source_relations(sib.source_id)
+                        _after_decisions(sib.source_id)
+                    _settle_sibling(unsettled_siblings, sib.job_id, requeue=False)
             except Exception:
                 # Tokens already spent are recorded even when a refusal ends the job.
                 record_job_usage(job.get("id"), counters.usage)
