@@ -444,7 +444,7 @@ def _store(conn: Any, insights: list[Insight], kinds: tuple[str, ...]) -> int:
 def refresh_insights() -> dict[str, int]:
     """Recount every kind that needs no model."""
     with get_pool().connection() as conn:
-        flows = load_main_flows(conn)
+        flows = load_main_flows(conn, unchecked_files=True)
         facts = _step_facts(conn, flows)
         problems = _step_problems(conn, {e for f in facts.values() for e in f.step_entities})
         insights = [

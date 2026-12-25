@@ -29,6 +29,7 @@ PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
 VERSION = "1"  # stored with each verdict; raise it when the question changes
+BY_HAND = "hand"  # the version of a verdict a person gave; it always wins
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
 
@@ -179,6 +180,18 @@ def verdict(texts: list[str]) -> str:
     return PASSED if readable(texts) else UNREADABLE
 
 
+def check_new_text(source_id: str, texts: list[str]) -> str:
+    """The verdict on text just read; a file a person passed is not judged again."""
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT file_check FROM cmap.source WHERE id = %s::uuid AND file_check_version = %s",
+            (source_id, BY_HAND),
+        ).fetchone()
+    return PASSED if row and row[0] == PASSED else verdict(texts)
+
+
 def record_check(source_id: str, checked: str | None) -> None:
     """Keep what the check said; ``None`` (nothing to read) means not checked."""
     from brain.db import get_pool  # noqa: PLC0415
@@ -186,8 +199,9 @@ def record_check(source_id: str, checked: str | None) -> None:
     with get_pool().connection() as conn:
         conn.execute(
             "UPDATE cmap.source SET file_check = %s, file_check_version = %s, "
-            "file_check_at = now() WHERE id = %s::uuid",
-            (checked, VERSION if checked else None, source_id),
+            "file_check_at = now() WHERE id = %s::uuid "
+            "AND file_check_version IS DISTINCT FROM %s",
+            (checked, VERSION if checked else None, source_id, BY_HAND),
         )
         conn.commit()
 
@@ -240,6 +254,7 @@ def closed_as_private(source_id: str) -> bool:
 
 __all__ = [
     "BUSINESS",
+    "BY_HAND",
     "CHECKED_ORIGINS",
     "CRITERIA",
     "IDENTITY",
@@ -251,6 +266,7 @@ __all__ = [
     "VERSION",
     "PrivateCheckUnavailableError",
     "PrivatePaperError",
+    "check_new_text",
     "closed_as_private",
     "excerpt",
     "readable",

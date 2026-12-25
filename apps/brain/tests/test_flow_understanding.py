@@ -164,6 +164,25 @@ def test_withdrawn_and_hidden_sources_leave_the_process(db: Any) -> None:
     assert fu.load_main_flows(db) == []
 
 
+def test_the_file_switch_hides_a_step_from_readers_not_from_stored_findings(db: Any) -> None:
+    """#2047: turning it on must not clear a stored gap or finding."""
+    from brain.gaps import find_gaps
+
+    flow = make_flow(db, "Order entry", [{"name": "Check the order"}, {"name": "Enter it"}])
+    db.execute(
+        "UPDATE cmap.source SET origin = 'email', provider_item_type = 'attachment' "
+        "WHERE id = %s",
+        (flow["source"],),
+    )
+    stored = fu.load_main_flows(db, unchecked_files=True)
+    gaps = [g.key for g in find_gaps(db)]
+    assert gaps and fu.load_main_flows(db) == stored
+    db.execute("UPDATE cmap.worker_setting SET hide_unchecked_files = true")  # rolled back
+    assert fu.load_main_flows(db) == []
+    assert fu.load_main_flows(db, unchecked_files=True) == stored
+    assert [g.key for g in find_gaps(db)] == gaps
+
+
 def test_flow_pages_api(db: Any, client: Any, user_headers: dict[str, str]) -> None:
     flow = make_flow(
         db,

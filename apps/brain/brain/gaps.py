@@ -272,7 +272,7 @@ def _people_gaps(conn: Any) -> Iterable[Gap]:
 
 
 def find_gaps(conn: Any) -> list[Gap]:
-    flows = load_main_flows(conn)
+    flows = load_main_flows(conn, unchecked_files=True)
     owned = _owned(conn, [f["process_entity_id"] for f in flows])
     return [
         *(g for flow in flows for g in _flow_gaps(flow, owned)),
@@ -439,7 +439,7 @@ def refresh_coverage_scores(now: datetime | None = None) -> dict[str, int]:
     today = (now or datetime.now(UTC)).date()
     with get_pool().connection() as conn:
         by_function: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for flow in load_main_flows(conn):
+        for flow in load_main_flows(conn, unchecked_files=True):
             if flow["function"]:
                 by_function[flow["function"]["id"]].append(flow)
         holes: dict[str, int] = defaultdict(int)

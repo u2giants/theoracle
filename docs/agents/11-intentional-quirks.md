@@ -344,8 +344,8 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   is stored. Business royalty, sales and audit reports must still pass (Q111).
 - A new file is removed and leaves the gap `private_paper:<kind>`. A file that already has passages is closed
   instead: `restricted`, nobody allowed, `quarantine_reason = 'private_paper'`, `file_check = 'private'`. The same
-  bytes in another message never open it. To open a wrongly closed file, set `file_check = 'passed'` together
-  with the scope, or it is closed again.
+  bytes in another message never open it. To open a wrongly closed file, set `file_check = 'passed'` and
+  `file_check_version = 'hand'` with the scope, or it is closed again. A pass given by hand always wins.
 - `cmap.source.file_check` keeps the answer. `unreadable` (broken or almost no text) is never `passed`, and
   short words on a picture end there too. That is intended. `NULL` means not checked. A file read before the
   check is checked before its passages are used for names, relations or decisions.

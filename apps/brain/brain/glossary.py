@@ -79,7 +79,7 @@ def _load_passages(conn: Any) -> list[dict[str, str]]:
 
 def _load_disagreements(conn: Any) -> list[dict[str, Any]]:
     # The glossary is shared, so both documents must be open to everyone (#2081).
-    visible, params = source_visible_sql("s")
+    visible, params = source_visible_sql("s", unchecked_files=True)
     rows = conn.execute(
         "SELECT c.summary, array_agg(DISTINCT ch.source_id::text) "
         "FROM cmap.contradiction c "

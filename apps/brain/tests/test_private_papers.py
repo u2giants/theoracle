@@ -261,6 +261,19 @@ def test_stored_files_are_counted_first_and_marked_only_when_asked(
     assert check_stored(10, write=True) == {}
 
 
+def test_a_file_a_person_passed_is_not_judged_again(
+    db: Any, storage: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = _read(db, storage, monkeypatch, REPORTS["sales"])
+    db.execute("UPDATE cmap.source SET file_check_version = 'hand' WHERE id = %s::uuid", (sid,))
+    db.commit()
+    seen.clear()
+    storage.upload("p/paper.txt", PAPERS["unsure"].encode(), "text/plain")
+    handle_read_source({"id": None, "payload": {"source_id": sid}})
+    assert check_stored(10, write=True) == {}
+    assert seen == [] and _check_of(db, sid) == ("passed", "hand", True)
+
+
 @pytest.mark.parametrize("step", ["classify_extract", "relations", "decisions"])
 @pytest.mark.parametrize("origin", private_papers.CHECKED_ORIGINS)
 def test_a_waiting_file_is_checked_before_its_text_is_used(
