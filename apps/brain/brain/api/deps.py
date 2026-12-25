@@ -8,12 +8,14 @@ Upload, delete and run endpoints additionally require the employee's
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import re
 from dataclasses import dataclass
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 
 from brain.config import get_settings
 from brain.db import get_pool, question_connections
@@ -71,6 +73,21 @@ def current_user(
         employee_id=employee_id,
         is_admin=bool(is_admin),
     )
+
+
+def require_log_reader(request: Request) -> None:
+    """The dedicated log-reader credential: it opens the log routes and nothing else."""
+    verifier = get_settings().brain_intake_log_reader_sha256 or ""
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if (
+        not re.fullmatch(r"[a-f0-9]{64}", verifier)
+        or scheme != "Bearer"
+        or not re.fullmatch(r"[a-zA-Z0-9]{48}", token)
+        or not hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), verifier)
+    ):
+        raise HTTPException(
+            status_code=401, detail="Unauthorized", headers={"Cache-Control": "no-store"}
+        )
 
 
 def require_admin(user: Annotated[User, Depends(current_user)]) -> User:

@@ -99,6 +99,37 @@ Release steps (updated 2026-12-01 with the durable worker drain switch in `cmap.
 > 11:41 AM EST after a release script died before Step 6. Whoever drained must confirm `GET /worker/drain`
 > shows `"draining": false` before ending the session, even when the release itself failed.
 
+#### Reading the Brain's log
+
+Coolify's log view shows only the running container's last 10,000 lines (minutes when busy), and a release deletes
+it. So the Brain also keeps a **cleaned copy for seven days**, across releases, on the volume `oracle-brain-logs`
+(#2601, `apps/brain/brain/kept_log.py`). Read it with the 1Password credential **Oracle intake cost log reader -
+production (read only)**, which opens the log routes and nothing else. Never use the deploy key for this.
+
+`GET https://oracle-brain.designflow.app/logs` answers `{"matched": <count>, "lines": [<newest lines>]}`:
+
+| Parameter | Meaning |
+|---|---|
+| `since`, `until` | Times with a zone, e.g. `2026-12-25T09:00:00-05:00`. Default: the last hour |
+| `contains` | Exact text to look for, e.g. `job claim failed` |
+| `limit` | How many lines to return, 0 to 10,000 (default 200). `matched` counts them all; `0` only counts |
+
+```bash
+export READER='op://vibe_coding/ipvk4frwhlsti4xeqybj6y6wom/password'
+op run -- bash -c 'printf "header = \"Authorization: Bearer %s\"\n" "$READER" | curl -sS -K - -G \
+  https://oracle-brain.designflow.app/logs --data-urlencode "since=2026-12-25T09:00:00-05:00" \
+  --data-urlencode "contains=job claim failed" -d limit=50'
+```
+
+- Times in the lines are UTC. Days change at midnight UTC.
+- **Kept:** the Brain's own lines and library warnings, with their fixed wording, numbers, ids, model and stage names,
+  error types and codes, and the file and line of an error.
+- **Left out:** every other text value, shown as `<left out>`, including all error messages, which can quote a document
+  or a person. Put anything a reader must see in the line's fixed wording, or log it as a number, id or code word;
+  never build the wording from data (no f-strings).
+- **Not in it:** plain web requests, and a crash before the Brain starts. For those use Coolify's view.
+- A day stops at 500 MB, and its last line then says `kept log is full`. The repository is public: post counts, not lines.
+
 ### Database
 
 Database migrations are also manual today:

@@ -7,6 +7,7 @@ import threading
 
 import uvicorn
 
+from brain import kept_log
 from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
 from brain.main import app
@@ -46,6 +47,7 @@ def main() -> None:
     container keeps serving.
     """
     logging.basicConfig(level=logging.INFO)
+    kept_log.start(get_settings().brain_log_dir)
     migrate()
     logging.getLogger(__name__).info("cmap schema applied")
     # Whole-table work runs beside the API, never before it.
@@ -140,7 +142,8 @@ def main() -> None:
     for worker in workers:
         worker.start()
     try:
-        uvicorn.run(app, host=HOST, port=PORT)
+        # No log setup of its own, so a failed request reaches the kept log too (#2601).
+        uvicorn.run(app, host=HOST, port=PORT, log_config=None)
     finally:
         stop.set()
         for worker in workers:

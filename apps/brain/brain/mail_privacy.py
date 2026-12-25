@@ -311,8 +311,9 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
                 media_type="application/json",
             )
 
-        if request is not None and request.url.path == "/health":
-            # Liveness carries no evidence; it must not wait on the rights check.
+        if request is not None and request.url.path in ("/health", "/logs"):
+            # Neither carries evidence (the kept log holds no free text, #2601), and
+            # both must work while the database does not.
             return await call_next(request)
 
         # Questions pass here too, so these short checks use their connections: slow

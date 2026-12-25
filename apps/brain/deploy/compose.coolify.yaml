@@ -64,11 +64,14 @@ services:
       - 'BRAIN_COLAB_LEASE_TTL_SECONDS=${BRAIN_COLAB_LEASE_TTL_SECONDS:-900}'
       - 'BRAIN_COLAB_MAX_BATCH_SIZE=${BRAIN_COLAB_MAX_BATCH_SIZE:-64}'
       - BRAIN_IMPORT_DIR=/data/import
+      # Seven days of cleaned log; outlives the container (#2601).
+      - BRAIN_LOG_DIR=/data/logs
       # Codex CLI sign-in (ChatGPT subscription) for a codex-cli/* grade seat.
       - CODEX_HOME=/data/codex
     volumes:
       - 'oracle-brain-import:/data/import'
       - 'oracle-brain-codex:/data/codex'
+      - 'oracle-brain-logs:/data/logs'
     depends_on:
       - oracle-falkordb
     healthcheck:
@@ -101,3 +104,4 @@ volumes:
   oracle-brain-import: null
   oracle-falkordb-data: null
   oracle-brain-codex: null
+  oracle-brain-logs: null
