@@ -410,7 +410,20 @@ class GraphUnavailableError(RuntimeError):
     """Microsoft sign-in or Graph is down: says nothing about any one file."""
 
 
-def _stop_if_graph_down(client: httpx.Client, exc: Exception) -> None:
+def _lookup_get(
+    client: httpx.Client, url: str, params: dict[str, str], remaining: Callable[[], float] | None
+) -> httpx.Response:
+    if remaining is None:
+        return client.get(url, params=params)
+    try:
+        return client.get(url, params=params, timeout=min(30.0, remaining()))
+    finally:
+        remaining()
+
+
+def _stop_if_graph_down(
+    client: httpx.Client, exc: Exception, *, remaining: Callable[[], float] | None = None
+) -> None:
     """Raise when a failed read is an outage, not this file's own fault (#1831).
 
     One cheap read tells them apart, so an outage never uses up a file's
@@ -422,7 +435,9 @@ def _stop_if_graph_down(client: httpx.Client, exc: Exception) -> None:
     elif not isinstance(exc, httpx.HTTPError):
         return
     try:
-        status = client.get(f"{GRAPH}/sites/root", params={"$select": "id"}).status_code
+        status = _lookup_get(
+            client, f"{GRAPH}/sites/root", {"$select": "id"}, remaining
+        ).status_code
     except httpx.HTTPError as probe:
         raise GraphUnavailableError(type(probe).__name__) from exc
     if status in (401, 429) or status >= 500:
@@ -437,7 +452,9 @@ class ShortLinkError(PermissionError):
 _SITE_ROOT = re.compile(r"^(?:/:[a-z]:/r)?/(sites|teams|personal)/([^/]+)(/.*)?$")
 
 
-def _path_item_url(client: httpx.Client, url: str) -> str | None:
+def _path_item_url(
+    client: httpx.Client, url: str, *, remaining: Callable[[], float] | None = None
+) -> str | None:
     """Graph item URL for a path-style SharePoint/OneDrive link, else None."""
     parsed = urlparse(url)
     path = unquote(parsed.path)
@@ -446,8 +463,8 @@ def _path_item_url(client: httpx.Client, url: str) -> str | None:
         return None
     host = parsed.hostname or ""
     site_path = f"/{m.group(1)}/{m.group(2)}"
-    site = client.get(
-        f"{GRAPH}/sites/{host}:{quote(site_path)}", params={"$select": "id"}
+    site = _lookup_get(
+        client, f"{GRAPH}/sites/{host}:{quote(site_path)}", {"$select": "id"}, remaining
     )
     if site.status_code in (401, 403, 404, 410):
         raise PermissionError(site.status_code)
@@ -458,6 +475,7 @@ def _path_item_url(client: httpx.Client, url: str) -> str | None:
                 client,
                 f"{GRAPH}/sites/{site.json()['id']}/drives",
                 {"$select": "id,webUrl"},
+                remaining=remaining,
             )
         )
     except httpx.HTTPStatusError as exc:
@@ -479,7 +497,11 @@ def _path_item_url(client: httpx.Client, url: str) -> str | None:
 
 
 def shared_meta(
-    client: httpx.Client, url: str, cap: int = MAX_FILE_BYTES
+    client: httpx.Client,
+    url: str,
+    cap: int = MAX_FILE_BYTES,
+    *,
+    remaining: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Graph metadata for a tenant file link (read-only; no bytes).
 
@@ -489,13 +511,15 @@ def shared_meta(
     try ``/shares`` and, when refused, become a ``short_link`` gap.
     """
     select = {"$select": "id,name,size,file,folder,parentReference"}
-    located = _path_item_url(client, url)
+    located = _path_item_url(client, url, remaining=remaining)
     if located:
-        meta = client.get(located, params=select)
+        meta = _lookup_get(client, located, select, remaining)
         if meta.status_code in (401, 403, 404, 410):
             raise PermissionError(meta.status_code)
     else:
-        meta = client.get(f"{GRAPH}/shares/{_share_id(url)}/driveItem", params=select)
+        meta = _lookup_get(
+            client, f"{GRAPH}/shares/{_share_id(url)}/driveItem", select, remaining
+        )
         if meta.status_code in (401, 403, 404, 410):
             raise ShortLinkError(meta.status_code)
     meta.raise_for_status()
@@ -579,7 +603,7 @@ def file_audience(
         return None  # an answer that cannot be read proves nothing
     if not wanted:
         return None
-    owner = client.get(base, params={"$select": "id,owner"})
+    owner = _lookup_get(client, base, {"$select": "id,owner"}, remaining)
     if owner.status_code in (403, 404, 410):
         return None
     owner.raise_for_status()
@@ -1480,7 +1504,7 @@ def count_file_access(
                 found = (
                     file_audience(
                         client,
-                        shared_meta(client, str(ref.url)),
+                        shared_meta(client, str(ref.url), remaining=remaining),
                         sender,
                         raise_refusal=True,
                         remaining=remaining,
@@ -1499,8 +1523,8 @@ def count_file_access(
             ValueError,
         ) as exc:
             try:
-                _stop_if_graph_down(client, exc)
-            except GraphUnavailableError:
+                _stop_if_graph_down(client, exc, remaining=remaining)
+            except (GraphUnavailableError, TimeoutError):
                 counts["stopped_early"] = 1
                 break
         counts["checked"] += 1
