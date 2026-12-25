@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
@@ -401,3 +402,38 @@ def test_routine_credit_exhaustion_with_a_fallback_stays_silent(db: Any, billing
     for provider in ("openai", "anthropic"):
         route_guard.report_billing_refusal(provider, exc, _settings(), fallback_model=EMBER)
     assert _billing_rows(db) == [] and billing["alerts"] == []
+
+
+class _SavedGuardCleared:
+    """Fake connection: the saved block clears, and the RETURNING row is the guard's columns."""
+
+    def execute(self, _sql: str, _params: Any = None) -> _SavedGuardCleared:
+        return self
+
+    def fetchone(self) -> tuple[Any, ...]:
+        return (
+            "guard-1", "*", "straitly", "gpt-6-luna", "fallback-model", "route_disabled",
+            "model_not_found", 404, None, "synthetic error", False, 1, None, None, None, None, None,
+        )
+
+    def commit(self) -> None:
+        return None
+
+
+class _MemoryFailure:
+    def __iter__(self) -> Any:
+        raise RuntimeError("synthetic in-memory failure")
+
+
+def test_clear_guard_reports_memory_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(llm, "_route_disabled_until", _MemoryFailure())
+    with caplog.at_level(logging.WARNING):
+        cleared = route_guard.clear_guard(_SavedGuardCleared(), "guard-1", "tester")
+    assert cleared is not None and cleared["id"] == "guard-1"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "straitly" in message and "gpt-6-luna" in message
+    assert "RuntimeError" in message and "may remain" in message
