@@ -105,6 +105,7 @@ from brain.item_journey import (
 )
 from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
+from brain.own_words import Texts, codes, copies, folded, withheld_texts
 from brain.questions import answering
 from brain.scoring import (
     effective_authority_multiplier,
@@ -802,6 +803,42 @@ def _check_calculations(
     return ok, failed
 
 
+LEFT_OUT = "A detail was left out: it could only be given in a private message's own words."
+
+
+def _copied(sentence: str, withheld: Texts, shown: Texts) -> bool:
+    return copies(_MARKER.sub("", sentence), withheld, shown)
+
+
+def _codes(sentence: str) -> set[str]:
+    return codes(_MARKER.sub("", sentence))
+
+
+def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tuple[Texts, Texts]:
+    """Folded raw text of the withheld sources, and the quotes of open ones.
+
+    A cited source counts whole, not only its quote; of the others, the passages
+    the prompt showed, since the model may copy what it does not cite. Which
+    sources are withheld is ``mail_privacy``'s decision (#2053).
+    """
+    passages = {
+        str(item["id"])
+        for item in (result.get("_trace") or {}).get("items_kept_in_budget") or []
+    }
+    ids: set[str] = set()
+    for cite in citations:
+        with contextlib.suppress(ValueError):
+            ids.add(str(uuid.UUID(str(cite.get("source_id") or ""))))
+    if not ids and not passages:
+        return (), ()
+    with get_pool().connection() as conn:
+        withheld, hidden = withheld_texts(conn, ids, passages)
+    shown = [
+        str(c.get("quote") or "") for c in citations if str(c.get("source_id")) not in hidden
+    ]
+    return tuple(withheld), tuple(map(folded, shown))
+
+
 def _verify_support(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
@@ -819,6 +856,12 @@ def _verify_support_inner(
         item for item in (result.get("citations") or []) if isinstance(item, dict)
     ]
     slices = _support_slices(answer_md)
+    withheld, shown = _read_texts(result, citations)
+    copied = {
+        index
+        for index, (sentence, _separator) in enumerate(slices)
+        if _copied(sentence, withheld, shown)
+    }
     calc_ok, calc_failed = _check_calculations(slices, usage)
     verified_at = datetime.now(UTC).isoformat()
     planned: list[tuple[int, str, list[str]]] = []
@@ -844,7 +887,8 @@ def _verify_support_inner(
     failed = [
         index
         for index, _sentence, _quotes in planned
-        if verdicts.get(index) in ("partly", "not") and index not in calc_ok
+        if (verdicts.get(index) in ("partly", "not") or index in copied)
+        and index not in calc_ok
     ]
     adopted: dict[int, str] = {}
     rechecks: list[tuple[int, str, list[str]]] = []
@@ -862,6 +906,13 @@ def _verify_support_inner(
             if rewritten is None:
                 continue
             if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
+                continue
+            if _copied(rewritten, withheld, shown):
+                continue
+            # Only its wording was wrong, so every number and code must survive.
+            if verdicts.get(index) == "supported" and not (
+                _codes(original) <= _codes(rewritten)
+            ):
                 continue
             rechecks.append((index, rewritten, quotes_by_index[index]))
         if rechecks:
@@ -881,7 +932,7 @@ def _verify_support_inner(
     for index, (sentence, separator) in enumerate(slices):
         if index in adopted:
             pieces.append(adopted[index] + separator)
-        elif index in calc_failed or (
+        elif index in calc_failed or index in copied or (
             verdicts.get(index) != "supported"
             and (
                 index in sentence_by_index
@@ -930,7 +981,11 @@ def _verify_support_inner(
         else []
     )
     result["supported_share"] = supported_share_of(verified_md, result["citations"])
-    result["unknowns"] = list(dict.fromkeys(unknowns))
+    result["unknowns"] = list(
+        dict.fromkeys(
+            LEFT_OUT if _copied(str(item), withheld, shown) else item for item in unknowns
+        )
+    )
     usage["support_calls"] = (
         usage.get("support_calls", 0) + len(planned) + len(rechecks)
     )

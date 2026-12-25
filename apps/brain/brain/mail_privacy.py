@@ -12,7 +12,8 @@ Every JSON response of the brain API passes through ``redact_mail``: any
 object that points at such a source (by ``source_id``, ``chunk_id``, or a
 source row's ``id``) loses its raw fields (quotes, text, titles, paths, links,
 addresses) and keeps a non-raw reference: system, date and what the Brain
-established. The Brain itself still uses mail through the service path; the
+established. An answer's own prose is kept from copying them earlier, in
+``answer.answer._verify_support``. The Brain itself still uses mail through the service path; the
 independent auditor reads originals only through its private evidence path.
 """
 
