@@ -776,60 +776,6 @@ def _withdraw_missing_docs(
     return withdrawn
 
 
-def scan_docs(
-    client: httpx.Client,
-    workspace_id: str,
-    *,
-    conn: Any = None,
-) -> dict[str, Any]:
-    """Read-only scan of all workspace Docs, pages, ACLs, and referenced media."""
-    acl = resolve_workspace_acl(client, conn, workspace_id)
-    docs, list_meta = list_workspace_docs(client, workspace_id)
-    readable_docs = 0
-    denied_docs = 0
-    pages_total = 0
-    blank_containers = 0
-    denied_pages = 0
-    media_links: list[dict[str, Any]] = []
-    visibility_counts: dict[str, int] = {}
-
-    for doc in docs:
-        vis, allowed, reason = acl.resolve_doc_visibility(doc)
-        tree = collect_doc_tree(client, workspace_id, doc)
-        if tree.listing_error == 403 or tree.pages_error == 403:
-            denied_docs += 1
-            visibility_counts["quarantined"] = (
-                visibility_counts.get("quarantined", 0) + 1
-            )
-            continue
-        readable_docs += 1
-        visibility_counts[vis] = visibility_counts.get(vis, 0) + 1
-        pages_total += len(tree.pages)
-        denied_pages += len(tree.denied_pages)
-        for p in tree.pages:
-            if not p.content.strip() and p.has_nonblank_descendant:
-                blank_containers += 1
-            for m in p.referenced_media:
-                m_copy = dict(m)
-                m_copy["visibility_scope"] = vis
-                m_copy["allowed_employee_ids"] = list(allowed)
-                m_copy["quarantine_reason"] = reason
-                media_links.append(m_copy)
-
-    return {
-        "workspace_id": workspace_id,
-        "docs_listed": len(docs),
-        "readable_docs": readable_docs,
-        "denied_docs": denied_docs,
-        "pages_total": pages_total,
-        "blank_container_pages": blank_containers,
-        "denied_pages": denied_pages,
-        "visibility_counts": visibility_counts,
-        "media_links": media_links,
-        "list_meta": list_meta,
-    }
-
-
 def sync_workspace_docs(
     conn: Any,
     client: httpx.Client,

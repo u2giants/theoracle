@@ -236,8 +236,6 @@ _MODEL_OVERRIDE: ContextVar[str | None] = ContextVar(
 # POP Admin already seats are used; this never seats a new model.
 FALLBACK_STAGES = ("reports", "recommend", "converse")
 _OUTAGE = re.compile(r"returned HTTP 5\d\d\b")
-# Relations that carry work across a function boundary (one hop only).
-HANDOFF_REL_TYPES = frozenset({"HANDS_OFF_TO", "PRECEDES"})
 # Alias seeding: word-boundary matches only, and never for short aliases.
 ALIAS_MIN_CHARS = 3
 _ALIAS_EDGE = r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"

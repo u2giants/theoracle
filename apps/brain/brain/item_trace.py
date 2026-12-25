@@ -489,19 +489,6 @@ def item_numbers(text: str) -> list[str]:
     return list(dict.fromkeys(found))[:3]
 
 
-def trace_lines(trace: dict[str, Any]) -> list[str]:
-    """Plain lines for an answer prompt: each handoff with its source."""
-    out = [f"## Journey of item {trace['item_number']} (Oracle records, time order)"]
-    for h in trace["handoffs"]:
-        who = f" by {h['who']}" if h["who"] else ""
-        out.append(
-            f"- {h['at'][:10] if h['at'] else '?'}: {h['from_stage'] or 'start'} → "
-            f"{h['to_stage']}: {h['activity']}{who} (source {h['citation']['source_id']})"
-        )
-    out.append("MISSING EVIDENCE: " + " ".join(trace["missing_evidence"]))
-    return out
-
-
 # #768 B4: the twelve journey stages (brain.item_journey.STAGES keys) proved
 # per item from authoritative records only. Stage names, text matches and
 # template order never prove a stage or a transition.

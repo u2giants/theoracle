@@ -24,7 +24,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_ignore_empty=True, extra="ignore")
 
     database_url: str | None = None
-    direct_url: str | None = None
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
     shared_ai_database_url: str | None = None
