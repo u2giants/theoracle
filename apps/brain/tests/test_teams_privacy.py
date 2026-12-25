@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import MagicMock
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from map_seed import _contradiction_source, seed_contradictions
 
 from brain import contradictions as cx
+from brain import mail_privacy
 from brain.mail_privacy import redact_mail
 from brain.visibility import source_visible_sql
 
@@ -160,3 +163,24 @@ def test_eval_question_hides_teams_titles_and_an_edit_keeps_them(
         "SELECT expected_source_titles FROM cmap.eval_question WHERE id = %s", (key,)
     ).fetchone()[0]
     assert stored == [OPEN_TITLE, FILE_TITLE]
+
+
+def test_a_long_page_is_checked_in_groups(
+    teams: dict[str, str], db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: thousands of ids in one read passed the time limit; none may be missed."""
+    monkeypatch.setattr(mail_privacy, "_IDS_PER_READ", 1)
+    ids = {teams["file"], teams["chat"], teams["open"], str(uuid4()), "not an id"}
+    sources, chunks = mail_privacy.withheld_ids(db, ids, {teams["chunk"], str(uuid4())})
+    assert set(sources) == {teams["file"], teams["chat"]}
+    assert set(chunks) == {teams["chunk"]}
+    assert mail_privacy.withheld_ids(db, set(), set()) == ({}, {})
+
+
+def test_the_disagreements_page_reads_all_names_at_once(
+    teams: dict[str, str], db: Any
+) -> None:
+    conn = MagicMock(wraps=db)
+    rows = cx.list_rows(conn)
+    assert rows and rows[0]["entities"]
+    assert conn.execute.call_count == 2
