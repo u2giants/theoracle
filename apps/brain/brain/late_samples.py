@@ -57,6 +57,10 @@ MAX_PASSAGE_CHARS = 1500
 # Agreed for now (#2197): up to 4 days is shown and not called late, more is late, because
 # the owner asked for this cause by name. One number to change when he rules on it.
 FILES_ALLOWED_DAYS = 4
+# Our assumption until staff confirm it (#2197): past this many days with no customer's
+# order in sight, the item was probably waiting for one, so the cause is not known.
+FILES_UNEXPLAINED_DAYS = 30
+UNEXPLAINED_WAIT = "files_wait_unexplained"
 MIN_BATCHES = 5  # fewer says nothing about how a step usually runs
 
 SUBMITTED = ("Concept Submitted", "Concept Resubmitted")
@@ -118,12 +122,18 @@ JOIN dflow_prod."externalVendor" v ON btrim(v."vendorCode") = btrim(h."vendorCod
 WHERE upper(btrim(d."itemNo")) = ANY(%s) AND nullif(btrim(v."vendorDesc"), '') IS NOT NULL
 GROUP BY 1 HAVING count(DISTINCT btrim(v."vendorDesc")) = 1
 """
-# The customer's order. A production PO is our own step, so it excuses no wait.
+# The customer's order, for the item itself or for a pre-pack that holds it.
+# A production PO is our own step, so it excuses no wait.
 ORDERS_SQL = """
-SELECT upper(btrim(master_item_no)), min(created_time)::date
-FROM coldlion.order_history_line
-WHERE upper(btrim(master_item_no)) = ANY(%(skus)s) AND created_time IS NOT NULL
-GROUP BY 1
+SELECT sku, min(created_time)::date FROM (
+  SELECT upper(btrim(master_item_no)) AS sku, created_time
+  FROM coldlion.order_history_line WHERE upper(btrim(master_item_no)) = ANY(%(skus)s)
+  UNION ALL
+  SELECT upper(btrim(c.sub_item_no)), l.created_time
+  FROM coldlion.order_history_component c
+  JOIN coldlion.order_history_line l ON l.id = c.line_id
+  WHERE upper(btrim(c.sub_item_no)) = ANY(%(skus)s)
+) o WHERE created_time IS NOT NULL GROUP BY sku
 """
 STAGE_DAYS_SQL = """
 SELECT l.key, s.name, d.scope_value, d.duration
@@ -498,8 +508,11 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
         },
     }
     if files:
-        spans["files_sent"] = {
-            "actual": max(0, (files - ready).days), "allowed": FILES_ALLOWED_DAYS,
+        waited = max(0, (files - ready).days)
+        no_order = order is None or order > files
+        unexplained = no_order and waited > FILES_UNEXPLAINED_DAYS
+        spans[UNEXPLAINED_WAIT if unexplained else "files_sent"] = {
+            "actual": waited, "allowed": FILES_ALLOWED_DAYS,
         }
         # Days we spent changing the design after the files went out are not the factory's.
         changing = _days(sample.revisions, files, sample.photos)
@@ -521,7 +534,8 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
     worst = max(over, key=lambda step: over[step])
     # Days no recorded step covers, such as an approved design opened again.
     unseen = total - wait - sum(s["actual"] for s in spans.values())
-    step = worst if over[worst] > max(0, unseen) else "cause_not_known"
+    known = worst != UNEXPLAINED_WAIT and over[worst] > max(0, unseen)
+    step = worst if known else "cause_not_known"
     return Verdict(step, total - wait - allowed, spans)
 
 
@@ -706,20 +720,26 @@ def load_record_gap(conn: Any, today: date | None = None) -> dict[str, int]:
     """How often DesignFlow did not say when the factory got our files, and what that hid.
 
     Counted in late batches: how many there were, how many had no date in
-    DesignFlow, and how many stayed without a cause because mail gave none either.
+    DesignFlow, how many stayed without a cause because mail gave none either, and how
+    many have no cause because our files waited long with no customer's order in sight.
     """
     since = (today or date.today()) - timedelta(days=WINDOW_DAYS)
-    late, unrecorded, hidden = conn.execute(
+    late, unrecorded, hidden, waited = conn.execute(
         "SELECT count(*), count(*) FILTER (WHERE NOT recorded), "
-        "count(*) FILTER (WHERE NOT recorded AND NOT dated AND unknown) FROM ("
+        "count(*) FILTER (WHERE NOT recorded AND NOT dated AND NOT waited AND unknown), "
+        "count(*) FILTER (WHERE waited AND unknown) FROM ("
         "  SELECT bool_or(coalesce((reading->>'files_recorded')::boolean, false)) AS recorded, "
-        "    bool_or(spans ? 'files_sent') AS dated, bool_and(step = 'cause_not_known') AS unknown "
+        "    bool_or(spans ? 'files_sent') AS dated, bool_or(spans ? %s) AS waited, "
+        "    bool_and(step = 'cause_not_known') AS unknown "
         "  FROM cmap.sample_delay WHERE photos_on >= %s "
         "    AND step NOT IN ('on_time', 'waiting_for_order', 'not_judged') "
         "  GROUP BY licensor, approved_on, photos_on) batch",
-        (since,),
+        (UNEXPLAINED_WAIT, since),
     ).fetchone()
-    return {"late": late, "not_recorded": unrecorded, "cause_hidden": hidden}
+    return {
+        "late": late, "not_recorded": unrecorded, "cause_hidden": hidden,
+        "waited_no_order": waited,
+    }
 
 
 def admin_report(conn: Any) -> dict[str, Any] | None:
@@ -743,6 +763,12 @@ def admin_report(conn: Any) -> dict[str, Any] | None:
             f"{STEP_WORDS.get(step, 'cause not known')} ({count})" for step, count, _ in counts
         ),
     ]
+    if gap["waited_no_order"]:
+        lines.append(
+            f"Cause not known: files sent more than {FILES_UNEXPLAINED_DAYS} days after "
+            f"approval, no order found by then ({gap['waited_no_order']} batches). The "
+            f"{FILES_UNEXPLAINED_DAYS} days are our assumption until staff confirm them."
+        )
     patterns = load_patterns(conn)[:10]
     for pattern in patterns:
         lines.append(
