@@ -53,27 +53,37 @@ FROM b LEFT JOIN cmap.entity_vector v ON v.entity_id = b.id
 """
 
 
+def _one_row(
+    conn: psycopg.Connection, sql: str, params: dict[str, Any] | None = None
+) -> tuple[Any, ...]:
+    row = conn.execute(sql, params).fetchone()
+    if row is None:  # the state row is inserted by brain/sql/158
+        raise RuntimeError("cmap.entity_vector_backfill has no row")
+    return row
+
+
 def backfill_batch(conn: psycopg.Connection, size: int = BACKFILL_BATCH) -> bool:
     """Fill or check the next ``size`` entities and commit; True once complete.
 
     Complete means a whole checking pass found no missing or outdated copy.
     """
     conn.execute("SET LOCAL statement_timeout = '60s'")
-    after, checking, wrong, done_at = conn.execute(
+    after, checking, wrong, done_at = _one_row(
+        conn,
         "SELECT last_entity, checking, wrong, done_at "
-        "FROM cmap.entity_vector_backfill FOR UPDATE"
-    ).fetchone()
+        "FROM cmap.entity_vector_backfill FOR UPDATE",
+    )
     if done_at is not None:
         conn.commit()
         return True
     params = {"after": after, "size": size}
     if checking:
-        count, last, found = conn.execute(_CHECK_SQL, params).fetchone()
+        count, last, found = _one_row(conn, _CHECK_SQL, params)
         if found:
             conn.execute(_FILL_SQL, params)
         wrong += found
     else:
-        count, last = conn.execute(_FILL_SQL, params).fetchone()
+        count, last = _one_row(conn, _FILL_SQL, params)
     done = False
     if count < size:  # the end of a pass
         done = checking and wrong == 0
