@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -508,3 +509,45 @@ def test_triage_unexpected_error_persists_in_db_and_propagates(
     ).fetchone()
     assert row is not None
     assert row[0] == "openai/gpt-6-luna: RuntimeError: unexpected serializer failure"
+
+
+def test_triage_tries_a_stages_own_backup_after_its_main_model_failed_as_a_backup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2233: goes through the real sender; only the provider is faked."""
+    from brain import provider_registry, route_guard
+
+    note_id = str(uuid4())
+    _install_fake_pool(monkeypatch, note_id)
+    monkeypatch.setattr(
+        seats_mod,
+        "_db_seats",
+        lambda: {
+            "intake_gate": "openai/gpt-6-luna",
+            "flat": "z-ai/glm-5.3-flash",
+            "relations": "openai/gpt-6-luna",
+        },
+    )
+    monkeypatch.setattr(seats_mod, "_shared_ai_seats", lambda _s: {})
+    monkeypatch.setattr(
+        seats_mod,
+        "_shared_stage_fallbacks",
+        {"intake_gate": "z-ai/glm-5.3-flash", "flat": "anthropic/claude-haiku-5-5"},
+    )
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(route_guard, "trip_rejection_guard", lambda **_kw: {})
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    route_guard.clear_cache()
+    reply = {"summary": "s", "suggested_action": "apply_ideal_policy", "reason": "r"}
+
+    def post(_url: str, **kwargs: Any) -> httpx.Response:
+        if "claude-haiku" not in kwargs["json"]["model"]:
+            return httpx.Response(400, json={"error": {"code": "content_refused"}})
+        content = json.dumps(reply)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    result = triage_correction_note(
+        note_id, settings=Settings(openrouter_api_key="or-key")
+    )
+    assert result["suggested_action"] == "apply_ideal_policy"

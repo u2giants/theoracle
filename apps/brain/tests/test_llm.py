@@ -170,6 +170,7 @@ def test_anthropic_direct_call_sends_bare_dashed_model_and_no_reasoning(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
         {"model": "anthropic/claude-opus-5.5", "messages": [], "reasoning": {"effort": "low"}},
+        stage=None,
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
     )
     url, body = calls[0]
@@ -193,6 +194,7 @@ def test_glm_falls_back_to_cheapest_openrouter_on_failure(
     monkeypatch.setattr(llm, "apply_to_payload", lambda body, scopes: body)
     out = llm.post_chat_with_rescue(
         {"model": "z-ai/glm-5.3-flash", "messages": []},
+        stage=None,
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
     )
     assert llm.message_content(out) == "ok"
@@ -215,6 +217,7 @@ def test_glm_success_never_touches_openrouter(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
         {"model": "z-ai/glm-5.3-flash", "messages": []},
+        stage=None,
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
     )
     assert urls == [f"{llm.GLM_BASE_URL}/chat/completions"]
@@ -283,6 +286,7 @@ def test_glm_rate_limit_retries_direct_only_after_short_backoff(
     monkeypatch.setattr(llm, "apply_to_payload", lambda body, scopes: body)
     result = llm.post_chat_with_rescue(
         {"model": "z-ai/glm-5.3-flash", "messages": []},
+        stage=None,
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
     )
     assert llm.message_content(result) == "ok"
@@ -343,6 +347,7 @@ def test_glm_without_subscription_key_uses_cheapest_openrouter(
     monkeypatch.setattr(llm, "apply_to_payload", lambda body, scopes: body)
     llm.post_chat_with_rescue(
         {"model": "z-ai/glm-5.3-flash", "messages": []},
+        stage=None,
         settings=Settings(openrouter_api_key="k"), timeout=5, error_cls=_Boom, label="t",
     )
     assert len(calls) == 1
@@ -362,6 +367,7 @@ def test_non_glm_failure_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(_Boom):
         llm.post_chat_with_rescue(
             {"model": "anthropic/claude-opus-5.5", "messages": []},
+            stage=None,
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert urls == [f"{llm.ANTHROPIC_BASE_URL}/chat/completions"]
@@ -379,6 +385,7 @@ def test_first_attempt_untouched_when_content_present(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     out = llm.post_chat_with_rescue(
         {"model": "m", "messages": [], "max_tokens": 4000},
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_Boom,
@@ -401,6 +408,7 @@ def test_meta_model_routes_to_meta_api(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
         {"model": "meta-model-api/muse-spark-1.3", "messages": [], "max_tokens": 4000},
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_Boom,
@@ -425,6 +433,7 @@ def test_empty_content_rescued_with_bigger_budget_and_hidden_reasoning(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     out = llm.post_chat_with_rescue(
         {"model": "m", "messages": [], "max_tokens": 4000},
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_Boom,
@@ -449,6 +458,7 @@ def test_rescue_budget_never_drops_below_floor(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     llm.post_chat_with_rescue(
         {"model": "m", "messages": [], "max_tokens": 800},
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_Boom,
@@ -467,6 +477,7 @@ def test_second_empty_content_raises_with_label(
     with pytest.raises(_Boom, match="unit response has no message content"):
         llm.post_chat_with_rescue(
             {"model": "m", "messages": [], "max_tokens": 4000},
+            stage=None,
             settings=_settings(),
             timeout=5.0,
             error_cls=_Boom,
@@ -485,6 +496,7 @@ def test_no_api_key_raises_for_meta_model(
                 "messages": [],
                 "max_tokens": 4000,
             },
+            stage=None,
             settings=s,
             timeout=5.0,
             error_cls=_Boom,
@@ -508,6 +520,7 @@ def test_rescue_for_meta_model_sends_no_reasoning_parameter(
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     out = llm.post_chat_with_rescue(
         {"model": "meta-model-api/some-model", "messages": [], "max_tokens": 4000},
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_Boom,
@@ -629,6 +642,7 @@ def test_provider_gate_strips_openrouter_only_params_for_meta(
             "reasoning": {"effort": "low"},
             "provider": {"sort": "price"},
         },
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_Boom,
@@ -662,6 +676,7 @@ def test_provider_gate_keeps_openrouter_params_on_openrouter(
             "max_tokens": 100,
             "reasoning": {"effort": "low"},
         },
+        stage=None,
         settings=Settings(
             openrouter_api_key="k", anthropic_api_key=None, brain_anthropic_api_key=None,
         ),
@@ -690,6 +705,7 @@ def test_api_error_names_provider_and_http_status(
                 "messages": [],
                 "max_tokens": 10,
             },
+            stage=None,
             settings=_settings(),
             timeout=5.0,
             error_cls=_Boom,
@@ -713,6 +729,7 @@ def test_non_json_http_body_names_provider_and_status(
     with pytest.raises(_Boom, match=r"provider straitly returned HTTP 200"):
         llm.post_chat_with_rescue(
             {"model": "m", "messages": [], "max_tokens": 10},
+            stage=None,
             settings=_settings(),
             timeout=5.0,
             error_cls=_Boom,
@@ -727,6 +744,7 @@ def test_no_content_error_names_provider(
     with pytest.raises(_Boom, match="provider straitly"):
         llm.post_chat_with_rescue(
             {"model": "m", "messages": [], "max_tokens": 10},
+            stage=None,
             settings=_settings(),
             timeout=5.0,
             error_cls=_Boom,
@@ -779,6 +797,7 @@ def test_stage_json_repair_retries_once_then_succeeds(
             "messages": [{"role": "user", "content": "extract the flow"}],
             "max_tokens": 2000,
         },
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_StageError,
@@ -815,6 +834,7 @@ def test_stage_json_repair_fires_on_prose_wrapped_reply(
             "messages": [{"role": "user", "content": "classify"}],
             "max_tokens": 500,
         },
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_StageError,
@@ -846,6 +866,7 @@ def test_stage_json_repair_persistent_failure_is_bounded_and_names_provider(
                 "messages": [{"role": "user", "content": "extract"}],
                 "max_tokens": 2000,
             },
+            stage=None,
             settings=_settings(),
             timeout=5.0,
             error_cls=_StageError,
@@ -886,6 +907,7 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
             "reasoning": {"effort": " low ", "exclude": True},
             "response_format": {"type": "json_object"},
         },
+        stage=None,
         settings=s,
         timeout=5.0,
         error_cls=_Boom,
@@ -910,6 +932,7 @@ def test_openai_direct_provider_resolution_and_parameter_gate(
             "temperature": 0,
             "max_tokens": 500,
         },
+        stage=None,
         settings=s,
         timeout=5.0,
         error_cls=_Boom,
@@ -978,6 +1001,7 @@ def test_openai_request_errors_do_not_switch_accounts(monkeypatch, status: int) 
     with pytest.raises(_Boom, match=f"provider openai returned HTTP {status}"):
         llm.post_chat_with_rescue(
             {"model": "openai/gpt-5.2", "messages": []},
+            stage=None,
             settings=_direct_settings(),
             timeout=5,
             error_cls=_Boom,
@@ -1032,6 +1056,7 @@ def test_openai_slash_dual_routing_and_direct_fallback(
             "provider": {"only": ["openai"]},
             "reasoning": {"effort": "low"},
         },
+        stage=None,
         settings=s_both,
         timeout=5.0,
         error_cls=_Boom,
@@ -1059,6 +1084,7 @@ def test_straitly_missing_key_fails_loud_and_posts_to_straitly(
     with pytest.raises(_Boom, match=r"provider straitly model 'qwen/qwen3\.8-flash'"):
         llm.post_chat_with_rescue(
             {"model": "qwen/qwen3.8-flash", "messages": [], "max_tokens": 100},
+            stage=None,
             settings=s_no_straitly,
             timeout=5.0,
             error_cls=_Boom,
@@ -1079,6 +1105,7 @@ def test_straitly_missing_key_fails_loud_and_posts_to_straitly(
             "max_tokens": 256,
             "reasoning": {"effort": "low", "exclude": True},
         },
+        stage=None,
         settings=_settings(),
         timeout=5.0,
         error_cls=_Boom,
@@ -1156,6 +1183,7 @@ def test_native_anthropic_effort_survives_straitly_fallback(monkeypatch) -> None
             "max_tokens": 16384,
             "_anthropic_effort": "medium",
         },
+        stage=None,
         settings=_direct_settings(),
         timeout=5,
         error_cls=_Boom,
@@ -1184,6 +1212,7 @@ def test_anthropic_sends_strict_schema(monkeypatch: pytest.MonkeyPatch) -> None:
     llm.post_chat_with_rescue(
         {"model": "anthropic/claude-opus-5.5", "response_format": schema,
          "messages": [{"role": "user", "content": "Return an empty object."}]},
+        stage=None,
         settings=_direct_settings(), timeout=5, error_cls=_Boom, label="test",
     )
     assert post.call_args.kwargs["json"]["response_format"] == schema
@@ -1221,7 +1250,7 @@ def test_background_openai_calls_use_flex_and_live_calls_do_not(
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
     payload = {"model": "openai/gpt-5.2", "messages": []}
-    kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t")
+    kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t", stage=None)
     llm.post_chat_with_rescue(payload, **kw)
     with llm.background_pricing():
         llm.post_chat_with_rescue(payload, **kw)
@@ -1246,6 +1275,7 @@ def test_flex_capacity_error_retries_at_standard_tier(
     with llm.background_pricing():
         out = llm.post_chat_with_rescue(
             {"model": "openai/gpt-5.2", "messages": []},
+            stage=None,
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert llm.message_content(out) == "ok"
@@ -1282,7 +1312,7 @@ def test_background_anthropic_calls_use_message_batches(
         llm.httpx, "post", lambda url, **kw: (sync_calls.append(url), _Resp(_body("sync")))[1]
     )
     payload = {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "hi"}]}
-    kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t")
+    kw = dict(settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t", stage=None)
     assert llm.message_content(llm.post_chat_with_rescue(payload, **kw)) == "sync"
     with llm.background_pricing():
         assert llm.message_content(llm.post_chat_with_rescue(payload, **kw)) == "batched"
@@ -1302,6 +1332,7 @@ def test_anthropic_batch_failure_falls_back_to_normal_call(
     with llm.background_pricing():
         out = llm.post_chat_with_rescue(
             {"model": "anthropic/claude-opus-5.5", "messages": [{"role": "user", "content": "x"}]},
+            stage=None,
             settings=_direct_settings(), timeout=5, error_cls=_Boom, label="t",
         )
     assert llm.message_content(out) == "sync"
@@ -1346,6 +1377,7 @@ def test_subq_rate_limit_backs_off_then_succeeds(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(llm.time, "sleep", delays.append)
     result = llm.post_chat_with_rescue(
         {"model": "subq/subq-savant-1.4", "messages": []},
+        stage=None,
         settings=Settings(subq_api_key="sq"), timeout=5, error_cls=_Boom, label="t",
     )
     assert llm.message_content(result) == "ok"
@@ -1356,6 +1388,7 @@ def test_subq_without_key_fails_loud() -> None:
     with pytest.raises(_Boom):
         llm.post_chat_with_rescue(
             {"model": "subq/subq-savant-1.4", "messages": []},
+            stage=None,
             settings=Settings(), timeout=5, error_cls=_Boom, label="t",
         )
 
@@ -1401,6 +1434,7 @@ def test_openai_rate_limit_retries_with_retry_after_and_succeeds(
     with llm.background_pricing():
         out = llm.post_chat_with_rescue(
             {"model": "openai/gpt-5.2", "messages": []},
+            stage=None,
             settings=_direct_settings(),
             timeout=5,
             error_cls=_Boom,
@@ -1437,6 +1471,7 @@ def test_openai_insufficient_quota_fails_fast_without_retry(
         with pytest.raises(_Boom, match="HTTP 429"):
             llm.post_chat_with_rescue(
                 {"model": "openai/gpt-5.2", "messages": []},
+                stage=None,
                 settings=_direct_settings(),
                 timeout=5,
                 error_cls=_Boom,
@@ -1471,6 +1506,7 @@ def test_openai_credit_balance_exhausted_falls_back_to_straitly_without_retry(
     monkeypatch.setattr(llm.time, "sleep", delays.append)
     out = llm.post_chat_with_rescue(
         {"model": "openai/gpt-6-luna", "messages": []},
+        stage=None,
         settings=_direct_settings(),
         timeout=5,
         error_cls=_Boom,
@@ -1522,7 +1558,7 @@ def test_rate_limit_uses_one_retry_budget_then_runner_up(
     monkeypatch.setattr(llm.time, "sleep", lambda _: None)
     for _ in range(2):
         result = llm.post_chat_with_rescue(
-            {"model": model, "messages": []}, settings=settings, timeout=5,
+            {"model": model, "messages": []}, stage=None, settings=settings, timeout=5,
             error_cls=_Boom, label="t", fallback_model="meta-direct/muse-ember-1.1",
         )
         assert llm.message_content(result) == "ok"

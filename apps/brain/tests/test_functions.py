@@ -494,6 +494,12 @@ def test_handoff_entity_in_two_functions(
     assert rows["sampling"] == (pytest.approx(0.8), "auto")
     source_rows = _function_rows(db, "source_function", "source_id", source)
     assert set(source_rows) == {"licensing", "sampling"}
+    # The map page reads these instead of counting on each visit (#1920).
+    stored = dict(
+        db.execute("SELECT key, entity_counts FROM cmap.function WHERE active").fetchall()
+    )
+    assert stored["licensing"]["entities"] == stored["sampling"]["entities"] == 1
+    assert None not in stored.values()
 
 
 def test_admin_assignment_survives_rerun(
@@ -857,7 +863,7 @@ def test_decision_failure_falls_back_to_model(
         }
 
     monkeypatch.setattr(fa_mod, "post_decision", failing_decision)
-    monkeypatch.setattr(fa_mod, "post_chat_with_rescue", fake_post_rescue)
+    monkeypatch.setattr("brain.llm.post_chat_with_rescue", fake_post_rescue)
 
     source = _seed_message_source(db, "Fallback thread")
     chunk = _seed_chunk(db, source, "Factory quote came back from vendor.", 0)
@@ -1051,3 +1057,68 @@ def test_a_passage_removed_after_listing_is_skipped(
             db, kept, {"x": 1.0}, {"x": str(uuid4())}, "h", "m", {}
         )
     db.rollback()
+
+
+def test_sorting_sends_the_stage_that_supplied_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused sorting call must use the backup of the seat it ran on (#2101)."""
+    from brain import function_assign as fa_mod
+    from brain.config import Settings
+
+    seats: dict[str, str] = {"flat": "test/flat"}
+    sent: list[tuple[str, str]] = []
+
+    def record(payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        sent.append((payload["model"], kwargs["stage"]))
+        content = json.dumps({"functions": [{"key": "k", "weight": 0.9}]})
+        return {"choices": [{"message": {"content": content}}]}
+
+    monkeypatch.setattr(fa_mod, "stage_model", lambda _s, stage: seats.get(stage))
+    monkeypatch.setattr(fa_mod, "message_relations_chosen", lambda _s: "relations_messages" in seats)
+    monkeypatch.setattr(fa_mod, "screen_only", lambda _s: False)
+    monkeypatch.setattr(fa_mod, "_call_decision_classify", lambda *_: None)
+    monkeypatch.setattr("brain.llm.post_chat_with_rescue", record)
+
+    def classify(origin: str | None) -> None:
+        functions = [{"key": "k", "id": "1", "name": "K", "description": "d"}]
+        fa_mod.classify_chunk("text", functions, {}, Settings(), origin=origin)
+
+    classify(None)
+    classify("teams")
+    seats["relations_messages"] = "test/relations"
+    classify("teams")
+    seats["message_function"] = "test/message"
+    classify("teams")
+    classify(None)
+    assert sent == [
+        ("test/flat", "flat"),
+        ("test/flat", "flat"),
+        ("test/relations", "relations_messages"),
+        ("test/message", "message_function"),
+        ("test/flat", "flat"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reply_model", "recorded"),
+    [
+        ("meta-direct/muse-ember-1.1", "meta-direct/muse-ember-1.1"),
+        ("gpt-6-luna", "openai-direct/gpt-6-luna"),
+        (None, "openai-direct/gpt-6-luna"),
+    ],
+)
+def test_sorting_records_the_model_that_answered(
+    monkeypatch: pytest.MonkeyPatch, reply_model: str | None, recorded: str
+) -> None:
+    from brain import function_assign as fa_mod
+    from brain.config import Settings
+
+    reply: dict[str, Any] = {"choices": [{"message": {"content": '{"functions": []}'}}]}
+    if reply_model:
+        reply["model"] = reply_model
+    monkeypatch.setattr(fa_mod, "stage_model", lambda *_: "openai-direct/gpt-6-luna")
+    monkeypatch.setattr(fa_mod, "_call_decision_classify", lambda *_: None)
+    monkeypatch.setattr(fa_mod, "_post_chat", lambda *_: reply)
+    functions = [{"key": "k", "id": "1", "name": "K", "description": "d"}]
+    assert fa_mod._classify_chunk_with_model("text", functions, {}, Settings())[1] == recorded

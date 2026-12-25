@@ -4,6 +4,7 @@ The Oracle RPC contract lives in popcre/shared-db migration
 20261225153008_oracle_ai_routing_runtime.sql.
 """
 
+import logging
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -22,6 +23,8 @@ _Result = TypeVar("_Result")
 # Model, provider, task scope, outcome, detail; and the longest text kept of each.
 ObservationRow = tuple[str, str, str, str, str | None]
 _OBSERVATION_LIMITS = (200, 200, 100, 100, 500)
+
+logger = logging.getLogger(__name__)
 
 
 class _SharedConnection(psycopg.Connection):
@@ -88,7 +91,13 @@ def read_runtime_config(database_url: str) -> dict[str, Any]:
             # popcre/shared-db#7623/#7625: per-model endpoint choices from POP Admin.
             routes = conn.execute("SELECT core.get_oracle_ai_model_routes()").fetchone()
             config["model_routes"] = routes[0] if routes else []
-        except psycopg.Error:
+        except psycopg.Error as exc:
+            if not isinstance(exc, psycopg.errors.UndefinedFunction):
+                logger.warning(
+                    "shared AI model routes read failed (%s, sqlstate %s); keeping last known routes",
+                    type(exc).__name__, exc.sqlstate,
+                )
+                config["model_routes_failed"] = True
             # Older shared database without the function: keep prefix routing.
             conn.rollback()
         # popcre/shared-db#7645: sealed provider keys from POP Admin.

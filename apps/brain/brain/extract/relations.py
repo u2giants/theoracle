@@ -51,6 +51,7 @@ from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
 from brain.intake import email_files
 from brain.interview.conversation import awaits_reply, source_chain_ended
+from brain.job_usage import record_job_usage
 from brain.llm import (
     OPENAI_BASE_URL,
     credit_breaker_open,
@@ -59,7 +60,6 @@ from brain.llm import (
     is_credit_exhausted,
     is_non_retryable_exception,
     mark_non_retryable,
-    post_chat_with_rescue,
 )
 from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
@@ -77,13 +77,17 @@ from brain.read import pdf as pdf_read
 from brain.read import state as read_state
 from brain.read import transcript as transcript_read
 from brain.read.state import (
+    SKIPPED_SUPERSEDED,
     clear_chunk_failure,
     finish_source,
     lock_source_generation,
+    note_skipped,
     record_chunk_failure,
+    reopen_failed_source,
     with_retries,
 )
 from brain.seats import message_relations_chosen, stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -554,19 +558,17 @@ def _post_chat(
         if stage == "relations_messages" and max_tokens == MAX_TOKENS
         else max_tokens
     )
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": effective_max,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        stage,
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=effective_max,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=RelationsError,
         label="frontier relations",
-        stage=stage,
     )
 
 
@@ -1178,19 +1180,6 @@ def _embed_new_mentions(result: ChunkResult, counters: _Counters) -> None:
     vectors = embed_texts(texts, counters.settings, counters.usage)
     for mention, vector in zip(result.new_mentions, vectors, strict=True):
         mention.vector = vector
-
-
-def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
-    """Log the job's model usage into ``cmap.job.payload.usage`` (plan §11)."""
-    if job_id is None or not usage:
-        return
-    with get_pool().connection() as conn:
-        conn.execute(
-            "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
-            "WHERE id = %s",
-            (Json(usage), job_id),
-        )
-        conn.commit()
 
 
 def _record_drop_reasons(
@@ -2007,7 +1996,8 @@ def _claim_sibling_message_jobs(
             conn.execute(
                 "UPDATE cmap.job SET state = 'running', attempts = attempts + 1, "
                 "started_at = now(), "
-                "payload = payload || jsonb_build_object('generation', %s::text) "
+                "payload = (payload - 'skipped') "
+                "|| jsonb_build_object('generation', %s::text) "
                 "WHERE id = %s",
                 (first_chunk, jid),
             )
@@ -2087,6 +2077,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
     source_kind, chunks = _load_chunks(source_id)
     generation = (chunks[0][0] if chunks else None,)
     if "generation" in payload and payload["generation"] != generation[0]:
+        note_skipped(job.get("id"), SKIPPED_SUPERSEDED)
         return
     settings = get_settings()
     defer_to_colab = (
@@ -2097,6 +2088,9 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
     origin = _source_origin(source_id)
     if origin == "email" and email_files.skip_unless_allowed(source_id):
         return
+    if "skipped" in payload:
+        note_skipped(job.get("id"), None)
+    reopen_failed_source(source_id, generation[0])
     message_mode = bool(origin) and message_relations_chosen(settings)
     if message_mode:
         _PEOPLE_CONTEXT.set(_people_context(source_id))
@@ -2145,6 +2139,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
         # A fresh extraction (first run, or a new prompt hash) replaces the
         # source's old relations (repair plan A8), each as its new one is saved.
         if not _still_current(source_id, generation):
+            note_skipped(job.get("id"), SKIPPED_SUPERSEDED)
             return
     if defer_to_colab and pending:
         logger.info(
@@ -2233,9 +2228,11 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     _sk, sib_chunks = _load_chunks(sib_sid)
                     sib_generation = (sib_chunks[0][0] if sib_chunks else None,)
                     if sib_generation[0] != first_chunk:
+                        note_skipped(sib_jid, SKIPPED_SUPERSEDED)
                         _finish_sibling_job(sib_jid, requeue=False)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
+                    reopen_failed_source(sib_sid, first_chunk)
                     sib_mentions = _load_mentions(sib_sid)
                     sib_done = _load_done(sib_sid, prompt_hash)
                     sib_pending = message_windows(sib_chunks, sib_mentions, sib_done)
@@ -2246,6 +2243,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
                     if not sib_done and not _still_current(sib_sid, sib_generation):
+                        note_skipped(sib_jid, SKIPPED_SUPERSEDED)
                         _finish_sibling_job(sib_jid, requeue=False)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
@@ -2313,6 +2311,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     )
                     sib_state = finish_source(sib_sid, generation=sib_generation)
                     if sib_state is None:
+                        note_skipped(sib_jid, SKIPPED_SUPERSEDED)
                         _finish_sibling_job(sib_jid, requeue=False)
                         unsettled_siblings.pop(str(sib_jid), None)
                         continue
@@ -2332,7 +2331,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     unsettled_siblings.pop(str(sib_jid), None)
             except Exception:
                 # Tokens already spent are recorded even when a refusal ends the job.
-                _record_usage(job.get("id"), counters.usage)
+                record_job_usage(job.get("id"), counters.usage)
                 raise
             finally:
                 for sib_jid in unsettled_siblings.values():
@@ -2418,8 +2417,9 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
                     continue
                 written += 1
                 relation_count += len(result.relations)
-    _record_usage(job.get("id"), counters.usage)
+    record_job_usage(job.get("id"), counters.usage)
     if superseded:
+        note_skipped(job.get("id"), SKIPPED_SUPERSEDED)
         return
     _record_drop_reasons(
         source_id, counters.drops, resuming=bool(done), generation=generation
@@ -2452,6 +2452,7 @@ def handle_relations(job: dict[str, Any]) -> None:  # noqa: C901 - over the limi
         return
     state = finish_source(source_id, generation=generation)
     if state is None:
+        note_skipped(job.get("id"), SKIPPED_SUPERSEDED)
         return
     if state == "read":
         _drop_stale(claimed)

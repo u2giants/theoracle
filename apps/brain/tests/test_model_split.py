@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from brain import llm
 from brain.answer import answer as answer_mod
 from brain.config import Settings, chat_model, eval_model
 from brain.eval import run as eval_mod
@@ -86,7 +87,7 @@ def test_flat_model_extracts_while_decision_model_classifies(
         return {"choices": [{"message": {"content": content}}]}
 
     monkeypatch.setattr(flat, "post_decision", fake_decision)
-    monkeypatch.setattr(flat, "post_chat_with_rescue", fake_chat)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", fake_chat)
     s = _settings(
         brain_flat_model="flat/model",
         brain_decision_model="liquid/d1.3-ultra",
@@ -114,7 +115,7 @@ def test_decision_model_unset_falls_back_to_flat_frontier(
         content = '{"top_label": "process", "scores": {}, "entities": []}'
         return {"choices": [{"message": {"content": content}}]}
 
-    monkeypatch.setattr(flat, "post_chat_with_rescue", fake_chat)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", fake_chat)
     s = _settings()
     assert flat_model(s) == "heavy/model"
     outcome = flat._process_chunk(

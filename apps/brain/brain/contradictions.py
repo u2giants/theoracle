@@ -42,9 +42,10 @@ from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.insights import insight_shown_sql
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -135,19 +136,17 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         raise ContradictionError(
             "no model on the contradictions seat (BRAIN_FRONTIER_MODEL)"
         )
-    return post_chat_json_body(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        "contradictions",
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=MAX_TOKENS,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=ContradictionError,
         label="contradiction compare",
-        stage="contradictions",
         parse=parse_contradiction_json,
     )
 
@@ -942,30 +941,29 @@ def list_rows(conn: Any, *, employee_id: str | None = None) -> list[dict[str, An
         "ORDER BY ct.status, ct.kind, sa.title",
         visible_params,
     ).fetchall()
+    # One read for every row's names: two reads per row was 6,000 of them, and
+    # the page did not open (#1920).
+    members: dict[str, list[dict[str, str]]] = {}
+    for rel_id, entity_id, name, entity_type in conn.execute(
+        "SELECT DISTINCT r.id::text, m.entity_id::text, e.canonical_name, e.entity_type "
+        "FROM cmap.relation r "
+        "JOIN cmap.mention m ON m.id = ANY(ARRAY[r.from_mention_id, r.to_mention_id]) "
+        "JOIN cmap.entity e ON e.id = m.entity_id "
+        "WHERE r.id = ANY(%s::uuid[]) ORDER BY 1, 2",
+        (list({rel_id for row in rows for rel_id in (row[6], row[14])}),),
+    ).fetchall():
+        members.setdefault(rel_id, []).append(
+            {"id": entity_id, "name": str(name), "type": str(entity_type)}
+        )
     items: list[dict[str, Any]] = []
     for row in rows:
-        entities: list[dict[str, str]] = []
-        seen_entities: set[str] = set()
-        for rel_id in (row[6], row[14]):
-            members = conn.execute(
-                "SELECT DISTINCT m.entity_id::text, e.canonical_name, e.entity_type "
-                "FROM cmap.relation r "
-                "JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-                "JOIN cmap.entity e ON e.id = m.entity_id "
-                "WHERE r.id = %s::uuid",
-                (rel_id,),
-            ).fetchall()
-            for member in members:
-                if str(member[0]) in seen_entities:
-                    continue
-                seen_entities.add(str(member[0]))
-                entities.append(
-                    {
-                        "id": str(member[0]),
-                        "name": str(member[1]),
-                        "type": str(member[2]),
-                    }
-                )
+        entities = list(
+            {
+                member["id"]: member
+                for rel_id in (row[6], row[14])
+                for member in members.get(rel_id, [])
+            }.values()
+        )
         items.append(
             {
                 "id": row[0],

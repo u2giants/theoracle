@@ -242,7 +242,7 @@ def test_fixture_numbers_are_detected() -> None:
 
 
 def test_numbers_in_data_are_kept() -> None:
-    """When the evidence has numbers, the model's figures are left alone."""
+    """When the evidence has numbers, what the model proposes keeps its figures."""
     raw = {
         "problem": "Sign-off takes 12 days",
         "explanations": [
@@ -254,7 +254,7 @@ def test_numbers_in_data_are_kept() -> None:
         ],
         "experiment": {"metric": "days", "baseline_needed": False},
     }
-    rec = rec_mod._normalise(raw, {"a"}, numbers_in_data=True)
+    rec = rec_mod._normalise(raw, {"a"}, ["It took 9 days."])
     assert rec is not None
     assert rec["options"][0]["option"] == "Cut it by 50%"
     assert rec["experiment"]["baseline_needed"] is False
@@ -263,7 +263,7 @@ def test_numbers_in_data_are_kept() -> None:
     assert rec["options"][-1]["includes_no_change"] is True
     assert len(rec["options"]) == 3
     assert (
-        rec_mod._normalise({**raw, "options": raw["options"][:1]}, {"a"}, True) is None
+        rec_mod._normalise({**raw, "options": raw["options"][:1]}, {"a"}, []) is None
     )
 
 

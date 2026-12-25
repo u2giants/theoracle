@@ -24,6 +24,7 @@ from brain.embed import embed_and_store
 from brain.intake import email_files
 from brain.intake.message_files import secret_in_chunks, withhold_secret_file
 from brain.interview.conversation import source_chain_ended
+from brain.job_usage import record_job_usage
 from brain.read.archive import (
     read_ai_postscript,
     read_keynote,
@@ -175,20 +176,6 @@ def _store_chunks(source_id: str, chunks: list[Chunk]) -> list[tuple[str, str]]:
     return pairs
 
 
-def _record_usage(job_id: Any, usage: dict[str, int]) -> None:
-    """Log the job's model usage into ``cmap.job.payload.usage`` (plan §11)."""
-    if not usage:
-        return
-    pool = get_pool()
-    with pool.connection() as conn:
-        conn.execute(
-            "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
-            "WHERE id = %s",
-            (Json(usage), job_id),
-        )
-        conn.commit()
-
-
 def _record_read_notes(source_id: str, notes: list[dict[str, Any]]) -> None:
     """Store what the readers could not read on the source (repair plan A6)."""
     pool = get_pool()
@@ -337,7 +324,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
         if not pairs:
             # Nothing to extract: never show an empty source as read.
             set_read_state(source_id, "failed", NO_CONTENT_ERROR)
-            _record_usage(job.get("id"), usage)
+            record_job_usage(job.get("id"), usage)
             source_chain_ended(source_id, failed=True)
             return
         embed_and_store(pairs, usage=usage)
@@ -373,7 +360,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 ).fetchone()
             if not has_active_fa:
                 enqueue_job("function_assign", {})
-            _record_usage(job.get("id"), usage)
+            record_job_usage(job.get("id"), usage)
             return
         # "read" is set only when extraction has finished (relations job).
         set_read_state(source_id, "extracting", None)
@@ -386,4 +373,4 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
         set_read_state(source_id, "failed", str(exc)[:MAX_READ_ERROR_CHARS])
         raise
     enqueue_job("classify_extract", {"source_id": source_id})
-    _record_usage(job.get("id"), usage)
+    record_job_usage(job.get("id"), usage)

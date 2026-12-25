@@ -38,15 +38,17 @@ from brain.decisions import decision_model, decisions_available, post_decision
 from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
 from brain.graph.project import bulk_read
-from brain.llm import message_content, post_chat_with_rescue
+from brain.llm import message_content
+from brain.route_guard import _norm_model
 from brain.seats import message_relations_chosen, screen_only, stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "function_assign.md"
 B1_SEED_PATH = Path(__file__).resolve().parents[1] / "eval" / "questions.b1.json"
-_ACTIVE_FUNCTION_MODEL: ContextVar[str | None] = ContextVar(
-    "active_function_model", default=None
+_ACTIVE_FUNCTION_SEAT: ContextVar[tuple[str, str] | None] = ContextVar(
+    "active_function_seat", default=None
 )
 
 # A prior (department hint, speaker's profile department) is strong enough to
@@ -156,37 +158,40 @@ def build_prompt(chunk_text: str, functions: list[dict[str, Any]]) -> str:
     )
 
 
-def message_function_model(settings: Settings) -> str | None:
-    """Model for message-source function sorting (#607 step 2.5, rule L9).
+def message_function_seat(settings: Settings) -> tuple[str, str | None]:
+    """(stage, model) for message-source function sorting (#607 step 2.5, rule L9).
 
     POP Admin uses the message-function seat with a flat fallback. Legacy
     configurations may still use the qualified step 2.3 message-relations model.
     """
     if chosen := stage_model(settings, "message_function"):
-        return chosen
+        return "message_function", chosen
     if not screen_only(settings) and message_relations_chosen(settings):
-        return stage_model(settings, "relations_messages")
-    return stage_model(settings, "flat")
+        return "relations_messages", stage_model(settings, "relations_messages")
+    return "flat", stage_model(settings, "flat")
+
+
+def message_function_model(settings: Settings) -> str | None:
+    """The model of ``message_function_seat``."""
+    return message_function_seat(settings)[1]
 
 
 def _post_chat(
     messages: list[dict[str, Any]], settings: Settings, max_tokens: int = MAX_TOKENS
 ) -> dict[str, Any]:
     """POST one flat-seat (or message-seat) chat-completions request in JSON mode."""
-    model = _ACTIVE_FUNCTION_MODEL.get() or stage_model(settings, "flat")
+    stage, model = _ACTIVE_FUNCTION_SEAT.get() or ("flat", stage_model(settings, "flat"))
     if model is None:
         raise FunctionAssignError(
             "no model on the flat seat (BRAIN_FLAT_MODEL / BRAIN_FRONTIER_MODEL)"
         )
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": max_tokens,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        stage,
+        messages,
+        settings,
+        model=model,
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=FunctionAssignError,
         label="flat function assign",
@@ -366,23 +371,27 @@ def _classify_chunk_with_model(
         )
         return merge_priors(evidence, priors), used_model
 
-    chosen_model = (
-        message_function_model(settings) if origin else stage_model(settings, "flat")
+    stage, chosen_model = (
+        message_function_seat(settings) if origin else ("flat", stage_model(settings, "flat"))
     )
     if chosen_model is None:
         raise FunctionAssignError(
             "no model on the flat seat (BRAIN_FLAT_MODEL / BRAIN_FRONTIER_MODEL)"
         )
-    token = _ACTIVE_FUNCTION_MODEL.set(chosen_model)
+    token = _ACTIVE_FUNCTION_SEAT.set((stage, chosen_model))
     try:
         body = _post_chat(
             [{"role": "user", "content": build_prompt(chunk_text, functions)}],
             settings,
         )
     finally:
-        _ACTIVE_FUNCTION_MODEL.reset(token)
+        _ACTIVE_FUNCTION_SEAT.reset(token)
     evidence = validate_response(_parse_response(body), known)
-    return merge_priors(evidence, priors), chosen_model
+    # A refused call is answered by the backup: credit the model that did the work.
+    answered_by = str(body.get("model") or chosen_model)
+    if _norm_model(answered_by) == _norm_model(chosen_model):
+        answered_by = chosen_model
+    return merge_priors(evidence, priors), answered_by
 
 
 def _speaker_priors(conn: Any, speaker: str | None) -> dict[str, float]:
@@ -797,6 +806,30 @@ def _classify_and_write(
     return written
 
 
+def entity_counts(conn: Any) -> dict[str, dict[str, int]]:
+    """Names per function, with its processes and people. Reads two whole tables."""
+    return {
+        str(row[0]): {"entities": row[1], "processes": row[2], "people": row[3]}
+        for row in conn.execute(
+            "SELECT ef.function_id::text, count(*), "
+            "count(*) FILTER (WHERE e.entity_type = 'Process'), "
+            "count(*) FILTER (WHERE e.entity_type IN ('Person', 'Role')) "
+            "FROM cmap.entity_function ef JOIN cmap.entity e ON e.id = ef.entity_id "
+            "GROUP BY 1"
+        ).fetchall()
+    }
+
+
+def _store_entity_counts(conn: Any) -> None:
+    """Keep the counts for the map page, which would take ten seconds (#1920)."""
+    counts = entity_counts(conn)
+    for (function_id,) in conn.execute("SELECT id::text FROM cmap.function").fetchall():
+        conn.execute(
+            "UPDATE cmap.function SET entity_counts = %s WHERE id = %s",
+            (Json(counts.get(function_id, {})), function_id),
+        )
+
+
 def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
     """Classify pending chunks, roll up source/entity rows, backfill eval."""
     cfg = settings if settings is not None else get_settings()
@@ -833,10 +866,15 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
             entities = 0
             eval_filled = 0
             insert_job(conn, "function_assign", {"refresh_communities": True})
+            if conn.execute(
+                "SELECT 1 FROM cmap.function WHERE active AND entity_counts IS NULL LIMIT 1"
+            ).fetchone():
+                _store_entity_counts(conn)
         else:
             sources = _aggregate_sources(conn, known)
             conn.commit()
             entities = _aggregate_entities(conn)
+            _store_entity_counts(conn)
             conn.commit()
             eval_filled = backfill_eval_functions(conn)
             conn.commit()

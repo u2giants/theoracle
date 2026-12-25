@@ -71,7 +71,7 @@ from brain.read.attachment_batch import POLL_SECONDS as ATTACHMENT_BATCH_POLL_SE
 from brain.read.attachment_batch import AttachmentReadDeferred
 from brain.read.dates import handle_backfill_dates
 from brain.read.pipeline import handle_read_source
-from brain.read.state import lock_source_generation
+from brain.read.state import SKIPPED_SUPERSEDED, lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
 from brain.resolve.parties import handle_party_sync, maybe_queue_party_sync
@@ -539,9 +539,14 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
             conn.commit()
             return "queued"
         payload.pop("flat_checkpoint", None)
+        payload.pop("skipped", None)
+        if progress.skipped:
+            payload["skipped"] = SKIPPED_SUPERSEDED
         if progress.relations_source_id is not None:
             source_id = progress.relations_source_id
             live = lock_source_generation(conn, source_id, progress.generation)
+            if not live:
+                payload["skipped"] = SKIPPED_SUPERSEDED
             if (
                 live
                 and conn.execute(

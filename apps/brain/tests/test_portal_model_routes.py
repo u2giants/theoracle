@@ -79,6 +79,7 @@ def test_portal_route_can_send_a_model_elsewhere(
     monkeypatch.setattr(llm, "log_openrouter_call", lambda **_: None)
     llm.post_chat_with_rescue(
         {"model": "openrouter/claude-opus-5-5", "messages": []},
+        stage=None,
         settings=_settings(),
         timeout=1.0,
         error_cls=RuntimeError,

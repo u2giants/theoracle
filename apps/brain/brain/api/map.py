@@ -26,6 +26,7 @@ from brain.contradictions import (
 )
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.flow_understanding import load_main_flows
+from brain.function_assign import entity_counts
 from brain.gaps import load_coverage
 from brain.graph.communities import _split_report_md
 from brain.graph.project import _load_edges
@@ -226,58 +227,27 @@ def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
     }
 
 
-def _function_counts(conn: Any) -> dict[str, dict[str, int]]:
+def _function_counts(
+    conn: Any, issues: dict[str, list[dict[str, str]]]
+) -> dict[str, dict[str, int]]:
     """Per function: assigned entities (split into processes and people),
-    assigned sources, open conflicts (D3) and open gaps (D3's ``department``
-    column carries the function name). Conflicts count only when both documents
-    are open to every employee (#2081)."""
-    vis_a_sql, vis_a_params = source_visible_sql("sa")
-    vis_b_sql, vis_b_params = source_visible_sql("sb")
-    shown_sql, shown_params = question_shown_sql("q")
+    assigned sources, open conflicts (D3) and open gaps, both from ``issues``."""
     counts: dict[str, dict[str, int]] = {}
-    for row in conn.execute(
-        "SELECT ef.function_id::text, count(*), "
-        "count(*) FILTER (WHERE e.entity_type = 'Process'), "
-        "count(*) FILTER (WHERE e.entity_type = ANY(%s)) "
-        "FROM cmap.entity_function ef JOIN cmap.entity e ON e.id = ef.entity_id "
-        "GROUP BY 1",
-        (list(FUNCTION_PEOPLE_TYPES),),
+    for function_id, stored in conn.execute(
+        "SELECT id::text, entity_counts FROM cmap.function WHERE active"
     ).fetchall():
-        counts[str(row[0])] = {
-            "entities": int(row[1]),
-            "processes": int(row[2]),
-            "people": int(row[3]),
-        }
+        if stored is None:  # no roll-up has finished yet
+            counts = entity_counts(conn)
+            break
+        counts[function_id] = stored
     for row in conn.execute(
         "SELECT function_id::text, count(*) FROM cmap.source_function GROUP BY 1"
     ).fetchall():
         counts.setdefault(str(row[0]), {})["sources"] = int(row[1])
-    for row in conn.execute(
-        "SELECT f.id::text, count(*) FROM cmap.open_question q "
-        "JOIN cmap.function f ON f.name = q.department "
-        f"WHERE q.state IN ('open', 'asked') AND {shown_sql} GROUP BY 1",
-        shown_params,
-    ).fetchall():
-        counts.setdefault(str(row[0]), {})["gaps"] = int(row[1])
-    for row in conn.execute(
-        "SELECT pick.function_id::text, count(*) FROM cmap.contradiction ct "
-        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
-        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
-        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
-        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
-        f"JOIN cmap.source sa ON sa.id = ca.source_id AND {vis_a_sql} "
-        f"JOIN cmap.source sb ON sb.id = cb.source_id AND {vis_b_sql} "
-        "JOIN LATERAL ("
-        "  SELECT ef.function_id FROM cmap.relation r "
-        "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-        "  JOIN cmap.entity_function ef ON ef.entity_id = m.entity_id "
-        "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
-        "  GROUP BY ef.function_id ORDER BY sum(ef.weight) DESC LIMIT 1"
-        ") pick ON TRUE "
-        "WHERE ct.status = 'open' AND ct.kind = ANY(%s) GROUP BY 1",
-        [*vis_a_params, *vis_b_params, list(CONFLICT_KINDS)],
-    ).fetchall():
-        counts.setdefault(str(row[0]), {})["contradictions"] = int(row[1])
+    for function_id, lines in issues.items():
+        card = counts.setdefault(function_id, {})
+        card["contradictions"] = sum(line["kind"] == "contradiction" for line in lines)
+        card["gaps"] = sum(line["kind"] == "gap" for line in lines)
     return counts
 
 
@@ -348,8 +318,8 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
             "WHERE f.active ORDER BY f.sort, f.name",
             (version if version is not None else -1,),
         ).fetchall()
-        counts = _function_counts(conn)
         issues = _function_issues(conn)
+        counts = _function_counts(conn, issues)
         scores = {c["function_id"]: c["score"] for c in load_coverage(conn)}
     cards: list[dict[str, Any]] = []
     for function_id, key, name, description, report_id, report_md in rows:
@@ -691,7 +661,7 @@ def get_entity(
             "WHERE (fm.entity_id = %s OR tm.entity_id = %s) "
             "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
             f"AND r.retracted_at IS NULL AND {vis_sql} "
-            "ORDER BY r.rel_type, s.title",
+            "ORDER BY r.rel_type, s.title, r.id",  # id last: ties must not swap on reload
             [key, key, *vis_params],
         ).fetchall()
         other_ids = {
@@ -835,6 +805,35 @@ def get_source_chunks(
     }
 
 
+def _entity_search_sql(vis_sql: str) -> str:
+    """Entities whose name or alias contains a text; best 20 the user may see.
+
+    #1920: names are matched first, then visibility is checked entity by entity
+    in rank order. Asked the other way round, Postgres read every mention and
+    timed out. The two name branches repeat the predicates of the partial
+    indexes (sql/097, sql/098) so a one or two letter search can use them.
+    """
+    return (
+        "WITH hit AS MATERIALIZED ("
+        "  SELECT id FROM cmap.entity WHERE canonical_name <> '' "
+        "  AND octet_length(canonical_name) <= 2000 AND canonical_name ILIKE %s"
+        "  UNION SELECT id FROM cmap.entity "
+        "  WHERE octet_length(canonical_name) > 2000 AND canonical_name ILIKE %s"
+        "  UNION SELECT entity_id FROM cmap.entity_alias WHERE normalized_name ILIKE %s"
+        "), ranked AS ("
+        "  SELECT e.id, e.entity_type, e.canonical_name, e.source_count"
+        "  FROM hit JOIN cmap.entity e ON e.id = hit.id"
+        "  ORDER BY e.source_count DESC, e.canonical_name OFFSET 0"
+        ") "
+        "SELECT r.id, r.entity_type, r.canonical_name, r.source_count FROM ranked r "
+        # A scalar subquery is never turned into a join, so it stops at 20.
+        "WHERE (SELECT true FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+        f"  JOIN cmap.source s ON s.id = ch.source_id WHERE m.entity_id = r.id AND {vis_sql} "
+        "  LIMIT 1) "
+        "ORDER BY r.source_count DESC, r.canonical_name LIMIT 20"
+    )
+
+
 @router.get("/search")
 def search(
     user: Annotated[User, Depends(current_user)],
@@ -848,14 +847,7 @@ def search(
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
     with get_pool().connection() as conn:
         entities = conn.execute(
-            "SELECT e.id, e.entity_type, e.canonical_name, e.source_count "
-            "FROM cmap.entity e WHERE (e.canonical_name ILIKE %s OR EXISTS ("
-            "SELECT 1 FROM cmap.entity_alias a WHERE a.entity_id = e.id "
-            "AND a.normalized_name ILIKE %s)) AND EXISTS ("
-            "SELECT 1 FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-            f"JOIN cmap.source s ON s.id = ch.source_id WHERE m.entity_id = e.id AND {vis_sql}) "
-            "ORDER BY e.source_count DESC, e.canonical_name LIMIT 20",
-            [contains, contains, *vis_params],
+            _entity_search_sql(vis_sql), [contains, contains, contains, *vis_params]
         ).fetchall()
         sources = conn.execute(
             f"SELECT s.id, s.kind, s.title FROM cmap.source s "

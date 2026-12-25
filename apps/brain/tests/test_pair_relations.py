@@ -257,9 +257,10 @@ def test_only_uploaded_documents_with_both_seats_use_pairs(
     monkeypatch.setattr(rel, "_load_identity_index", lambda *_: rel._IdentityIndex(set()))
     monkeypatch.setattr(pairs, "extract_window", lambda *_: used.append(("method", "pairs")) or result)
     monkeypatch.setattr(rel, "_process_window", lambda *_a, **_k: used.append(("method", "single")) or result)
-    for name in ("_write_result", "_embed_new_mentions", "_record_usage", "_record_drop_reasons"):
+    for name in ("_write_result", "_embed_new_mentions", "record_job_usage", "_record_drop_reasons"):
         monkeypatch.setattr(rel, name, lambda *_a, **_k: None)
     monkeypatch.setattr(rel, "finish_source", lambda *_a, **_k: None)
+    monkeypatch.setattr(rel, "reopen_failed_source", lambda *_a: None)
     rel.handle_relations({"payload": {"source_id": "s"}})
     wanted = pairs.prompt_hash() if expected == "pairs" else rel.relations_prompt_hash()
     assert used == [("hash", wanted), ("method", expected)]
@@ -299,9 +300,10 @@ def test_nothing_is_written_until_a_new_result_is_in_hand(
     monkeypatch.setattr(rel, "_load_identity_index", lambda *_: events.append("index") or rel._IdentityIndex(set()))
     monkeypatch.setattr(rel, "_write_result", lambda *_a, **_k: events.append("write"))
     monkeypatch.setattr(pairs, "extract_window", extract)
-    for name in ("_embed_new_mentions", "_record_usage", "_record_drop_reasons", "record_chunk_failure"):
+    for name in ("_embed_new_mentions", "record_job_usage", "_record_drop_reasons", "record_chunk_failure"):
         monkeypatch.setattr(rel, name, lambda *_a, **_k: None)
     monkeypatch.setattr(rel, "finish_source", lambda *_a, **_k: None)
+    monkeypatch.setattr(rel, "reopen_failed_source", lambda *_a: None)
 
     job = {"payload": {"source_id": "s"}}
     if models_up:
