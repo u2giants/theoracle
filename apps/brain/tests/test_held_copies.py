@@ -19,6 +19,7 @@ from brain.config import get_settings
 from brain.db import run_sql
 from brain.intake import collect, held_copies, ingest, mail_copies
 from brain.intake.private_talk import Cut
+from brain.intake.retract import queue_thread_reassembly
 from brain.migrate import SQL_DIR
 from brain.read.pipeline import handle_read_source
 
@@ -275,6 +276,7 @@ def test_only_an_email_whose_every_copy_matches_is_released(
     )
     db.execute("UPDATE cmap.intake_item SET retracted_at = now() WHERE id = %s", (withdrawn,))
     db.execute("DELETE FROM cmap.job")
+    queue_thread_reassembly(db, "email", "good")  # already waits in the main line
     db.commit()
     with caplog.at_level(logging.INFO):
         _run(limit=100, act=True, ids=_all(db))
@@ -286,11 +288,12 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         "SELECT id::text FROM cmap.intake_item WHERE withdrawal_evidence ? 'held_copy_released'"
     ).fetchall()
     queued = db.execute(
-        "SELECT payload->>'thread_prefix' FROM cmap.job WHERE kind = 'intake_ingest' ORDER BY 1"
+        "SELECT payload->>'thread_prefix', lane FROM cmap.job "
+        "WHERE kind = 'intake_ingest' ORDER BY 1"
     ).fetchall()
     db.commit()
     assert sorted(r[0] for r in stamped) == sorted(good)
-    assert queued == [("full",), ("good",)]
+    assert queued == [("full", "intake_backfill"), ("good", "intake_backfill")]
     assert all(r.method == "GET" and "denied@" not in r.url.path for r in boxes["asked"])
     for text in (json.dumps(saved), caplog.text):
         assert "text:more_after" in text
@@ -687,6 +690,9 @@ def test_undo_takes_a_restored_email_out_of_search_answers_and_pages(
     _run(mode="restore_undo", act=True)
     assert _saved(db, "restore_undo")["undone"] == [item]
     assert seen() == (False, False, False)
+    waiting = "SELECT DISTINCT lane FROM cmap.job WHERE kind = 'intake_ingest'"
+    assert db.execute(waiting).fetchall() == [("intake_backfill",)]
+    db.commit()
     assert not _usable_thread(db, "u")
     assert _still_held(db) == {item}
     # Later rebuilds keep it out, and so does the next restore.
