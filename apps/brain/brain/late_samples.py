@@ -25,7 +25,7 @@ import statistics
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -184,6 +184,11 @@ class Sample:
     factory: str | None = None
     files_sent: date | None = None  # DesignFlow's own "sent to vendor" date
 
+    def __post_init__(self) -> None:
+        # Files dated after the photos, or before the submission, belong to another round.
+        if self.files_sent and not self.submitted <= self.files_sent <= self.photos:
+            self.files_sent = None
+
 
 @dataclass
 class Reading:
@@ -274,10 +279,10 @@ def read_designflow(settings: Settings, since: date) -> tuple[list[Sample], Stag
             sample = build_sample(item_id, sku, description, by_item[item_id])
             if sample is None or sample.photos < since:
                 continue
-            sample.merch = merch
             sent_at = parse_event_date(sent) if sent else None
-            sample.files_sent = sent_at.date() if sent_at else None
-            samples.append(sample)
+            samples.append(replace(  # a new Sample, so its files date is checked
+                sample, merch=merch, files_sent=sent_at.date() if sent_at else None
+            ))
         skus = [s.sku for s in samples]
         ordered: dict[str, date] = dict(src.execute(ORDERS_SQL, {"skus": skus}).fetchall())
         factories: dict[str, str] = dict(src.execute(FACTORIES_SQL, (skus,)).fetchall())
@@ -507,8 +512,12 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
             "actual": _days(sample.revisions, sample.submitted, sample.photos), "allowed": 0,
         },
     }
+    # Only the days our files took count toward the deadline: files sent at once leave
+    # the factory no spare days to hide in.
+    files_days = FILES_ALLOWED_DAYS
     if files:
         waited = max(0, (files - ready).days)
+        files_days = min(waited, FILES_ALLOWED_DAYS)
         no_order = order is None or order > files
         unexplained = no_order and waited > FILES_UNEXPLAINED_DAYS
         spans[UNEXPLAINED_WAIT if unexplained else "files_sent"] = {
@@ -524,7 +533,7 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
             "actual": (sample.photos - (sample.submitted if beside else ready)).days,
             "allowed": FILES_ALLOWED_DAYS + making_allowed,
         }
-    allowed = review_allowed + FILES_ALLOWED_DAYS + making_allowed
+    allowed = review_allowed + files_days + making_allowed
     total = (sample.photos - sample.submitted).days
     if total <= allowed:
         return Verdict("on_time", total - allowed, spans)
