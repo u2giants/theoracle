@@ -51,7 +51,7 @@ CRITERIA: dict[str, str] = {
         "order, invoice, packing list, contract, forecast, sales, royalty or audit "
         "report, scorecard, price list, guide, policy, artwork, test report, a company's "
         "tax form or bank details, a payment or wire the company makes to a supplier, an "
-        "item list, a business contact list, or a "
+        "item list, a business contact list, a job description, or a "
         "company budget with one total line for wages. Also a general guide to a "
         "benefit plan that shows no person's details."
     ),

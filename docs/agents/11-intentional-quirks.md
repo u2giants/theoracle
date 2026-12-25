@@ -228,7 +228,7 @@ Blanking alone left every department and the company empty for days, and reporti
 
 ### Answer searches: scope is tested per row, and word search ranks a bounded set (#1920)
 
-Code: `_bounded_rows`, `LEXICAL_CANDIDATE_POOL`, `ENTITY_CANDIDATE_POOL`, `entity_embedding_bq_hnsw_idx`, `NAMED_IN_QUESTION_SQL`, `OPERATIONAL_EXACT_MAX_PASSAGES`, `apps/brain/brain/passage_index.py`
+Code: `_bounded_rows`, `LEXICAL_CANDIDATE_POOL`, `ENTITY_CANDIDATE_POOL`, `entity_embedding_bq_hnsw_idx`, `NAME_SCAN_SQL`, `NAME_LOOKUP_SQL`, `OPERATIONAL_EXACT_MAX_PASSAGES`, `apps/brain/brain/passage_index.py`
 
 Never pass a department's entity ids into a search (`id = ANY(...)`): a
 department holds hundreds of thousands and the query runs for minutes. Test
@@ -247,7 +247,7 @@ a cancelled one loses only itself.
 ordinary index answers "which stored name appears in this question", so every
 name is read. From the 328 MB entity table that took 6.3 s of the name search's
 8 s on a quiet database (2026-12-24) and the whole search timed out.
-`NAMED_IN_QUESTION_SQL` (`brain/answer/lexical.py`) is two parts so each matches
+`NAME_SCAN_SQL` (`brain/answer/lexical.py`) is two parts so each matches
 a partial index (`sql/097`, `098`); names over 2,000 bytes do not fit an index
 entry. Keep each part's `WHERE` in step with its index.
 
