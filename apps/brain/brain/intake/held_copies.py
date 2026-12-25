@@ -25,6 +25,7 @@ from uuid import UUID
 import httpx
 from psycopg.types.json import Json
 
+from brain.config import get_settings
 from brain.db import INTAKE_BACKFILL_LANE
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages
 from brain.intake.clean import capture_body
@@ -406,6 +407,8 @@ def _release(pool: Any, item_id: str, proved: list[tuple[Any, ...]], copies_sql:
 
 def _rebuild_soon(conn: Any, key: str) -> None:
     """Move the conversation's waiting rebuild out of the main line, where thousands wait."""
+    if not get_settings().brain_intake_collect_enabled:
+        return  # nothing works the backfill lane then
     conn.execute(
         "UPDATE cmap.job SET lane = %s WHERE kind = 'intake_ingest' AND state = 'queued' "
         "AND payload->>'thread_prefix' = %s AND payload->>'origin' = 'email'",
