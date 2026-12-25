@@ -26,11 +26,6 @@ SILENT_SECONDS = 120.0
 _steady_since: float | None = None
 
 
-def claimant() -> UUID | None:
-    """The id to write on a job claimed now; None while no beat has arrived."""
-    return PROCESS_ID if _steady_since is not None else None
-
-
 def can_judge_others() -> bool:
     """Whether silence of another process means anything.
 

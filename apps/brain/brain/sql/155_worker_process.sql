@@ -8,5 +8,3 @@ CREATE TABLE IF NOT EXISTS cmap.worker_process (
 );
 ALTER TABLE cmap.worker_process ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cmap.job ADD COLUMN IF NOT EXISTS worker_id uuid;
--- One row is added at every start; a job whose process is gone from here counts as dead.
-DELETE FROM cmap.worker_process WHERE seen_at < now() - interval '7 days';

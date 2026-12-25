@@ -1996,7 +1996,7 @@ def _claim_sibling_message_jobs(
                 "payload = (payload - 'skipped') "
                 "|| jsonb_build_object('generation', %s::text) "
                 "WHERE id = %s",
-                (heartbeat.claimant(), first_chunk, jid),
+                (heartbeat.PROCESS_ID, first_chunk, jid),
             )
             claimed_jobs.append((jid, str(sid), first_chunk))
         conn.commit()

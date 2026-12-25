@@ -388,7 +388,7 @@ def claim_next_job(
                 "SET state = 'running', attempts = attempts + 1, started_at = now(), "
                 "worker_id = %s, payload = COALESCE(%s::jsonb, payload) "
                 "WHERE id = %s RETURNING started_at",
-                (heartbeat.claimant(), updated_payload, job_id),
+                (heartbeat.PROCESS_ID, updated_payload, job_id),
             )
             started_at = cur.fetchone()[0]
         conn.commit()
@@ -744,13 +744,17 @@ def requeue_orphans(started_before: Any) -> int:
     """
     dead = (
         "state = 'running' AND ((worker_id IS NULL AND started_at < %s) "
-        "OR (%s AND worker_id <> %s AND NOT EXISTS (SELECT 1 FROM cmap.worker_process p "
+        "OR (%s AND worker_id <> %s "
+        # A process that just started may not have written its first sign yet.
+        "AND started_at < now() - make_interval(secs => %s) "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.worker_process p "
         "WHERE p.id = worker_id AND p.seen_at > now() - make_interval(secs => %s))))"
     )
     whose = (
         started_before,
         heartbeat.can_judge_others(),
         heartbeat.PROCESS_ID,
+        heartbeat.SILENT_SECONDS,
         heartbeat.SILENT_SECONDS,
     )
     with get_pool().connection() as conn:
