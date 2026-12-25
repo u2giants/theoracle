@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-25 | Thinking effort of the answer writer | Haiku 5.5 at today's setting and at low effort | No change yet; the owner decides. Low was faster (12.6 s against 18.5 s median) and 20% cheaper, with 37 against 38 of 116 points. | [Results and archive](2026-12-25-answer-effort.md) |
 | 2026-12-25 | Checking that an answer's sentence is supported, wider test | Muse Ember 1.1, GLM-5.3 Flash, SubQ Savant 1.5, Mistral 5 Flash and Nano, GPT-6 Luna, DeepSeek V4.1 Flash 1214, Haiku 5.5, Hy4 Flash, Qwen3.7 Flash, Qwen3.8 Flash | Keep Ember: 101 of 122 right, 7 unsupported sentences accepted. Savant ties at 101 with 11 and is the best backup; GLM, the present backup, got 77 with 18. | [Record](2026-12-25-answer-sentence-check-wide.md) |
 | 2026-12-25 | Finding private talk in email and chats | Muse Ember 1.1, GLM-5.3 Flash | Ship the rule on Muse Ember only; GLM cut too much business from Teams chats. On email both did well: all 18 private conversations caught in every run, none of 4 business ones marked. | [Results and archive](2026-12-25-private-messages.md) |
 | 2026-12-25 | Checking that an answer's sentence is supported | Muse Ember 1.1; GLM-5.3 Flash at default and low effort | Keep Ember: 2 overreaching sentences accepted against 11 and 28, no empty replies | [Record](2026-12-25-answer-sentence-check.md) |
