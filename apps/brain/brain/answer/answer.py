@@ -104,7 +104,7 @@ from brain.item_journey import (
 )
 from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
-from brain.own_words import codes, copies, folded, withheld_texts
+from brain.own_words import Texts, codes, copies, folded, withheld_texts
 from brain.questions import answering
 from brain.scoring import (
     effective_authority_multiplier,
@@ -805,7 +805,7 @@ def _check_calculations(
 LEFT_OUT = "A detail was left out: it could only be given in a private message's own words."
 
 
-def _copied(sentence: str, withheld: str, shown: str) -> bool:
+def _copied(sentence: str, withheld: Texts, shown: Texts) -> bool:
     return copies(_MARKER.sub("", sentence), withheld, shown)
 
 
@@ -813,7 +813,7 @@ def _codes(sentence: str) -> set[str]:
     return codes(_MARKER.sub("", sentence))
 
 
-def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tuple[str, str]:
+def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tuple[Texts, Texts]:
     """Folded raw text of the withheld sources, and the quotes of open ones.
 
     A cited source counts whole, not only its quote; of the others, the passages
@@ -829,14 +829,13 @@ def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tupl
         with contextlib.suppress(ValueError):
             ids.add(str(uuid.UUID(str(cite.get("source_id") or ""))))
     if not ids and not passages:
-        return "", ""
+        return (), ()
     with get_pool().connection() as conn:
         withheld, hidden = withheld_texts(conn, ids, passages)
     shown = [
         str(c.get("quote") or "") for c in citations if str(c.get("source_id")) not in hidden
     ]
-    # "|" keeps a run from spanning two passages.
-    return "|".join(withheld), "|".join(map(folded, shown))
+    return tuple(withheld), tuple(map(folded, shown))
 
 
 def _verify_support(

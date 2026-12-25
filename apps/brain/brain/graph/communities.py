@@ -78,7 +78,7 @@ from brain.graph.project import (
 )
 from brain.lang import detect_language, looks_english
 from brain.mail_privacy import withheld_ids
-from brain.own_words import SourceTexts, folded, reword
+from brain.own_words import SourceTexts, Texts, folded, reword
 from brain.questions import pause_job_thread
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
@@ -1937,13 +1937,13 @@ def _in_own_words(
     quotes = [list(shown) for _report, shown in reports]
     hidden, _ = withheld_ids(conn, {sid for row in quotes for _quote, sid in row}, set())
     slots: list[tuple[Any, Any]] = []
-    items: list[tuple[str, str, str]] = []
+    items: list[tuple[str, Texts, Texts]] = []
     for (report, _shown), row in zip(reports, quotes, strict=True):
         cited = _cited(report["findings"]) & valid_sources
         sources.load(conn, cited)
         withheld, shown = sources.of(cited)
-        withheld = "|".join([withheld, *(folded(q) for q, sid in row if sid in hidden)])
-        shown = "|".join([shown, *(folded(q) for q, sid in row if sid not in hidden)])
+        withheld += tuple(folded(q) for q, sid in row if sid in hidden)
+        shown += tuple(folded(q) for q, sid in row if sid not in hidden)
         places = [(report, key) for key in ("title", "title_en", "summary", "summary_en")]
         places += [(finding, "text") for finding in report["findings"]]
         places += [
@@ -1966,7 +1966,7 @@ def _in_own_words(
 
 def _count_texts(
     stats: dict[str, Any],
-    items: Sequence[tuple[str, str, str]],
+    items: Sequence[tuple[str, Texts, Texts]],
     changed: Mapping[int, tuple[str, bool]],
 ) -> None:
     """Texts compared with a withheld source, reworded, and cut for want of a rewording."""
@@ -2003,7 +2003,7 @@ def _reword_stored(
     conn.commit()  # nothing is held open across the model calls
 
     slots: list[tuple[int, str]] = []
-    items: list[tuple[str, str, str]] = []
+    items: list[tuple[str, Texts, Texts]] = []
     for position, (row_id, title, report_md, findings) in enumerate(rows):
         withheld, shown = sources.of(_cited(findings))
         if not withheld:

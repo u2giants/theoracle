@@ -36,6 +36,10 @@ _CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
 _FOLD_BREAK = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
 
 
+# Folded texts, never joined: many reports share one large source.
+Texts = tuple[str, ...]
+
+
 class OwnWordsError(RuntimeError):
     """The rewording model could not be used."""
 
@@ -62,26 +66,58 @@ def _ordinary(word: str) -> float:
     return letters[0].islower() or (len(letters) > 1 and word.isupper())
 
 
-def copies(text: str, withheld: str, shown: str) -> bool:
-    """Whether ``text`` repeats a long run of a withheld source word for word.
-
-    ``withheld`` and ``shown`` are folded texts; words an open source also says
-    may be repeated.
-    """
-    if not withheld:
-        return False
+def _runs(text: str) -> list[str]:
+    """Every stretch of ``text`` just long enough to be a copy, folded."""
     words = [(folded(w).strip(), _ordinary(w)) for w in _words(text)]
     words = [item for item in words if item[0]]
+    runs: list[str] = []
     for start in range(len(words)):
         total = 0.0
         for end in range(start, len(words)):
             total += words[end][1]
             if total >= COPIED_WORDS:
-                run = f" {' '.join(word for word, _ in words[start : end + 1])} "
-                if run in withheld and run not in shown:
-                    return True
+                runs.append(f" {' '.join(word for word, _ in words[start : end + 1])} ")
                 break
-    return False
+    return runs
+
+
+def copies(text: str, withheld: Texts, shown: Texts) -> bool:
+    """Whether ``text`` repeats a long run of a withheld source word for word.
+
+    ``withheld`` and ``shown`` are lists of folded texts, compared one by one;
+    words an open source also says may be repeated.
+    """
+    return bool(withheld) and any(
+        any(run in one for one in withheld) and not any(run in one for one in shown)
+        for run in _runs(text)
+    )
+
+
+def _copying(texts: Sequence[tuple[str, Texts, Texts]]) -> list[int]:
+    """The indexes of ``texts`` that ``copies``, reading each source only once.
+
+    A run is at least COPIED_WORDS words long, so a source that does not hold
+    its first words cannot hold the run.
+    """
+    runs = [_runs(text) if withheld else [] for text, withheld, _shown in texts]
+    wanted = {tuple(run.split()[:COPIED_WORDS]) for found in runs for run in found}
+    held: dict[str, set[tuple[str, ...]]] = {}
+    for one in {one for _text, withheld, _shown in texts for one in withheld}:
+        held[one] = set()
+        for passage in one.split("|"):
+            words = passage.split()
+            held[one] |= wanted.intersection(
+                zip(*(words[i:] for i in range(COPIED_WORDS)), strict=False)
+            )
+    return [
+        i
+        for i, (_text, withheld, shown) in enumerate(texts)
+        if any(
+            any(tuple(run.split()[:COPIED_WORDS]) in held[one] and run in one for one in withheld)
+            and not any(run in one for one in shown)
+            for run in runs[i]
+        )
+    ]
 
 
 def codes(text: str) -> set[str]:
@@ -132,7 +168,7 @@ def _ask(prompt: str, field: str, settings: Settings) -> str:
 
 
 def _reworded(
-    text: str, withheld: str, shown: str, settings: Settings
+    text: str, withheld: Texts, shown: Texts, settings: Settings
 ) -> tuple[str, bool]:
     """``text`` in other words, else without the sentences that copy (True)."""
     prompt = REWORD_PROMPT_PATH.read_text(encoding="utf-8").replace("{{text}}", text)
@@ -151,7 +187,7 @@ def _reworded(
 
 
 def reword(
-    texts: Sequence[tuple[str, str, str]], settings: Settings
+    texts: Sequence[tuple[str, Texts, Texts]], settings: Settings
 ) -> dict[int, tuple[str, bool]]:
     """``{index: (new text, cut)}`` for each ``(text, withheld, shown)`` that copies.
 
@@ -159,7 +195,7 @@ def reword(
     left out; the text is empty when nothing could be kept. No model is asked
     about a text that does not copy.
     """
-    found = [i for i, item in enumerate(texts) if item[0] and copies(*item)]
+    found = _copying(texts)
     if not found:
         return {}
     with ThreadPoolExecutor(max_workers=min(WORKERS, len(found))) as pool:
@@ -194,10 +230,10 @@ class SourceTexts:
             # "|" keeps a run from spanning two passages.
             side[source_id] = "|".join(parts)
 
-    def of(self, source_ids: Iterable[str]) -> tuple[str, str]:
-        """The withheld and the open text behind one report."""
+    def of(self, source_ids: Iterable[str]) -> tuple[Texts, Texts]:
+        """The withheld and the open texts behind one report."""
         ids = sorted({str(s) for s in source_ids})
         return (
-            "|".join(self._withheld[s] for s in ids if s in self._withheld),
-            "|".join(self._shown[s] for s in ids if s in self._shown),
+            tuple(self._withheld[s] for s in ids if s in self._withheld),
+            tuple(self._shown[s] for s in ids if s in self._shown),
         )

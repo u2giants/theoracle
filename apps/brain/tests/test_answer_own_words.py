@@ -132,8 +132,8 @@ def test_a_withheld_passage_that_was_read_but_not_cited_counts(
 
 def test_names_numbers_and_codes_are_not_a_copy() -> None:
     line = "Order QX-4417 QX-4418 QX-4419 for Northgate Blue Canvas Wall Art Set, 12/03/2026, 4,800 pcs"
-    withheld = own_words.folded(f"see {line} today")
-    assert not own_words.copies(line + " [1]", withheld, "")
+    withheld = (own_words.folded(f"see {line} today"),)
+    assert not own_words.copies(line + " [1]", withheld, ())
 
 
 def test_folding_matches_fold_key() -> None:
@@ -144,6 +144,17 @@ def test_folding_matches_fold_key() -> None:
 
 def test_chinese_copies_are_found() -> None:
     raw = "请在买家确认新的纸箱尺寸之前保留蓝色样品"
-    withheld = own_words.folded(raw)
-    assert own_words.copies(f"工厂说{raw}。[1]", withheld, "")
-    assert not own_words.copies("纸箱尺寸未定，蓝色样品先不寄。[1]", withheld, "")
+    withheld = (own_words.folded(raw),)
+    assert own_words.copies(f"工厂说{raw}。[1]", withheld, ())
+    assert not own_words.copies("纸箱尺寸未定，蓝色样品先不寄。[1]", withheld, ())
+
+
+def test_checking_many_texts_at_once_finds_the_same_copies() -> None:
+    raw = "请在买家确认新的纸箱尺寸之前保留蓝色样品"
+    held = ("|".join(map(own_words.folded, (RAW, raw, "wait for the"))), own_words.folded("a b"))
+    shown = (own_words.folded("wait for the"),)
+    texts = [COPY, OWN, f"工厂说{raw}。", "", "Hold it", RAW, "one two three four five six seven"]
+    items = [(text, side, open_) for text in texts for side in (held, ()) for open_ in ((), shown, held)]
+    slow = [i for i, item in enumerate(items) if own_words.copies(*item)]
+    assert own_words._copying(items) == slow
+    assert len(slow) == 6  # three texts copy, unless an open source says it too
