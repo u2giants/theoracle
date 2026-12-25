@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -10,8 +11,9 @@ import pytest
 
 from brain import reembed
 from brain.config import get_settings
-from brain.resolve import parties, resolve
+from brain.resolve import parties, resolve, vector_files
 from brain.resolve.index import EntityVectorCache, ResolveIndex, get_entity_vector_cache
+from brain.resolve.vector_files import VectorFiles
 
 
 class _Result:
@@ -115,6 +117,117 @@ def test_a_vector_is_loaded_again_only_when_the_name_is_described() -> None:
     assert conn.asked[-1] == ["e1"]
 
 
+class _Halves(_Vectors):
+    """Answers with a real vector; ``fail_at`` makes that batch time out."""
+
+    def __init__(self, fail_at: int | None = None) -> None:
+        super().__init__()
+        self.fail_at = fail_at
+
+    def cursor(self, binary: bool = False) -> Any:
+        outer, inner = self, super().cursor(binary)
+
+        class _Cursor(type(inner)):  # type: ignore[misc]
+            def execute(self, sql: str, params: Any) -> None:
+                super().execute(sql, params)
+                if len(outer.asked) == outer.fail_at:
+                    raise TimeoutError("canceling statement due to statement timeout")
+
+            def fetchall(self) -> list[Any]:
+                half = np.array([1, 0, 0, 0], dtype=">f2").tobytes()
+                return [(eid, b"\x00\x04\x00\x00" + half) for eid in outer.asked[-1]]
+
+        return _Cursor()
+
+
+def _store(tmp_path: Path, model: str = "m1") -> VectorFiles:
+    return VectorFiles(tmp_path / "v", model, 4)
+
+
+def test_a_restart_during_the_load_goes_on_where_it_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2314: every release used to throw away the whole load."""
+    from brain.resolve import index as index_mod
+
+    monkeypatch.setattr(index_mod, "PART_ROWS", 2)
+    live = {f"e{n}": ("Person", None if n else 3) for n in range(5)}
+    stopped = _Halves(fail_at=3)
+    cache = EntityVectorCache(_store(tmp_path))
+    with pytest.raises(TimeoutError):
+        cache.sync(stopped, live)
+    assert stopped.asked == [["e0", "e1"], ["e2", "e3"], ["e4"]]
+
+    # The same process and a new one both ask only for the rest.
+    again = _Halves()
+    cache.sync(again, live)
+    assert again.asked == [["e4"]]
+    fresh, conn = EntityVectorCache(_store(tmp_path)), _Halves()
+    fresh.sync(conn, live)
+    assert conn.asked == []
+    query = np.array([[1, 0, 0, 0]], dtype=np.float32)
+    assert sorted(fresh.shortlist_batch("Person", query, 9)[0]) == sorted(live)
+
+    # A new description, a new type and a deleted name are not taken from disk.
+    del live["e4"]
+    live["e0"], live["e1"] = ("Person", 6), ("Role", None)
+    changed, conn = EntityVectorCache(_store(tmp_path)), _Halves()
+    changed.sync(conn, live)
+    assert conn.asked == [["e0", "e1"]]
+    assert "e4" not in changed.shortlist_batch("Person", query, 9)[0]
+
+
+def test_a_name_added_while_linking_is_found_and_saved(tmp_path: Path) -> None:
+    query = np.array([[0, 1, 0, 0]], dtype=np.float32)
+    cache = EntityVectorCache(_store(tmp_path))
+    cache.sync(_Halves(), {"old": ("Person", 3)})
+    # Described again with the same count: only the saved copy tells the difference.
+    cache.add_vectors([("new", "Person", None, query[0]), ("old", "Person", 3, -query[0])])
+    assert cache.shortlist_batch("Person", query, 1) == [["new"]]
+    later, conn = EntityVectorCache(_store(tmp_path)), _Halves()
+    later.sync(conn, {"old": ("Person", 3), "new": ("Person", None)})
+    assert conn.asked == []
+    assert later.shortlist_batch("Person", query, 2) == [["new", "old"]]
+    assert later._by_id["old"][2].tolist() == [0, -1, 0, 0]
+
+
+def test_a_damaged_old_or_full_store_only_means_a_normal_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = {"e1": ("Person", None)}
+    folder = tmp_path / "v"
+
+    def asked(model: str = "m1") -> list[list[str]]:
+        conn = _Halves()
+        EntityVectorCache(_store(tmp_path, model)).sync(conn, live)
+        return conn.asked
+
+    assert asked() == [["e1"]]
+    assert asked() == []
+    (part,) = folder.glob("*.npz")
+    part.write_bytes(part.read_bytes()[:-60])
+    (folder / "half.tmp").write_bytes(b"x")
+    assert asked() == [["e1"]]
+    assert not list(folder.glob("*.tmp"))
+    assert asked("another model") == [["e1"]]
+
+    _store(tmp_path).clear()
+    monkeypatch.setattr(vector_files, "MIN_FREE_BYTES", 2**80)
+    assert asked() == [["e1"]]
+    assert not list(folder.glob("*"))
+
+
+def test_saved_parts_are_rewritten_when_mostly_out_of_date(tmp_path: Path) -> None:
+    live = {"e1": ("Person", None)}
+    cache = EntityVectorCache(_store(tmp_path))
+    for _ in range(3):
+        cache.add_vectors([("e1", "Person", None, np.ones(4, dtype=np.float32))])
+    conn = _Halves()
+    EntityVectorCache(_store(tmp_path)).sync(conn, live)
+    assert conn.asked == []
+    assert len(list((tmp_path / "v").glob("*.npz"))) == 1
+
+
 def test_names_created_by_linking_are_not_loaded_again(db) -> None:
     """What linking puts in the cache must match what the next load expects."""
     db.execute(
@@ -180,12 +293,26 @@ def test_a_failed_batch_is_taken_again_by_its_retry(monkeypatch: pytest.MonkeyPa
     assert taken == [["0001", "0250"], ["0001", "0250"]]
 
 
-def test_a_full_re_embed_drops_the_cached_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_full_re_embed_drops_the_cached_vectors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """A new embedding model rewrites vectors without changing their version."""
     monkeypatch.setattr(reembed, "run_reembed", lambda *a, **k: {})
     monkeypatch.setattr(reembed, "_merge_payload", lambda *a: None)
+    from brain.resolve import index as index_mod
+
+    monkeypatch.setattr(get_settings(), "brain_import_dir", str(tmp_path), raising=False)
+    monkeypatch.setattr(index_mod, "stage_model", lambda *a: "m1")
+    index_mod._VECTOR_CACHES.clear()
     before = get_entity_vector_cache()
+    entry = ("e1", "Person", None, np.ones(4, dtype=np.float32))
+    before.add_vectors([entry])
+    assert list(tmp_path.rglob("*.npz"))
     reembed.handle_reembed({"id": 1, "payload": {"missing_only": True}})
     assert get_entity_vector_cache() is before
     reembed.handle_reembed({"id": 2, "payload": {}})
     assert get_entity_vector_cache() is not before
+    # Nothing old is left, and a run still holding the old copy saves nothing.
+    before.add_vectors([entry])
+    assert not list(tmp_path.rglob("*.npz"))
+    index_mod._VECTOR_CACHES.clear()

@@ -1703,8 +1703,6 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
         if not mentions:
             return 0
         index = ResolveIndex.load(conn)
-        vec_cache = get_entity_vector_cache(cfg)
-        vec_cache.sync(conn, index.entity_vector_version)
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
         phase2_pairs = list(
@@ -1737,6 +1735,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
             ).fetchall()
             exact_map = {(str(r[0]), str(r[1])): str(r[2]) for r in rows}
 
+    vec_cache = get_entity_vector_cache(cfg)
     touched: set[str] = set()
     try:
         deterministic: list[tuple[Mention, str, str]] = []
@@ -1767,6 +1766,10 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
 
         if not remaining:
             return loaded
+
+        # Only now: the names above are linked before a load that can be long.
+        with get_pool().connection() as conn:
+            vec_cache.sync(conn, index.entity_vector_version)
 
         # Phase 3: intra-batch deduplication by (entity_type, normalized_name).
         work_items: list[tuple[Mention, list[Mention]]] = []

@@ -436,8 +436,14 @@ def test_aggregate_sources_preserves_concurrent_intake_assignment(
     }
 
 
-def test_pending_chunks_skips_classified_ids_and_honors_limit(db: Any) -> None:
+def test_pending_chunks_skips_classified_ids_and_honors_limit(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain import function_assign as fa_mod
     from brain.function_assign import _pending_chunks
+
+    starts = iter([0, 0x11, 0x12])
+    monkeypatch.setattr(fa_mod.random, "randrange", lambda _count: next(starts))
 
     source = _seed_source(db, "Pending range scan")
     ids = (
@@ -461,6 +467,9 @@ def test_pending_chunks_skips_classified_ids_and_honors_limit(db: Any) -> None:
     rows = _pending_chunks(db, "same-prompt", limit=1)
     assert [row["chunk_id"] for row in rows] == [ids[1]]
     assert rows[0]["text"] == "pending 1"
+    # A run that starts further on reaches the last ids first, then wraps round.
+    assert [r["chunk_id"] for r in _pending_chunks(db, "same-prompt", limit=1)] == [ids[2]]
+    assert {r["chunk_id"] for r in _pending_chunks(db, "same-prompt")} == set(ids[1:])
 
 
 def test_handoff_entity_in_two_functions(
