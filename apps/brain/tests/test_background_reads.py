@@ -191,6 +191,37 @@ def test_a_name_added_while_linking_is_found_and_saved(tmp_path: Path) -> None:
     assert later._by_id["old"][2].tolist() == [0, -1, 0, 0]
 
 
+def test_failed_vector_update_reloads_same_count_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = {"e1": ("Person", 3)}
+    cache = EntityVectorCache(_store(tmp_path))
+    cache.sync(_Halves(), live)
+    assert _store(tmp_path).part_count() == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(vector_files, "MIN_FREE_BYTES", 2**80)
+        cache.add_vectors([("e1", "Person", 3, np.ones(4, dtype=np.float32))])
+    conn = _Halves()
+    EntityVectorCache(_store(tmp_path)).sync(conn, live)
+    assert conn.asked == [["e1"]]
+
+
+def test_reset_during_vector_load_prevents_old_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain.resolve import index
+
+    files = _store(tmp_path)
+    entry = ("e1", "Person", 3, np.ones(4, dtype=np.float32))
+    assert files.save([entry] * 3)  # enough duplicates to trigger a rewrite
+    monkeypatch.setattr(index, "_VECTOR_CACHES", {})
+    monkeypatch.setattr(index, "_vector_files", lambda cfg: files)
+    cache = get_entity_vector_cache()
+    monkeypatch.setattr(index, "pause_job_thread", index.drop_entity_vector_caches)
+    cache.sync(_Halves(), {"e1": ("Person", 3)})
+    assert files.part_count() == 0
+
+
 def test_a_damaged_old_or_full_store_only_means_a_normal_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
