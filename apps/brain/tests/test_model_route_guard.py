@@ -437,3 +437,92 @@ def test_clear_guard_reports_memory_failure(
     message = warnings[0].getMessage()
     assert "straitly" in message and "gpt-6-luna" in message
     assert "RuntimeError" in message and "may remain" in message
+
+
+def _moved_resolve(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """December 25, 2026: resolve sits on Luna, a safety block moved it to Ember."""
+    from brain import seats
+
+    models = {"resolve": LUNA, "flat": EMBER, "reports": LUNA}
+    monkeypatch.setattr(seats, "seat_model", lambda _s, stage: models.get(stage))
+    monkeypatch.setattr(seats, "_shared_ai_seats", lambda _s: {})
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    monkeypatch.setattr(llm, "_credit_out_model", {})
+    monkeypatch.setattr(llm, "_credit_probing", set())
+    monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
+    guard = {"stage": "resolve", "provider": "straitly", "primary_model": "gpt-6-luna",
+             "fallback_model": EMBER, "reason": "content_refusal", "id": "g"}
+    monkeypatch.setattr(
+        route_guard, "active_guard",
+        lambda stage, provider, model: dict(guard) if (stage, provider) == ("resolve", "straitly") else None,
+    )
+    sent: list[str] = []
+
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        sent.append(url)
+        assert url.startswith(llm.META_BASE_URL), "the blocked route is never used again"
+        return httpx.Response(402, json={"error": {"code": "billing_not_configured", "message": "Billing Issue."}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    return sent
+
+
+def test_moved_stage_stops_on_a_billing_refusal_and_the_alert_names_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _moved_resolve(monkeypatch)
+    settings = _settings(openrouter_api_key="router-key")
+    texts: list[str] = []
+
+    def alert(provider: str, exc: BaseException, cfg: Any, *, fallback_model: str | None = None) -> None:
+        guard = {"provider": provider, "fallback_model": fallback_model or "none"}
+        texts.append(route_guard._billing_alert_text(
+            guard, str(exc), "now", route_guard.stopped_stages(provider, cfg)))
+
+    monkeypatch.setattr(route_guard, "report_billing_refusal", alert)
+    for _ in range(3):
+        with pytest.raises(RuntimeError) as refused:
+            llm.post_chat_with_rescue(
+                {"model": LUNA, "messages": []}, settings=settings, timeout=1,
+                error_cls=RuntimeError, label="t", stage="resolve",
+            )
+        assert llm.is_billing_refusal(refused.value), "the job keeps its tries"
+    assert len(sent) == len(texts) == 1
+    # flat has its own backup and reports still reaches Luna: only resolve stops.
+    assert "No fallback model is left for: resolve." in texts[0]
+
+
+def test_billing_alert_names_no_stage_when_every_stage_goes_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    _moved_resolve(monkeypatch)
+    monkeypatch.setattr(route_guard, "active_guard", lambda *_a: None)
+    assert route_guard.stopped_stages("meta", _settings(openrouter_api_key="router-key")) == []
+
+
+def test_moved_stage_uses_the_backup_pop_admin_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import seats
+
+    _moved_resolve(monkeypatch)
+    monkeypatch.setattr(route_guard, "report_billing_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(route_guard, "billing_recovered", lambda _p: None)
+    asked: list[str] = []
+
+    def post(url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
+        asked.append(json["model"])
+        if url.startswith(llm.META_BASE_URL):
+            return httpx.Response(402, json={"error": {"code": "billing_not_configured", "message": "Billing."}})
+        return _success()
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    settings = _settings()
+
+    def call() -> Any:
+        return llm.post_chat_with_rescue(
+            {"model": LUNA, "messages": []}, settings=settings, timeout=1,
+            error_cls=RuntimeError, label="t", stage="resolve",
+        )
+
+    monkeypatch.setitem(seats._shared_stage_fallbacks, "resolve", LUNA)
+    with pytest.raises(RuntimeError):
+        call()  # the blocked model is never the way on
+    monkeypatch.setitem(seats._shared_stage_fallbacks, "resolve", "anthropic-direct/claude-haiku-5-5")
+    assert llm.message_content(call()) == "ok"
+    assert asked == ["muse-ember-1.1", "claude-haiku-5-5"]
+    assert "resolve" not in route_guard.stopped_stages("meta", settings)

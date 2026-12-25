@@ -36,6 +36,9 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"
 
 
 MAX_NOTE_CHARS = 500
+# A full page takes about 5,000. With no limit set, the half-price batch cuts every
+# answer at 1,024, which leaves broken JSON and fails the file (#2047).
+MAX_ANSWER_TOKENS = 16384
 logger = logging.getLogger(__name__)
 
 _UNREADABLE: ContextVar[list[dict[str, Any]] | None] = ContextVar(
@@ -108,7 +111,15 @@ def _post_chat(
     model = model or stage_model(settings, "vision")
     if model is None:
         raise VisionError("BRAIN_VISION_MODEL is not set")
-    return _send_vision({"model": model, "messages": messages, "temperature": 0}, settings)
+    return _send_vision(
+        {
+            "model": model,
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": MAX_ANSWER_TOKENS,
+        },
+        settings,
+    )
 
 
 def _send_vision(
@@ -236,7 +247,7 @@ def visual_read(
             elif batch is not None and not batch.collect_only:
                 workflow = visual
             else:
-                payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 16384}
+                payload: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": MAX_ANSWER_TOKENS}
                 base_url, _ = resolve_provider(model, cfg)
                 if base_url == ANTHROPIC_BASE_URL:
                     payload["_anthropic_effort"] = "medium"

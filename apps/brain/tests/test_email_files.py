@@ -21,6 +21,8 @@ def _answer(monkeypatch: pytest.MonkeyPatch, choice: str | Exception) -> list[st
         criteria = questions["attachment"]["criteria"]
         if criteria is email_files.TARGET_CRITERIA:
             return {"answers": {"attachment": {"choice": "covered"}}}
+        if criteria is email_files.REPORT_CRITERIA:
+            return {"answers": {"attachment": {"choice": "other"}}}
         seen.append(state)
         assert set(criteria) == set(email_files.CRITERIA)
         if isinstance(choice, Exception):
@@ -77,6 +79,8 @@ def test_a_text_that_explains_the_work_lets_the_file_be_read(
         if criteria is email_files.CRITERIA:
             assert ".xlsx" not in state  # Q66: the text alone lets a file in
             return email_files.READ
+        if criteria is email_files.REPORT_CRITERIA:
+            return "other"
         return "covered" if "guide.xlsx" in state else email_files.OTHER_FILE
 
     monkeypatch.setattr(email_files, "_ask", ask)
@@ -112,7 +116,7 @@ def test_any_other_answer_leaves_the_file_unread_with_its_reason(
 
 
 @pytest.mark.parametrize("text", ["", "  \n ", "[cid:image001.png@01D]", "-----"])
-def test_an_empty_text_is_a_no_for_any_file(
+def test_an_empty_text_is_a_no_for_anything_but_a_report(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, text: str
 ) -> None:
     seen = _answer(monkeypatch, email_files.READ)
@@ -222,22 +226,21 @@ def test_a_waiting_file_is_checked_before_every_reading_step(
         "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
     ).fetchone() == ("skipped", email_files.SKIPPED)
     assert db.execute(
-        "SELECT locator->>'email_file_text_v2' FROM cmap.source_parent_link WHERE source_id = %s",
+        "SELECT locator->>'email_file_text' FROM cmap.source_parent_link WHERE source_id = %s",
         (source_id,),
     ).fetchone() == ("routine_item",)
 
 
-@pytest.mark.parametrize("old_key", ["email_text", "email_file_text"])
-def test_resumed_read_rechecks_an_old_approval(
-    old_key: str, db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+def test_resumed_read_rechecks_an_old_email_wide_approval(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from brain.read import pipeline
 
     source_id = _stored(db, monkeypatch, "resume")
     db.execute(
         "UPDATE cmap.source_parent_link SET locator = "
-        "jsonb_build_object(%s::text, 'explains_operations') WHERE source_id = %s",
-        (old_key, source_id),
+        """'{"email_text": "explains_operations"}' WHERE source_id = %s""",
+        (source_id,),
     )
     db.commit()
     seen = _answer(monkeypatch, "not_operations")
@@ -297,7 +300,7 @@ def test_one_passing_email_or_a_teams_message_is_enough(
     assert email_files.may_read(source_id)
 
     db.execute(
-        'UPDATE cmap.source_parent_link SET locator = \'{"email_file_text_v2": "no_text"}\''
+        'UPDATE cmap.source_parent_link SET locator = \'{"email_file_text": "no_text"}\''
     )
     db.commit()
     assert not email_files.may_read(source_id)
@@ -369,15 +372,16 @@ def test_other_files_still_need_a_sign(other: str) -> None:
 
 
 def _asked(
-    monkeypatch: pytest.MonkeyPatch, q66: str, target: str = "covered"
+    monkeypatch: pytest.MonkeyPatch, q66: str, target: str = "covered", report: str = "other"
 ) -> list[tuple[str, str]]:
-    """Fixed answers to the two questions; returns what each was shown."""
+    """Fixed answers to the three questions; returns what each was shown."""
     seen: list[tuple[str, str]] = []
 
     def ask(state: str, question: str, criteria: dict[str, str]) -> str:
         kind, choice = {
             id(email_files.CRITERIA): ("q66", q66),
             id(email_files.TARGET_CRITERIA): ("target", target),
+            id(email_files.REPORT_CRITERIA): ("report", report),
         }[id(criteria)]
         seen.append((kind, state))
         return choice
@@ -387,28 +391,15 @@ def _asked(
 
 
 @pytest.mark.parametrize("text", ["", "see attached"])
-def test_a_report_requires_email_text(
+def test_a_report_is_known_by_its_subject_and_name(
     monkeypatch: pytest.MonkeyPatch, text: str
 ) -> None:
-    seen = _asked(monkeypatch, "no_indication")
+    """Q111 (#2047): "SALES - WK13" often stands only in the subject or the name."""
+    seen = _asked(monkeypatch, "no_indication", report=email_files.REPORT)
     verdict = email_files.judge_file(text, "SCORECARD.xlsx", "WALMART SALES - WK13")
-    assert verdict == (False, "no_indication" if text else email_files.NO_TEXT)
-    assert seen == ([("q66", f"EMAIL TEXT:\n{text}")] if text else [])
-
-
-def test_only_approved_report_categories_qualify_by_type() -> None:
-    for category in ("budget", "business plan", "order history"):
-        assert category not in email_files.CRITERIA[email_files.READ]
-        assert category not in email_files.TARGET_CRITERIA["covered"]
-
-
-def test_a_report_matching_the_body_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen = _asked(monkeypatch, email_files.READ)
-    assert email_files.judge_file("Attached is the forecast.", "forecast.xlsx") == (
-        True,
-        email_files.READ,
-    )
-    assert [kind for kind, _ in seen] == ["q66", "target"]
+    assert verdict == (True, email_files.READ)
+    assert seen[-1][0] == "report"
+    assert "SCORECARD.xlsx" in seen[-1][1] and "WALMART SALES - WK13" in seen[-1][1]
 
 
 def test_subject_and_name_count_for_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -419,24 +410,26 @@ def test_subject_and_name_count_for_nothing_else(monkeypatch: pytest.MonkeyPatch
     assert "guide" not in seen[0][1].lower()
 
 
-@pytest.mark.parametrize("name", ["PO 1.pdf", "ROYALTY Q1.xlsx", "expenses.pdf", "image001.png"])
-def test_a_guide_does_not_authorize_other_files(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    seen = _asked(monkeypatch, email_files.READ, target=email_files.OTHER_FILE)
-    assert email_files.judge_file("Follow the attached guide.", name) == (
+def test_an_order_paper_beside_a_guide_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One qualifying file must not open every file on the email (#2200)."""
+    _asked(monkeypatch, email_files.READ, target=email_files.OTHER_FILE)
+    assert email_files.judge_file("Follow the attached guide.", "PO 1.pdf") == (
         False,
         email_files.OTHER_FILE,
     )
-    assert [kind for kind, _ in seen] == ["q66", "target"]
+    _asked(monkeypatch, email_files.READ, email_files.OTHER_FILE, email_files.REPORT)
+    verdict = email_files.judge_file("Follow the attached guide.", "ROYALTY Q1.xlsx")
+    assert verdict == (True, email_files.READ)
 
 
 @pytest.mark.parametrize(
     ("q66", "name"),
     [("no_indication", "image001.png"), ("no_indication", "ATT00001.png"), ("not_operations", "a.xlsx")],
 )
-def test_no_file_question_after_a_refusal(
+def test_no_report_question_for_logos_and_personal_matters(
     monkeypatch: pytest.MonkeyPatch, q66: str, name: str
 ) -> None:
-    seen = _asked(monkeypatch, q66)
+    seen = _asked(monkeypatch, q66, report=email_files.REPORT)
     assert email_files.judge_file("Thanks!", name, "Forecast") == (False, q66)
     assert [kind for kind, _ in seen] == ["q66"]
 
