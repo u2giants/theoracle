@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-24 | Finding private talk in Teams calls | Muse Ember 1.1, GLM-5.3 Flash, DeepSeek V4.1 Flash 1214, Mistral 5 Flash, Liquid D1.3 Ultra | Ship Muse Ember with no backup model: 0 of 106 clearly private lines missed. A call with 11% or more private words is left out, which catches the three known private calls in every run. | [Results and archive](2026-12-24-meeting-private-talk.md) |
 | 2026-12-24 | Removing the fluff from meeting transcripts | Liquid D1.3 Ultra, DeepSeek V4.1 Flash 1214, Mistral 5 Flash, GLM-5.3 Flash, Hy4 Flash | Ship Liquid at a 0.9 cutoff with fixed keep-rules: 65% to 70% of fluff removed, 1 of 124 work lines lost, no number lost in 21 transcripts. DeepSeek scored higher and is the replacement. | [Results and archive](2026-12-24-meeting-fluff.md) |
 | 2026-12-23 | Document connections as built into Oracle | The shipped two-model code against the trial harness and one prompt | Ship it: 78% precision and 69% recall, against 76% and 23% for one prompt. | [Results and archive](2026-12-23-document-relations-production.md) |
 | 2026-12-22 | Raising the document connection scores | Single prompts against a find-then-label pipeline of cheap models | The pipeline wins: 82% precision and 81% recall, against 77% and 27% for the best single prompt. | [Results and archive](2026-12-22-document-relations-pipeline.md) |

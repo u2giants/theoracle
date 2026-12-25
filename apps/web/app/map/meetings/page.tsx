@@ -11,7 +11,8 @@ export default async function MapMeetingsPage() {
         <h1 className="text-2xl font-semibold">Meeting transcripts</h1>
         <p className="text-sm text-muted-foreground">
           Every Teams meeting and call transcript in the company, collected hourly, with a
-          one-paragraph summary. Nothing here is added to the Company Map.
+          one-paragraph summary. Oracle takes out private talk and learns from the rest. A call with
+          too much private talk is left out, and nobody can open a transcript.
         </p>
       </div>
       <MeetingsClient />
