@@ -113,9 +113,9 @@ expect name_only_in_tests_fails 1 "name \`onlyInTests\` is not in the repository
 new_repo unquoted_reference_fails
 guide <<'EOF'
 ## Quirk F
-Code: `getUser`, goneThing
+Code: `getUser` (goneThing)
 EOF
-expect unquoted_reference_fails 1 "text outside backticks: goneThing"
+expect unquoted_reference_fails 1 "text outside backticks: (goneThing)"
 
 new_repo empty_guide_fails
 guide </dev/null

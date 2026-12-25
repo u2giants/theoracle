@@ -16,7 +16,7 @@ SELF_FILES = {"scripts/check-quirks-code-refs.py", "scripts/test-check-quirks-co
 WORD = re.compile(r"[A-Za-z0-9_]+")
 TICKED = re.compile(r"`([^`]+)`")
 # What may stand between references; anything else is a reference someone forgot to backtick.
-JOINERS = re.compile(r"\([^)]*\)|\b(?:and|in|or)\b|[\s,;.]")
+JOINERS = re.compile(r"\b(?:and|in|or)\b|[\s,;.]")
 TEST_PATH = re.compile(r"(^|/)(tests?|e2e)/|(^|/)test[_-]|\.(test|spec)\.")
 
 

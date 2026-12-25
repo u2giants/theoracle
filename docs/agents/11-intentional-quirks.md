@@ -113,7 +113,7 @@ Why:
 Tables were added by hand-written SQL, and the old system was removed without a generated migration. Snapshots `0007` to `0009` were reconciled by hand for the same reason; `0008` and `0009` contain no SQL on purpose.
 
 Do not change because:
-Never commit the full output of a `generate`. Trim it to your own new objects before its first commit, as `0007` was. That is the only hand edit allowed: once committed, a generated file is never changed. Committing the rest replays objects that exist, which breaks `pnpm db:migrate`, or drops tables nobody reviewed.
+Never commit the full output of a `generate`. Trim it to your own new objects, as `0007` was, before it is first applied or committed. After that a generated file is never changed. Committing the rest replays objects that exist, which breaks `pnpm db:migrate`, or drops tables nobody reviewed.
 
 ### Microsoft Graph Teams transcripts arrive after the call
 

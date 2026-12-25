@@ -74,7 +74,7 @@ For the brain service, run its tests from `apps/brain` (`uv run pytest`); CI run
 ## Working on database changes
 
 1. Edit `packages/db/src/schema.ts`.
-2. Run `pnpm db:generate` if the schema shape changed.
+2. Run `pnpm db:generate` if the schema shape changed. Trim the new file to your own objects before you go on: [why, and what goes wrong otherwise](agents/11-intentional-quirks.md#the-drizzle-snapshot-does-not-match-schemats--trim-every-generated-migration).
 3. Add a hand-written SQL file under `packages/db/migrations/sql/` if the change needs constraints, RLS, views, or data migration logic.
 4. Run `pnpm db:migrate`. This is the ONLY path that should apply generated `0NNN_*.sql` files — do not use Supabase MCP `apply_migration`, the dashboard SQL editor, or `drizzle-kit push` for those, or the journal drifts (see AGENTS.md incident 2026-05-28).
 5. Update docs if the data model or operations changed.
