@@ -455,6 +455,7 @@ def upsert_provider_source(
             "acl": _acl_record(scope, allowed, reason),
         }
     released = False
+    replaced: str | None = None
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
         (f"provider_source:{origin}:{workspace_id}:{item_type}:{provider_id}",),
@@ -517,7 +518,7 @@ def upsert_provider_source(
         if released:
             active = None
         else:
-            retract_or_delete_source_data(conn, [active_id])
+            replaced = active_id
     elif per_parent:
         # Its old bytes may be stored under another attachment's id.
         shared = shared_source(conn, workspace_id, item_type, provider_id)
@@ -532,7 +533,18 @@ def upsert_provider_source(
                 provider_id=provider_id,
             )
         ):
-            retract_or_delete_source_data(conn, [shared[0]])
+            replaced = shared[0]
+    if replaced:
+        # Frees the provider key; the rest of the withdrawal runs once the new
+        # copy's id and audience are known (#1921).
+        conn.execute(
+            "UPDATE cmap.source SET retracted_at = now() WHERE id = %s::uuid",
+            (replaced,),
+        )
+
+    def _give_way(new_id: str) -> None:
+        if replaced:
+            retract_or_delete_source_data(conn, [replaced], replaced_by={replaced: new_id})
 
     by_sha = conn.execute(
         "SELECT id::text, visibility_scope, allowed_employee_ids::text[], "
@@ -569,6 +581,7 @@ def upsert_provider_source(
         _set_visibility(
             conn, existing_id, merged_scope, merged_allowed, merged_reason, may_map
         )
+        _give_way(existing_id)
         _link(existing_id)
         return "linked_existing", existing_id
 
@@ -616,6 +629,7 @@ def upsert_provider_source(
                 "ON CONFLICT DO NOTHING",
                 (restored_id, active[0]),
             )
+        _give_way(restored_id)
         _link(restored_id)
         changed = active is not None or released
         return "versioned" if changed else "created", restored_id
@@ -662,5 +676,6 @@ def upsert_provider_source(
             "ON CONFLICT DO NOTHING",
             (new_id, active[0]),
         )
+    _give_way(new_id)
     _link(new_id)
     return ("versioned" if active is not None or released else "created"), new_id

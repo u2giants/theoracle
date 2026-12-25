@@ -2121,6 +2121,7 @@ def _store(
     title_override: str | None = None,
     source_ids: Sequence[str] | None = None,
     cut: bool = False,
+    waiting: Iterable[str] = (),
 ) -> tuple[str, int]:
     """Write one report, updating its stable row in place when there is one.
 
@@ -2132,6 +2133,9 @@ def _store(
     """
     findings, dropped = _filter_findings(report, valid_sources)
     report["findings"] = findings
+    # ``waiting``: what the input text was itself written from, when some of it
+    # has not been rewritten since a source was replaced (#1921).
+    waiting = sorted({str(item) for item in waiting})
     stored_sources = sorted(
         {str(source) for source in (source_ids or ()) if source}
         | {
@@ -2158,14 +2162,16 @@ def _store(
     community_id = row_id or str(uuid.uuid4())
     row = conn.execute(
         "INSERT INTO cmap.community (id, level, parent_id, title, report_md, "
-        "findings, entity_ids, graph_version, content_hash, incomplete, function_id, source_ids) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[]) "
+        "findings, entity_ids, graph_version, content_hash, incomplete, function_id, "
+        "source_ids, rewrite_sources) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s::uuid[]) "
         "ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, "
         "title = EXCLUDED.title, report_md = EXCLUDED.report_md, "
         "findings = EXCLUDED.findings, entity_ids = EXCLUDED.entity_ids, "
         "graph_version = EXCLUDED.graph_version, "
         "content_hash = EXCLUDED.content_hash, incomplete = EXCLUDED.incomplete, "
-        "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids "
+        "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids, "
+        "rewrite_sources = EXCLUDED.rewrite_sources "
         "RETURNING id",
         (
             community_id,
@@ -2180,6 +2186,7 @@ def _store(
             incomplete,
             function_id,
             stored_sources,
+            waiting or None,
         ),
     ).fetchone()
     community_id = str(row[0])
@@ -2858,12 +2865,14 @@ def _parse_row(row: Any) -> dict[str, Any]:
         "entity_ids": frozenset(str(item) for item in (row[4] or [])),
         "content_hash": row[5],
         "incomplete": bool(row[6]),
+        # Set while the text waits to be rewritten from a replaced source.
+        "rewrite": frozenset(str(item) for item in row[8] or []),
     }
 
 
 _ROW_COLUMNS = (
     "id::text, title, report_md, findings, entity_ids, content_hash, incomplete, "
-    "source_ids::text[]"
+    "source_ids::text[], rewrite_sources::text[]"
 )
 
 
@@ -2881,7 +2890,7 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     out = []
     for row in rows:
         parsed = _parse_row(row)
-        parsed["function_id"] = str(row[8]) if row[8] is not None else None
+        parsed["function_id"] = str(row[9]) if row[9] is not None else None
         out.append(parsed)
     return out
 
@@ -3060,6 +3069,7 @@ def _compose_report(
     if not used:
         return False
     sources = {sid for child in used for sid in child["source_ids"]}
+    waiting = sorted({sid for child in used for sid in child.get("rewrite") or ()})
     findings: dict[str, dict[str, Any]] = {}
     for child in used:
         for finding in child["findings"]:
@@ -3084,13 +3094,15 @@ def _compose_report(
     }
     conn.execute(
         "INSERT INTO cmap.community (id, level, title, report_md, findings, "
-        "entity_ids, graph_version, content_hash, incomplete, function_id, source_ids) "
-        "VALUES (%s, %s, %s, %s, %s, %s::uuid[], %s, NULL, true, %s, %s::uuid[]) "
+        "entity_ids, graph_version, content_hash, incomplete, function_id, source_ids, "
+        "rewrite_sources) "
+        "VALUES (%s, %s, %s, %s, %s, %s::uuid[], %s, NULL, true, %s, %s::uuid[], %s::uuid[]) "
         "ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, "
         "report_md = EXCLUDED.report_md, findings = EXCLUDED.findings, "
         "entity_ids = EXCLUDED.entity_ids, graph_version = EXCLUDED.graph_version, "
         "content_hash = NULL, incomplete = true, "
-        "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids",
+        "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids, "
+        "rewrite_sources = EXCLUDED.rewrite_sources",
         (
             row_id,
             level,
@@ -3101,6 +3113,7 @@ def _compose_report(
             graph_version,
             function_id,
             sorted(sources),
+            waiting or None,
         ),
     )
     return True
@@ -3167,6 +3180,19 @@ def compose_fallbacks(
                 written += 1
                 break
     return written
+
+
+def _waiting_on(conn: psycopg.Connection, row_ids: list[str]) -> list[str]:
+    """What the listed reports still wait to be rewritten from."""
+    return [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT DISTINCT x::text FROM cmap.community c "
+            "CROSS JOIN LATERAL unnest(c.rewrite_sources) x "
+            "WHERE c.id = ANY(%s::uuid[])",
+            (row_ids,),
+        ).fetchall()
+    ]
 
 
 def _with_text(conn: psycopg.Connection, row_ids: list[str]) -> dict[str, set[str]]:
@@ -3441,6 +3467,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 )
                 cluster["reuse"] = (
                     covered
+                    and not previous["rewrite"]
                     and not previous["incomplete"]
                     and bool(previous["title"])
                     and previous["content_hash"] == cluster["content_hash"]
@@ -3503,7 +3530,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
             for rank, cluster in enumerate(ranked):
                 previous = cluster["previous"]
                 cluster["rank"] = rank
-                cluster["selected"] = rank < L0_TOPICS_PER_AREA
+                cluster["marked"] = bool(previous and previous["rewrite"])
+                cluster["selected"] = rank < L0_TOPICS_PER_AREA or cluster["marked"]
                 cluster["stored"] = bool(
                     previous
                     and previous["has_text"]
@@ -3512,7 +3540,13 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 )
         ask_items = sorted(
             (c for c in clusters if c["selected"] and not c["reuse"]),
-            key=lambda c: (c["stored"], c["rank"], c["function_id"] or ""),
+            # No text first, then text waiting to be rewritten, then the rest.
+            key=lambda c: (
+                c["stored"] and not c["marked"],
+                c["stored"],
+                c["rank"],
+                c["function_id"] or "",
+            ),
         )
         forgotten: set[str] = set()
 
@@ -3622,16 +3656,37 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
             quotes_by_entity = _still_readable(conn, loaded_quotes, chunk_eids)
             # Read again now: since members were loaded a withdrawal may have
             # cleared a description, or it was rewritten from what is left.
+            # The live new copies are read with the text, in one statement.
             current = {
-                str(row[0]): (str(row[1] or ""), row[2])
+                str(row[0]): (str(row[1] or ""), row[2], row[3] or [], row[4])
                 for row in conn.execute(
-                    "SELECT id, description, described_at_count FROM cmap.entity "
-                    "WHERE id = ANY(%s::uuid[])",
+                    "SELECT e.id, e.description, e.described_at_count, "
+                    "e.rewrite_sources::text[], ARRAY(SELECT s.id::text "
+                    "FROM cmap.source s WHERE s.id = ANY(e.rewrite_sources) "
+                    f"AND {TRACKED_SOURCE_SQL}) "
+                    "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
                     (chunk_eids,),
                 ).fetchall()
             }
-            awaiting = {eid for eid, (_, count) in current.items() if count == 0}
+            awaiting = {eid for eid, row in current.items() if row[1] == 0}
             for cluster in chunk:
+                cluster["waiting"] = {
+                    source_id
+                    for member in cluster["members"]
+                    if member["id"] in current
+                    for source_id in current[member["id"]][2]
+                }
+                # A new copy it waits on is an input too, mentioned or not, so
+                # withdrawing it during the call stops the write (#1921).
+                cluster["source_ids"] = sorted(
+                    set(cluster["source_ids"]).union(
+                        *(
+                            current[member["id"]][3]
+                            for member in cluster["members"]
+                            if member["id"] in current
+                        )
+                    )
+                )
                 for member in cluster["members"]:
                     if member["id"] in current:
                         member["description"] = current[member["id"]][0]
@@ -3730,6 +3785,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                     cut=cluster["context_incomplete"],
                     title_override=cluster["title_override"],
                     source_ids=cluster["source_ids"],
+                    waiting=cluster["waiting"],
                 )
                 cluster["source_ids"] = sorted(
                     set(cluster["source_ids"])
@@ -3839,6 +3895,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
             if (
                 existing
                 and not existing["incomplete"]
+                and not existing["rewrite"]
                 and existing["content_hash"] == content_hash
                 and complete
                 # As at level 0: never keep text whose sources are not all here.
@@ -3927,6 +3984,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 cut=context_incomplete,
                 title_override=function_name,
                 source_ids=l1_source_ids,
+                waiting=_waiting_on(conn, list(shown)),
             )
             l1_source_ids = sorted(
                 set(l1_source_ids)
@@ -3970,12 +4028,14 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         # written has already rebuilt or blanked the stored row.
         current_inputs: list[tuple[int, dict[str, Any]]] = []
         input_sources: set[str] = set()
+        input_rows: list[str] = []
         for count, summary in level1_summaries:
             stored = _stored_row(conn, summary["row_id"])
             if stored is None or not stored["has_text"]:
                 partial_function = True
                 continue
             input_sources.update(stored["source_ids"] or ())
+            input_rows.append(summary["row_id"])
             current_inputs.append(
                 (count, {**_summary_of(stored), "title": summary["title"]})
             )
@@ -4009,6 +4069,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                     missing_inputs = True
                     continue
                 input_sources.update(topic["source_ids"])
+                input_rows.append(topic_id)
                 company_inputs.append(_summary_of(topic))
         incomplete_children = (
             missing_inputs
@@ -4034,6 +4095,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         if (
             existing_company
             and not existing_company["incomplete"]
+            and not existing_company["rewrite"]
             and existing_company["content_hash"] == company_hash
             and not incomplete_children
             and existing_company["source_ids"] is not None
@@ -4103,6 +4165,7 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                     incomplete=incomplete_children,
                     cut=context_incomplete,
                     source_ids=company_source_ids,
+                    waiting=_waiting_on(conn, input_rows),
                 )
                 company_source_ids = sorted(
                     set(company_source_ids)
@@ -4205,6 +4268,15 @@ def prune_old_versions(
         "UPDATE cmap.community SET graph_version = %s "
         "WHERE graph_version >= %s AND NOT (id = ANY(%s::uuid[]))",
         (graph_version - 1, graph_version, selected),
+    )
+    # A topic this build did not choose is never rewritten, so text still
+    # waiting there is blanked instead of being kept for good (#1921).
+    from brain.intake.mail_copies import _clear_reports
+
+    _clear_reports(
+        conn,
+        " AND rewrite_sources IS NOT NULL AND level = 0 AND NOT (id = ANY(%s::uuid[]))",
+        (selected,),
     )
     doomed = [
         str(row[0])

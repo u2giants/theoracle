@@ -89,6 +89,7 @@ export type FunctionDetail = {
     title: string;
     summary: string;
     report_md: string;
+    rewriting?: boolean;
     findings: Finding[];
   } | null;
   sub_topics: { id: string; title: string; summary: string; entity_count: number }[];
@@ -149,6 +150,7 @@ export type CommunityDetail = {
   title: string;
   summary: string;
   report_md: string;
+  rewriting?: boolean;
   findings: Finding[];
   graph: GraphPayload;
   children: { id: string; title: string }[];
