@@ -443,6 +443,9 @@ RESOLVE_BATCH_MENTIONS = 2000
 # How long one run links names it already knows before it goes on. On email that is
 # about 9,000 links a minute, against about 100 in the rest of a run (2026-12-25).
 KNOWN_NAMES_SECONDS = 30 * 60.0
+# Cleared descriptions topic reports wait for that a run writes before it goes on
+# with an open walk: the end of a run is over an hour away (#1921).
+DESCRIBE_BEFORE_WALK = 1000
 # Consecutive timed-out lookups before a batch gives up (database is down).
 RESOLVE_MAX_SLOW_IN_A_ROW = 10
 
@@ -1297,6 +1300,7 @@ def _describe(  # noqa: C901 - over the limit before the check existed
     frontier: _Frontier,
     vec_cache: EntityVectorCache | None = None,
     only_marked: bool = False,
+    awaited_limit: int | None = None,
 ) -> int:
     """Rewrite description and canonical name for entities with ≥3 mentions.
 
@@ -1306,7 +1310,8 @@ def _describe(  # noqa: C901 - over the limit before the check existed
     (``described_at_count = 0``) goes first, whatever its mention count, then
     one a current incomplete topic report waits on, then one kept
     from a replaced source (``rewrite_sources``). Only quotes a shared report may
-    rest on are read (#1921).
+    rest on are read (#1921). ``awaited_limit`` takes only entities topic reports
+    wait on, and at most that many.
     """
     with _describe_conn(conn) as rconn:
         # Topic reports only: the company report lists nearly every entity. Two
@@ -1318,12 +1323,14 @@ def _describe(  # noqa: C901 - over the limit before the check existed
             "FROM cmap.community WHERE level = 0 ORDER BY v DESC LIMIT 2) newest)) "
             "SELECT id::text, entity_type, mention_count, canonical_name, description "
             "FROM cmap.entity LEFT JOIN awaited ON awaited_id = id "
-            "WHERE described_at_count = 0 OR (NOT %s AND (rewrite_sources IS NOT NULL "
+            "WHERE (described_at_count = 0 OR (NOT %s AND (rewrite_sources IS NOT NULL "
             "OR (mention_count >= %s "
-            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2)))) "
+            "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2))))) "
+            "AND (%s::int IS NULL OR awaited_id IS NOT NULL) "
             "ORDER BY (described_at_count IS NOT DISTINCT FROM 0) DESC, "
-            "(awaited_id IS NOT NULL) DESC, (rewrite_sources IS NOT NULL) DESC, id",
-            (only_marked, DESCRIBE_MIN_MENTIONS),
+            "(awaited_id IS NOT NULL) DESC, (rewrite_sources IS NOT NULL) DESC, id "
+            "LIMIT %s",
+            (only_marked, DESCRIBE_MIN_MENTIONS, awaited_limit, awaited_limit),
         ).fetchall()
     if not rows:
         return 0
@@ -2461,6 +2468,19 @@ def run_resolve(
     # time to the next release, and the walk behind it then never moved (#768).
     if not _known_after:
         _load_known_after()
+    written = 0
+    if _known_after:
+        try:
+            written = _describe(
+                None,
+                frontier,
+                vec_cache=vec_cache,
+                only_marked=True,
+                awaited_limit=DESCRIBE_BEFORE_WALK,
+            )
+        except (ResolveError, httpx.HTTPError) as exc:
+            # The walk needs no model, so it goes on (#768).
+            logger.warning("resolve: descriptions before the walk stopped: %s", exc)
     walk_open = walk_first and bool(_known_after)
     if walk_open:
         _link_known_names(corrections, vec_cache, stats)
@@ -2493,6 +2513,7 @@ def run_resolve(
         # The names are linked and what was described is saved. Failing here also
         # stopped the steps below and the next batch (#1920); the next run goes on.
         stats["descriptions_left"] = 1
+    stats["described"] += written
     with get_pool().connection() as conn:
         # The write phase never interleaves with drop_orphaned (#604 Step 4).
         try_entity_write_lock(conn, wait_seconds=float("inf"))
