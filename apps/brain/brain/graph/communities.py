@@ -79,6 +79,7 @@ from brain.graph.project import (
     _load_entities,
     bulk_read,
 )
+from brain.intake import report_check
 from brain.lang import detect_language, looks_english
 from brain.mail_privacy import withheld_ids
 from brain.own_words import SourceTexts, Texts, folded, reword
@@ -1937,6 +1938,41 @@ def _in_own_words(
         report["open_questions"] = [q for q in report["open_questions"] if q]
 
 
+# Added to the second writing of a report the private-talk check refused (#1921).
+NOTHING_PRIVATE = (
+    "Write nothing about any named person's pay or charges, health, family, private life, "
+    "hiring, discipline or how well they work, and nothing that follows from it."
+)
+
+
+def _kept_out(
+    reports: Sequence[dict[str, Any] | None],
+    again: Callable[[int], dict[str, Any] | None],
+    stats: dict[str, Any],
+) -> list[dict[str, Any] | None]:
+    """#1921, Q126/Q157: what may be stored of each new report, or None.
+
+    A finding or open question that fails is left out. A report whose title or
+    summary fails is written once more by ``again``; failing that, it is not
+    stored.
+    """
+    with ThreadPoolExecutor(8) as pool:
+        stands = list(
+            pool.map(lambda r: None if r is None else report_check.scrub(r), reports)
+        )
+    out: list[dict[str, Any] | None] = []
+    for index, (report, stood) in enumerate(zip(reports, stands, strict=True)):
+        if report is not None and stood is False:
+            report = again(index)
+            stood = None if report is None else report_check.scrub(report)
+            stats["reports_rewritten_private"] += 1
+        if reports[index] is not None and stood is not True:
+            stats["reports_refused_private"] += 1
+            report = None
+        out.append(report)
+    return out
+
+
 def _count_texts(
     stats: dict[str, Any],
     items: Sequence[tuple[str, Texts, Texts]],
@@ -3263,6 +3299,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         "texts_reworded": 0,
         "texts_left_out": 0,
         "topics_left_closed": 0,
+        "reports_rewritten_private": 0,
+        "reports_refused_private": 0,
         "open_questions": 0,
         "open_questions_retired": 0,
         "cluster_ids_reused": 0,
@@ -3794,6 +3832,28 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cfg,
                 stats,
             )
+
+            def rewrite(
+                index: int,
+                contexts: list[str] = chunk_contexts,
+                clusters: list[Any] = chunk,
+                quoted: Mapping[str, Any] = quotes_by_entity,
+            ) -> dict[str, Any] | None:
+                report = _ask_with_retry(
+                    frontier, SCOPE_L0, NOTHING_PRIVATE, contexts[index]
+                )
+                if report is not None:
+                    quotes = (
+                        (quote[0], quote[2])
+                        for eid in clusters[index]["member_ids"]
+                        for quote in quoted.get(eid, ())
+                    )
+                    _in_own_words(
+                        conn, [(report, quotes)], source_texts, valid_sources, cfg, stats
+                    )
+                return report
+
+            asked = _kept_out(asked, rewrite, stats)
             prepared = iter(
                 _prepare_open_questions(
                     conn,
@@ -4034,7 +4094,21 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 handoffs=function_handoffs,
                 alias_map=l1_aliases,
             )
-            report = _ask_with_retry(frontier, SCOPE_L1, "", context)
+            def write(
+                extra: str,
+                context: str = context,
+                l1_aliases: dict[str, str] = l1_aliases,
+            ) -> dict[str, Any] | None:
+                report = _ask_with_retry(frontier, SCOPE_L1, extra, context)
+                if report is not None:
+                    _resolve_source_aliases(report, l1_aliases)
+                    _in_own_words(
+                        conn, [(report, ())], source_texts, valid_sources, cfg, stats
+                    )
+                return report
+
+            report = write("")
+            report = _kept_out([report], lambda _: write(NOTHING_PRIVATE), stats)[0]
             if report is None:
                 stats["reports_failed"] += 1
                 if existing:
@@ -4048,10 +4122,6 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     conn.commit()
                 continue
             partial_function |= not complete
-            _resolve_source_aliases(report, l1_aliases)
-            _in_own_words(
-                conn, [(report, ())], source_texts, valid_sources, cfg, stats
-            )
             report["handoffs"] = function_handoffs
             if not hold_inputs(l1_source_ids, row_id=function_id, cleared=cleared):
                 if again:
@@ -4259,16 +4329,27 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     max_findings_per_row=MAX_L2_FINDINGS_PER_FUNCTION,
                     alias_map=l2_aliases,
                 )
-                company = _ask_with_retry(
-                    frontier, SCOPE_L2, COMPANY_EXTRA, company_context
-                )
-                if company is None:
-                    raise RuntimeError("company community report failed after retries")
-                _resolve_source_aliases(company, l2_aliases)
-                _in_own_words(
-                    conn, [(company, ())], source_texts, valid_sources, cfg, stats
-                )
-                company["handoffs"] = matrix_lines
+                def write_company(
+                    extra: str,
+                    company_context: str = company_context,
+                    l2_aliases: dict[str, str] = l2_aliases,
+                ) -> dict[str, Any]:
+                    company = _ask_with_retry(frontier, SCOPE_L2, extra, company_context)
+                    if company is None:
+                        raise RuntimeError("company community report failed after retries")
+                    _resolve_source_aliases(company, l2_aliases)
+                    _in_own_words(
+                        conn, [(company, ())], source_texts, valid_sources, cfg, stats
+                    )
+                    return company
+
+                company = _kept_out(
+                    [write_company(COMPANY_EXTRA)],
+                    lambda _: write_company(f"{COMPANY_EXTRA}\n{NOTHING_PRIVATE}"),
+                    stats,
+                )[0]
+                if company is not None:
+                    company["handoffs"] = matrix_lines
                 def company_fallback(row_id: str | None) -> str | None:
                     compose_fallbacks(conn, company_id=row_id)
                     conn.commit()
@@ -4276,7 +4357,10 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     return current["row_id"] if current else None
 
                 old_row = existing_company["row_id"] if existing_company else None
-                if not hold_inputs(
+                if company is None:
+                    # Refused by the check: the company keeps a report with no new text.
+                    company_row = company_fallback(old_row)
+                elif not hold_inputs(
                     company_source_ids, row_id=old_row, cleared=company_cleared
                 ):
                     if not retried and frontier.calls_left() > 0:
