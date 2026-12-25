@@ -6,7 +6,7 @@ Run inside the brain container:
     python -m brain.intake.check_stored_files --limit 1000 --write    keeps the answers
 
 ``--origin clickup`` takes the files of one place only. ``--again tables`` takes instead
-the workbooks and ZIPs that an older version of the check kept, ``--again all`` every file.
+the workbooks, ZIPs and plain text files that an older version of the check kept, ``--again all`` every file.
 
 ``--write`` marks a file ``passed`` or ``unreadable`` and closes a private one the
 reversible way (``visibility.close_private_paper``). It takes files not checked
@@ -41,7 +41,7 @@ OLDER = (
     "s.file_check IS NOT NULL AND s.file_check_version IS NOT NULL "
     f"AND s.file_check_version NOT IN ('{papers.VERSION}', '{papers.BY_HAND}')"
 )
-TABLES = r" AND s.original_filename ~* '\.(xlsx|xls|xlsm|xlsb|csv|ods|zip)$'"
+TABLES = r" AND s.original_filename ~* '\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods|zip|txt|json|xml|html?|md)$'"
 WHICH = {None: UNCHECKED, "all": OLDER, "tables": OLDER + TABLES}
 
 

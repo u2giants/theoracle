@@ -39,7 +39,7 @@ PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
-VERSION = "4"  # stored with each verdict; raise it when the question changes
+VERSION = "5"  # stored with each verdict; raise it when the question changes
 BY_HAND = "hand"  # someone looked at the file; no later check replaces it
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
@@ -60,9 +60,20 @@ PAY_LINE = re.compile(
     r"^\|\s*Salary-(?:Licensed|Generic|Books)\s*\|(?:[^|\n]*\|)*?\s*\d[\d.,]*\s*\|",
     re.IGNORECASE | re.MULTILINE,
 )
+# A system export writes one person's pay as a field, such as "commissionPerc": 1.5.
+PAY_FIELD = re.compile(
+    r"""["'<]\w*(?:commission|salary|bonus|gross_?pay|net_?pay|pay_?rate|hourly_?rate)\w*"""
+    r"""(?:>|["']\s*:)\s*["']?[$¥€]?\s*(?=[\d.,]*[1-9])[.\d]""",
+    re.IGNORECASE,
+)
+# A company's rate is business, so a sign of a staff member must stand in the same record.
+_STAFF_FIELD = re.compile(r"""["'<]\w*(?:sales_?(?:person|rep|man)|employee|staff)""", re.IGNORECASE)
+RECORD_CHARS = 600
 # Words beside which a business paper may still state one person's pay (Q126).
 PAY_CUE = re.compile(
     r"\b(?:salary|salaries|payroll|bonus(?:es)?|wages?|commissions?|comm|hourly rate|gross pay|"
+    r"\w+(?:commission|salary|bonus)\w*|"
+    r"(?:commission|salary|bonus)(?:_|perc|pct|amt|amount|rate|paid|total)\w*|"
     r"net pay|raise|base rate|wire to|services (?:from|for) (?:the )?(?:week|month|date))\b|"
     r"^SHEET NAME: |工资|奖金|薪|佣金|提成",
     re.IGNORECASE | re.MULTILINE,
@@ -277,11 +288,21 @@ def pay_blocks(texts: list[str], name: str = "") -> list[str]:
     return blocks[:MAX_PAY_BLOCKS]
 
 
+def pay_in_a_record(text: str) -> bool:
+    """Whether a system export states a staff member's pay as a field that is not zero."""
+    return any(
+        _STAFF_FIELD.search(text[max(0, m.start() - RECORD_CHARS) : m.end() + RECORD_CHARS])
+        for m in PAY_FIELD.finditer(text)
+    )
+
+
 def verdict(texts: list[str], name: str = "") -> str:
     """``PASSED``, ``UNREADABLE``, or the kind of private paper."""
     if any(SSN.search(t) for t in texts):
         return IDENTITY
     if any(PAY_LINE.search(t) for t in texts):
+        return PAY
+    if pay_in_a_record("\n".join(texts)):
         return PAY
     if not any(re.search(r"\w", t) for t in texts):
         return UNREADABLE
