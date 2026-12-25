@@ -434,6 +434,16 @@ def _store(conn: Any, insights: list[Insight], kinds: tuple[str, ...]) -> int:
                 sorted(i.sources), sorted(i.entities), sorted(i.functions), version,
             ),
         )
+    # Pending checks hold the union of sightings since implementation. The
+    # completed check replaces this temporary list with the measured counts.
+    conn.execute(
+        "UPDATE cmap.recommendation_check c SET measured = to_jsonb(ARRAY("
+        "SELECT jsonb_array_elements_text(c.measured) UNION SELECT unnest(i.source_ids)::text)) "
+        "FROM cmap.recommendation r JOIN cmap.insight i ON i.id = r.insight_id "
+        "WHERE c.recommendation_id = r.id AND c.checked_at IS NULL "
+        "AND i.kind = ANY(%s) AND NOT c.measured @> to_jsonb(i.source_ids)",
+        (list(kinds),),
+    )
     return conn.execute(
         "UPDATE cmap.insight SET resolved_at = now() WHERE kind = ANY(%s) "
         "AND resolved_at IS NULL AND NOT (key = ANY(%s))",

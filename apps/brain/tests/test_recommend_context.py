@@ -41,7 +41,7 @@ def _answer(problem: str, **experiment):
             },
             {"option": "Batch submissions", "support": ["s"]},
         ],
-        "experiment": {"change": "Run it for 4 weeks", **experiment},
+        "experiment": {"change": "Run it for 4 weeks", "support": ["s"], **experiment},
     }
 
 
@@ -76,6 +76,7 @@ def test_review_period_stays_in_range(given, kept):
 def test_one_embedding_failure_does_not_abort_the_run(monkeypatch):
     conn = Mock()
     conn.execute.return_value.fetchall.return_value = []
+    conn.execute.return_value.fetchone.return_value = (None,)
     pool = SimpleNamespace(connection=lambda: nullcontext(conn))
     findings = [
         {"community_id": n, "source_ids": ["s"], "finding": {"text": n}}
@@ -172,3 +173,31 @@ def test_figures_are_compared_as_numbers(claim, evidence, kept):
 )
 def test_a_lone_year_is_not_a_measurement(text, measured):
     assert recommend._has_numbers([text]) is measured
+
+
+@pytest.mark.parametrize("support", [None, [], ["unrelated"]])
+def test_experiment_cannot_borrow_option_citations(support):
+    answer = _answer("Approvals wait.", support=support)
+    assert recommend._normalise(answer, {"s"}, []) is None
+
+
+def test_repeat_on_merged_card_reaches_survivor():
+    conn = Mock()
+    conn.execute.return_value.fetchone.side_effect = [("survivor",), (None,)]
+    assert not recommend._link(conn, "merged", None, ["new"], "metric")
+    assert conn.execute.call_args.args[1] == (["new"], "metric", "survivor")
+
+
+def test_follow_up_uses_saved_sources_and_abstains_without_history():
+    from datetime import UTC, datetime
+
+    from brain.recommend.follow_up import _evidence
+
+    conn = Mock()
+    day = datetime.now(UTC)
+    assert _evidence(conn, "point", day, 30, None)[0] == "unknown"
+    conn.execute.assert_not_called()
+    conn.execute.return_value.fetchone.return_value = (2, 2)
+    saved = ["before1", "before2", "after1", "after2"]
+    assert _evidence(conn, "point", day, 30, saved)[0] == "same"
+    assert conn.execute.call_args.args[1]["sources"] == saved
