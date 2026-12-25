@@ -9,6 +9,18 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-24 ~10:33 PM EST — meeting recorder unused; remove the fluff from meetings (Q113, #593)
+
+Asked whether he still wants Oracle's own meeting recorder. A was: stop waiting for it, and it stays as it is, unused. His exact words:
+
+"Q113: A. but we need to find a way to use a cheap model or decision model to remove the fluff."
+
+Applied:
+
+- Nothing waits for a recording from the Recall.ai recorder. It is not removed.
+- Meeting transcripts get their fluff removed by a cheap model or a decision model, chosen by a logged comparison.
+- He did not say here that cleaned meetings go into the Map. His 2026-11-24 scope, a list with a summary, stands until he does.
+
 ## 2026-12-24 ~6:05 PM EST — late samples: find the step that failed (Q79, #2197)
 
 Asked whether Oracle should count a one-time allowance on one order or item, such as accepting one late sample, as an exception. The choices were A (count allowances, kept apart from exceptions to a company rule) and B (count only breaks of a standing rule). He picked neither. His exact words:
@@ -30,6 +42,7 @@ Albert answered five questions in one message. His exact words are quoted.
 
 - **Teams files and chat messages (#2080): "Q65: A".** Choice A as he saw it: "Like email. Oracle may use Teams files and Teams chat messages in answers to anyone, but nobody can read their text or see the file names." Meetings and transcripts were not part of the question.
 - **Email attachments (#2047): "Q66: oracle can only read email attachments if the body/text of the email indicates that the attachment contains something that will help The Brain understand something about the company's operations or business process."** The question was about $90 to $160 for the last 30 days of missed attachments; he set this condition instead. It applies to new and old mail. Reading further back than 30 days is not decided.
+  **Amended by Q111, about 10:03 PM EST: "A: Read them all."** Asked whether Oracle may read forecasts, retailer scorecards and performance reports attached to emails. Allowed: forecasts, sales sheets, retailer scorecards, performance reports, royalty reports and audit reports. Every other file still needs the sign Q66 asks for.
 - **One-to-one questions (#518): "Q61: ORacle (not the other repos) may ask people questions directly in a one-on-one chat."** This frees Oracle's interview bot from the 2026-12-22 group-chat rule. It does not switch the bot on: the 2026-12-13 ruling (staff are asked only after the accuracy work is complete) still holds, as the question told him.
 - **Teams meeting transcripts: "Q60: A".** Choice A: "Yes, give both back." An AI session restores the two Microsoft permissions that disappeared on December 14, leaves the file and mail permissions as they are, and checks that a new meeting appears on the list.
 - **Old leftovers (#2016): "Q68: A".** Remove the two "Debounce proof" test transcripts, the old Oracle 2 code branch, the unused `oracle-graph` web address and the Trigger.dev setting, saving what is needed to put each back.

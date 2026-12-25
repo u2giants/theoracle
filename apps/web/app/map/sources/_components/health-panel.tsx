@@ -53,6 +53,9 @@ type Health = {
     tokens: number;
     calls: number;
     usage: Record<string, number>;
+    usd?: number;
+    ai_calls?: number;
+    not_priced_calls?: number;
   };
 };
 
@@ -450,8 +453,16 @@ export function HealthPanel() {
                 {health.spend_today.calls.toLocaleString()} calls
               </p>
               <p className="text-xs text-muted-foreground">
-                Counters recorded per job; the system keeps no dollar-cost store.
+                Counters recorded per job.
               </p>
+              {health.spend_today.usd !== undefined && (
+                <p className="mt-1 text-sm" data-testid="health-cost-today">
+                  About ${health.spend_today.usd.toFixed(2)} for{' '}
+                  {(health.spend_today.ai_calls ?? 0).toLocaleString()} AI calls (estimate)
+                  {(health.spend_today.not_priced_calls ?? 0) > 0 &&
+                    `, plus ${health.spend_today.not_priced_calls?.toLocaleString()} calls not priced`}
+                </p>
+              )}
             </div>
 
             <div className="space-y-4" data-testid="health-jobs">

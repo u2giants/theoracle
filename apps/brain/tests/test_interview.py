@@ -1314,6 +1314,31 @@ def test_overview_reads_the_evidence_once_for_all_questions(
     assert reads == [1]
 
 
+def test_a_question_names_whole_words_and_long_or_non_latin_parts() -> None:
+    """#1920: names are looked up now; what counts as named must not change."""
+    rows = [
+        ("by-id", ["never named"], []),
+        ("word", ["po"], []),
+        ("words", ["sample room"], []),
+        ("inside-short", ["log"], []),
+        ("inside-long", ["catalog"], []),
+        ("chinese", ["\u6837\u54c1"], []),
+        ("as-process", ["stamp"], []),
+        ("empty", [""], []),
+    ]
+    facts = tick_mod.RoutingFacts(None)  # type: ignore[arg-type]
+    facts.__dict__["evidence"] = rows
+    found = facts.about(
+        {"by-id", "unknown"},
+        "which po goes to the sample room with catalogs \u770b\u6837\u54c1\u5417 stamps",
+        "which po goes to the sample room with catalog \u770b\u6837\u54c1\u5417 stamp",
+    )
+    assert [row[0] for row in found] == [
+        "by-id", "word", "words", "inside-long", "chinese", "as-process",
+    ]
+    assert facts.about(set(), "", "") == []
+
+
 def test_skipped_questions_still_count_toward_cap(
     db: Any, enabled: None, sent: list[tuple[str, str]]
 ) -> None:

@@ -2103,6 +2103,29 @@ def test_live_entity_behind_many_without_a_live_source_is_found(
     assert [item["id"] for item in selected] == [live]
 
 
+@pytest.mark.parametrize("history", [False, True])
+def test_entity_evidence_check_is_never_planned_as_a_join(
+    answer_env: None, db: Any, monkeypatch: pytest.MonkeyPatch, history: bool
+) -> None:
+    """#1920: flattened into a join, the check read every passage."""
+    chunk = _seed_function_chunk(db, _seed_functions(db)["licensing"], "A note.", "fenced")
+    live = _seed_search_entity(db, chunk, "Zebra step", 0.1)
+    db.commit()
+    statements: list[str] = []
+    real = answer_mod._bounded_rows
+
+    def record(conn: Any, name: str, sql: str, params: Any, **kwargs: Any) -> list[Any]:
+        statements.append(sql)
+        return real(conn, name, sql, params, **kwargs)
+
+    monkeypatch.setattr(answer_mod, "_bounded_rows", record)
+    selected = answer_mod._select_entities("Zebra?", _direction(0.0), history)
+    assert [item["id"] for item in selected] == [live]
+    checked = [sql for sql in statements if "WHERE m.entity_id = e.id AND" in sql]
+    end = ("'workspace'" if history else "sv.decided_at IS NOT NULL)") + " OFFSET 0)"
+    assert checked and all(end in sql for sql in checked)
+
+
 # --------------------------------------- #520 H2/H4: unknowns and server history
 
 

@@ -291,6 +291,42 @@ class RoutingFacts:
         return self._conn.execute(_OWN_EVIDENCE_SQL).fetchall()
 
     @cached_property
+    def _names(self) -> tuple[dict[str, set[int]], dict[str, set[int]], int]:
+        """Evidence rows by name, those found inside words, and the longest in words."""
+        whole: dict[str, set[int]] = {}
+        for row, (_entity_id, names, _said_by) in enumerate(self.evidence):
+            for name in names:
+                if name:
+                    whole.setdefault(name, set()).add(row)
+        parts = {n: rows for n, rows in whole.items() if len(n) >= 6 or not n.isascii()}
+        return whole, parts, max((n.count(" ") + 1 for n in whole), default=0)
+
+    @cached_property
+    def _row_of(self) -> dict[str, int]:
+        return {entity_id: row for row, (entity_id, _, _) in enumerate(self.evidence)}
+
+    def about(
+        self, ids: set[str], as_person: str, as_process: str
+    ) -> list[tuple[str, list[str], list[list[str]]]]:
+        """Evidence whose entity is in ``ids`` or is named by the question.
+
+        Named means a whole word, or a long or non-Latin part. The words are
+        looked up: trying 5,300 names on each of 500 questions took the
+        questions page several seconds (#1920).
+        """
+        whole, parts, longest = self._names
+        rows = {self._row_of[i] for i in ids if i in self._row_of}
+        for text in {as_person, as_process}:
+            words = text.split(" ")
+            for start in range(len(words)):
+                for end in range(start + 1, min(start + longest, len(words)) + 1):
+                    rows |= whole.get(" ".join(words[start:end]), set())
+        for name, found in parts.items():
+            if name in as_person:
+                rows |= found
+        return [self.evidence[row] for row in sorted(rows)]
+
+    @cached_property
     def last_asked(self) -> dict[str, datetime]:
         return {
             str(employee_id): sent_at
@@ -311,17 +347,6 @@ class RoutingFacts:
         return self._members[department]
 
 
-def _named_in(name: str, as_person: str, as_process: str) -> bool:
-    """Whether a question names this: a whole word, or a long or non-Latin part."""
-    if not name:
-        return False
-    return (
-        f" {name} " in f" {as_person} "
-        or f" {name} " in f" {as_process} "
-        or (name in as_person and (len(name) >= 6 or not name.isascii()))
-    )
-
-
 def _own_evidence_rows(
     facts: RoutingFacts,
     question: dict[str, Any],
@@ -340,11 +365,10 @@ def _own_evidence_rows(
     q_proc = normalize_name(text, "Process") if text.strip() else ""
     sources: dict[str, set[str]] = {}
     entities: dict[str, set[str]] = {}
-    for entity_id, names, said_by in facts.evidence:
-        if entity_id in ids or any(_named_in(n, q_person, q_proc) for n in names):
-            for employee_id, source_id in said_by:
-                sources.setdefault(employee_id, set()).add(source_id)
-                entities.setdefault(employee_id, set()).add(entity_id)
+    for entity_id, _names, said_by in facts.about(ids, q_person, q_proc):
+        for employee_id, source_id in said_by:
+            sources.setdefault(employee_id, set()).add(source_id)
+            entities.setdefault(employee_id, set()).add(entity_id)
     return sorted(
         ((eid, len(found), len(entities[eid])) for eid, found in sources.items()),
         key=lambda row: (-row[1], -row[2], row[0]),

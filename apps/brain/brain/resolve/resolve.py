@@ -1023,8 +1023,8 @@ def mark_for_recount(conn: psycopg.Connection, entity_ids: set[str]) -> None:
     )
 
 
-def refresh_marked_counts() -> None:
-    """Recount every marked entity, without the entity-write lock (#1920)."""
+def refresh_marked_counts(*, require_complete: bool = False) -> None:
+    """Recount marked entities, raising on deferred batches before projection."""
     with get_pool().connection() as conn:
         marked = {
             str(row[0])
@@ -1055,6 +1055,8 @@ def refresh_marked_counts() -> None:
                 psycopg.errors.DeadlockDetected,
             ) as exc:
                 conn.rollback()  # the marks are back, so the next run tries again
+                if require_complete:
+                    raise
                 logger.warning("recount of %d entities stopped: %s", len(batch), exc)
 
 
@@ -1703,8 +1705,6 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
         if not mentions:
             return 0
         index = ResolveIndex.load(conn)
-        vec_cache = get_entity_vector_cache(cfg)
-        vec_cache.sync(conn, index.entity_vector_version)
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
         phase2_pairs = list(
@@ -1737,6 +1737,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
             ).fetchall()
             exact_map = {(str(r[0]), str(r[1])): str(r[2]) for r in rows}
 
+    vec_cache = get_entity_vector_cache(cfg)
     touched: set[str] = set()
     try:
         deterministic: list[tuple[Mention, str, str]] = []
@@ -1767,6 +1768,10 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
 
         if not remaining:
             return loaded
+
+        # Only now: the names above are linked before a load that can be long.
+        with get_pool().connection() as conn:
+            vec_cache.sync(conn, index.entity_vector_version)
 
         # Phase 3: intra-batch deduplication by (entity_type, normalized_name).
         work_items: list[tuple[Mention, list[Mention]]] = []

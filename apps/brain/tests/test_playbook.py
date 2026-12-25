@@ -7,8 +7,10 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from flow_seed import entity, make_flow, mention, relation, source
+from redis.exceptions import ConnectionError as RedisConnectionError
 
-from brain import gaps
+from brain import gaps, playbook
+from brain.graph.project import run_project
 
 
 @pytest.fixture()
@@ -37,6 +39,7 @@ def seeded(db: Any) -> dict[str, str]:
     relation(db, process, rush, "EXCEPT_WHEN")
     db.commit()
     gaps.refresh_gaps()
+    run_project()
     return {
         "role": entity(db, "Coordinator", "Role"), "process": flow["process"], "guide": src,
     }
@@ -105,3 +108,19 @@ def test_jobs_listed_and_other_things_have_no_page(
     missing = client.get(f"/playbook/{seeded['process']}", headers=user_headers)
     assert missing.status_code == 404
     assert client.get("/playbook").status_code == 401
+
+
+def test_steps_still_show_when_the_graph_is_down(
+    client: TestClient,
+    user_headers: dict[str, str],
+    seeded: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _page(client, user_headers, seeded["role"])["links_missing"] is False
+
+    def down(*_args: Any) -> None:
+        raise RedisConnectionError("refused")
+
+    monkeypatch.setattr(playbook, "linked_things", down)
+    page = _page(client, user_headers, seeded["role"])
+    assert page["processes"] and page["links_missing"] is True and page["rules"] == []

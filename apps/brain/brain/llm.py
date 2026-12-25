@@ -57,7 +57,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from brain import anthropic_batch
+from brain import ai_cost, anthropic_batch
 from brain.config import (
     Settings,
     anthropic_api_key,
@@ -133,6 +133,11 @@ def _strip_model_prefixes(model: str, prefixes: tuple[str, ...]) -> str:
     while (prefix := next((p for p in prefixes if model.lower().startswith(p)), None)):
         model = model[len(prefix) :]
     return model
+
+
+def strip_endpoint_prefix(model: str) -> str:
+    """Drop Oracle's routing aliases; a publisher such as ``deepseek/`` stays."""
+    return _strip_model_prefixes(model, _ENDPOINT_PREFIXES)
 
 
 def bare_model_id(model: str) -> str:
@@ -709,6 +714,15 @@ def log_openrouter_call(
     ``base_url`` / ``request_url`` is known, and ``"unknown"`` otherwise.
     """
     http_status = _safe_http_status(response)
+    if isinstance(data, dict):
+        # An answered call is billed even when its reply is empty or refused.
+        ai_cost.record(
+            stage=_CALL_STAGE.get() or caller,
+            model=model,
+            provider=provider_name(base_url or "unknown"),
+            data=data,
+            batch=data.get("batch") is True,
+        )
     try:
         host = _resolve_call_host(
             data=data,

@@ -1475,7 +1475,9 @@ def _select_entities(
             else " AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
             "WHERE sv.supersedes_source_id = ch.source_id AND sv.decided_at IS NOT NULL)"
         )
-        + ")"
+        # #1920: OFFSET 0 keeps this a test of one entity at a time. As a join
+        # the planner built it from every passage (over 60 s on live).
+        + " OFFSET 0)"
     )
     # #1920: the scope is tested per candidate, never sent as a list of ids (a
     # department holds hundreds of thousands), so Postgres can read the vector
