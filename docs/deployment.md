@@ -127,6 +127,8 @@ op run -- bash -c 'printf "header = \"Authorization: Bearer %s\"\n" "$READER" | 
 - **Left out:** every other text value, shown as `<left out>`, including all error messages, which can quote a document
   or a person. Put anything a reader must see in the line's fixed wording, or log it as a number, id or code word;
   never build the wording from data (no f-strings).
+- **Limit:** a value that is one lowercase word is kept, because it looks like a code word. Never log a person's,
+  company's or document's name, in any form.
 - **Not in it:** plain web requests, and a crash before the Brain starts. For those use Coolify's view.
 - A day stops at 500 MB, and its last line then says `kept log is full`. The repository is public: post counts, not lines.
 

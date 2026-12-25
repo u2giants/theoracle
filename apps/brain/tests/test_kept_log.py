@@ -42,6 +42,8 @@ def _text(folder: Path) -> str:
         "someone@example.com",
         "Maria",
         "Maria Lopez",
+        "McDonald",
+        "ACME",
         "contract-2026.pdf",
         "royalty terms",
         "https://example.com/users/someone@example.com?name=Maria",
@@ -57,7 +59,7 @@ def test_free_text_is_left_out(value: object) -> None:
 @pytest.mark.parametrize(
     "value",
     [12, 0.5, True, None, UUID, "relations_messages", "openai/gpt-5.6-luna",
-     "ReadTimeout", "PASS", "2026-12-25"],
+     "ReadTimeout", "HTTPStatusError", "PASS", "2026-12-25"],
 )
 def test_numbers_ids_and_code_words_are_kept(value: object) -> None:
     assert kept_log.safe_value(value) == value

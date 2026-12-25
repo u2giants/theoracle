@@ -34,8 +34,19 @@ _SAFE_TEXT = re.compile(
     r"[a-z][a-z0-9_]{0,59}"  # a code word: read_source, timeout
     # An id, model or date: lowercase with a digit. A dot needs a digit after it, so no file name.
     r"|(?=[^0-9]*[0-9])(?:[a-z0-9_:/-]|\.(?=[0-9])){1,100}"
-    r"|[A-Z][A-Za-z]*[A-Z][A-Za-z]*"  # an error type: ReadTimeout. Not a name: Maria
+    r"|PASS|FAIL"
 )
+
+
+def _is_error_type(name: str) -> bool:
+    """Whether a loaded error type has this name: ReadTimeout, but no company or person."""
+    todo: list[type[BaseException]] = [BaseException]
+    while todo:
+        kind = todo.pop()
+        if kind.__name__ == name:
+            return True
+        todo += kind.__subclasses__()
+    return False
 
 
 def _safe_error(exc: BaseException) -> str:
@@ -62,7 +73,7 @@ def safe_value(value: Any) -> Any:
                 return json.dumps(safe_value(json.loads(value)))
             except ValueError:
                 return LEFT_OUT
-        if _SAFE_TEXT.fullmatch(value):
+        if _SAFE_TEXT.fullmatch(value) or (value.isidentifier() and _is_error_type(value)):
             return value
     return LEFT_OUT
 
