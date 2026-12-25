@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 from conftest import fake_embeddings, fake_relations, fake_scaledown
 from test_flat import PDF_FIXTURE, TRANSCRIPT_FIXTURE, _seed_fixture, _seed_text
@@ -27,7 +29,9 @@ from brain.graph import communities as communities_mod
 from brain.graph.communities import edge_rank, run_communities
 from brain.graph.project import run_project
 from brain.llm import background_pricing, is_background
+from brain.resolve import index as index_mod
 from brain.resolve import resolve as resolve_mod
+from brain.resolve.index import EntityVectorCache
 from brain.resolve.resolve import run_resolve
 
 DEFAULT_SUMMARY = "The approval moves from Design to Licensing and stalls at sign-off."
@@ -134,49 +138,6 @@ def _fake(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> FakeReport:
     fake = FakeReport(**kwargs)
     monkeypatch.setattr(resolve_mod, "_post_chat", fake)
     return fake
-
-
-def test_entity_vectors_batch_and_keyset_modes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(communities_mod, "ENTITY_VECTOR_BATCH_SIZE", 2)
-
-    class _BatchConn:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, Any]] = []
-
-        def execute(self, sql: str, params: Any) -> Any:
-            self.calls.append((sql, params))
-            if "id = ANY" in sql:
-                return SimpleNamespace(
-                    fetchall=lambda: [(item, "[1.0, 2.0]") for item in params[0]]
-                )
-            if "ORDER BY id LIMIT" in sql and len(self.calls) == 1:
-                return SimpleNamespace(
-                    fetchall=lambda: [
-                        ("00000000-0000-0000-0000-000000000001", "[1.0]"),
-                        ("00000000-0000-0000-0000-000000000002", "[2.0]"),
-                    ]
-                )
-            if "id > %s::uuid" in sql:
-                return SimpleNamespace(
-                    fetchall=lambda: [
-                        ("00000000-0000-0000-0000-000000000003", "[3.0]")
-                    ]
-                ) if params[0].endswith("0002") else SimpleNamespace(fetchall=lambda: [])
-            return SimpleNamespace(fetchall=lambda: [])
-
-    conn = _BatchConn()
-    ids = [f"00000000-0000-0000-0000-{index:012d}" for index in range(1, 6)]
-    loaded = communities_mod._entity_vectors(conn, ids)
-    assert {key: value.tolist() for key, value in loaded.items()} == {
-        item: [1.0, 2.0] for item in ids
-    }
-    assert len([call for call in conn.calls if "id = ANY" in call[0]]) == 3
-
-    conn = _BatchConn()
-    all_vectors = communities_mod._entity_vectors(conn)
-    assert len(all_vectors) == 3
-    assert len(conn.calls) == 3
-    assert all("ORDER BY id LIMIT %s" in sql for sql, _ in conn.calls)
 
 
 def test_level0_loads_vectors_only_for_leftovers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1743,7 +1704,8 @@ def test_cap_defers_level0_but_writes_company_report(
 
 def test_saved_clusters_reject_reassignment_at_same_graph_version() -> None:
     saved = [["design", ["a", "b"]], ["sales", ["c"]]]
-    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: (saved,)))
+    row = (saved, True, None)
+    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: row))
     design = [{"id": "a"}, {"id": "b"}]
     sales = [{"id": "c"}]
     buckets: list[dict[str, Any]] = [
@@ -2115,15 +2077,6 @@ def test_reports_are_rewritten_when_only_a_disagreement_changes(
     assert all(written())
 
 
-def test_entity_vectors_are_held_as_stored() -> None:
-    """Four bytes a number, as in the database: departments share them all."""
-    rows = [("e1", "[0.25,0.5]")]
-    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchall=lambda: rows))
-    vector = communities_mod._entity_vectors(conn, ["e1"])["e1"]
-    assert vector.itemsize == 4
-    assert vector.tolist() == [0.25, 0.5]
-
-
 def test_report_calls_keep_the_background_price(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
@@ -2144,3 +2097,161 @@ def test_report_calls_keep_the_background_price(
         run_communities()
     assert any(in_pool for in_pool, _ in flags)
     assert all(background for _, background in flags)
+
+
+def test_grouping_reads_the_shared_vector_cache(db: Any) -> None:
+    """#1921: the vectors linking already holds are not read a second time."""
+    first = str(_entity(db, "Vendor", "Sample Vendor"))
+    bare = str(_entity(db, "Role", "Sample Buyer"))
+    db.execute("UPDATE cmap.entity SET embedding = NULL")
+    db.execute(
+        "UPDATE cmap.entity SET embedding = "
+        "(SELECT array_agg(0.5)::vector FROM generate_series(1, %s)) WHERE id = %s",
+        (get_settings().brain_embed_dims, first),
+    )
+    db.commit()
+    cache = EntityVectorCache()
+    loaded = cache.load_all()
+    assert set(loaded) == {first}
+    assert loaded[first].itemsize == 2
+    # One embedded since, without a new version, is picked up.
+    db.execute(
+        "UPDATE cmap.entity SET embedding = "
+        "(SELECT embedding FROM cmap.entity WHERE id = %s) WHERE id = %s",
+        (first, bare),
+    )
+    db.commit()
+    again = cache.load_all()
+    assert set(again) == {first, bare}
+    assert again[first] is loaded[first]
+
+
+def test_grouping_holds_no_transaction_open(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: an open one stops index builds and vacuum for the whole grouping."""
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    run_project()
+    _fake(monkeypatch)
+    db.commit()
+    open_elsewhere: list[int] = []
+    real = communities_mod._level0_membership
+
+    def count_open() -> None:
+        open_elsewhere.append(
+            db.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() AND state = 'idle in transaction'"
+            ).fetchone()[0]
+        )
+        db.commit()
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        count_open()  # before the vectors are loaded
+        result = real(*args, **kwargs)
+        count_open()
+        return result
+
+    monkeypatch.setattr(communities_mod, "_level0_membership", spy)
+    monkeypatch.setattr(communities_mod, "MIN_COMMUNITY", 4)
+    run_communities()
+    assert open_elsewhere and set(open_elsewhere) == {0}
+
+
+
+
+def test_a_restarted_build_keeps_its_grouping_when_names_moved(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1921: ingestion must not make every restart group again. What was
+    restricted meanwhile still leaves the reports."""
+    _fake(monkeypatch)
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    db.commit()
+    run_project()
+    since = db.execute("SELECT (now() - interval '1 second')::text").fetchone()[0]
+    db.commit()
+
+    def _stop(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("restarted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(communities_mod, "_previous_l0_rows", _stop)
+        with pytest.raises(RuntimeError, match="restarted"):
+            run_communities(build_since=since)
+    saved = db.execute("SELECT clusters FROM cmap.community_clustering").fetchone()[0]
+    gone = saved[0][1][0]
+    hidden = str(
+        db.execute(
+            "SELECT c.source_id FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+            "WHERE m.entity_id = %s LIMIT 1",
+            (gone,),
+        ).fetchone()[0]
+    )
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (hidden,)
+    )
+    db.execute("DELETE FROM cmap.entity_function WHERE entity_id = %s", (gone,))
+    _entity(db, "Vendor", "Late Vendor")
+    db.commit()
+
+    monkeypatch.setattr(communities_mod, "_level0_membership", _stop)
+    stats = run_communities(build_since=since)
+    assert stats["clustering_reused"] == 1
+    listed = db.execute(
+        "SELECT count(*) FROM cmap.community WHERE %s::uuid = ANY(source_ids)", (hidden,)
+    ).fetchone()[0]
+    assert listed == 0
+
+
+def test_a_build_takes_its_start_from_its_job(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = db.execute(
+        "INSERT INTO cmap.job (kind) VALUES ('communities') RETURNING id"
+    ).fetchone()[0]
+    created = db.execute(
+        "SELECT created_at::text FROM cmap.job WHERE id = %s", (job_id,)
+    ).fetchone()[0]
+    db.commit()
+    seen: list[Any] = []
+    monkeypatch.setattr(
+        communities_mod,
+        "run_communities",
+        lambda **kwargs: seen.append(kwargs["build_since"]) or {"reports": 0},
+    )
+    communities_mod.handle_communities({"id": job_id, "payload": {}})
+    assert seen == [created]
+
+
+def test_loading_for_grouping_drops_nothing(db: Any) -> None:
+    """#1921: a name linking added after the list was read stays."""
+    cache = EntityVectorCache()
+    late = "00000000-0000-0000-0000-000000001921"
+    cache.add_vectors([(late, "Vendor", 0, np.ones(2, dtype=np.float32))])
+    assert late in cache.load_all()
+
+
+def test_two_loads_at_once_read_each_vector_once(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("Sample Vendor", "Other Vendor"):
+        _entity(db, "Vendor", name)
+    db.execute(
+        "UPDATE cmap.entity SET embedding = "
+        "(SELECT array_agg(0.5)::vector FROM generate_series(1, %s))",
+        (get_settings().brain_embed_dims,),
+    )
+    db.commit()
+    cache = EntityVectorCache()
+    read: list[str] = []
+    monkeypatch.setattr(cache, "_save", lambda entries: read.extend(e[0] for e in entries))
+    monkeypatch.setattr(index_mod, "pause_job_thread", lambda: time.sleep(0.2))
+    threads = [threading.Thread(target=cache.load_all) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(read) == len(set(read)) == 2

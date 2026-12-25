@@ -23,7 +23,7 @@ from psycopg.types.json import Json
 
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
-from brain.extract.structured import MODEL, parse_markdown_table
+from brain.extract.structured import _TABLE_CELL_SPLIT, MODEL, parse_markdown_table
 
 SHORT_SHEET = 20
 FIRST_PASSAGES = 5
@@ -112,6 +112,38 @@ def is_wordless(text: str) -> bool:
     return bool(header) and not any(
         _WORD.search(_CELL_ERROR.sub("", line)) for line, _cells in rows
     )
+
+
+def without_blank_columns(text: str) -> str:
+    """``text`` as a model should see it: no table column that says nothing (#2324).
+
+    A template row of 60 cells with three filled in made Muse Ember spend all its
+    tokens on hidden reasoning and answer nothing. A column goes only when every
+    row, the header included, is blank or a formula error there, so the other
+    cells keep their column and their exact text.
+    """
+    lines = text.split("\n")
+    rows = {
+        at: _TABLE_CELL_SPLIT.split(line.strip()[1:-1])
+        for at, line in enumerate(lines)
+        if line.strip().startswith("|")
+    }
+    # A row broken over two lines, or of another width, cannot be lined up.
+    if len({len(row) for row in rows.values()}) != 1 or not all(
+        lines[at].strip().endswith("|") for at in rows
+    ):
+        return text
+    width = len(next(iter(rows.values())))
+    keep = [
+        at
+        for at in range(width)
+        if any(_CELL_ERROR.sub("", row[at]).strip(" :-") for row in rows.values())
+    ]
+    if not keep or len(keep) == width:
+        return text
+    for at, row in rows.items():
+        lines[at] = "|" + "|".join(row[column] for column in keep) + "|"
+    return "\n".join(lines)
 
 
 def _spread(count: int) -> set[int]:

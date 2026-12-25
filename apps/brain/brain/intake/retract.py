@@ -300,6 +300,12 @@ def retract_or_delete_source_data(
             conn.execute(sql, p)
     paths: list[str] = []
     if hard_delete:
+        # The to-do opens again (#520 I7); the words that closed it go (#2263).
+        conn.execute(
+            "UPDATE cmap.commitment SET closed_source_id = NULL, outcome = NULL, "
+            "closed_quote = NULL, closed_on = NULL WHERE closed_source_id = ANY(%(ids)s::uuid[])",
+            p,
+        )
         rows = conn.execute(
             "DELETE FROM cmap.source WHERE id = ANY(%(ids)s::uuid[]) "
             "RETURNING storage_path",

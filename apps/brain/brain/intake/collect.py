@@ -2093,18 +2093,28 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
             )
         logger.info("intake_collect: %s", report)
         return
-    if payload.get("mode") == "held_copy_release":
-        # #2271: nothing queues this by itself.
+    if payload.get("mode") in (
+        "held_copy_release", "withdrawn_copy_release", "missing_copy_lookup"
+    ):
+        # #2271: nothing queues these by itself. The last two only count unless told to act.
         from brain.graph_ms import GraphAuth
-        from brain.intake.held_copies import release_held_copies
+        from brain.intake import held_copies
 
+        kw = {"after": payload.get("after"), "skip": payload.get("skip") or []}
+        if payload.get("limit"):
+            kw["limit"] = int(payload["limit"])
         with httpx.Client(auth=GraphAuth(), timeout=30) as client:
-            report = release_held_copies(
-                get_pool(get_settings()),
-                client,
-                limit=int(payload.get("limit") or 50),
-                after=payload.get("after"),
-            )
+            pool = get_pool(get_settings())
+            if payload["mode"] == "held_copy_release":
+                report = held_copies.release_held_copies(pool, client, **kw)
+            elif payload["mode"] == "withdrawn_copy_release":
+                report = held_copies.release_held_copies(
+                    pool, client, withdrawn=True, act=payload.get("act") is True, **kw
+                )
+            else:
+                report = held_copies.find_missing_copies(
+                    pool, client, act=payload.get("act") is True, **kw
+                )
         logger.info("intake_collect: %s", report)
         return
     if payload.get("mode") == "merge_email_conversations":

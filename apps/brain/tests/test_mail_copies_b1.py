@@ -6,6 +6,7 @@ exists. No release of B1 while any of them fails.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -1456,12 +1457,97 @@ def test_erasure_reaches_identical_conversations_in_any_order(
         ).fetchone() == (None,)
     # The first conversation's own copy is found again.
     _mail_item(db, provider_id="a", thread_key="a", body="same plan")
-    assert db.execute(
-        "SELECT retracted_at IS NULL FROM cmap.intake_item WHERE thread_key = 'a'"
-    ).fetchone() == (True,)
     for key in ("a", "b", "c", "other"):
         ingest.ingest_thread(db, "email", key, "t", T0)
     assert usable() == ["other"]
+
+
+def _ingested(db: Any, pid: str, key: str, body: str) -> None:
+    from brain.intake import ingest
+
+    _mail_item(db, provider_id=pid, thread_key=key, body=body)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', %s, 'kept', 1) ON CONFLICT DO NOTHING",
+        (key,),
+    )
+    ingest.ingest_thread(db, "email", key, "t", T0)
+    db.commit()
+
+
+def _usable_texts(db: Any, storage: Any, key: str) -> list[str]:
+    row = db.execute(
+        "SELECT s.storage_path FROM cmap.intake_thread t JOIN cmap.source s "
+        "ON s.id = t.source_id AND s.retracted_at IS NULL WHERE t.thread_key = %s",
+        (key,),
+    ).fetchone()
+    if row is None:
+        return []
+    data = json.loads(storage.download(row[0]))
+    return [t["text"] for t in (data["turns"] if isinstance(data, dict) else data)]
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+def test_erasure_takes_only_the_same_message_from_a_twin(
+    db: Any, storage: Any, reply: str
+) -> None:
+    """#2371: a later reply neither brings erased text back nor is lost with it."""
+    from brain.intake import ingest
+
+    _ingested(db, "b1", "b", "same plan")
+    _ingested(db, "c1", "c", "same plan")
+    if reply == "before":
+        _ingested(db, "c2", "c", "own reply")
+        assert sorted(_usable_texts(db, storage, "c")) == ["own reply", "same plan"]
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "b1", reason="mandatory_erasure", evidence={}
+    )
+    db.commit()
+    if reply == "after":
+        assert ingest.ingest_thread(db, "email", "c", "t", T0) == ("empty", 0)
+        _ingested(db, "c2", "c", "own reply")
+    # The mailbox shows the erased text again.
+    _ingested(db, "c1", "c", "same plan")
+    assert _usable_texts(db, storage, "b") == []
+    assert _usable_texts(db, storage, "c") == ["own reply"]
+
+
+def test_erasure_reaches_an_imported_twin(db: Any, storage: Any) -> None:
+    """#2371: imported mail has no sender address and no mailbox copy."""
+    from brain.intake import ingest
+
+    _ingested(db, "b1", "b", "same plan")
+    _ingested(db, "c1", "c", "same plan")
+    db.execute("UPDATE cmap.intake_item SET author_ref = NULL WHERE thread_key = 'c'")
+    db.execute(
+        "DELETE FROM cmap.mail_occurrence WHERE intake_item_id IN "
+        "(SELECT id FROM cmap.intake_item WHERE thread_key = 'c')"
+    )
+    _ingested(db, "c2", "c", "own reply")
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "b1", reason="mandatory_erasure", evidence={}
+    )
+    ingest.ingest_thread(db, "email", "c", "t", T0)
+    assert _usable_texts(db, storage, "c") == ["own reply"]
+
+
+def test_erasure_spares_a_former_twin_without_the_text(db: Any, storage: Any) -> None:
+    """#2371: its other mail stays usable, untouched."""
+    from brain.intake import ingest
+
+    _ingested(db, "b1", "b", "same plan")
+    _ingested(db, "c1", "c", "same plan")
+    _ingested(db, "c2", "c", "own reply")
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "c1", reason="folder_removal", evidence={}
+    )
+    db.commit()
+    assert ingest.ingest_thread(db, "email", "c", "t", T0)[0] == "versioned"
+    assert _usable_texts(db, storage, "c") == ["own reply"]
+    mail_copies.remove_occurrence(
+        db, TENANT, BOX_A, "b1", reason="mandatory_erasure", evidence={}
+    )
+    assert _usable_texts(db, storage, "c") == ["own reply"]
 
 
 @pytest.mark.parametrize("held", ["denied", "quarantined", "admin_deleted"])

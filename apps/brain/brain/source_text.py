@@ -132,6 +132,11 @@ REGISTER: dict[str, Rule] = {
     "decision_record": Rule("evidence_row", "One quoted decision; also retired on withdrawal."),
     "process_event": Rule("evidence_row", "One quoted event; also deleted on withdrawal."),
     "process_object_link": Rule("evidence_row", "One quoted link; also retired on withdrawal."),
+    "commitment": Rule(
+        "evidence_row",
+        "One to-do from one call, listed for administrators while that call is open. "
+        "The quote of the call that closed it goes when that call is deleted.",
+    ),
     "source_parent_link": Rule("evidence_row", "Where one file is attached, and its access."),
     # ---- held, never returned to staff
     "intake_item": Rule("not_shown", "The collected message, kept to rebuild its conversation."),
