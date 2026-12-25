@@ -2527,6 +2527,11 @@ def resolve_source(
 
 def handle_resolve(job: dict[str, Any]) -> None:
     """Job ``resolve``: incremental whole-corpus entity resolution."""
+    if (job.get("payload") or {}).get("mode") == "count_repairs":
+        from brain.resolve.repair import handle_count_repairs
+
+        handle_count_repairs(job)
+        return
     stats = run_resolve()
     job_id = job.get("id")
     if job_id is not None:
