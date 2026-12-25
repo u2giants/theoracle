@@ -123,6 +123,9 @@ def signature_batch(conn: psycopg.Connection, size: int = SIGNATURE_BATCH) -> bo
     this never overwrites one.
     """
     conn.execute("SET LOCAL statement_timeout = '60s'")
+    # A writer that signed the same entities must never be the one aborted:
+    # give up before the deadlock check (1 s) and try the batch again later.
+    conn.execute("SET LOCAL lock_timeout = '200ms'")
     after, done_at = _one_row(
         conn,
         "SELECT last_entity, done_at FROM cmap.entity_signature_backfill FOR UPDATE",

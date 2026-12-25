@@ -229,3 +229,23 @@ def test_the_fill_signs_the_copies_that_were_already_there(db: Any) -> None:
     assert batches == 3
     assert entity_vector.signatures_ready(db)
     assert _signed(db) == dict.fromkeys(entities, True)
+
+
+def test_the_fill_gives_way_to_a_writer(db: Any) -> None:
+    """A writer holding one of the batch's signatures is waited on only briefly."""
+    entity = _entity(db, "busy", 0.4)
+    _no_signatures(db)
+    with psycopg.connect(get_settings().database_url) as writer:
+        writer.execute(
+            "UPDATE cmap.entity SET embedding = %s::vector WHERE id = %s",
+            (vector_literal(_direction(3.0)), entity),
+        )
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            entity_vector.signature_batch(db)
+        db.rollback()
+        writer.commit()
+
+    while not entity_vector.signature_batch(db):
+        pass
+
+    assert _signed(db) == {entity: True}
