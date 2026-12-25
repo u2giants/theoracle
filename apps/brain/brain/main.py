@@ -33,6 +33,7 @@ from brain.api.meetings import router as meetings_router
 from brain.api.metrics import router as metrics_router
 from brain.api.models import router as models_router
 from brain.api.onboarding import router as onboarding_router
+from brain.api.playbook import router as playbook_router
 from brain.api.proactive import router as proactive_router
 from brain.api.process_reality import router as process_reality_router
 from brain.api.recommend import router as recommend_router
@@ -81,6 +82,7 @@ app.include_router(flows_router)
 app.include_router(metrics_router)
 app.include_router(insights_router)
 app.include_router(gaps_router)
+app.include_router(playbook_router)
 app.include_router(conversations_router)
 app.include_router(authority_router)
 app.include_router(decisions_router)

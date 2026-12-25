@@ -112,6 +112,27 @@ def test_dismissed_question_stays_dismissed(
     assert db.execute("SELECT state FROM cmap.gap").fetchall() == [("dismissed",)]
 
 
+def test_viewing_as_an_employee_leaves_no_question(
+    db: Any, client: TestClient, user_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    def fake(_question: str, _mode: str, history: Any, **_kw: Any) -> dict[str, Any]:
+        seen.append(history)
+        return {"answer_md": "?", "citations": [], "answered": False}
+
+    monkeypatch.setattr(api_answer, "answer_question", fake)
+    history = [{"role": "user", "content": "Before"}]
+    body = client.post(
+        "/answer", json={"question": "Who?", "history": history},
+        headers={**user_headers, "x-viewing-as": "1"},
+    ).json()
+    assert "conversation_id" not in body and "noted" not in body
+    assert seen == [history]
+    for table in ("conversation", "conversation_turn", "gap"):
+        assert db.execute(f"SELECT count(*) FROM cmap.{table}").fetchone()[0] == 0
+
+
 def test_each_asker_is_told_only_when_theirs_can_be_answered(
     db: Any, ask: Any, client: TestClient, monkeypatch: pytest.MonkeyPatch,
     user_headers: dict[str, str], admin_headers: dict[str, str],

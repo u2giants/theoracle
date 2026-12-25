@@ -61,6 +61,14 @@ export function OnboardingCard({ onPick }: { onPick: (prompt: string) => void })
       <p className="text-sm" data-testid="onboarding-role">
         {role ? `Role: ${role}` : 'Role: not known yet'}
         {slice.function ? ` · ${slice.function.name}` : ''}
+        {slice.role && (
+          <>
+            {' · '}
+            <Link href={`/map/playbook/${slice.role.id}`} className="underline">
+              How this job works
+            </Link>
+          </>
+        )}
       </p>
       {slice.accounts.length > 0 && (
         <p className="text-sm">

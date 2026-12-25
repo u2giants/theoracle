@@ -1517,3 +1517,22 @@ test('an employee says what is wrong with an answer', async ({ page, context }) 
     citation: 1,
   });
 });
+
+test('a job page shows its steps with sources and can be printed', async ({ page, context }) => {
+  seed();
+  await signIn(context);
+  await page.goto('/map/playbook');
+  await page.getByTestId('job-link').filter({ hasText: 'Designer' }).click({ timeout: 60_000 });
+  const job = page.getByTestId('playbook');
+  await expect(job).toContainText('How the job works: Designer', { timeout: 60_000 });
+  await expect(job.getByRole('link', { name: 'Artwork design' })).toBeVisible();
+  expect(await job.getByTestId('found-in').count()).toBeGreaterThan(0);
+  await page.evaluate(() => {
+    window.print = () => document.body.setAttribute('data-printed', '1');
+  });
+  await job.getByRole('button', { name: 'Print or save as PDF' }).click();
+  await expect(page.locator('body')).toHaveAttribute('data-printed', '1');
+  await page.emulateMedia({ media: 'print' });
+  await expect(job.getByRole('button', { name: 'Print or save as PDF' })).toBeHidden();
+  await page.screenshot({ path: resolve(SHOTS, '37-playbook.png'), fullPage: true });
+});

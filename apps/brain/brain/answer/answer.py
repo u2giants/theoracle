@@ -964,10 +964,13 @@ def _build_calculation_references(
                     [sorted(visible_ids), *params],
                 ).fetchall()
             titles = {str(sid): str(title) for sid, title in rows}
-        except Exception:
-            # Offline unit tests may provide only the visibility callback. Live
-            # requests use the source policy query above to resolve permitted titles.
-            titles = {sid: sid for sid in visible_ids}
+        except Exception as exc:  # noqa: BLE001 - a missing title never fails the answer
+            # The query also re-checks who may see each source, so without it
+            # every calculation that rests on a stored source is left out below.
+            logger.warning(
+                "calculation source titles could not be read; leaving those "
+                "calculations out: %s", type(exc).__name__,
+            )
     output: list[dict[str, Any]] = []
     for item in calculations:
         item_sources = item.source_ids()

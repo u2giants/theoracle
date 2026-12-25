@@ -68,6 +68,11 @@ export function EntityPanel({
           {entity.type} · {entity.source_count} source{entity.source_count === 1 ? '' : 's'} ·{' '}
           {entity.mention_count} mention{entity.mention_count === 1 ? '' : 's'}
         </p>
+        {(entity.type === 'Role' || entity.type === 'Person') && (
+          <Link href={`/map/playbook/${entity.id}`} className="text-sm underline">
+            How this job works
+          </Link>
+        )}
         <div className="mt-1">
           <MarkWrongButton isAdmin={isAdmin} itemType="entity" itemId={entity.id} />
         </div>
