@@ -131,6 +131,14 @@ def test_it_stops_for_good_on_money_or_failures(
     assert db.execute("SELECT count(*) FROM cmap.job WHERE state = 'queued'").fetchone()[0] == 0
 
 
+def test_a_reply_without_a_price_is_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    reply = {"choices": [{"message": {"content": '{"private": []}'}}], "usage": {}}
+    monkeypatch.setattr(pd, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(pd, "stage_chat", lambda *_a, **_k: reply)
+    with pytest.raises(pd.PrivateCountError, match="no known price"):
+        pd.judge(get_settings(), [("a", "text")])
+
+
 def test_a_mark_outside_the_question_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     reply = '{"private": [{"line": 7, "kind": "pay"}, {"line": 0, "kind": "odd"}]}'
     monkeypatch.setattr(pd, "stage_chat", _chat([reply]))

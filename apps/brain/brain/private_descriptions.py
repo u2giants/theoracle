@@ -102,7 +102,10 @@ def judge(cfg: Settings, group: list[Item]) -> tuple[dict[str, str], float]:
         for line, kind in _marks(message_content(body))
         if 0 <= line < len(group)
     }
-    return found, ai_cost.reply_cost(body)
+    usd = ai_cost.reply_cost(body, stage_model(cfg, "flat") or "")
+    if usd is None:  # the money limit would not hold
+        raise PrivateCountError("the private-content check has no known price")
+    return found, usd
 
 
 def count_private(cfg: Settings, state: dict[str, Any]) -> dict[str, Any]:

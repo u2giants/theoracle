@@ -75,6 +75,9 @@ class _Price:
     cached: float
     output: float
 
+    def of(self, sent: int, cached: int, received: int) -> float:
+        return (sent - cached) * self.input + cached * self.cached + received * self.output
+
 
 _lock = threading.Lock()
 _flush_lock = threading.Lock()
@@ -114,10 +117,23 @@ def _provider_figure(usage: dict[str, Any], provider: str) -> float | None:
     return float(cost)
 
 
-def reply_cost(data: Any, provider: str = "openrouter") -> float:
-    """Dollars the provider reported for one reply; 0 when it reported none."""
-    usage = data.get("usage") if isinstance(data, dict) else None
-    return (_provider_figure(usage, provider) or 0.0) if isinstance(usage, dict) else 0.0
+def _tokens(usage: dict[str, Any]) -> tuple[int, int, int]:
+    """Tokens sent, sent from the cache, and received."""
+    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    sent = _count(usage.get("prompt_tokens") or usage.get("input_tokens"))
+    received = _count(usage.get("completion_tokens") or usage.get("output_tokens"))
+    return sent, min(sent, _count(details.get("cached_tokens"))), received
+
+
+def reply_cost(data: dict[str, Any], model: str) -> float | None:
+    """Dollars one reply cost, for a job's own limit; None when nobody can say."""
+    usage = data.get("usage") or {}
+    figure = _provider_figure(usage, "")
+    if figure is not None:
+        return figure
+    tokens = _tokens(usage)
+    price = _price(catalog_id(model, ""), False) if any(tokens) else None
+    return price.of(*tokens) if price else None
 
 
 def record(*, stage: str, model: str, provider: str, data: Any, batch: bool = False) -> None:
@@ -126,10 +142,7 @@ def record(*, stage: str, model: str, provider: str, data: Any, batch: bool = Fa
         reply = data if isinstance(data, dict) else {}
         raw = reply.get("usage")
         usage = raw if isinstance(raw, dict) else {}
-        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
-        sent = _count(usage.get("prompt_tokens") or usage.get("input_tokens"))
-        cached = min(sent, _count(details.get("cached_tokens")))
-        received = _count(usage.get("completion_tokens") or usage.get("output_tokens"))
+        sent, cached, received = _tokens(usage)
         total = _Total(calls=1, input_tokens=sent, cached_tokens=cached, output_tokens=received)
         figure = 0.0 if provider in _SUBSCRIPTIONS else _provider_figure(usage, provider)
         if figure is not None:
@@ -223,11 +236,7 @@ def _settle(key: _Key, total: _Total) -> tuple[Any, ...]:
         if price is None:
             unpriced += total.pending_calls
         else:
-            usd += (
-                (total.pending_input - total.pending_cached) * price.input
-                + total.pending_cached * price.cached
-                + total.pending_output * price.output
-            )
+            usd += price.of(total.pending_input, total.pending_cached, total.pending_output)
     return (
         key.day, key.stage, key.model, key.provider, total.calls, total.input_tokens,
         total.cached_tokens, total.output_tokens, usd, unpriced,
