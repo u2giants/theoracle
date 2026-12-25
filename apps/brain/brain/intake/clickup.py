@@ -17,8 +17,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -162,34 +163,36 @@ def with_replies(
     return out
 
 
-def gone_replies(conn: psycopg.Connection, items: list[dict]) -> list[str]:
-    """Stored replies that ClickUp no longer lists under a comment just read.
+def gone_comments(
+    conn: psycopg.Connection, task_id: str, items: list[dict], counts: Counts
+) -> list[str]:
+    """Stored comments and replies that ClickUp no longer lists on a task just read.
 
-    Only where the replies read match the comment's own ``reply_count``, so a
-    refused or partial read never removes one.
+    Only a complete, successful read may say so (#2624): not when ClickUp refused
+    the task's comments, and not for the replies of a comment whose replies read
+    do not match its own ``reply_count``. One stored in the last minutes stays,
+    since a run beside this one may have read it after our list was made.
     """
+    if task_id in counts.unread:
+        return []
     comments = [it for it in items if it["external_id"].startswith("comment:")]
-    gone: list[str] = []
-    for it in comments:
-        count = it["raw"].get("reply_count")
-        if count is None or it["raw"].get("parent_comment_id"):
-            continue
-        cid = it["external_id"].removeprefix("comment:")
-        live = [
-            r["external_id"]
-            for r in comments
-            if r["raw"].get("parent_comment_id") == cid
-        ]
-        if int(count) != len(live):
-            continue
-        rows = conn.execute(
-            "SELECT external_id FROM cmap.intake_item WHERE origin = 'clickup' "
-            "AND thread_key = %s AND raw->>'parent_comment_id' = %s "
-            "AND retracted_at IS NULL AND NOT (external_id = ANY(%s))",
-            (it["thread_key"], cid, live),
-        ).fetchall()
-        gone.extend(r[0] for r in rows)
-    return gone
+    listed = {it["external_id"] for it in comments}
+    replies = Counter(it["raw"].get("parent_comment_id") for it in comments)
+    unsure = {
+        cid
+        for it in comments
+        if not it["raw"].get("parent_comment_id")
+        and int(it["raw"].get("reply_count") or 0)
+        != replies[cid := it["external_id"].removeprefix("comment:")]
+    }
+    rows = conn.execute(
+        "SELECT external_id, raw->>'parent_comment_id' FROM cmap.intake_item "
+        "WHERE origin = 'clickup' AND thread_key = %s AND external_id LIKE 'comment:%%' "
+        "AND retracted_at IS NULL AND drop_reason IS NULL "
+        "AND collected_at < now() - interval '15 minutes'",
+        (task_id,),
+    ).fetchall()
+    return [ext for ext, parent in rows if ext not in listed and parent not in unsure]
 
 
 def collect(
@@ -246,6 +249,7 @@ def collect(
                 )
                 if counts is not None:
                     counts.comment_errors += 1
+                    counts.unread.add(tid)
                 comments = []
             if not involves(task, wanted, comments):
                 continue
@@ -364,6 +368,7 @@ def collect_workspace(
                     raise
                 if counts is not None:
                     counts.comment_errors += 1
+                    counts.unread.add(tid)
                 comments = []
             yield task, task_items(task, with_replies(c, comments, counts))
 
@@ -374,6 +379,8 @@ class Counts:
     items: int = 0
     tokens: int = 0
     comment_errors: int = 0
+    # Tasks whose comments ClickUp refused, so their list proves nothing.
+    unread: set[str] = field(default_factory=set)
 
 
 def run(
