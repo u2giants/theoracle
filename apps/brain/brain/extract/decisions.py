@@ -476,7 +476,7 @@ class SourceInfo:
 def _load_source(conn: Any, source_id: str) -> SourceInfo | None:
     row = conn.execute(
         "SELECT s.origin, s.external_ref, s.effective_date, s.authority_tier, "
-        " s.map_eligible, s.retracted_at, "
+        " s.map_eligible AND s.visibility_scope = 'workspace', s.retracted_at, "
         " (SELECT t.gate_scores->>'portal_template_domain' FROM cmap.intake_thread t "
         "  WHERE t.source_id = s.id LIMIT 1) "
         "FROM cmap.source s WHERE s.id = %s",

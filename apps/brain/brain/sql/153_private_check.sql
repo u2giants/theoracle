@@ -12,8 +12,9 @@ CREATE TABLE IF NOT EXISTS cmap.private_check (
 );
 CREATE INDEX IF NOT EXISTS private_check_new_idx ON cmap.private_check (checked_at)
   WHERE NOT stored AND rule = 'private';
--- True when this version of a conversation went through the check.
-ALTER TABLE cmap.source ADD COLUMN IF NOT EXISTS private_checked boolean NOT NULL DEFAULT false;
+-- True when the check cut something from this version of a conversation. It replaces
+-- private_checked, which was also true for one with nothing cut and is no longer used.
+ALTER TABLE cmap.source ADD COLUMN IF NOT EXISTS private_cut boolean NOT NULL DEFAULT false;
 -- Conversations with a message collected after this are checked. Move it back to
 -- reach the stored ones.
 ALTER TABLE cmap.worker_setting ADD COLUMN IF NOT EXISTS private_talk_since timestamptz

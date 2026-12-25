@@ -380,6 +380,7 @@ def test_comment_404_and_403_skipped_with_warning_and_counter(
 
     assert counts.tasks == 2
     assert counts.comment_errors == 2
+    assert counts.unread == {"t_404", "t_403"}
     assert any("404" in rec.message for rec in caplog.records)
     assert any("403" in rec.message for rec in caplog.records)
 
@@ -655,7 +656,15 @@ def test_a_reply_added_later_is_stored_and_a_deleted_one_is_withdrawn(
     db.rollback()
     assert row == ("202", "c2", datetime.fromtimestamp(1790000700, UTC))
 
+    def age() -> None:
+        db.execute(
+            "UPDATE cmap.intake_item SET collected_at = now() - interval '1 hour' "
+            "WHERE thread_key = 'reply1'"
+        )
+        db.commit()
+
     # A refused or partial answer removes nothing.
+    age()
     state["status"] = 404
     assert reread(task_ids=["reply1"])["comment_errors"] == 1
     state["status"] = 200
@@ -664,8 +673,14 @@ def test_a_reply_added_later_is_stored_and_a_deleted_one_is_withdrawn(
     assert reread(task_ids=["reply1"])["removed"] == 0
     assert live() == ["comment:1", "comment:2", "comment:3"]
 
-    # Deleted: ClickUp's own count agrees with the shorter list.
+    # Just stored, perhaps by a run that read ClickUp after this one: it stays.
     state["count"] = None
+    db.execute("UPDATE cmap.intake_item SET collected_at = now() WHERE thread_key = 'reply1'")
+    db.commit()
+    assert reread(task_ids=["reply1"])["removed"] == 0
+
+    # Deleted: ClickUp's own count agrees with the shorter list.
+    age()
     assert reread(task_ids=["reply1"])["removed"] == 1
     assert live() == ["comment:1", "comment:2"]
 
@@ -679,6 +694,31 @@ def test_a_reply_added_later_is_stored_and_a_deleted_one_is_withdrawn(
     assert reread(limit=5)["tasks"] == 1
     assert live() == ["comment:1", "comment:2", "comment:4"]
     assert reread(limit=5)["tasks"] == 0
+
+
+def test_a_deleted_comment_leaves_with_its_replies_but_only_after_a_full_read(
+    db: psycopg.Connection,
+) -> None:
+    """#2624: a refused comment list is not an empty one."""
+    task = make_task("gone1")
+    kept, deleted = _comment(501, 1790000600000), _comment(502, 1790000700000)
+    reply = {**_comment(503, 1790000800000), "parent_comment_id": "502"}
+    stored = clickup.task_items(task, [kept, {**deleted, "reply_count": "1"}, reply])
+    clickup.store_task(db, task, stored)
+    db.execute(
+        "UPDATE cmap.intake_item SET collected_at = now() - interval '1 hour' "
+        "WHERE thread_key = 'gone1'"
+    )
+
+    def gone(comments: list[dict], counts: clickup.Counts) -> list[str]:
+        items = clickup.task_items(task, comments)
+        return sorted(clickup.gone_comments(db, "gone1", items, counts))
+
+    assert gone([kept], clickup.Counts()) == ["comment:502", "comment:503"]
+    assert gone([], clickup.Counts(unread={"gone1"})) == []
+    # The replies of a listed comment were refused: they stay.
+    assert gone([kept, {**deleted, "reply_count": "1"}], clickup.Counts()) == []
+    db.rollback()
 
 
 # --- a person who left ClickUp (#768) ---------------------------------------
