@@ -149,25 +149,47 @@ def clickup_member(members: list[dict], email: str, name: str) -> int | str | No
     return None
 
 
+def task_pages(
+    c: httpx.Client, team_id: str, params: dict[str, Any]
+) -> Iterator[dict]:
+    """Every task of one filtered team listing, all pages, in API order.
+
+    ClickUp returns pages with fewer than 100 tasks in the middle of a listing,
+    so only ``last_page`` ends it; without that field a short page does (#2555).
+    """
+    page = 0
+    seen_task_ids: set[str] = set()
+    previous_page_progress = True
+    while True:
+        body = get_retry(
+            c, f"{CLICKUP}/team/{team_id}/task", params={**params, "page": page}
+        ).json()
+        tasks = body.get("tasks", [])
+        yield from tasks
+        last_page = body.get("last_page")
+        if last_page is True or (last_page is not False and len(tasks) < 100):
+            return
+        task_ids = {str(task["id"]) for task in tasks}
+        page_progress = not task_ids.issubset(seen_task_ids)
+        # Allow an isolated gap, but fail rather than loop on stalled pages.
+        if not page_progress and not previous_page_progress:
+            raise RuntimeError("ClickUp task pagination made no progress")
+        seen_task_ids.update(task_ids)
+        previous_page_progress = page_progress
+        page += 1
+
+
 def window_tasks(c: httpx.Client, team_id: str, since: datetime) -> Iterator[dict]:
     """Every ClickUp task of one team updated after ``since``, all pages, in API order."""
-    page = 0
-    while True:
-        params = {
+    yield from task_pages(
+        c,
+        team_id,
+        {
             "date_updated_gt": int(since.timestamp() * 1000),
             "include_closed": "true",
             "subtasks": "true",
-            "page": page,
-        }
-        tasks = (
-            get_retry(c, f"{CLICKUP}/team/{team_id}/task", params=params)
-            .json()
-            .get("tasks", [])
-        )
-        yield from tasks
-        if len(tasks) < 100:
-            return
-        page += 1
+        },
+    )
 
 
 def task_comments(c: httpx.Client, task_id: str) -> list[dict]:

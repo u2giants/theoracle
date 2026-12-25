@@ -229,6 +229,19 @@ def test_workspace_backfill_queues_once(
     assert second.json() == {"queued": False, "job_id": None}
 
 
+def test_workspace_backfill_hands_on_its_limit(
+    client: TestClient, admin_headers: dict[str, str], db: psycopg.Connection
+) -> None:
+    """A batch size reaches the job, and a batch of nothing is refused (#2555)."""
+    url = "/intake/clickup/workspace-backfill"
+    assert client.post(url, headers=admin_headers, json={"limit": 0}).status_code == 422
+    assert client.post(url, headers=admin_headers, json={"limit": 300}).json()["queued"]
+    rows = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'intake_collect'"
+    ).fetchall()
+    assert rows == [({"mode": "clickup_workspace", "limit": 300},)]
+
+
 def test_history_recovery_needs_clickup_token(
     client: TestClient, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

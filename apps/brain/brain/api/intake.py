@@ -220,11 +220,19 @@ def _set_connector(origin: str, status: str) -> dict[str, Any]:
     return {"origin": row[0], "status": row[1]}
 
 
+class WorkspaceBackfillBody(BaseModel):
+    limit: int | None = Field(default=None, ge=1, le=50000)
+
+
 @router.post("/intake/clickup/workspace-backfill")
 def clickup_workspace_backfill(
     user: Annotated[User, Depends(require_admin)],
+    body: WorkspaceBackfillBody | None = None,
 ) -> dict[str, Any]:
-    """Queue one job that reads every ClickUp task in the workspace (#768)."""
+    """Queue one job that reads ClickUp tasks not stored yet: all, or ``limit`` (#768)."""
+    payload: dict[str, Any] = {"mode": "clickup_workspace"}
+    if body and body.limit is not None:
+        payload["limit"] = body.limit
     with get_pool().connection() as conn:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload, lane) "
@@ -232,7 +240,7 @@ def clickup_workspace_backfill(
             "  SELECT 1 FROM cmap.job WHERE kind = 'intake_collect' "
             "  AND payload->>'mode' = 'clickup_workspace' "
             "  AND state IN ('queued', 'running')) RETURNING id::text",
-            (Json({"mode": "clickup_workspace"}), INTAKE_BACKFILL_LANE),
+            (Json(payload), INTAKE_BACKFILL_LANE),
         ).fetchone()
         conn.commit()
     return {"queued": row is not None, "job_id": row[0] if row else None}

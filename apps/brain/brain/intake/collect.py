@@ -1126,11 +1126,15 @@ def run_merge_email_conversations(
         return report
 
 
-def run_clickup_workspace(settings: Settings) -> dict[str, Any]:
+def run_clickup_workspace(
+    settings: Settings, *, limit: int | None = None
+) -> dict[str, Any]:
     """Collect every ClickUp task in the workspace, any person, any age (#768).
 
     Open, closed and archived tasks with all comments. Tasks already stored
     with the same ``date_updated`` are skipped, so the job resumes cheaply.
+    ``limit`` ends the run after that many tasks were stored; the same request
+    again takes the next ones, newest first as ClickUp lists them (#2555).
     Commits every task. Counts only in the report.
     """
     from brain.intake import clickup
@@ -1154,10 +1158,13 @@ def run_clickup_workspace(settings: Settings) -> dict[str, Any]:
                 clickup.store_task(conn, task, items)
                 conn.commit()
                 written += 1
+                if limit is not None and written >= limit:
+                    break
     report = {
         "mode": "workspace",
         "tasks_seen": counts.tasks,
         "threads_written": written,
+        "stopped_at_limit": limit is not None and written >= limit,
         "comment_errors": counts.comment_errors,
     }
     if written and settings.brain_intake_enabled and settings.brain_intake_max_usd:
@@ -2135,7 +2142,10 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         logger.info("intake_collect: %s", run_clickup_paths(get_settings()))
         return
     if payload.get("mode") == "clickup_workspace":
-        logger.info("intake_collect: %s", run_clickup_workspace(get_settings()))
+        logger.info(
+            "intake_collect: %s",
+            run_clickup_workspace(get_settings(), limit=payload.get("limit")),
+        )
         return
     if payload.get("mode") == "clickup_content":
         kw: dict[str, Any] = {}
