@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 HEAD_CHARS = 3000
@@ -72,6 +72,7 @@ _PAY_SHEET = re.compile(
     r"employee|staff|payroll|salar|wage|commission|bonus|timesheet", re.IGNORECASE
 )
 _AMOUNT = re.compile(r"\d[.,]\d|[$¥€]\s?\d|\d{3}")
+_MONEY = re.compile(r"[-($¥€ ]*\d[\d,]{2,}(?:\.\d+)?\)?|[-($¥€ ]*\d+\.\d+\)?")
 PAY_WINDOW = 300
 PAY_BLOCK = 3500
 MAX_PAY_BLOCKS = 40  # a raw export can repeat such a word thousands of times
@@ -355,6 +356,25 @@ def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[st
     return list(papers.values())
 
 
+def staff_rows(papers: list[list[str]], names: set[str]) -> int:
+    """Rows of long sheets where a cell is a staff member's name beside an amount.
+
+    The model sees only some places of a long sheet, so pay without a pay word can stand
+    unseen between them. Sales sheets have such rows too: they are listed, not refused.
+    """
+    rows = 0
+    for texts in papers:
+        if sum(map(len, texts)) <= PART_CHARS:
+            continue
+        lines = {line for text in texts for line in text.split("\n") if line.startswith("|")}
+        for line in lines:
+            cells = [cell.strip() for cell in line.strip("| ").split("|")]
+            rows += any(c.casefold() in names for c in cells) and any(
+                _MONEY.fullmatch(c) for c in cells
+            )
+    return rows
+
+
 def verdict_on(papers: list[list[str]], name: str = "") -> str:
     """One verdict for the file: a private part closes it, and it passes only as a whole."""
     if len(papers) > MAX_PARTS:
@@ -399,8 +419,13 @@ def record_check(source_id: str, checked: str | None) -> None:
         conn.commit()
 
 
-def stored_verdict(source_id: str) -> str | None:
-    """The verdict on a file already stored; ``None`` when it has no passages."""
+def stored_verdict(
+    source_id: str, seen: Callable[[list[list[str]]], None] | None = None
+) -> str | None:
+    """The verdict on a file already stored; ``None`` when it has no passages.
+
+    ``seen`` gets the parts of the file before they are judged.
+    """
     from brain.db import get_pool  # noqa: PLC0415
     from brain.intake.screen import contains_secret  # noqa: PLC0415
 
@@ -415,7 +440,10 @@ def stored_verdict(source_id: str) -> str | None:
         return None
     if any(contains_secret(row[0], None) for row in rows):
         return LOGIN  # refused without showing the password to a model
-    return verdict_on(split_papers(row[:2] for row in rows), rows[0][2] or "")
+    papers = split_papers(row[:2] for row in rows)
+    if seen is not None:
+        seen(papers)
+    return verdict_on(papers, rows[0][2] or "")
 
 
 def settle(source_id: str, checked: str) -> None:

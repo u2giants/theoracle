@@ -386,6 +386,36 @@ def test_stored_files_are_counted_first_and_marked_only_when_asked(
     assert check_stored(10, again="all") == {"passed": 1}
 
 
+def test_a_long_sheet_with_a_staff_name_beside_amounts_is_listed(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model sees only places of a long sheet, so a person looks at such a file."""
+    monkeypatch.setattr(
+        private_papers, "_ask", lambda text, *a: "person_pay" if "Bonus" in text else "business"
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, active) "
+        "VALUES (gen_random_uuid(), 'jane@example.com', 'Jane Sample', '{email}', true)"
+    )
+    filler = "\n".join(f"| Mug {n} | blue |" for n in range(400))
+    long = f"{filler}\n| Sample, Jane | 7/5 | 1,250.00 |\n| Jane Sample | Tuesday |\n{filler}x"
+    ids = [
+        _stored(db, text, n, original_filename="a.xlsx", file_check="passed", file_check_version="1")
+        for n, text in enumerate(
+            [long, "| Jane Sample | 1,250.00 |", filler + filler, "| Bonus | 1,250.00 |"]
+        )
+    ]
+    found: list[tuple[str, str]] = []
+    look = lambda *row: found.append(row)  # noqa: E731
+    assert check_stored(10, again="tables", look=look) == {"passed": 3, "person_pay": 1}
+    assert sorted(found) == sorted(
+        [
+            (ids[0], "look at, 1 rows with staff names and amounts"),
+            (ids[3], "would close, person_pay"),
+        ]
+    )
+
+
 def test_a_new_check_keeps_the_mark_of_a_file_someone_looked_at(
     db: Any, storage: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
