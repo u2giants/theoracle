@@ -164,7 +164,7 @@ def handle_count_private_descriptions(job: dict[str, Any]) -> None:
                 conn, KIND, {k: v for k, v in report.items() if k not in ("stopped", "kinds")}
             )
         conn.execute(
-            "UPDATE cmap.job SET payload = payload || %s WHERE id = %s",
+            "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
             (Json({"report": report}), job["id"]),
         )
         conn.commit()
