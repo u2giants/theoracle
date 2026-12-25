@@ -66,11 +66,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS eval_approver_scope_idx
 CREATE UNIQUE INDEX IF NOT EXISTS eval_approver_one_default_idx
   ON cmap.eval_approver (function_id) WHERE is_default;
 
--- Backfill: a question naming exactly one known department gets scoped.
+-- Backfill: a question naming exactly one active department gets scoped.
 -- The legacy array holds keys or display names (B1 seeds names).
 UPDATE cmap.eval_question q SET function_id = f.id
 FROM cmap.function f
-WHERE q.function_id IS NULL
+WHERE f.active AND q.function_id IS NULL
   AND cardinality(q.function) = 1
   AND (f.key = q.function[1] OR lower(f.name) = lower(q.function[1]));
 
