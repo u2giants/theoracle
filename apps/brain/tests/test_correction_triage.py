@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -510,10 +511,10 @@ def test_triage_unexpected_error_persists_in_db_and_propagates(
     assert row[0] == "openai/gpt-6-luna: RuntimeError: unexpected serializer failure"
 
 
-def test_triage_does_not_retry_a_model_that_failed_as_a_backup(
+def test_triage_tries_a_stages_own_backup_after_its_main_model_failed_as_a_backup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#2209: goes through the real sender; only the provider is faked."""
+    """#2233: goes through the real sender; only the provider is faked."""
     from brain import provider_registry, route_guard
 
     note_id = str(uuid4())
@@ -524,28 +525,29 @@ def test_triage_does_not_retry_a_model_that_failed_as_a_backup(
         lambda: {
             "intake_gate": "openai/gpt-6-luna",
             "flat": "z-ai/glm-5.3-flash",
-            "relations": "anthropic/claude-haiku-5-5",
+            "relations": "openai/gpt-6-luna",
         },
     )
     monkeypatch.setattr(seats_mod, "_shared_ai_seats", lambda _s: {})
     monkeypatch.setattr(
-        seats_mod, "_shared_stage_fallbacks", {"intake_gate": "z-ai/glm-5.3-flash"}
+        seats_mod,
+        "_shared_stage_fallbacks",
+        {"intake_gate": "z-ai/glm-5.3-flash", "flat": "anthropic/claude-haiku-5-5"},
     )
     monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
     monkeypatch.setattr(route_guard, "trip_rejection_guard", lambda **_kw: {})
     monkeypatch.setattr(llm, "report_observation", lambda **_kw: None)
     route_guard.clear_cache()
-    sent: list[str] = []
+    reply = {"summary": "s", "suggested_action": "apply_ideal_policy", "reason": "r"}
 
-    def refuse(_url: str, **kwargs: Any) -> httpx.Response:
-        sent.append(kwargs["json"]["model"])
-        return httpx.Response(400, json={"error": {"code": "content_refused"}})
+    def post(_url: str, **kwargs: Any) -> httpx.Response:
+        if "claude-haiku" not in kwargs["json"]["model"]:
+            return httpx.Response(400, json={"error": {"code": "content_refused"}})
+        content = json.dumps(reply)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
-    monkeypatch.setattr(llm.httpx, "post", refuse)
-    with pytest.raises(CorrectionTriageError):
-        triage_correction_note(note_id, settings=Settings(openrouter_api_key="or-key"))
-    assert [model.split("/")[-1] for model in sent] == [
-        "gpt-6-luna",
-        "glm-5.3-flash",
-        "claude-haiku-5-5",
-    ]
+    monkeypatch.setattr(llm.httpx, "post", post)
+    result = triage_correction_note(
+        note_id, settings=Settings(openrouter_api_key="or-key")
+    )
+    assert result["suggested_action"] == "apply_ideal_policy"
