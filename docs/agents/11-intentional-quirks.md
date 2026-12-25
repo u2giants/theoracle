@@ -343,3 +343,11 @@ Code: `apps/brain/brain/ai_cost.py`, `log_openrouter_call`, `ai_cost_daily`, `li
 - The provider's own figure wins; otherwise the live OpenRouter list price of the vendor's standard endpoint, halved for batch and flex. `intake/spend.py` still uses the highest listed price, because a cap must trip early while a total must be close.
 - A call with no figure and no listed price is counted as "not priced", never as zero.
 - There is no spending limit. The owner decides the amount and what happens at it (#520).
+
+## A recommendation can disappear by itself (#2263, 2026-12-25)
+
+Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `135_recommendation_known_sources.sql`
+
+- A card is shown only while the reader may read every document its finding came from. Its status never changes, so it comes back when the documents can be read again. An administrator gets no exception.
+- An empty `source_ids` on `cmap.recommendation` means "not known", and the card is hidden from everyone. This is so for cards written before December 25, 2026. Do not fill the list from the documents a card cites: other documents may have shaped its words.
+- The words of a hidden card are not compared, embedded or sent to a model. A decided hidden card still blocks a repeat, by its area and documents.

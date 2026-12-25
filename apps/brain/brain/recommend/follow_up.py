@@ -18,11 +18,22 @@ from psycopg.types.json import Json
 
 from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.metrics import load_metrics, month_name, monthly, plain
+from brain.visibility import written_from_visible_sql
 
 CHECK_DAYS = (30, 60, 90)
 MIN_EVIDENCE = 4  # sources in both periods together
 CLEAR_CHANGE = 0.3  # share by which the count must move to mean anything
 CLEAR_NUMBER_CHANGE = 0.05  # the same for a stored number, which is not a sample
+
+
+def card_shown_sql(alias: str, employee_id: str | None = None) -> tuple[str, list[Any]]:
+    """True while this employee may read every source a recommendation came from.
+
+    A card whose sources are not known is shown to nobody (#2263). Hiding never
+    changes its status, so it returns when its sources can be read again.
+    """
+    shown, params = written_from_visible_sql(alias, employee_id)
+    return f"(cardinality({alias}.source_ids) > 0 AND {shown})", params
 
 
 def record_status(
@@ -146,17 +157,18 @@ def _number(
 
 
 def recent_results(conn: Any, hours: int = 24) -> list[dict[str, Any]]:
-    """Checks finished lately, for the daily summary."""
+    """Checks finished lately, for the daily summary, which everyone shares."""
+    shown_sql, _ = card_shown_sql("r")
     rows = conn.execute(
-        "SELECT r.id::text, r.problem, c.after_days, c.verdict, c.summary "
+        "SELECT r.id::text, r.problem, c.after_days, c.verdict, c.summary, r.source_ids::text[] "
         "FROM cmap.recommendation_check c JOIN cmap.recommendation r ON r.id = c.recommendation_id "
-        "WHERE c.checked_at > now() - make_interval(hours => %s) ORDER BY c.checked_at, c.after_days",
+        f"WHERE {shown_sql} AND c.checked_at > now() - make_interval(hours => %s) ORDER BY c.checked_at, c.after_days",
         (hours,),
     ).fetchall()
     return [
         {
             "type": "recommendation_result", "id": r[0], "verdict": r[3],
-            "text": f"{r[1]} After {r[2]} days: {r[3]}. {r[4]}",
+            "text": f"{r[1]} After {r[2]} days: {r[3]}. {r[4]}", "source_ids": r[5],
         }
         for r in rows
     ]

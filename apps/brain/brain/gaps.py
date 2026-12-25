@@ -32,7 +32,8 @@ from brain.api.flows import company_chain
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
 from brain.flow_understanding import is_stale, load_main_flows
-from brain.insights import insight_shown_sql, open_contradictions
+from brain.insights import open_contradictions
+from brain.visibility import written_from_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -345,7 +346,7 @@ def load_gaps(
 
     What colleagues asked is included only when ``asked``.
     """
-    shown_sql, shown_params = insight_shown_sql("g", employee_id)
+    shown_sql, shown_params = written_from_visible_sql("g", employee_id)
     return [
         {
             "id": r[0], "kind": r[1], "question": r[2], "why": r[3], "function_id": r[4],
