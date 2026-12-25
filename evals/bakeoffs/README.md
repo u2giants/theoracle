@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-25 | Reading wide, almost blank table rows | Muse Ember 1.1 at low and minimal effort, with and without blank columns; GLM-5.3 Flash | Leave out the blank columns: 25 of 27 rows answered, against none. Minimal effort only for the second try. | [Results and archive](2026-12-25-blank-table-rows.md) |
 | 2026-12-25 | Deciding whether practice differs from a written rule | Old and new prompt wording on GPT-6 Luna | Ship the new wording: 0 of 31 false gaps against 12, and all 8 real gaps found. | [Results and archive](2026-12-25-rule-against-practice.md) |
 | 2026-12-24 | Finding private talk in Teams calls | Muse Ember 1.1, GLM-5.3 Flash, DeepSeek V4.1 Flash 1214, Mistral 5 Flash, Liquid D1.3 Ultra | Ship Muse Ember with no backup model: 0 of 106 clearly private lines missed. A call with 11% or more private words is left out, which catches the three known private calls in every run. | [Results and archive](2026-12-24-meeting-private-talk.md) |
 | 2026-12-24 | Removing the fluff from meeting transcripts | Liquid D1.3 Ultra, DeepSeek V4.1 Flash 1214, Mistral 5 Flash, GLM-5.3 Flash, Hy4 Flash | Ship Liquid at a 0.9 cutoff with fixed keep-rules: 65% to 70% of fluff removed, 1 of 124 work lines lost, no number lost in 21 transcripts. DeepSeek scored higher and is the replacement. | [Results and archive](2026-12-24-meeting-fluff.md) |
