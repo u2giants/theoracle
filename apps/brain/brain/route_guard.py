@@ -356,8 +356,11 @@ def clear_guard(conn: Any, guard_id: str, cleared_by: str | None = None) -> dict
                 for k in list(llm._route_disabled_until):
                     if llm.provider_name(k[0]).lower() == prov and _norm_model(k[1]) == model_norm:
                         del llm._route_disabled_until[k]
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001 - the saved block is already cleared
+            logger.warning(
+                "saved route block for %s / %s was cleared, but the one in memory may remain (%s)",
+                row[2], row[3], type(exc).__name__,
+            )
     if not row:
         return None
     names = ("id", "stage", "provider", "primary_model", "fallback_model", "reason", "error_code",

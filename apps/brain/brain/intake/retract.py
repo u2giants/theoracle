@@ -330,12 +330,12 @@ def retract_intake_item(
         "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
         "withdrawal_reason = COALESCE(withdrawal_reason, 'unknown_legacy') "
         "WHERE origin = %s AND external_id = %s AND retracted_at IS NULL "
-        "RETURNING thread_key",
+        "RETURNING thread_key, withdrawal_reason",
         (origin, external_id),
     ).fetchone()
     if row is None:
         return False
-    thread_key = row[0]
+    thread_key, reason = row
     if origin in ("email", "teams_chat"):
         # B3: the message's files lose this parent; a file with none left goes too.
         from brain.intake.message_files import withdraw_message_files  # noqa: PLC0415
@@ -372,6 +372,18 @@ def retract_intake_item(
         from brain.intake.reopen import reopen_on_change  # noqa: PLC0415
 
         reopen_on_change(conn, origin, thread_key)
+        # #2030: identical conversations share one source, so rebuild the others
+        # from their own messages. A mandatory erasure takes them all.
+        for (other,) in conn.execute(
+            "SELECT t.thread_key FROM cmap.intake_thread t WHERE t.origin = %s "
+            "AND t.thread_key <> %s AND t.verdict = 'kept' "
+            "AND t.source_id = ANY(%s::uuid[]) AND %s <> 'mandatory_erasure' "
+            "AND EXISTS (SELECT 1 FROM cmap.intake_item i WHERE i.origin = t.origin "
+            "AND i.thread_key = t.thread_key AND i.retracted_at IS NULL "
+            "AND i.drop_reason IS NULL AND NOT i.restricted_review)",
+            (origin, thread_key, source_ids, reason),
+        ).fetchall():
+            queue_thread_reassembly(conn, origin, other)
     if live:
         queue_thread_reassembly(conn, origin, thread_key)
     return True

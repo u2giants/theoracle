@@ -570,6 +570,7 @@ def _post_flat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         before_send=_check_deadline,
         error_cls=AnswerError,
         label="flat support",
+        _allow_model_fallback=_ALLOW_MODEL_FALLBACK.get(),
     )
 
 

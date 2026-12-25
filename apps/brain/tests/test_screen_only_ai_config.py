@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import base64
+import copy
+import json
+import logging
 import os
+import time
+import urllib.error
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
+import psycopg
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from brain import llm, seats
+from brain import llm, seats, shared_ai_store
 from brain.config import Settings, meta_api_key, openai_api_key, openrouter_api_key
 from brain.function_assign import message_function_model
 from brain.read.attachment_batch import attachment_model
@@ -122,3 +130,157 @@ def test_hkdf_secret_matches_central_admin_derivation() -> None:
     key = seats._encryption_key("not-hex-not-base64-32")
     assert len(key) == 32
     assert seats._encryption_key(SECRET) == bytes.fromhex(SECRET)
+
+
+# Routes-read failures: the same three behaviours on the database path and the web path.
+ROUTES_URL = "https://supabase.example.test/rest/v1/rpc/get_ai_model_routes"
+SECRET_TEXT = "synthetic-secret-7f3a"
+GOOD_ROUTES = [{"model_id": "gpt-6-luna", "provider_endpoint": "straitly-direct"}]
+RUNTIME_CONFIG = {
+    "assignments": [{"feature_key": "answer", "primary_model": "gpt-6-luna", "fallback_model": None}],
+    "provider_rules": [
+        {"model_id": "gpt-6-luna", "provider_slug": "straitly", "task_scope": "text", "status": "active"},
+    ],
+}
+MISSING_ROUTES = {
+    "database": lambda: psycopg.errors.UndefinedFunction("function core.get_oracle_ai_model_routes() does not exist"),
+    "web": lambda: urllib.error.HTTPError(ROUTES_URL, 404, "Not Found", {}, None),
+}
+FAILING_ROUTES = {
+    "database": lambda: psycopg.errors.QueryCanceled(f"canceling statement due to timeout {SECRET_TEXT}"),
+    "web": lambda: TimeoutError(f"timed out {SECRET_TEXT}"),
+}
+
+
+class _Rows:
+    def __init__(self, row: tuple[Any, ...]) -> None:
+        self._row = row
+
+    def fetchone(self) -> tuple[Any, ...]:
+        return self._row
+
+
+class _SharedDatabase:
+    """Stands in for the shared database connection; the routes statement follows state."""
+
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.state = state
+        self.failed = False
+
+    def execute(self, sql: str) -> _Rows:
+        if "get_oracle_ai_routing" in sql:
+            return _Rows((copy.deepcopy(RUNTIME_CONFIG),))
+        if "get_oracle_ai_model_routes" in sql:
+            outcome = self.state["routes"]
+            if isinstance(outcome, BaseException):
+                self.failed = True
+                raise outcome
+            return _Rows((copy.deepcopy(outcome),))
+        if "get_oracle_ai_provider_keys" in sql:
+            if self.failed:  # a failed statement must be rolled back before the next read
+                self.state["violations"].append(sql)
+            return _Rows(([],))
+        raise AssertionError(f"unexpected statement: {sql}")
+
+    def rollback(self) -> None:
+        self.failed = False
+
+
+class _Response:
+    def __init__(self, body: Any) -> None:
+        self._body = json.dumps(body).encode("utf-8")
+
+    def __enter__(self) -> _Response:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._body
+
+
+def _state(routes: Any) -> dict[str, Any]:
+    return {"routes": routes, "violations": []}
+
+
+def _install(path: str, monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]) -> Settings:
+    """Point the real shared-settings read at a fake database ("database") or fake web API ("web")."""
+    if path == "database":
+
+        @contextmanager
+        def connect(_url: str, *, read_only: bool = False) -> Iterator[_SharedDatabase]:
+            yield _SharedDatabase(state)
+
+        monkeypatch.setattr(shared_ai_store, "_connect", connect)
+        return Settings(_env_file=None, shared_ai_database_url="postgresql://shared.example.test/synthetic")
+
+    def urlopen(req: Any, timeout: float | None = None) -> _Response:
+        if req.full_url.endswith("/rpc/get_app_ai_runtime_config"):
+            return _Response(RUNTIME_CONFIG)
+        outcome = state["routes"]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return _Response(outcome)
+
+    monkeypatch.setattr(seats.urllib.request, "urlopen", urlopen)
+    return Settings(
+        _env_file=None, shared_ai_database_url=None,
+        supabase_url="https://supabase.example.test", supabase_service_role_key="synthetic-service-key",
+    )
+
+
+@pytest.fixture
+def fresh_seats() -> Iterator[None]:
+    seats.clear_cache()
+    yield
+    seats.clear_cache()
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("path", ["database", "web"])
+def test_missing_routes_function_is_quiet(
+    path: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fresh_seats: None,
+) -> None:
+    state = _state(MISSING_ROUTES[path]())
+    settings = _install(path, monkeypatch, state)
+    assert seats.shared_model_routes(settings) == {}
+    assert _warnings(caplog) == []
+    assert state["violations"] == []
+    assert 3500 < seats._shared_next_attempt_at - time.monotonic() <= 3600
+
+
+@pytest.mark.parametrize("path", ["database", "web"])
+def test_routes_failure_keeps_last_good_and_warns(
+    path: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fresh_seats: None,
+) -> None:
+    state = _state(GOOD_ROUTES)
+    settings = _install(path, monkeypatch, state)
+    assert seats.shared_model_routes(settings) == {"gpt-6-luna": "straitly-direct"}
+    state["routes"] = FAILING_ROUTES[path]()
+    monkeypatch.setattr(seats, "_shared_next_attempt_at", 0.0)
+    assert seats.shared_model_routes(settings) == {"gpt-6-luna": "straitly-direct"}
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "keeping last known routes" in warnings[0].getMessage()
+    assert SECRET_TEXT not in caplog.text
+    assert state["violations"] == []
+    assert 55 < seats._shared_next_attempt_at - time.monotonic() <= 60
+
+
+@pytest.mark.parametrize("path", ["database", "web"])
+def test_routes_failure_retries_after_a_minute(
+    path: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fresh_seats: None,
+) -> None:
+    state = _state(FAILING_ROUTES[path]())
+    settings = _install(path, monkeypatch, state)
+    assert seats.shared_model_routes(settings) == {}
+    assert 55 < seats._shared_next_attempt_at - time.monotonic() <= 60
+    state["routes"] = GOOD_ROUTES
+    monkeypatch.setattr(seats, "_shared_next_attempt_at", 0.0)
+    assert seats.shared_model_routes(settings) == {"gpt-6-luna": "straitly-direct"}
+    assert state["violations"] == []
+    assert SECRET_TEXT not in caplog.text

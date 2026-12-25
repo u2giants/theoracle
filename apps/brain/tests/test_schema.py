@@ -66,6 +66,8 @@ EXPECTED_TABLES = {
     "correction",  # added by repair step G1 (sql/026_corrections.sql)
     "correction_note",  # added by sql/042_employee_corrections.sql
     "source_version",  # added by repair step D2 (sql/028_source_versions.sql)
+    "relation_fact",  # added by #1920 (sql/113_relation_fact.sql)
+    "relation_fact_dirty",  # added by #1920 (sql/113_relation_fact.sql)
     "chunk_kind",  # added by #1920 (sql/105_chunk_kind.sql)
     "process_flow",  # added by repair step E2 (sql/033_process_flows.sql)
     "flow_step",  # added by repair step E2 (sql/033_process_flows.sql)
@@ -108,6 +110,7 @@ EXPECTED_TABLES = {
     "insight",  # added by #520 I1 (sql/102_insights.sql)
     "recommendation_event",  # added by #520 I3 (sql/121_recommendation_follow_up.sql)
     "recommendation_check",  # added by #520 I3 (sql/121_recommendation_follow_up.sql)
+    "sample_delay",  # added by #2197 (sql/115_sample_delay.sql)
     "gap",  # added by #520 F1 (sql/103_gaps.sql)
     "function_coverage",  # added by #520 F6 (sql/103_gaps.sql)
     "conversation",  # added by #520 H4 (sql/104_conversations.sql)
@@ -245,9 +248,8 @@ def test_service_start_applies_schema_before_worker(monkeypatch) -> None:
 
     order: list[str] = []
     monkeypatch.setattr(entry, "migrate", lambda: order.append("migrate"))
-    monkeypatch.setattr(
-        entry, "build_concurrent_indexes", lambda: None
-    )
+    # #1920: whole-table work must never come before the API.
+    monkeypatch.setattr(entry, "after_start_up", lambda: None)
     monkeypatch.setattr(entry, "run_worker", lambda stop: order.append("worker"))
     monkeypatch.setattr(entry.uvicorn, "run", lambda *a, **k: order.append("serve"))
     entry.main()

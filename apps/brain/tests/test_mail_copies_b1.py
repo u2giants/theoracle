@@ -1255,6 +1255,151 @@ def test_rebuild_restores_only_threads_hidden_by_a_look_alike(
     assert live == [("bystander", "workspace", True), ("denied", "quarantined", False)]
 
 
+@pytest.mark.parametrize("case", [
+    "withdrawn", "erased", "first_held", "twin_held", "twin_denied", "twin_no_copy"
+])
+def test_withdrawing_one_of_two_identical_conversations_keeps_the_other(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """#2030: identical text is one source; only the withdrawn conversation goes."""
+    from brain.config import get_settings
+    from brain.intake import ingest
+    from brain.intake.retract import retract_intake_item
+
+    monkeypatch.setenv("BRAIN_INTAKE_MAX_USD", "5")
+    get_settings.cache_clear()
+    for key in ("first", "twin"):
+        _mail_item(db, provider_id=key, thread_key=key, body="same plan")
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+            "VALUES ('email', %s, 'kept', 1)",
+            (key,),
+        )
+        ingest.ingest_thread(db, "email", key, "t", T0)
+    shared = db.execute("SELECT DISTINCT source_id::text FROM cmap.intake_thread").fetchall()
+    assert len(shared) == 1
+    db.execute("DELETE FROM cmap.job")
+    if case == "erased":
+        db.execute(
+            "UPDATE cmap.intake_item SET withdrawal_reason = 'mandatory_erasure' "
+            "WHERE thread_key = 'first'"
+        )
+    elif case == "twin_no_copy":
+        db.execute(
+            "DELETE FROM cmap.mail_occurrence WHERE intake_item_id IN "
+            "(SELECT id FROM cmap.intake_item WHERE thread_key = 'twin')"
+        )
+    elif case == "first_held":
+        db.execute(
+            "UPDATE cmap.intake_item SET restricted_review = true WHERE thread_key = 'first'"
+        )
+    elif case == "twin_held":
+        db.execute(
+            "UPDATE cmap.intake_item SET restricted_review = true WHERE thread_key = 'twin'"
+        )
+    elif case == "twin_denied":
+        db.execute(
+            "UPDATE cmap.mail_occurrence SET mailbox = 'gone@popcre.com' WHERE intake_item_id "
+            "IN (SELECT id FROM cmap.intake_item WHERE thread_key = 'twin')"
+        )
+        db.execute(
+            "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state) "
+            "VALUES (%s, 'gone@popcre.com', 'denied')",
+            (TENANT,),
+        )
+    first = db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE thread_key = 'first'"
+    ).fetchone()[0]
+
+    assert retract_intake_item(db, "email", first)
+    payloads = db.execute("SELECT payload FROM cmap.job WHERE kind = 'intake_ingest'").fetchall()
+    db.commit()
+    assert [p["thread_prefix"] for (p,) in payloads] == (
+        [] if case in ("erased", "twin_held") else ["twin"]
+    )
+    for payload in [p for (p,) in payloads] or [{"origin": "email", "thread_prefix": "twin"}]:
+        ingest.handle_intake_ingest({"payload": payload})
+    get_settings.cache_clear()
+    live = db.execute(
+        "SELECT t.thread_key FROM cmap.intake_thread t JOIN cmap.source s ON s.id = t.source_id "
+        "WHERE s.retracted_at IS NULL AND s.visibility_scope <> 'quarantined'"
+    ).fetchall()
+    assert live == ([("twin",)] if case == "withdrawn" else [])
+    assert db.execute(
+        "SELECT retracted_at IS NOT NULL FROM cmap.source WHERE id = %s", shared[0]
+    ).fetchone() == (True,)
+    if case != "withdrawn":
+        return
+
+    # The rebuild has its own source, is stable, and goes when its own mail does.
+    rebuilt = "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = 'twin'"
+    new_source = db.execute(rebuilt).fetchone()
+    assert new_source != shared[0]
+    assert ingest.ingest_thread(db, "email", "twin", "t", T0) == ("unchanged", 0)
+    assert db.execute(rebuilt).fetchone() == new_source
+    db.execute("DELETE FROM cmap.job")
+    twin = db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE thread_key = 'twin'"
+    ).fetchone()[0]
+    assert retract_intake_item(db, "email", twin)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'intake_ingest'"
+    ).fetchone() == (0,)
+    for key in ("first", "twin"):
+        assert ingest.ingest_thread(db, "email", key, "t", T0) == ("empty", 0)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.source WHERE retracted_at IS NULL"
+    ).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("order", [("b", "c"), ("c", "b")])
+@pytest.mark.parametrize("case", ["denied", "erased"])
+def test_three_identical_conversations_keep_their_own_permission(
+    db: Any, storage: Any, case: str, order: tuple[str, str]
+) -> None:
+    """#2232: a denied or erased twin neither returns nor decides for the third."""
+    from brain.intake import ingest
+    from brain.intake.retract import retract_intake_item
+
+    items = {}
+    for key in ("a", "b", "c"):
+        items[key] = _mail_item(db, provider_id=key, thread_key=key, body="same plan")
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+            "VALUES ('email', %s, 'kept', 1)",
+            (key,),
+        )
+        ingest.ingest_thread(db, "email", key, "t", T0)
+    db.commit()
+    external = db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE thread_key = 'a'"
+    ).fetchone()[0]
+    assert retract_intake_item(db, "email", external)
+    db.commit()  # the erasure below gets a later time
+    if case == "erased":
+        mail_copies.remove_occurrence(
+            db, TENANT, BOX_A, "b", reason="mandatory_erasure", evidence={}
+        )
+    else:
+        db.execute(
+            "UPDATE cmap.mail_occurrence SET mailbox = 'gone@popcre.com' "
+            "WHERE intake_item_id = %s",
+            (items["b"],),
+        )
+        db.execute(
+            "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state) "
+            "VALUES (%s, 'gone@popcre.com', 'denied')",
+            (TENANT,),
+        )
+    for key in order:
+        ingest.ingest_thread(db, "email", key, "t", T0)
+    usable = db.execute(
+        "SELECT t.thread_key FROM cmap.intake_thread t JOIN cmap.source s ON s.id = t.source_id "
+        "WHERE s.retracted_at IS NULL AND s.visibility_scope <> 'quarantined'"
+    ).fetchall()
+    assert usable == ([("c",)] if case == "denied" else [])
+
+
 @pytest.mark.parametrize("held", ["denied", "quarantined", "admin_deleted"])
 def test_withdrawing_a_message_never_brings_back_a_held_thread(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, held: str

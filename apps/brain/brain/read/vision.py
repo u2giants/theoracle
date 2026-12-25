@@ -11,7 +11,6 @@ import base64
 import io
 import json
 import logging
-import re
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -25,6 +24,7 @@ from brain.llm import (
     OPENROUTER_BASE_URL,
     is_non_retryable_exception,
     mark_non_retryable,
+    parse_json_reply,
     resolve_provider,
 )
 from brain.read.attachment_batch import active_batch
@@ -136,13 +136,9 @@ def _send_vision(
 
 def parse_visual_json(content: str) -> dict[str, Any]:
     """Parse the model's JSON object, tolerating a surrounding code fence."""
-    text = content.strip()
-    fenced = re.fullmatch(r"```[a-zA-Z]*\n(.*?)\n?```", text, re.DOTALL)
-    if fenced:
-        text = fenced.group(1).strip()
     try:
-        value = json.loads(text)
-    except json.JSONDecodeError as exc:
+        value = parse_json_reply(content)
+    except ValueError as exc:
         raise VisionError("vision response is not valid JSON") from exc
     if not isinstance(value, dict):
         raise VisionError("vision response is not a JSON object")

@@ -79,10 +79,12 @@ def _walk(node: Any, sources: set[str], chunks: set[str]) -> None:
                 sources.add(node[k])
         if isinstance(node.get("chunk_id"), str):
             chunks.add(node["chunk_id"])
-        if isinstance(node.get("id"), str):
+        # As in ``_system``: an ``id`` beside a ``source_id`` is something else's.
+        if isinstance(node.get("id"), str) and "source_id" not in node:
             sources.add(node["id"])
-            # A source page lists its passages by their own id.
-            chunks.add(node["id"])
+            if "text" in node or "locator" in node:
+                # A source page lists its passages by their own id.
+                chunks.add(node["id"])
         ids = node.get("source_ids")
         if isinstance(ids, list):
             sources.update(v for v in ids if isinstance(v, str))
@@ -123,6 +125,7 @@ _PLACEHOLDER = {
     "clickup": "ClickUp task",
     "teams_chat": "Teams file or chat",
 }
+_ID_BATCH = 500
 _KNOWN = (
     "WITH known AS (SELECT cursor->'clickup_spaces' AS spaces "
     "FROM cmap.connector_state WHERE origin = 'clickup') "
@@ -161,15 +164,20 @@ def withheld_ids(
     chk = [c for c in chunks if _is_uuid(c)]
     if not src and not chk:
         return {}, {}
-    # Typed uuid arrays keep both lookups on their primary-key indexes.
-    rows = conn.execute(
-        f"{_KNOWN}SELECT s.id::text, NULL, s.origin FROM cmap.source s "
-        f"WHERE s.id = ANY(%s::uuid[]) AND {_WITHHELD} "
-        "UNION ALL SELECT c.source_id::text, c.id::text, s.origin FROM cmap.chunk c "
-        "JOIN cmap.source s ON s.id = c.source_id WHERE c.id = ANY(%s::uuid[]) "
-        f"AND {_WITHHELD}",
-        (src, chk),
-    ).fetchall()
+    # Typed uuid arrays keep both lookups on their primary-key indexes, but only
+    # while they are short: from about 2,000 ids the database reads every email,
+    # Teams and ClickUp source instead, which took minutes (#2080).
+    rows: list[Any] = []
+    for start in range(0, max(len(src), len(chk)), _ID_BATCH):
+        part = slice(start, start + _ID_BATCH)
+        rows += conn.execute(
+            f"{_KNOWN}SELECT s.id::text, NULL, s.origin FROM cmap.source s "
+            f"WHERE s.id = ANY(%s::uuid[]) AND {_WITHHELD} "
+            "UNION ALL SELECT c.source_id::text, c.id::text, s.origin FROM cmap.chunk c "
+            "JOIN cmap.source s ON s.id = c.source_id WHERE c.id = ANY(%s::uuid[]) "
+            f"AND {_WITHHELD}",
+            (src[part], chk[part]),
+        ).fetchall()
     return {r[0]: r[2] for r in rows}, {r[1]: r[2] for r in rows if r[1]}
 
 
@@ -237,11 +245,14 @@ def redact_mail(conn: Any, payload: Any) -> Any:
 
 def _file_names(conn: Any, hidden: dict[str, str]) -> re.Pattern[str] | None:
     """The withheld files' own names, which an answer's prose may repeat."""
-    rows = conn.execute(
-        "SELECT original_filename FROM cmap.source WHERE id = ANY(%s::uuid[]) "
-        "AND provider_item_type IS NOT NULL",
-        (list(hidden),),
-    ).fetchall()
+    ids = list(hidden)
+    rows: list[Any] = []
+    for start in range(0, len(ids), _ID_BATCH):
+        rows += conn.execute(
+            "SELECT original_filename FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+            "AND provider_item_type IS NOT NULL",
+            (ids[start : start + _ID_BATCH],),
+        ).fetchall()
     # Only a whole name with its ending: a bare word could be ordinary prose.
     names = {r[0] for r in rows if r[0] and re.search(r"[^.]\.\w{1,8}$", r[0])}
     if not names:

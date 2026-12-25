@@ -14,6 +14,7 @@ import json
 import logging
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Any
 
@@ -122,8 +123,14 @@ def _fetch_shared_ai_payload(supabase_url: str, service_role_key: str) -> dict[s
         )
         with urllib.request.urlopen(routes_req, timeout=5.0) as resp:
             payload["model_routes"] = json.loads(resp.read().decode("utf-8"))
-    except Exception:  # noqa: BLE001 - older shared database: keep prefix routing
-        pass
+    except Exception as exc:  # noqa: BLE001 - older shared database: keep prefix routing
+        http_code = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        if http_code != 404:
+            logger.warning(
+                "shared AI model routes read failed (%s, HTTP %s); keeping last known routes",
+                type(exc).__name__, http_code if http_code is not None else "none",
+            )
+            payload["model_routes_failed"] = True
     return payload
 
 
@@ -259,7 +266,11 @@ def _refresh_shared_seats(
             if isinstance(rules_payload, list)
             else None
         )
-        complete_snapshot = isinstance(assignments, list) and provider_rules is not None
+        complete_snapshot = (
+            isinstance(assignments, list)
+            and provider_rules is not None
+            and not payload.get("model_routes_failed")
+        )
         routes_payload = payload.get("model_routes")
         next_routes = {
             str(row.get("model_id") or "").strip().lower(): str(row.get("provider_endpoint") or "").strip().lower()

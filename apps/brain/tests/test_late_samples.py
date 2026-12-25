@@ -1,0 +1,329 @@
+"""#2197: name the step that made a sample late only when dated words show it."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+from typing import Any
+
+import pytest
+
+from brain import late_samples as ls
+
+DAYS = {
+    ls.REVIEW: {"Marvel": 3.0},
+    ls.RE_REVIEW: {"Marvel": 1.0},
+    ls.SAMPLING: {"Plain Canvas": 6.0, "Framed MDF": 10.0},
+}
+SKU = "AAA62MVZZ01"
+
+
+def d(day: int, month: int = 3) -> date:
+    return date(2026, month, day)
+
+
+def sample(photos: date, **over: Any) -> ls.Sample:
+    fields = {
+        "item_id": 1, "sku": SKU, "description": "Canvas", "licensor": "MARVEL",
+        "submitted": d(1), "approved": d(3), "photos": photos,
+        "revisions": [], "submissions": 1, **over,
+    }
+    fields.setdefault("reviews", [(fields["submitted"], fields["approved"])])
+    return ls.Sample(**fields)
+
+
+def read(files: date | None = None, **over: Any) -> ls.Reading:
+    return ls.Reading(**{"product_type": "Plain Canvas", "files_sent": files, **over})
+
+
+# ------------------------------------------------------- naming the step
+
+
+def test_factory_over_its_days_is_named() -> None:
+    verdict = ls.judge(sample(d(24)), read(d(4)), DAYS)
+    assert (verdict.step, verdict.late_days) == ("factory", 10)
+    assert verdict.spans["factory"] == {"actual": 20, "allowed": 6}
+
+
+def test_files_sent_late_is_named_even_when_the_factory_was_fast() -> None:
+    assert ls.judge(sample(d(28)), read(d(23)), DAYS).step == "files_sent"
+
+
+def test_a_short_wait_for_files_is_shown_but_not_called_late() -> None:
+    allowed = ls.FILES_ALLOWED_DAYS
+    in_time = ls.judge(sample(d(3 + allowed + 6)), read(d(3 + allowed)), DAYS)
+    assert (in_time.step, in_time.spans["files_sent"]["actual"]) == ("on_time", allowed)
+    over = ls.judge(sample(d(3 + allowed + 12)), read(d(3 + allowed + 6)), DAYS)
+    assert over.step == "files_sent"
+
+
+def test_licensor_and_our_revision_are_named() -> None:
+    slow = sample(d(24), approved=d(18))
+    assert ls.judge(slow, read(d(18)), DAYS).step == "licensor_approval"
+    ours = sample(d(24), approved=d(18), submissions=2,
+                  reviews=[(d(1), d(3)), (d(17), d(18))], revisions=[(d(3), d(17))])
+    assert ls.judge(ours, read(d(18)), DAYS).step == "our_revision"
+
+
+def test_on_time_is_not_late() -> None:
+    assert ls.judge(sample(d(10)), read(d(4)), DAYS).step == "on_time"
+
+
+def test_waiting_for_an_order_is_not_lateness() -> None:
+    waited = sample(d(8, 5), ordered=d(1, 5))
+    assert ls.judge(waited, read(d(2, 5)), DAYS).step == "waiting_for_order"
+    # An order placed after our files excuses nothing.
+    after = sample(d(8, 5), ordered=d(6, 5))
+    assert ls.judge(after, read(d(2, 5)), DAYS).step == "files_sent"
+    # Without a files date nothing shows that the order held us up.
+    assert ls.judge(waited, read(None), DAYS).step == "cause_not_known"
+
+
+def test_files_sent_before_the_approval_start_the_factorys_time() -> None:
+    beside = sample(d(24), approved=d(18))
+    verdict = ls.judge(beside, read(d(2)), DAYS)
+    assert verdict.step == "factory"
+    assert verdict.spans["factory"] == {"actual": 22, "allowed": 6}
+    assert verdict.spans["licensor_approval"]["actual"] == 1  # only until our files went out
+    # The same slow approval is the cause when our files waited for it.
+    assert ls.judge(beside, read(d(18)), DAYS).step == "licensor_approval"
+
+
+def test_our_changes_after_the_files_are_not_the_factorys_days() -> None:
+    changed = sample(d(24), approved=d(20), submissions=2,
+                     reviews=[(d(1), d(4)), (d(19), d(20))], revisions=[(d(4), d(19))])
+    verdict = ls.judge(changed, read(d(2)), DAYS)
+    assert verdict.step == "our_revision"
+    assert verdict.spans["factory"]["actual"] == 7
+
+
+def test_photos_before_the_approval_never_blame_the_licensor() -> None:
+    built = ls.build_sample(7, SKU, "Canvas", [
+        ("Concept Submitted", d(1), "POP"), (ls.PHOTOS, d(24), ""),
+        ("Concept Approved", d(30), "Marvel"),
+    ])
+    assert built is not None and (built.approved, built.licensor) == (d(30), "MARVEL")
+    assert ls.judge(built, read(d(3)), DAYS).step == "factory"
+    assert ls.judge(built, read(None), DAYS).step == "cause_not_known"
+
+
+def test_cause_is_not_known_without_a_files_date() -> None:
+    assert ls.judge(sample(d(24)), read(None), DAYS).step == "cause_not_known"
+
+
+def test_time_no_step_covers_is_not_blamed_on_a_step() -> None:
+    # 58 days to the approval, 2 of them review.
+    reopened = sample(d(3, 5), approved=d(28, 4), reviews=[(d(1), d(3))])
+    assert ls.judge(reopened, read(d(28, 4)), DAYS).step == "cause_not_known"
+
+
+@pytest.mark.parametrize(
+    ("change", "product_type"), [({"licensor": "NOBODY"}, "Plain Canvas"), ({}, None)]
+)
+def test_no_stage_days_means_no_verdict(change: dict[str, Any], product_type: str | None) -> None:
+    verdict = ls.judge(sample(d(24), **change), read(d(4), product_type=product_type), DAYS)
+    assert verdict.step == "not_judged"
+
+
+# ----------------------------------------------- DesignFlow's own records
+
+
+def test_build_sample_counts_review_and_revision_days() -> None:
+    built = ls.build_sample(7, SKU, "Canvas", [
+        (ls.PHOTOS, d(30), ""), ("Concept Submitted", d(1), "POP"),
+        ("Concept Needs Revisions", d(4), "Marvel"), ("Concept Resubmitted", d(9), "POP"),
+        ("Concept Approved", d(11), "Marvel"),
+    ])
+    assert built is not None
+    assert built.reviews == [(d(1), d(4)), (d(9), d(11))]
+    assert (built.revisions, built.submissions) == ([(d(4), d(9))], 2)
+    assert (built.licensor, built.approved) == ("MARVEL", d(11))
+
+
+def test_build_sample_needs_an_approval_and_photos() -> None:
+    records = [("Concept Submitted", d(1), "POP"), (ls.PHOTOS, d(9), "")]
+    assert ls.build_sample(7, SKU, "Canvas", records) is None
+    assert ls.build_sample(7, SKU, "Canvas", records[:1]) is None
+
+
+# -------------------------------------------------- what the mail may prove
+
+
+def line(text: str, on: date) -> dict[str, Any]:
+    return {"key": "p1", "source_id": "s1", "date": on, "title": "", "text": text}
+
+
+def checked(passage: dict[str, Any], on: str, quote: str) -> date | None:
+    reply = {"files_sent": {"date": on, "passage": "p1", "quote": quote}}
+    return ls.check_reading(reply, [passage], sample(d(24)), set()).files_sent
+
+
+def test_a_date_needs_words_that_are_in_the_mail() -> None:
+    passage = line("3.4.2026 Kim: here are the files", d(4))
+    assert checked(passage, "2026-03-04", "3.4.2026 Kim: here are  the files") == d(4)
+    assert checked(passage, "2026-03-04", "here are the files") == d(4)
+    assert checked(passage, "2026-03-04", "files were sent") is None  # not in the mail
+    assert checked(passage, "2026-03-05", "3.4.2026 Kim: here are the files") is None
+    assert checked(passage, "soon", "here are the files") is None
+
+
+def test_a_short_date_takes_the_year_of_its_line() -> None:
+    passage = line(f"3.9.2026 Kim: {SKU} was sent on 3/4", d(9))
+    assert checked(passage, "2026-03-04", f"{SKU} was sent on 3/4") == d(4)
+    assert checked(passage, "2025-03-04", f"{SKU} was sent on 3/4") is None
+
+
+def test_files_from_before_the_submission_belong_to_another_round() -> None:
+    passage = line("2.20.2026 Kim: here are the files", d(20, 2))
+    assert checked(passage, "2026-02-20", "here are the files") is None
+
+
+def test_a_line_about_other_items_proves_nothing_here() -> None:
+    other = line("3.4.2026 Kim: files for BBB62MVZZ02", d(4))
+    assert checked(other, "2026-03-04", "3.4.2026 Kim: files for") is None
+    but_one = line("3.4.2026 Kim: all files, only BBB62MVZZ02 is still pending", d(4))
+    assert checked(but_one, "2026-03-04", "3.4.2026 Kim: all files") == d(4)
+    ours = line(f"3.4.2026 Kim: all files, only {SKU} is still pending", d(4))
+    assert checked(ours, "2026-03-04", "3.4.2026 Kim: all files") is None
+    both = line(f"3.4.2026 Kim: files for BBB62MVZZ02, {SKU}", d(4))
+    assert checked(both, "2026-03-04", "3.4.2026 Kim: files for") == d(4)
+
+
+def test_designflows_own_files_date_wins_over_the_mail() -> None:
+    recorded = sample(d(24), files_sent=d(20))
+    assert ls.judge(recorded, read(d(4)), DAYS).step == "files_sent"
+    assert ls.judge(recorded, read(None), DAYS).step == "files_sent"
+
+
+def test_unlisted_product_type_and_reason_are_dropped() -> None:
+    passage = line("3.4.2026 Kim: Acme says the printer is busy", d(4))
+    reply = {
+        "product_type": "Spaceship",
+        "reason": {"kind": "bad_luck", "passage": "p1", "quote": "printer is busy"},
+    }
+    got = ls.check_reading(reply, [passage], sample(d(24)), set(DAYS[ls.SAMPLING]))
+    assert (got.product_type, got.reason) == (None, "not_stated")
+    reply["product_type"] = "Plain Canvas"
+    reply["reason"]["kind"] = "factory_busy"
+    got = ls.check_reading(reply, [passage], sample(d(24)), set(DAYS[ls.SAMPLING]))
+    assert (got.product_type, got.reason) == ("Plain Canvas", "factory_busy")
+
+
+# --------------------------------------------------- the daily run, stored
+
+
+def mail(db: Any, title: str, text: str, on: str, scope: str = "workspace") -> str:
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, effective_date, "
+        "read_state, origin, visibility_scope) VALUES ('text', %s, 'k', gen_random_uuid()::text, "
+        "10, %s, 'read', 'email', %s) RETURNING id::text",
+        (title, on, scope),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, %s, 5)",
+        (source_id, text),
+    )
+    db.commit()
+    return source_id
+
+
+@pytest.fixture()
+def model(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """DesignFlow and the model, faked; returns the prompts sent."""
+    prompts: list[str] = []
+    today = date.today()
+    item = sample(
+        today - timedelta(days=5), submitted=today - timedelta(days=30),
+        approved=today - timedelta(days=28),
+    )
+
+    def post(messages: list[dict[str, Any]], settings: Any) -> dict[str, Any]:
+        prompts.append(messages[0]["content"])
+        on = today - timedelta(days=27)
+        reply = {
+            "product_type": "Plain Canvas",
+            "files_sent": {"date": on.isoformat(), "passage": "p1", "quote": "here are the files"},
+            "reason": None,
+        }
+        return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+
+    monkeypatch.setattr(ls, "read_designflow", lambda settings, since: ([item], DAYS))
+    monkeypatch.setattr(ls, "stage_model", lambda settings, stage: "fake")
+    monkeypatch.setattr(ls, "_post_chat", post)
+    return prompts
+
+
+def test_refresh_reads_once_and_stores_the_step(db: Any, model: list[str]) -> None:
+    on = date.today() - timedelta(days=27)
+    text = f"{SKU}\n{on.month}.{on.day}.{on.year} Kim: here are the files\nthanks"
+    mail(db, "D1234 Canvas", text, on.isoformat())
+    mail(db, "RE: D1234 Canvas", text, on.isoformat())  # a reply repeats the list
+    mail(db, "D1234 kept back", f"{text} hidden", on.isoformat(), "quarantined")
+    stats = ls.refresh_late_samples()
+    assert (stats["read"], stats["factory"]) == (1, 1)
+    assert model[0].count("here are the files") == 1
+    assert "hidden" not in model[0]
+    step, sources = db.execute(
+        "SELECT step, source_ids::text[] FROM cmap.sample_delay"
+    ).fetchone()
+    assert (step, len(sources)) == ("factory", 1)
+    db.rollback()
+    # Same mail: judged again, never paid for again.
+    assert ls.refresh_late_samples()["read"] == 0
+    assert len(model) == 1
+
+
+def test_refresh_without_mail_says_not_known(db: Any, model: list[str]) -> None:
+    ls.refresh_late_samples()
+    assert db.execute("SELECT step FROM cmap.sample_delay").fetchone()[0] == "cause_not_known"
+
+
+# ------------------------------------------------------------- the pattern
+
+
+def store(db: Any, n: int, factory_days: int, batch: int | None = None) -> None:
+    approved = d(1) + timedelta(days=n if batch is None else batch)
+    item = sample(
+        approved + timedelta(days=1 + factory_days), item_id=n,
+        submitted=approved - timedelta(days=2), approved=approved, factory="Acme",
+    )
+    reading = read(approved + timedelta(days=1), reason="factory_busy")
+    ls._save(db, item, reading, ls.judge(item, reading, DAYS), "h")
+
+
+def test_pattern_needs_five_batches_and_suggests_a_stage_time(db: Any) -> None:
+    for n, days in enumerate((12, 13, 14, 15)):
+        store(db, n, days)
+    store(db, 90, 15, batch=3)  # the same job as the fourth, not a fifth
+    assert ls.load_patterns(db, d(1, 6)) == []
+    store(db, 4, 20)
+    found = {(p["step"], p["by"]): p for p in ls.load_patterns(db, d(1, 6))}
+    by_type = found[("factory", "product_type")]
+    assert (by_type["batches"], by_type["over"], by_type["main_cause"]) == (5, 5, 5)
+    assert by_type["days_over"] == 8
+    assert by_type["reason"] == "the factory was busy"
+    assert by_type["suggestion"] == "Plan 15 days for this stage for Plain Canvas, not 6."
+    assert found[("factory", "factory")]["name"] == "Acme"
+    assert ("files_sent", "all") not in found  # that step kept its time
+
+
+def test_a_step_that_keeps_its_time_is_no_pattern(db: Any) -> None:
+    for n in range(6):
+        store(db, n, 6)
+    assert ls.load_patterns(db, d(1, 6)) == []
+    store(db, 6, 30)  # one slow batch is reported, but changes no stage time
+    (pattern, *_) = [p for p in ls.load_patterns(db, d(1, 6)) if p["by"] == "product_type"]
+    assert (pattern["over"], pattern["suggestion"]) == (1, "")
+
+
+def test_record_gap_counts_what_the_missing_date_hid(db: Any) -> None:
+    def add(n: int, reading: ls.Reading, **over: Any) -> None:
+        item = sample(d(24), item_id=n, approved=d(3) + timedelta(days=n), **over)
+        ls._save(db, item, reading, ls.judge(item, reading, DAYS), "h")
+
+    assert ls.load_record_gap(db, d(1, 6)) == {"late": 0, "not_recorded": 0, "cause_hidden": 0}
+    add(1, read(None))  # no date anywhere
+    add(2, read(d(6)))  # only mail had it
+    add(3, read(None), files_sent=d(7))  # DesignFlow had it
+    assert ls.load_record_gap(db, d(1, 6)) == {"late": 3, "not_recorded": 2, "cause_hidden": 1}

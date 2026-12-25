@@ -42,16 +42,22 @@ from brain.extract.structured import (
 )
 from brain.extract.tables import save_plan, source_plan
 from brain.intake import email_files
+from brain.job_usage import record_job_usage
 from brain.llm import (
     is_billing_refusal,
     is_non_retryable_exception,
     mark_non_retryable,
     parse_json_reply,
-    post_chat_with_rescue,
 )
 from brain.read.cleanup import drop_orphaned
-from brain.read.state import clear_chunk_failure, record_chunk_failure, with_retries
+from brain.read.state import (
+    clear_chunk_failure,
+    record_chunk_failure,
+    reopen_failed_source,
+    with_retries,
+)
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 from brain.text_util import sentence_spans
 
 logger = logging.getLogger(__name__)
@@ -197,6 +203,7 @@ class FlatProgress:
     generation: str | None = None
     claimed_at: datetime | None = None
     did_work: bool = False
+    skipped: bool = False  # the source was replaced: nothing to hand on (#2239)
 
 
 def load_flat_prompt() -> str:
@@ -261,20 +268,18 @@ def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
     model = stage_model(settings, "flat")
     if model is None:
         raise FlatError("BRAIN_FRONTIER_MODEL is not set")
-    return post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": 8000,
-            "response_format": {"type": "json_object"},
-            "reasoning": {"effort": "low", "exclude": True},
-        },
-        settings=settings,
+    return stage_chat(
+        "flat",
+        messages,
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=8000,
+        response_format={"type": "json_object"},
+        reasoning={"effort": "low", "exclude": True},
         timeout=120.0,
         error_cls=FlatError,
         label="frontier flat",
-        stage="flat",
     )
 
 
@@ -661,30 +666,6 @@ def _write_outcome(outcome: ChunkOutcome) -> None:
         conn.commit()
 
 
-def _record_usage(job_id: Any, usage: dict[str, int], *, add: bool = False) -> None:
-    """Log the job's model usage into ``cmap.job.payload.usage`` (plan §11)."""
-    if not usage:
-        return
-    pool = get_pool()
-    with pool.connection() as conn:
-        if add:
-            row = conn.execute(
-                "SELECT payload->'usage' FROM cmap.job WHERE id = %s FOR UPDATE",
-                (job_id,),
-            ).fetchone()
-            prior = row[0] or {} if row else {}
-            usage = {
-                **prior,
-                **{key: prior.get(key, 0) + count for key, count in usage.items()},
-            }
-        conn.execute(
-            "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
-            "WHERE id = %s",
-            (Json(usage), job_id),
-        )
-        conn.commit()
-
-
 def _clickup_header_chunk(source_id: str) -> tuple[str, str, str] | None:
     """``(chunk_id, residual text, full text)`` of a ClickUp source's header chunk.
 
@@ -756,7 +737,9 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
     ):
         # Retraction ends this claim. Rereads replace chunk IDs and enqueue the
         # new chain, which must not inherit an older chain's ordinal.
-        return FlatProgress({})
+        return FlatProgress({}, skipped=True)
+    if generation is not None:
+        reopen_failed_source(source_id, generation[0])
     prompts = [classify_prompt_hash(), extract_prompt_hash(), frontier_prompt_hash()]
     after = (
         checkpoint.get("ordinal", -1) if checkpoint.get("prompts") == prompts else -1
@@ -858,7 +841,7 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
             last_ordinal = wave[-1][2]
 
     if cap_error is not None:
-        _record_usage(job.get("id"), counters.usage, add=sliced)
+        record_job_usage(job.get("id"), counters.usage, add=sliced)
         raise cap_error
     if pool_error is not None:
         if not (sliced and outcomes):
@@ -880,7 +863,7 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         )
 
     if sliced and _source_generation(source_id) != generation:
-        return FlatProgress(counters.usage)
+        return FlatProgress(counters.usage, skipped=True)
 
     if header is not None:
         _map_clickup_header(source_id, header[0], header[2])
@@ -904,7 +887,7 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
     )
     if (failed or checkpoint) and not outcomes and _no_passage_read(source_id):
         # Never finish done with nothing read (#1922).
-        _record_usage(job.get("id"), counters.usage, add=sliced)
+        record_job_usage(job.get("id"), counters.usage, add=sliced)
         error = FlatError(f"no passage could be read: {last_error}")
         error.non_retryable = False
         # An earlier slice may have failed for a reason that passes, so only a
@@ -917,7 +900,7 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         return FlatProgress(
             counters.usage, relations_source_id=source_id, generation=generation[0]
         )
-    _record_usage(job.get("id"), counters.usage)
+    record_job_usage(job.get("id"), counters.usage)
     if job.get("id") is not None:
         enqueue_job("relations", {"source_id": source_id})
     return None

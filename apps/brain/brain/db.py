@@ -25,6 +25,9 @@ _question_pool: ConnectionPool | None = None
 # their own too, so a slow page cannot use up the questions' connections.
 _page_pool: ConnectionPool | None = None
 _USED_BY: ContextVar[str] = ContextVar("connections_used_by", default="jobs")
+logger = logging.getLogger(__name__)
+# The health check logs only when the database turns unhealthy, not on every probe.
+_database_unhealthy = False
 
 
 @contextmanager
@@ -143,6 +146,7 @@ def get_pool(settings: Settings | None = None) -> ConnectionPool:
 
 def check_database(settings: Settings | None = None) -> bool:
     """Return True when Postgres answers SELECT 1."""
+    global _database_unhealthy
     cfg = settings if settings is not None else get_settings()
     if cfg.database_url is None:
         return False
@@ -152,8 +156,12 @@ def check_database(settings: Settings | None = None) -> bool:
         # Leave room in the five-second probe for graph connect and read (2s each).
         with question_connections(), get_pool(cfg).connection(timeout=0.5) as conn:
             conn.execute("SELECT 1")
-    except Exception:
+    except Exception as exc:
+        if not _database_unhealthy:
+            logger.warning("database health check failed (%s); reporting unhealthy", type(exc).__name__)
+        _database_unhealthy = True
         return False
+    _database_unhealthy = False
     return True
 
 
@@ -169,6 +177,39 @@ PASSAGE_KIND_SQL = (
     "COALESCE((SELECT k.passage_kind FROM cmap.chunk_kind k "
     "WHERE k.chunk_id = c.id), c.passage_kind)"
 )
+
+
+EDGE_LOAD_TIMEOUT = "20min"
+
+# #1921: mention and chunk keys are random, so index probes across the whole map
+# cost a disk seek each (hours). One pass over each table costs minutes.
+_BULK_READ_SETTINGS = (
+    ("statement_timeout", EDGE_LOAD_TIMEOUT),
+    ("enable_nestloop", "off"),
+    ("enable_indexscan", "off"),
+    ("enable_indexonlyscan", "off"),
+    ("enable_bitmapscan", "off"),
+    ("work_mem", "128MB"),
+    ("cursor_tuple_fraction", "1"),
+)
+
+
+@contextmanager
+def bulk_read(conn: psycopg.Connection) -> Iterator[None]:
+    """Plan the whole-map reads inside this block as sequential passes.
+
+    The caller's settings come back afterwards; after a failed statement the
+    rollback restores them.
+    """
+    names = [name for name, _value in _BULK_READ_SETTINGS]
+    previous = conn.execute(
+        "SELECT " + ", ".join(["current_setting(%s)"] * len(names)), names
+    ).fetchone()
+    for setting in _BULK_READ_SETTINGS:
+        conn.execute("SELECT set_config(%s, %s, true)", setting)
+    yield
+    for setting in zip(names, previous, strict=True):
+        conn.execute("SELECT set_config(%s, %s, true)", setting)
 
 
 def run_sql(
