@@ -115,6 +115,9 @@ MAX_L1_CHILDREN = 40
 ROLLUP_GROUP_SIZE = 10
 MAX_L2_FINDINGS_PER_FUNCTION = 3
 REPORT_WORKERS = 32
+# A report whose sources are locked is asked for this often, this far apart.
+LOCK_TRIES = 3
+LOCK_RETRY_SECONDS = 30
 L0_ASK_CHUNK = 64
 # Per-job frontier budget planning. Production showed about six calls per
 # level-0 report (context summaries, the report, retries, question rewrite and
@@ -3327,27 +3330,63 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # so a withdrawal costs that step, not the whole multi-hour build.
         rights_versions = start_versions
 
-        def hold_inputs(report_source_ids: Sequence[str] | None = None) -> bool:
+        def hold_inputs(
+            report_source_ids: Sequence[str] | None = None,
+            *,
+            row_id: str | None = None,
+            batch: bool = False,
+        ) -> bool:
             """Lock a report's sources, or roll back if one was withdrawn.
 
             Also called before a report row is written: a withdrawal locks the
             source and then the report, so the same order cannot deadlock.
-            """
-            try:
-                require_current_map_report_inputs(
-                    conn, rights_versions, source_ids=report_source_ids
-                )
-            except ReportInputsWithdrawn:
-                conn.rollback()
-                logger.warning(
-                    "communities: a source was withdrawn; report not published"
-                )
-                return False
-            return True
 
-        def commit_report(report_source_ids: Sequence[str] | None = None) -> bool:
-            """Commit, or roll back and return False if a source was withdrawn."""
-            if not hold_inputs(report_source_ids):
+            Sources someone else keeps locked are asked for again. Then this one
+            report is left as it is and ``row_id`` is marked for rewriting. With
+            no single report to leave out (``batch``, or no sources), the error
+            ends the build.
+            """
+            for tries_left in reversed(range(LOCK_TRIES)):
+                # A failed try must not undo what the transaction already holds.
+                conn.execute("SAVEPOINT report_inputs")
+                try:
+                    require_current_map_report_inputs(
+                        conn, rights_versions, source_ids=report_source_ids
+                    )
+                    conn.execute("RELEASE SAVEPOINT report_inputs")
+                    return True
+                except ReportInputsWithdrawn:
+                    conn.rollback()
+                    logger.warning(
+                        "communities: a source was withdrawn; report not published"
+                    )
+                    return False
+                except psycopg.errors.LockNotAvailable:
+                    conn.execute("ROLLBACK TO SAVEPOINT report_inputs")
+                    if tries_left:
+                        time.sleep(LOCK_RETRY_SECONDS)
+                    elif batch or not report_source_ids:
+                        raise
+            conn.rollback()
+            if row_id:
+                conn.execute(
+                    "UPDATE cmap.community SET incomplete = true WHERE id = %s",
+                    (row_id,),
+                )
+                conn.commit()
+            logger.warning(
+                "communities: sources stayed locked; report left for the next build"
+            )
+            return False
+
+        def commit_report(
+            report_source_ids: Sequence[str] | None = None,
+            *,
+            row_id: str | None = None,
+            batch: bool = False,
+        ) -> bool:
+            """Commit, or roll back and return False (see ``hold_inputs``)."""
+            if not hold_inputs(report_source_ids, row_id=row_id, batch=batch):
                 return False
             conn.commit()
             return True
@@ -3564,7 +3603,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 for cluster in clusters
                 if cluster["reuse"]
                 for source_id in cluster["source_ids"]
-            ]
+            ],
+            batch=True,
         )
 
         # #1921: rank by importance (distinct sources, then size) and report the
@@ -3818,7 +3858,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     continue
                 report["handoffs"] = cluster["handoffs"]
                 questions = next(prepared)
-                if not hold_inputs(cluster["source_ids"]):
+                if not hold_inputs(cluster["source_ids"], row_id=cluster["row_id"]):
                     continue
                 row_id, dropped = _store(
                     conn,
@@ -3859,7 +3899,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 # One commit per report and its questions: a withdrawn source or
                 # a restart costs only what is not yet committed (#1921).
-                if not commit_report(cluster["source_ids"]):
+                if not commit_report(cluster["source_ids"], row_id=cluster["row_id"]):
                     continue
                 stats["open_questions"] += open_questions
                 stats["findings_dropped"] += dropped
@@ -3984,7 +4024,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     (graph_version, l1_source_ids, function_id),
                 )
                 level1_rows[function_id] = function_id
-                if not commit_report(l1_source_ids):
+                if not commit_report(l1_source_ids, row_id=function_id):
                     if again:
                         pending.insert(0, (function_id, True))
                         continue
@@ -4040,7 +4080,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 conn, [(report, ())], source_texts, valid_sources, cfg, stats
             )
             report["handoffs"] = function_handoffs
-            if not hold_inputs(l1_source_ids):
+            if not hold_inputs(l1_source_ids, row_id=function_id):
                 if again:
                     pending.insert(0, (function_id, True))
                     continue
@@ -4209,7 +4249,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     "WHERE id = %s",
                     (graph_version, company_source_ids, company_row),
                 )
-                if commit_report(company_source_ids):
+                if commit_report(company_source_ids, row_id=company_row):
                     stats["reports_reused"] += 1
                 elif not retried and frontier.calls_left() > 0:
                     continue
@@ -4241,7 +4281,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     current = _company_row(conn)
                     return current["row_id"] if current else None
 
-                if not hold_inputs(company_source_ids):
+                old_row = existing_company["row_id"] if existing_company else None
+                if not hold_inputs(company_source_ids, row_id=old_row):
                     if not retried and frontier.calls_left() > 0:
                         continue
                     company_row = company_fallback(
@@ -4286,7 +4327,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         seen_questions,
                         departments=departments,
                     )
-                    if commit_report(company_source_ids):
+                    if commit_report(company_source_ids, row_id=company_row):
                         stats["findings_dropped"] += dropped
                         stats["open_questions"] += open_questions
                     else:

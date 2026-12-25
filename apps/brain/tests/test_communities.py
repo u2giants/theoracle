@@ -282,6 +282,110 @@ def test_a_department_left_on_an_older_version_is_moved_to_the_new_one(
     ).fetchall() == [(True,)]
 
 
+def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:
+    """Two topics, their department and the company, all due for a rewrite.
+
+    Returns the one source of the second topic.
+    """
+    from brain.intake import mail_copies
+
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    _seed_second_cluster(db)
+    others = [_entity_id(db, name) for name in ("Acme Factory", "Big Box", "Line 7")]
+    for entity_id in [*entities.values(), *others]:
+        _assign_function(db, entity_id, licensing)
+    run_project()
+    _fake(monkeypatch)
+    ask = communities_mod._ask_with_retry
+    built: list[int] = []
+
+    def numbered(*args: Any) -> Any:
+        return {**ask(*args), "summary": f"build {len(built)} report"}
+
+    monkeypatch.setattr(communities_mod, "_ask_with_retry", numbered)
+    run_communities()
+    built.append(1)
+    db.execute("UPDATE cmap.community SET content_hash = 'old', incomplete = false")
+    source = db.execute(
+        "SELECT source_ids[1]::text FROM cmap.community c "
+        "JOIN cmap.entity e ON e.id = ANY(c.entity_ids) "
+        "WHERE c.level = 0 AND e.canonical_name = 'Acme Factory'"
+    ).fetchone()[0]
+    db.commit()
+    monkeypatch.setattr(mail_copies, "REPORT_LOCK_TIMEOUT", "100ms")
+    monkeypatch.setattr(communities_mod, "LOCK_RETRY_SECONDS", 0.0123)
+    # What a change of the source's scope takes.
+    db.execute("SELECT 1 FROM cmap.source WHERE id = %s FOR NO KEY UPDATE", (source,))
+    return source
+
+
+def _on_retry(monkeypatch: pytest.MonkeyPatch, action: Any) -> None:
+    sleep = communities_mod.time.sleep
+
+    def waiting(seconds: float) -> None:
+        if seconds == communities_mod.LOCK_RETRY_SECONDS:
+            action()
+        else:
+            sleep(seconds)
+
+    monkeypatch.setattr(communities_mod.time, "sleep", waiting)
+
+
+def _newest_reports(db: Any) -> list[tuple[int, str, bool, list[str]]]:
+    return db.execute(
+        "SELECT level, report_md, incomplete, source_ids::text[] FROM cmap.community c "
+        "WHERE graph_version = (SELECT max(graph_version) FROM cmap.community o "
+        "WHERE o.level = c.level)"
+    ).fetchall()
+
+
+def test_a_report_whose_sources_stay_locked_keeps_its_text_and_stays_marked(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: a lock someone else holds must not end a build of hours."""
+    source = _locked_source_map(monkeypatch, db)
+    waits: list[int] = []
+    _on_retry(monkeypatch, lambda: waits.append(1))
+
+    run_communities()
+    db.rollback()
+
+    rows = _newest_reports(db)
+    assert sorted(level for level, *_ in rows) == [0, 0, 1, 2]
+    for _level, report_md, incomplete, sources in rows:
+        if source in sources:
+            assert "build 0 report" in report_md
+            assert incomplete
+        else:
+            assert "build 1 report" in report_md
+    assert sum(source in sources for *_, sources in rows) == 3
+    assert len(waits) % 2 == 0 and waits  # two waits for every three tries
+
+
+def test_a_withdrawal_behind_a_lock_still_counts_as_one(
+    monkeypatch: pytest.MonkeyPatch, db: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    source = _locked_source_map(monkeypatch, db)
+    done: list[int] = []
+
+    def withdraw() -> None:
+        if not done:
+            done.append(1)
+            retract_or_delete_source_data(db, [source])
+            db.commit()
+
+    _on_retry(monkeypatch, withdraw)
+
+    run_communities()
+
+    assert done
+    assert "a source was withdrawn" in caplog.text
+    assert "stayed locked" not in caplog.text
+    for _level, report_md, _incomplete, sources in _newest_reports(db):
+        assert report_md is None or source not in sources
+
+
 def _community_of(db: Any, entity_name: str) -> str:
     row = db.execute(
         "SELECT c.id FROM cmap.community c "
