@@ -11,8 +11,9 @@ the workbooks and ZIPs that an older version of the check kept, ``--again all`` 
 ``--write`` marks a file ``passed`` or ``unreadable`` and closes a private one the
 reversible way (``visibility.close_private_paper``). It takes files not checked
 yet, so it can stop and go on at any time. Prints counts, never names. With ``--again``
-it also lists the files that pass but have a long sheet with staff names beside amounts,
-for a person to look at: the id and the number of such rows.
+it also lists, by id, the files it closes (without ``--write``: would close) with the kind
+of paper, and the files that pass but have a long sheet with staff names beside amounts,
+for a person to look at, with the number of such rows.
 """
 
 from __future__ import annotations
@@ -54,7 +55,7 @@ def _staff(conn: Any) -> set[str]:
     return names
 
 
-def _check(source_id: str, write: bool, look: Callable[[str, int], None], staff: set[str]) -> str:
+def _check(source_id: str, write: bool, look: Callable[[str, str], None], staff: set[str]) -> str:
     rows = 0
 
     def seen(parts: list[list[str]]) -> None:
@@ -69,8 +70,10 @@ def _check(source_id: str, write: bool, look: Callable[[str, int], None], staff:
             papers.settle(source_id, checked)
     except Exception as exc:  # noqa: BLE001 - one file must not stop the rest; it stays unchecked
         return f"failed: {type(exc).__name__}"
-    if rows and checked in papers.KEPT:
-        look(source_id, rows)
+    if checked not in papers.KEPT:
+        look(source_id, f"{'closed' if write else 'would close'}, {checked}")
+    elif rows:
+        look(source_id, f"look at, {rows} rows with staff names and amounts")
     return checked
 
 
@@ -80,7 +83,7 @@ def run(
     write: bool = False,
     origin: str | None = None,
     again: str | None = None,
-    look: Callable[[str, int], None] = lambda source_id, rows: None,
+    look: Callable[[str, str], None] = lambda source_id, what: None,
 ) -> Counter[str]:
     origins = [origin] if origin else list(papers.CHECKED_ORIGINS)
     with get_pool().connection() as conn:
@@ -103,7 +106,7 @@ def main() -> None:
         write=args.write,
         origin=args.origin,
         again=args.again,
-        look=lambda source_id, rows: print(f"look at {source_id}: {rows} rows"),
+        look=lambda source_id, what: print(f"{source_id} {what}") if args.again else None,
     )
     for name, count in found.most_common():
         print(f"{count:6} {name}")
