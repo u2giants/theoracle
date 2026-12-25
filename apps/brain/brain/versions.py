@@ -29,6 +29,7 @@ import logging
 import re
 from typing import Any
 
+from brain.db import bulk_read
 from brain.text_util import fold_key
 
 logger = logging.getLogger(__name__)
@@ -147,6 +148,81 @@ def _queue_project(conn: Any) -> None:
     )
 
 
+# Above this many rows to re-read, one pass over each table beats index probes.
+_BULK_REFRESH_ROWS = 50_000
+_INDEX_PLAN_SETTINGS = (
+    "enable_nestloop",
+    "enable_indexscan",
+    "enable_indexonlyscan",
+    "enable_bitmapscan",
+)
+# Relations with no kept fact row, plus those a change mark points at.
+_STALE_FACT_SQL = (
+    "INSERT INTO relation_fact_stale "
+    "SELECT r.id FROM cmap.relation r WHERE NOT EXISTS ("
+    "SELECT 1 FROM cmap.relation_fact f WHERE f.relation_id = r.id) "
+    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
+    "JOIN cmap.relation r ON r.id = d.relation_id WHERE d.id = ANY(%(marks)s) "
+    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
+    "JOIN cmap.relation r ON r.from_mention_id = d.mention_id "
+    "WHERE d.id = ANY(%(marks)s) "
+    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
+    "JOIN cmap.relation r ON r.to_mention_id = d.mention_id "
+    "WHERE d.id = ANY(%(marks)s) "
+    "UNION SELECT r.id FROM cmap.relation_fact_dirty d "
+    "JOIN cmap.relation r ON r.chunk_id = d.chunk_id WHERE d.id = ANY(%(marks)s)"
+)
+_REFRESH_FACT_SQL = (
+    "INSERT INTO cmap.relation_fact AS kept (relation_id, from_key, to_key, source_id) "
+    "SELECT r.id, "
+    "COALESCE(fm.entity_id::text, fm.normalized_name || '|' || fm.entity_type), "
+    "COALESCE(tm.entity_id::text, tm.normalized_name || '|' || tm.entity_type), "
+    "ch.source_id "
+    "FROM relation_fact_stale s "
+    "JOIN cmap.relation r ON r.id = s.id "
+    "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+    "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+    "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+    "ON CONFLICT (relation_id) DO UPDATE SET from_key = EXCLUDED.from_key, "
+    "to_key = EXCLUDED.to_key, source_id = EXCLUDED.source_id "
+    "WHERE (kept.from_key, kept.to_key, kept.source_id) IS DISTINCT FROM "
+    "(EXCLUDED.from_key, EXCLUDED.to_key, EXCLUDED.source_id)"
+)
+
+
+def _refresh_relation_fact(conn: Any) -> None:
+    """Bring ``cmap.relation_fact`` up to date (sql/113).
+
+    Only the recompute writes it, one at a time. The change marks are listed
+    first: a mark committed later is left for the next run, and every value
+    read after the listing includes the changes behind the listed marks.
+    """
+    marks = [
+        row[0]
+        for row in conn.execute("SELECT id FROM cmap.relation_fact_dirty").fetchall()
+    ]
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS relation_fact_stale (id uuid) ON COMMIT DROP"
+    )
+    conn.execute("TRUNCATE relation_fact_stale")
+    with bulk_read(conn):
+        conn.execute(_STALE_FACT_SQL, {"marks": marks})
+        conn.execute("ANALYZE relation_fact_stale")
+        count = conn.execute("SELECT count(*) FROM relation_fact_stale").fetchone()[0]
+        if count:
+            with bulk_read(conn):  # puts the sequential plan back afterwards
+                if count <= _BULK_REFRESH_ROWS:  # few rows: look each one up
+                    for name in _INDEX_PLAN_SETTINGS:
+                        conn.execute("SELECT set_config(%s, 'on', true)", (name,))
+                conn.execute(_REFRESH_FACT_SQL)
+        conn.execute(
+            "DELETE FROM cmap.relation_fact f WHERE NOT EXISTS ("
+            "SELECT 1 FROM cmap.relation r WHERE r.id = f.relation_id)"
+        )
+    if marks:
+        conn.execute("DELETE FROM cmap.relation_fact_dirty WHERE id = ANY(%s)", (marks,))
+
+
 def recompute_relation_status(conn: Any) -> dict[str, int]:
     """Recompute ``cmap.relation.status`` for every row; return the counts.
 
@@ -159,36 +235,29 @@ def recompute_relation_status(conn: Any) -> dict[str, int]:
     # One recompute at a time: two concurrent whole-table updates can deadlock.
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.status_recompute'))")
     conn.execute("SELECT set_config('cmap.status_recompute', 'on', true)")
-    rows = conn.execute(
-        "WITH superseded AS ("
-        "  SELECT supersedes_source_id AS source_id FROM cmap.source_version "
-        "  WHERE decided_at IS NOT NULL"
-        # #1920: mention is the largest table. Joining it once per end of a
-        # relation read all of it twice; read the needed rows' keys once.
-        "), mention_key AS MATERIALIZED ("
-        "  SELECT id,"
-        "    COALESCE(entity_id::text, normalized_name || '|' || entity_type) AS key"
-        "  FROM cmap.mention WHERE id IN ("
-        "    SELECT from_mention_id FROM cmap.relation"
-        "    UNION ALL SELECT to_mention_id FROM cmap.relation)"
-        "), fact AS ("
-        "  SELECT r.id AS rel_id, r.rel_type, ch.source_id,"
-        "    fm.key AS from_key, tm.key AS to_key"
-        "  FROM cmap.relation r"
-        "  JOIN mention_key fm ON fm.id = r.from_mention_id"
-        "  JOIN mention_key tm ON tm.id = r.to_mention_id"
-        "  JOIN cmap.chunk ch ON ch.id = r.chunk_id"
-        "), verdict AS ("
-        "  SELECT from_key, to_key, rel_type,"
-        "    CASE WHEN bool_and(source_id IN (SELECT source_id FROM superseded))"
-        "      THEN 'superseded' ELSE 'current' END AS status"
-        "  FROM fact GROUP BY from_key, to_key, rel_type"
-        ")"
-        "UPDATE cmap.relation r SET status = v.status"
-        " FROM fact f JOIN verdict v USING (from_key, to_key, rel_type)"
-        " WHERE f.rel_id = r.id AND r.status IS DISTINCT FROM v.status"
-        " RETURNING r.status"
-    ).fetchall()
+    _refresh_relation_fact(conn)
+    with bulk_read(conn):
+        rows = conn.execute(
+            "WITH superseded AS ("
+            "  SELECT supersedes_source_id AS source_id FROM cmap.source_version "
+            "  WHERE decided_at IS NOT NULL"
+            # #1920: keys and sources are kept in relation_fact (sql/113), so
+            # neither mention (6.2 GB) nor chunk (2.3 GB) is read here.
+            "), fact AS ("
+            "  SELECT r.id AS rel_id, r.rel_type, f.source_id, f.from_key, f.to_key"
+            "  FROM cmap.relation r"
+            "  JOIN cmap.relation_fact f ON f.relation_id = r.id"
+            "), verdict AS ("
+            "  SELECT from_key, to_key, rel_type,"
+            "    CASE WHEN bool_and(source_id IN (SELECT source_id FROM superseded))"
+            "      THEN 'superseded' ELSE 'current' END AS status"
+            "  FROM fact GROUP BY from_key, to_key, rel_type"
+            ")"
+            "UPDATE cmap.relation r SET status = v.status"
+            " FROM fact f JOIN verdict v USING (from_key, to_key, rel_type)"
+            " WHERE f.rel_id = r.id AND r.status IS DISTINCT FROM v.status"
+            " RETURNING r.status"
+        ).fetchall()
     counts = {"current": 0, "superseded": 0}
     for (status,) in rows:
         counts[str(status)] += 1

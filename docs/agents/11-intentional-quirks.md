@@ -327,3 +327,4 @@ on an email follow the same answer. Teams and ClickUp files do not.
   and keeps any passages it already has. A later email or Teams message that allows it queues it again.
 - Files read before this check stay as they are.
 - On 560 emails the wording was not tuned on, about 5% passed. A very low pass rate is expected.
+- `cmap.relation_fact` holds each relation's fact key and source so the status recompute does not read the mention and passage tables. Only the recompute writes it. Writers just note changes in `cmap.relation_fact_dirty` (`sql/113`). Do not make a trigger lock or update existing rows: a relation writer and resolve could deadlock that way (#1920).

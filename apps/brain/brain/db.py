@@ -171,6 +171,39 @@ PASSAGE_KIND_SQL = (
 )
 
 
+EDGE_LOAD_TIMEOUT = "20min"
+
+# #1921: mention and chunk keys are random, so index probes across the whole map
+# cost a disk seek each (hours). One pass over each table costs minutes.
+_BULK_READ_SETTINGS = (
+    ("statement_timeout", EDGE_LOAD_TIMEOUT),
+    ("enable_nestloop", "off"),
+    ("enable_indexscan", "off"),
+    ("enable_indexonlyscan", "off"),
+    ("enable_bitmapscan", "off"),
+    ("work_mem", "128MB"),
+    ("cursor_tuple_fraction", "1"),
+)
+
+
+@contextmanager
+def bulk_read(conn: psycopg.Connection) -> Iterator[None]:
+    """Plan the whole-map reads inside this block as sequential passes.
+
+    The caller's settings come back afterwards; after a failed statement the
+    rollback restores them.
+    """
+    names = [name for name, _value in _BULK_READ_SETTINGS]
+    previous = conn.execute(
+        "SELECT " + ", ".join(["current_setting(%s)"] * len(names)), names
+    ).fetchone()
+    for setting in _BULK_READ_SETTINGS:
+        conn.execute("SELECT set_config(%s, %s, true)", setting)
+    yield
+    for setting in zip(names, previous, strict=True):
+        conn.execute("SELECT set_config(%s, %s, true)", setting)
+
+
 def run_sql(
     path: str | Path,
     settings: Settings | None = None,
