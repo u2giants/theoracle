@@ -2390,6 +2390,35 @@ def test_number_only_from_metric_store(db: Any, monkeypatch: pytest.MonkeyPatch)
     assert "1,014" not in check(claim)["answer_md"]
 
 
+def test_the_slowest_month_has_a_sentence_of_its_own(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live, "which of those months was the slowest?" lost its answer: no sentence allowed it."""
+    from brain.answer.numbers import stored_number_items
+
+    _stored_metric(db, ("2026-09-01", 9), ("2026-10-01", 12.5), ("2026-11-01", 11))
+    calc_mod.reset()
+    lines, _none = stored_number_items("Which month was the slowest for licensor approval?")
+    longest, shortest = (line.split(": ", 1)[1] for line in lines[3:5])
+    assert longest.startswith("Longest Licensor approval time was 12.5 days in Oct 2026, ")
+    assert shortest.startswith("Shortest Licensor approval time was 9 days in Sep 2026, ")
+    known = list(calc_mod.registered().values())
+
+    def answer(sentence: str) -> str:
+        return _verify_calc_sentence(monkeypatch, sentence, known)["answer_md"]
+
+    assert "12.5 days in Oct 2026" in answer(longest)
+    assert "days" not in answer(longest.replace("Oct 2026,", "Nov 2026,"))
+    # Another month became the slowest after the answer was drafted.
+    db.execute("UPDATE cmap.metric_value SET value = 20 WHERE value = 11")
+    db.commit()
+    assert "12.5" not in answer(longest)
+    # Two equal months: neither is the slowest.
+    db.execute("UPDATE cmap.metric_value SET value = 20 WHERE value = 12.5")
+    db.commit()
+    assert not any("Longest" in line for line in stored_number_items("slowest approval?")[0])
+
+
 def test_stored_numbers_are_offered_only_when_asked_about(db: Any) -> None:
     from brain.answer.numbers import stored_number_items
 
