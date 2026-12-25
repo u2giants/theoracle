@@ -516,15 +516,20 @@ def test_fallback_model_that_is_also_empty_still_fails(monkeypatch: pytest.Monke
     assert len(sent) == 4
 
 
+limits: list[int | None] = []  # each call's token limit in the last _efforts run
+
+
 def _efforts(
     monkeypatch: pytest.MonkeyPatch, model: str, finish_reason: str = "length",
     second_status: int = 200, **params: Any,
 ) -> list[tuple[str, Any]]:
     """Each call's model and thinking effort when Muse Ember's replies are empty."""
     sent: list[tuple[str, Any]] = []
+    limits.clear()
 
     def post(url: str, **kwargs: Any) -> httpx.Response:
         body = kwargs["json"]
+        limits.append(body.get("max_tokens"))
         effort = body.get("reasoning_effort") or (body.get("reasoning") or {}).get("effort")
         sent.append((body["model"].rsplit("/", 1)[-1], effort))
         if len(sent) == 2 and second_status != 200:
@@ -550,13 +555,15 @@ def _efforts(
 def test_second_try_thinks_less_when_thinking_used_the_whole_budget(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
-    sent = _efforts(monkeypatch, model, reasoning={"effort": "low"})
+    sent = _efforts(monkeypatch, model, reasoning={"effort": "low"}, max_tokens=16000)
     assert sent[:2] == [("muse-ember-1.1", "low"), ("muse-ember-1.1", "minimal")]
+    assert limits[:2] == [16000, 16000]
 
 
 def test_second_try_keeps_its_effort_otherwise(monkeypatch: pytest.MonkeyPatch) -> None:
     ember = "meta-direct/muse-ember-1.1"
-    assert [e for _m, e in _efforts(monkeypatch, ember, "stop")[:2]] == ["low", "low"]
+    assert [e for _m, e in _efforts(monkeypatch, ember, "stop", max_tokens=16000)[:2]] == ["low", "low"]
+    assert limits[:2] == [16000, 32000]
     high = _efforts(monkeypatch, ember, reasoning_effort="high")
     assert [e for _m, e in high[:2]] == ["high", "high"]
     # "minimal" is untested on Straitly, which serves the plain vendor name.

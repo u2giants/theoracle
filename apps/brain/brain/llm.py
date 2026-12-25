@@ -257,7 +257,8 @@ def _rescue_with_less_thinking(rescue: dict[str, Any], data: Any, base_url: str)
     At "low" such a try mostly runs out again and is paid in full; "minimal"
     answered 21 of 27 of those rows. It finds fewer names, so it is never the
     first try. Only the two routes known to accept "minimal" get it, and an
-    effort the caller chose above "low" is kept.
+    effort the caller chose above "low" is kept. The limit is not doubled past
+    Ember's normal one: a second runaway would cost twice the first.
     """
     if (
         base_url not in (META_BASE_URL, OPENROUTER_BASE_URL)
@@ -266,12 +267,16 @@ def _rescue_with_less_thinking(rescue: dict[str, Any], data: Any, base_url: str)
     ):
         return
     if base_url == META_BASE_URL:
-        if rescue.get("reasoning_effort", "low") == "low":
-            rescue["reasoning_effort"] = "minimal"
-        return
-    reasoning = rescue.get("reasoning") or dict(_RESCUE_REASONING)
-    if isinstance(reasoning, dict) and reasoning.get("effort") == "low":
+        if rescue.get("reasoning_effort", "low") != "low":
+            return
+        rescue["reasoning_effort"] = "minimal"
+    else:
+        reasoning = rescue.get("reasoning") or dict(_RESCUE_REASONING)
+        if not isinstance(reasoning, dict) or reasoning.get("effort") != "low":
+            return
         rescue["reasoning"] = {**reasoning, "effort": "minimal"}
+    doubled = rescue["max_tokens"]
+    rescue["max_tokens"] = min(doubled, max(doubled // 2, _META_EMBER_MIN_TOKENS))
 
 # The one repair instruction appended when a stage reply is not JSON: bounded
 # (a single re-ask) and model-agnostic.
