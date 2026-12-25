@@ -252,6 +252,19 @@ def test_every_sheet_and_every_stretch_is_judged_by_itself(monkeypatch: pytest.M
     assert judged(*many, kind="range") == private_papers.PASSED  # a CSV is one sheet
 
 
+def test_the_place_of_a_removed_password_is_not_a_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[str] = []
+
+    def answer(text: str, *a: Any, **k: Any) -> dict[str, Any]:
+        shown.append(text)
+        return {"answers": {"paper": {"choice": private_papers.BUSINESS}}}
+
+    monkeypatch.setattr(decisions, "post_decision", answer)
+    text = "Policy notice. Access code: [password removed]"
+    assert private_papers.verdict([text]) == private_papers.PASSED
+    assert "password" not in shown[0]
+
+
 def test_the_end_of_a_long_form_is_shown_to_the_model() -> None:
     assert "Jane Sample" in private_papers.excerpt(["form text\n" * 5000 + "Jane Sample"])
 
@@ -365,11 +378,12 @@ def test_stored_files_are_counted_first_and_marked_only_when_asked(
     db.execute(old, ("May.XLSX", sales))
     db.execute(old, ("May.pdf", task_file))
     db.commit()
-    assert check_stored(10, write=True, tables_again=True) == {"passed": 1}
+    assert check_stored(10, write=True, again="tables") == {"passed": 1}
     assert _check_of(db, sales)[1] == private_papers.VERSION
     assert _check_of(db, task_file)[1] == "1"
     db.commit()
-    assert check_stored(10, write=True, tables_again=True) == {}
+    assert check_stored(10, write=True, again="tables") == {}
+    assert check_stored(10, again="all") == {"passed": 1}
 
 
 def test_a_new_check_keeps_the_mark_of_a_file_someone_looked_at(

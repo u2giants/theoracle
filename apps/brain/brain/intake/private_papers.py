@@ -306,12 +306,15 @@ def verdict(texts: list[str], name: str = "") -> str:
 def _ask(text: str, criteria: dict[str, str], instructions: str = QUESTION) -> str:
     from brain.config import get_settings  # noqa: PLC0415
     from brain.decisions import post_decision  # noqa: PLC0415
+    from brain.intake.passwords import PASSWORD_REMOVED  # noqa: PLC0415
 
     question: dict[str, Any] = {
         "type": "choice",
         "instructions": instructions,
         "criteria": criteria,
     }
+    # A password already cut out is not one the file still shows.
+    text = text.replace(PASSWORD_REMOVED, "[...]")
     answer = post_decision(
         f"FILE TEXT:\n{text}",
         {"paper": question},

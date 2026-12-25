@@ -387,7 +387,7 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   itself. One private part refuses the whole file, and it passes only when every readable part passes. A table is always asked
   about pay as well, because a staff sheet can hold only names, dates and amounts under any sheet name. More than
   `MAX_PARTS` parts is `too_long`: refused, never passed unseen. After the check changes, raise `VERSION`;
-  `check_stored_files --tables-again` judges the stored workbooks and ZIPs again.
+  `check_stored_files --again tables` (or `all`) judges the stored files again.
 - Bills and payment slips for one person's own work are refused too, until the owner decides on freelancers (Q157).
 - Email and chat conversations themselves are not covered. Of the ClickUp files,
   the switch above hides only `unreadable` ones that nobody looked at (`file_check_version = 'hand'`).
