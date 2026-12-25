@@ -1080,6 +1080,13 @@ def ingest_attachment_candidate(
             is not None
         )
 
+    # Text copies stored before #2044 carry the digest of the PDF they came from.
+    # Relabel this one, or it counts as the stored PDF and is never replaced (#1108).
+    conn.execute(
+        "UPDATE cmap.source SET sha256 = %s WHERE sha256 = %s "
+        "AND retracted_at IS NULL AND right(storage_path, %s) = %s",
+        (f"extracted:{sha}", sha, len(EXTRACTED_PDF_SUFFIX), EXTRACTED_PDF_SUFFIX),
+    )
     too_large = len(raw_bytes) > MAX_RAW_STORAGE_BYTES
     if not too_large and not _stored(sha):
         try:
