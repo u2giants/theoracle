@@ -1513,6 +1513,49 @@ def test_awaited_descriptions_are_written_before_an_open_walk(
     assert walks == [1, 1, 2]
 
 
+def test_a_common_name_is_described_from_a_bounded_number_of_shared_mentions(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading every mention of a common name timed out (#1921).
+
+    Hidden mentions do not count toward the limit: a name whose first ones are
+    all hidden still has shared quotes, and keeps its text until it is rewritten.
+    """
+    fake = _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    monkeypatch.setattr(resolve_mod, "DESCRIBE_MAX_MENTIONS", 2)
+    hidden = _seed_text(db, "artwork log, hidden copy", "common-hidden")
+    shared = _seed_text(db, "artwork log, shared copy", "common-shared")
+    entity = _admin_entity(db, "System", "artwork log", _unit("artwork log"))
+    for source, label in ((hidden, "hidden"), (shared, "shared")):
+        for index in range(5):
+            mention = _mention(
+                db, source, "System", "artwork log", None, f"{label} quote {index}"
+            )
+            db.execute(
+                "UPDATE cmap.mention SET entity_id = %s WHERE id = %s",
+                (entity, mention),
+            )
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (hidden,)
+    )
+    db.execute(
+        "UPDATE cmap.entity SET mention_count = 10, description = 'Kept.', "
+        "described_at_count = 0, rewrite_sources = %s::uuid[]",
+        ([shared],),
+    )
+    db.commit()
+
+    run_resolve()
+
+    (prompt,) = fake.describe_prompts
+    assert prompt.count("shared quote") == 2
+    assert "hidden quote" not in prompt
+    assert db.execute(
+        "SELECT description, described_at_count, rewrite_sources FROM cmap.entity"
+    ).fetchone() == ("Described.", 10, None)
+
+
 def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
     db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
