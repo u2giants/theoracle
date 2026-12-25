@@ -108,6 +108,11 @@ def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
     def answer(request: httpx.Request) -> httpx.Response:
         world["asked"].append(request)
         path = request.url.path
+        if "/mailFolders/" in path:
+            return httpx.Response(200, json={"id": path.rsplit("/", 1)[1]})
+        if path.endswith("/messages"):
+            hits = world.get("found", {}).get(path.split("/")[-2], [])
+            return httpx.Response(200, json={"value": hits})
         if "gone" in path:
             return httpx.Response(404, json={"error": {"message": "box-gone@example.test"}})
         if "broken" in path:
@@ -122,6 +127,7 @@ def boxes(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
         return httpx.Response(
             200,
             json={
+                "parentFolderId": "deleteditems" if "trash" in path else "inbox",
                 "from": {"emailAddress": {"name": "Priya", "address": who}},
                 "uniqueBody": {"content": text},
                 "body": {"content": full},
@@ -153,12 +159,12 @@ def _held(db: Any, name: str, boxes: list[str], history: str | None = None) -> s
 
 
 def _run(**payload: Any) -> None:
-    collect.handle_intake_collect({"payload": {"mode": "held_copy_release", **payload}})
+    collect.handle_intake_collect({"payload": {"mode": "held_copy_release"} | payload})
 
 
-def _saved(db: Any) -> dict[str, Any]:
+def _saved(db: Any, name: str = "held_copy_release") -> dict[str, Any]:
     report = db.execute(
-        "SELECT cursor->'held_copy_release' FROM cmap.connector_state WHERE origin = 'email'"
+        "SELECT cursor->%s FROM cmap.connector_state WHERE origin = 'email'", (name,)
     ).fetchone()[0]
     db.commit()
     return report
@@ -185,6 +191,7 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         _held(db, "broken", ["a", "broken"]): ["unreadable"],
         _held(db, "denied", ["a", "denied"]): ["denied"],
         _held(db, "nocopy", ["a"]): ["no_copy"],
+        _held(db, "trashed", ["trash"]): ["removed_by_owner"],
     }
     withdrawn = _held(db, "withdrawn", ["a"])
     db.execute(
@@ -272,3 +279,134 @@ def test_release_continues_in_batches_and_stops_on_time(
     assert stopped["stopped_early"] is True
     monkeypatch.undo()
     assert _still_held(db) == set(ids[2:])
+
+
+def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
+    db: Any, boxes: dict[str, Any]
+) -> None:
+    mode = "withdrawn_copy_release"
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'w', 'kept', 1)"
+    )
+    item = _copy(db, "w", "a", "zebra <https://t1.co/a>")
+    ingest.ingest_thread(db, "email", "w", "t", T0)
+    db.commit()
+    assert _copy(db, "w", "b", "zebra other words") == item  # held and withdrawn
+    erased = _held(db, "erased", ["a"])
+    lost = _held(db, "lost", ["trash"])
+    for other, reason in ((erased, "mandatory_erasure"), (lost, "unknown_legacy")):
+        db.execute(
+            "UPDATE cmap.intake_item SET retracted_at = now(), withdrawal_reason = %s "
+            "WHERE id = %s",
+            (reason, other),
+        )
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+    assert not _usable_thread(db, "w")
+    _run(mode=mode)
+    assert _saved(db, mode)["would_release"] == [item]
+    assert _saved(db, mode)["held"] == {lost: ["removed_by_owner"]}
+    assert _still_held(db) == {item, erased, lost}
+    assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
+    _run(mode=mode, act=True)
+    assert _saved(db, mode)["released"] == [item]
+    assert _still_held(db) == {erased, lost}
+    assert ingest.ingest_thread(db, "email", "w", "t", T0)[0] == "versioned"
+    assert _usable_thread(db, "w")
+
+
+def _usable_thread(db: Any, key: str) -> bool:
+    row = db.execute(
+        "SELECT s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+        "FROM cmap.intake_thread t JOIN cmap.source s ON s.id = t.source_id "
+        "WHERE t.thread_key = %s",
+        (key,),
+    ).fetchone()
+    db.commit()
+    return bool(row and row[0])
+
+
+@pytest.mark.parametrize(
+    ("folder", "text", "address", "kinds"),
+    [
+        ("inbox", "zebra", "box-a@example.test", []),
+        ("inbox", "zebra", "list@elsewhere.test", []),
+        ("deleteditems", "zebra", "box-a@example.test", ["not_found", "removed_by_owner"]),
+        ("inbox", "zebra changed", "box-a@example.test", ["not_found", "text:more_after"]),
+        (None, "", "box-a@example.test", ["not_found"]),
+        (None, "", "list@elsewhere.test", ["names_no_mailbox", "not_found"]),
+    ],
+)
+def test_a_closed_email_reopens_only_when_its_copy_is_found(
+    db: Any,
+    boxes: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+    folder: str | None,
+    text: str,
+    address: str,
+    kinds: list[str],
+) -> None:
+    from brain.intake.retract import quarantine_or_revoke_source
+
+    mode = "missing_copy_lookup"
+    db.execute("DELETE FROM cmap.intake_roster")
+    employee = db.execute(
+        "INSERT INTO public.employees (id) VALUES (gen_random_uuid()) RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, active) "
+        "VALUES (%s, 'box-a@example.test', 'Priya', '{email}', true)",
+        (employee,),
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+        "VALUES ('email', 'm', 'kept', 1)"
+    )
+    item = _copy(db, "m", "a", "zebra")
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = raw || %s::jsonb WHERE id = %s",
+        (
+            json.dumps(
+                {
+                    "internetMessageId": "<m@example.test>",
+                    "toRecipients": [{"emailAddress": {"address": address}}],
+                }
+            ),
+            item,
+        ),
+    )
+    ingest.ingest_thread(db, "email", "m", "t", T0)
+    db.execute("DELETE FROM cmap.mail_occurrence")
+    old = db.execute("SELECT id::text FROM cmap.source WHERE external_ref = 'm'").fetchone()[0]
+    quarantine_or_revoke_source(db, old, "b1_no_mailbox_copy")
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+    if folder:
+        boxes["found"] = {
+            "box-a@example.test": [
+                {
+                    "id": "new-id",
+                    "internetMessageId": "<m@example.test>",
+                    "parentFolderId": folder,
+                    "sentDateTime": "2026-12-01T00:00:00Z",
+                    "from": {"emailAddress": {"address": "priya@example.test"}},
+                    "uniqueBody": {"content": text},
+                    "body": {"content": text},
+                }
+            ]
+        }
+    with caplog.at_level(logging.INFO):
+        _run(mode=mode)
+    counted = _saved(db, mode)
+    assert (counted["would_release"], counted["held"]) == (
+        ([], {item: kinds}) if kinds else ([item], {})
+    )
+    assert db.execute("SELECT count(*) FROM cmap.mail_occurrence").fetchone() == (0,)
+    assert not _usable_thread(db, "m")
+    for shown in (json.dumps(counted), caplog.text):
+        assert not [word for word in PRIVATE if word.lower() in shown.lower()]
+    _run(mode=mode, act=True)
+    ingest.ingest_thread(db, "email", "m", "t", T0)
+    assert _usable_thread(db, "m") is (not kinds)
+    assert _saved(db, mode).get("released") == ([] if kinds else [item])
