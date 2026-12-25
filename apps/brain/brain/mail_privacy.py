@@ -2,8 +2,8 @@
 
 Mail: 2026-12-13, B1 of #768. Tasks of a private ClickUp space and their files:
 2026-12-24, #2053, "Company-wide, like email". Teams chat messages and the files
-shared in them: 2026-12-24, #2080 (Q65), "Like email". Meetings and hand uploads
-have no ``origin`` and keep their own rule.
+shared in them: 2026-12-24, #2080 (Q65), "Like email". Teams calls: 2026-12-24,
+Q115. Hand uploads have no ``origin`` and keep their own rule.
 
 Albert: "users should not see mailboxes or individual emails. they're
 supposed to be able to interact with the 'Brain' of the system."
@@ -112,7 +112,7 @@ _IN_OPEN_SPACE = (
 # A task thread (it has no provider item), or a file some task carries, unless
 # the task's space is known to be open: not knowing is a reason to withhold.
 _WITHHELD = (
-    "(s.origin IN ('email', 'teams_chat') OR (s.origin = 'clickup' AND ("
+    "(s.origin IN ('email', 'teams_chat', 'teams_meeting') OR (s.origin = 'clickup' AND ("
     "(s.provider_item_type IS NULL AND NOT "
     + _IN_OPEN_SPACE.format(task="s.external_ref")
     + ") OR EXISTS (SELECT 1 FROM cmap.source_parent_link l "
@@ -125,6 +125,7 @@ _PLACEHOLDER = {
     "email": "Email",
     "clickup": "ClickUp task",
     "teams_chat": "Teams file or chat",
+    "teams_meeting": "Teams meeting",
 }
 _ID_BATCH = 500
 _KNOWN = (
