@@ -118,6 +118,48 @@ def lock_source_generation(
     ).fetchone()[0]
 
 
+# What a job that did nothing says about itself, in ``payload.skipped`` (#2239).
+SKIPPED_SUPERSEDED = (
+    "nothing done: the source was read again or withdrawn, or its last reading failed"
+)
+
+
+def note_skipped(job_id: Any, reason: str | None) -> None:
+    """Record on the job why it did nothing; ``None`` forgets an earlier note."""
+    if job_id is None:
+        return
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.job SET payload = (payload - 'skipped') "
+            "|| jsonb_strip_nulls(jsonb_build_object('skipped', %s::text)) WHERE id = %s",
+            (reason, job_id),
+        )
+        conn.commit()
+
+
+def reopen_failed_source(source_id: str, first_chunk_id: str | None) -> None:
+    """Let a job queued again on a failed source do its work (#2239).
+
+    While a source stays ``failed``, its jobs' results count as superseded. That
+    is right only when the failure is a reading's: then the passages in place
+    are not the ones that were asked for, and the source stays failed.
+    """
+    if first_chunk_id is None:
+        return
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.source s SET read_state = 'extracting', read_error = NULL "
+            "WHERE s.id = %s AND s.read_state = 'failed' AND s.retracted_at IS NULL "
+            "AND (SELECT c.id::text FROM cmap.chunk c WHERE c.source_id = s.id "
+            "ORDER BY c.ordinal LIMIT 1) = %s "
+            "AND COALESCE((SELECT j.state FROM cmap.job j WHERE j.kind = 'read_source' "
+            "AND j.payload->>'source_id' = s.id::text "
+            "ORDER BY j.finished_at DESC NULLS FIRST LIMIT 1), 'done') = 'done'",
+            (source_id, first_chunk_id),
+        )
+        conn.commit()
+
+
 def finish_source(
     source_id: str, *, generation: tuple[str | None] | None = None
 ) -> str | None:

@@ -793,6 +793,7 @@ def test_missing_relations_model_finishes_source_with_retryable_passage(
         return "partial"
 
     monkeypatch.setattr(relations, "finish_source", finish)
+    monkeypatch.setattr(relations, "reopen_failed_source", lambda *_a: None)
     monkeypatch.setattr(
         relations, "source_chain_ended",
         lambda sid, *, failed, generation: events.append((sid, failed, generation)),

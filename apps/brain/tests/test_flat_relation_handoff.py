@@ -9,10 +9,10 @@ from psycopg.types.json import Json
 from brain import worker
 from brain.config import get_settings
 from brain.db import INTERVIEW_LANE
-from brain.extract import relations
+from brain.extract import flat, relations
 from brain.extract.flat import FlatProgress
 from brain.read.pipeline import handle_read_source
-from brain.read.state import finish_source
+from brain.read.state import SKIPPED_SUPERSEDED, finish_source
 from brain.storage import StorageError
 
 
@@ -300,3 +300,107 @@ def test_drained_worker_claims_no_sibling_message_jobs(db):
     assert relations._claim_sibling_message_jobs() == [
         (UUID(job_id), source_id, generation)
     ]
+
+
+def _fail_source(db, source_id):
+    db.execute(
+        "UPDATE cmap.source SET read_state = 'failed', read_error = 'provider credit' "
+        "WHERE id = %s",
+        (source_id,),
+    )
+    db.commit()
+
+
+def _run_next(db, kind):
+    """Run the next job as the worker does; return the note it left on itself."""
+    claim = worker.claim_next_job(kinds=(kind,))
+    outcome = worker.run_handler(claim)
+    assert worker.record_result(claim["id"], None, outcome) == "done"
+    return db.execute(
+        "SELECT payload->>'skipped' FROM cmap.job WHERE id = %s", (claim["id"],)
+    ).fetchone()[0]
+
+
+def _extracted(db, chunk_id):
+    """The passage is chatter read before, so neither step has to ask a model."""
+    db.execute(
+        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+        "VALUES (%s, 'flat', %s, 'test', '{}'::jsonb)",
+        (chunk_id, flat.frontier_prompt_hash()),
+    )
+    db.execute("UPDATE cmap.chunk SET passage_kind = 'chatter' WHERE id = %s", (chunk_id,))
+    db.commit()
+
+
+def test_a_job_queued_again_on_a_failed_source_does_its_work(db):
+    source_id, generation = _source(db)
+    _extracted(db, generation)
+    source = Json({"source_id": source_id})
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload, finished_at) VALUES "
+        "('read_source', 'failed', %s, now() - interval '2 days'), "
+        "('read_source', 'done', %s, now() - interval '1 day')",
+        (source, source),
+    )
+    _fail_source(db, source_id)
+    worker.insert_job(
+        db, "classify_extract", {"source_id": source_id, "skipped": "an earlier note"}
+    )
+    db.commit()
+    assert _run_next(db, "classify_extract") is None
+    assert db.execute(
+        "SELECT payload->>'generation' FROM cmap.job WHERE kind = 'relations'"
+    ).fetchall() == [(generation,)]
+
+    # The same for a relations job alone, the step the outage had failed.
+    _fail_source(db, source_id)
+    db.execute(
+        "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE kind = 'relations'",
+        (Json({"skipped": "an earlier note"}),),
+    )
+    db.commit()
+    assert _run_next(db, "relations") is None
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("read", None)
+
+
+@pytest.mark.parametrize("reading", ["failed", "queued"])
+def test_a_failed_reading_keeps_the_source_failed_and_the_jobs_say_so(db, reading):
+    source_id, generation = _source(db)
+    _extracted(db, generation)
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload, run_after, finished_at) VALUES "
+        "('read_source', %s, %s, now() + interval '1 hour', "
+        "CASE WHEN %s = 'failed' THEN now() END)",
+        (reading, Json({"source_id": source_id}), reading),
+    )
+    _fail_source(db, source_id)
+    for kind in ("classify_extract", "relations"):
+        worker.insert_job(db, kind, {"source_id": source_id})
+        db.commit()
+        assert _run_next(db, kind) == SKIPPED_SUPERSEDED
+    assert db.execute(
+        "SELECT read_state, read_error FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("failed", "provider credit")
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'relations' AND state = 'queued'"
+    ).fetchone() == (0,)
+
+
+def test_a_superseded_job_says_so_and_leaves_the_failed_source_alone(db):
+    source_id, _generation = _source(db)
+    _fail_source(db, source_id)
+    old = str(uuid4())
+    worker.insert_job(db, "relations", {"source_id": source_id, "generation": old})
+    worker.insert_job(
+        db,
+        "classify_extract",
+        {"source_id": source_id, "flat_checkpoint": {"generation": old, "ordinal": 3}},
+    )
+    db.commit()
+    assert _run_next(db, "relations") == SKIPPED_SUPERSEDED
+    assert _run_next(db, "classify_extract") == SKIPPED_SUPERSEDED
+    assert db.execute(
+        "SELECT read_state FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone() == ("failed",)

@@ -110,6 +110,7 @@ EXPECTED_TABLES = {
     "insight",  # added by #520 I1 (sql/102_insights.sql)
     "recommendation_event",  # added by #520 I3 (sql/121_recommendation_follow_up.sql)
     "recommendation_check",  # added by #520 I3 (sql/121_recommendation_follow_up.sql)
+    "sample_delay",  # added by #2197 (sql/115_sample_delay.sql)
     "gap",  # added by #520 F1 (sql/103_gaps.sql)
     "function_coverage",  # added by #520 F6 (sql/103_gaps.sql)
     "conversation",  # added by #520 H4 (sql/104_conversations.sql)
