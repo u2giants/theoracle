@@ -336,7 +336,7 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
     assert not _usable_thread(db, "w")
     _run(mode=mode)
     assert _saved(db, mode)["would_release"] == [item]
-    assert _saved(db, mode)["held"] == {lost: ["deleted_by_someone", "no_source_then"]}
+    assert _saved(db, mode)["held"] == {lost: ["deleted_by_someone", "source_gone"]}
     assert _still_held(db) == {item, erased, lost}
     assert db.execute("SELECT count(*) FROM cmap.job").fetchone() == (0,)
     with pytest.raises(ValueError):
@@ -494,9 +494,10 @@ def test_undo_takes_a_restored_email_out_of_search_answers_and_pages(
     mode = "withdrawn_copy_release" if withdrawn else "held_copy_release"
     if withdrawn:
         db.execute(
-            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
-            "external_ref, retracted_at) "
-            "VALUES ('transcript', 't', 'old', 'old', 1, 'email', 'u', now())"
+            "WITH s AS (INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, "
+            "origin, external_ref, retracted_at) VALUES ('transcript', 't', 'old', 'old', 1, "
+            "'email', 'u', now()) RETURNING id) "
+            "UPDATE cmap.intake_thread SET source_id = s.id FROM s"
         )
         db.execute(
             "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
@@ -673,28 +674,47 @@ def test_undo_reaches_a_restored_email_that_lost_its_last_copy(
         assert _saved(db, mode)["released"] == []
 
 
-@pytest.mark.parametrize("before", [False, True])
-def test_a_later_source_does_not_prove_the_earlier_one(
-    db: Any, boxes: dict[str, Any], before: bool
+@pytest.mark.parametrize(
+    ("made", "ended", "sibling", "held"),
+    [
+        (-2, None, False, []),
+        (-2, 0, False, []),  # withdrawn together with the email
+        (1, None, False, ["no_source_then"]),  # made for a later reply (#2434)
+        (-2, -1, False, ["no_source_then"]),  # an older version (#2456)
+        (-2, 0, True, ["other_email_without_source"]),  # deleted after the hold
+    ],
+)
+def test_a_possible_deletion_keeps_an_email_closed(
+    db: Any,
+    boxes: dict[str, Any],
+    made: int,
+    ended: int | None,
+    sibling: bool,
+    held: list[str],
 ) -> None:
-    """#2434: a new reply gives a deleted conversation a source again."""
+    """An admin's deletion leaves a withdrawn email and no source that was live then."""
     item = _held(db, "x", ["a"])
     db.execute(
         "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
         "withdrawal_reason = 'unknown_legacy' WHERE id = %s",
         (item,),
     )
+    if sibling:
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, "
+            "raw, content_hash, retracted_at, withdrawal_reason) VALUES ('email', 'later', 'x', "
+            "now(), 'x', '{}', 'h', now() + interval '1 hour', 'unknown_legacy')"
+        )
     db.execute(
         "WITH s AS (INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
-        "external_ref, created_at) VALUES ('transcript', 't', 'p', 'p', 1, 'email', 'x', "
-        "now() + %s * interval '1 hour') RETURNING id) "
+        "external_ref, created_at, retracted_at) VALUES ('transcript', 't', 'p', 'p', 1, 'email', "
+        "'x', now() + %s * interval '1 hour', now() + %s::int * interval '1 hour') RETURNING id) "
         "UPDATE cmap.intake_thread SET source_id = s.id FROM s",
-        (-1 if before else 1,),
+        (made, ended),
     )
     db.commit()
     _run(mode="withdrawn_copy_release")
-    report = _saved(db, "withdrawn_copy_release")
-    assert report["held"] == ({} if before else {item: ["no_source_then"]})
+    assert _saved(db, "withdrawn_copy_release")["held"] == ({item: held} if held else {})
 
 
 def test_the_queries_do_not_read_whole_tables(db: Any) -> None:

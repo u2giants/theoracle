@@ -79,16 +79,29 @@ _HELD = {
     True: "i.restricted_review AND i.retracted_at IS NOT NULL "
     f"AND i.withdrawal_reason = 'unknown_legacy' AND {_NOT_UNDONE}",
 }
+# No source of the conversation was live when email x was withdrawn.
+_NO_SOURCE_THEN = (
+    "x.retracted_at IS NOT NULL AND x.withdrawal_reason = 'unknown_legacy' AND NOT EXISTS ("
+    "SELECT 1 FROM cmap.source s WHERE s.created_at <= x.retracted_at "
+    "AND COALESCE(s.retracted_at, 'infinity') >= x.retracted_at "
+    "AND (s.id = t.source_id OR (s.origin = 'email' AND s.external_ref = t.thread_key)))"
+)
+# An admin's deletion of a kept conversation removes its live source and withdraws
+# its emails with the same reason as a hold. What may be one stays closed.
+_MAYBE_DELETED = (
+    "(SELECT CASE WHEN t.source_id IS NULL THEN 'source_gone' "
+    f"WHEN EXISTS (SELECT 1 FROM cmap.intake_item x WHERE x.id = i.id AND {_NO_SOURCE_THEN}) "
+    "THEN 'no_source_then' "
+    "WHEN EXISTS (SELECT 1 FROM cmap.intake_item x WHERE x.origin = 'email' "
+    f"AND x.thread_key = t.thread_key AND {_NO_SOURCE_THEN}) "
+    "THEN 'other_email_without_source' END "
+    "FROM cmap.intake_thread t WHERE i.retracted_at IS NOT NULL AND t.origin = 'email' "
+    "AND t.thread_key = i.thread_key AND t.verdict = 'kept')"
+)
 _COPIES_SQL = (
     "SELECT i.raw->'uniqueBody'->>'content', i.raw->'body'->>'content', "
     "lower(i.author_ref), o.mailbox, o.provider_id, COALESCE(f.state, 'fresh') = 'denied', "
-    "o.removed_at IS NOT NULL, "
-    # An admin's deletion of a kept conversation removes its source and leaves the
-    # same reason. A source made later, for a new reply, proves nothing about it.
-    "i.retracted_at IS NOT NULL AND EXISTS (SELECT 1 FROM cmap.intake_thread t "
-    "WHERE t.origin = 'email' AND t.thread_key = i.thread_key AND t.verdict = 'kept' "
-    "AND NOT EXISTS (SELECT 1 FROM cmap.source s WHERE s.created_at <= i.retracted_at "
-    "AND (s.id = t.source_id OR (s.origin = 'email' AND s.external_ref = i.thread_key)))), "
+    f"o.removed_at IS NOT NULL, {_MAYBE_DELETED}, "
     # Recording a copy again raises its revision, so a change while reading shows.
     "o.revision "
     "FROM cmap.intake_item i JOIN cmap.mail_occurrence o ON o.intake_item_id = i.id "
@@ -165,9 +178,9 @@ def _differences(
     first_full: str | None = None
     if all(copy[6] for copy in copies):
         found.add("no_copy")
-    for stored, history, sender, mailbox, provider_id, denied, removed, no_source, _ in copies:
-        if no_source:
-            found.add("no_source_then")
+    for stored, history, sender, mailbox, provider_id, denied, removed, deletion, _ in copies:
+        if deletion:
+            found.add(deletion)
         if removed:
             found.add("deleted_by_someone")
             continue
