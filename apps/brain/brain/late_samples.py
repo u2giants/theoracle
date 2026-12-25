@@ -52,7 +52,8 @@ MAX_LINES = 150
 MAX_LINE_CHARS = 600
 MAX_PASSAGES = 6
 MAX_PASSAGE_CHARS = 1500
-FILES_ALLOWED_DAYS = 1  # the tech pack goes out the day after approval
+# DesignFlow's stage lists plan no days for sending our files, so every day counts.
+FILES_ALLOWED_DAYS = 0
 MIN_BATCHES = 5  # fewer says nothing about how a step usually runs
 
 SUBMITTED = ("Concept Submitted", "Concept Resubmitted")
@@ -114,16 +115,12 @@ JOIN dflow_prod."externalVendor" v ON btrim(v."vendorCode") = btrim(h."vendorCod
 WHERE upper(btrim(d."itemNo")) = ANY(%s) AND nullif(btrim(v."vendorDesc"), '') IS NOT NULL
 GROUP BY 1 HAVING count(DISTINCT btrim(v."vendorDesc")) = 1
 """
-# The customer's order, or our production order when that came first.
+# The customer's order. A production PO is our own step, so it excuses no wait.
 ORDERS_SQL = """
-SELECT sku, min(on_date) FROM (
-  SELECT upper(btrim(master_item_no)) AS sku, created_time::date AS on_date
-  FROM coldlion.order_history_line WHERE upper(btrim(master_item_no)) = ANY(%(skus)s)
-  UNION ALL
-  SELECT upper(btrim(l.sku)), o.sent_po_date::date
-  FROM plm.production_order_line l JOIN plm.production_order o ON o.id = l.production_order_id
-  WHERE o.voided_at IS NULL AND upper(btrim(l.sku)) = ANY(%(skus)s)
-) x WHERE on_date IS NOT NULL GROUP BY sku
+SELECT upper(btrim(master_item_no)), min(created_time)::date
+FROM coldlion.order_history_line
+WHERE upper(btrim(master_item_no)) = ANY(%(skus)s) AND created_time IS NOT NULL
+GROUP BY 1
 """
 STAGE_DAYS_SQL = """
 SELECT l.key, s.name, d.scope_value, d.duration
@@ -358,7 +355,14 @@ def _quoted(entry: Any, passages: dict[str, dict[str, Any]], sku: str) -> dict[s
     # One line of a running list is about the items it names; a whole mail is about many.
     about = quote if passage["title"] else passage["text"]
     named = set(SKU_RE.findall(about.upper()))
-    return None if named and sku not in named and not LEFT_OUT_RE.search(about) else passage
+    left_out = LEFT_OUT_RE.search(about)
+    if named and sku not in named and not left_out:
+        return None
+    # "Only AAA is still pending" is no proof that AAA was sent.
+    ours = [part for part in re.split(r"[.;:!?](?=\s)|\bonly\b", about.upper()) if sku in part]
+    if ours and all(LEFT_OUT_RE.search(part) for part in ours):
+        return None
+    return passage
 
 
 def _shown_date(
@@ -459,7 +463,7 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
     # Only a customer's order excuses a wait, and only when our files came after it.
     # Asking the factory late is our own delay.
     ready, order = sample.approved, sample.ordered
-    if order and ready < order < sample.photos and (files is None or order <= files):
+    if order and files and ready < order <= files:
         ready = order
     wait = (ready - sample.approved).days
     spans = {
@@ -470,7 +474,10 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
         spans["files_sent"] = {
             "actual": max(0, (files - ready).days), "allowed": FILES_ALLOWED_DAYS,
         }
-        spans["factory"] = {"actual": (sample.photos - files).days, "allowed": making_allowed}
+        # Files sent before the approval: the wait for the approval is not the factory's.
+        spans["factory"] = {
+            "actual": (sample.photos - max(files, sample.approved)).days, "allowed": making_allowed,
+        }
     else:
         spans["cause_not_known"] = {
             "actual": (sample.photos - ready).days,
@@ -617,7 +624,7 @@ def _suggestion(step: str, by: str, name: str, spans: list[dict[str, int]]) -> s
     if middle <= allowed:
         return ""
     if step in ("files_sent", "our_revision"):
-        return f"Start sooner: this step usually takes {middle:g} days and should take {allowed}."
+        return f"Shorten this step: it usually takes {middle:g} days and no time is planned for it."
     if (step, by) not in (("factory", "product_type"), ("licensor_approval", "licensor")):
         return ""
     needed = actual[math.ceil(0.75 * len(actual)) - 1]

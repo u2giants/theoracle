@@ -40,7 +40,7 @@ def read(files: date | None = None, **over: Any) -> ls.Reading:
 
 def test_factory_over_its_days_is_named() -> None:
     verdict = ls.judge(sample(d(24)), read(d(4)), DAYS)
-    assert (verdict.step, verdict.late_days) == ("factory", 13)
+    assert (verdict.step, verdict.late_days) == ("factory", 14)
     assert verdict.spans["factory"] == {"actual": 20, "allowed": 6}
 
 
@@ -65,6 +65,15 @@ def test_waiting_for_an_order_is_not_lateness() -> None:
     # An order placed after our files excuses nothing.
     after = sample(d(8, 5), ordered=d(6, 5))
     assert ls.judge(after, read(d(2, 5)), DAYS).step == "files_sent"
+    # Without a files date nothing shows that the order held us up.
+    assert ls.judge(waited, read(None), DAYS).step == "cause_not_known"
+
+
+def test_files_sent_before_the_approval_do_not_charge_the_factory() -> None:
+    early = sample(d(24), approved=d(18), review_days=17)
+    verdict = ls.judge(early, read(d(2)), DAYS)
+    assert verdict.step == "licensor_approval"
+    assert verdict.spans["factory"] == {"actual": 6, "allowed": 6}
 
 
 def test_cause_is_not_known_without_a_files_date() -> None:
@@ -141,6 +150,8 @@ def test_a_line_about_other_items_proves_nothing_here() -> None:
     assert checked(other, "2026-03-04", "3.4.2026 Kim: files for") is None
     but_one = line("3.4.2026 Kim: all files, only BBB62MVZZ02 is still pending", d(4))
     assert checked(but_one, "2026-03-04", "3.4.2026 Kim: all files") == d(4)
+    ours = line(f"3.4.2026 Kim: all files, only {SKU} is still pending", d(4))
+    assert checked(ours, "2026-03-04", "3.4.2026 Kim: all files") is None
     both = line(f"3.4.2026 Kim: files for BBB62MVZZ02, {SKU}", d(4))
     assert checked(both, "2026-03-04", "3.4.2026 Kim: files for") == d(4)
 
