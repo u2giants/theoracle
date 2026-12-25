@@ -41,21 +41,43 @@ def read(files: date | None = None, **over: Any) -> ls.Reading:
 
 def test_factory_over_its_days_is_named() -> None:
     verdict = ls.judge(sample(d(24)), read(d(4)), DAYS)
-    assert (verdict.step, verdict.late_days) == ("factory", 14)
+    assert (verdict.step, verdict.late_days) == ("factory", 10)
     assert verdict.spans["factory"] == {"actual": 20, "allowed": 6}
 
 
-def test_unbudgeted_file_and_revision_days_are_shown_without_blame() -> None:
-    verdict = ls.judge(sample(d(28)), read(d(23)), DAYS)
-    assert verdict.step == "cause_not_known"
-    assert verdict.spans["files_sent"] == {"actual": 20}
+def test_files_sent_late_is_named_even_when_the_factory_was_fast() -> None:
+    assert ls.judge(sample(d(28)), read(d(23)), DAYS).step == "files_sent"
+
+
+def test_licensor_and_our_revision_are_named() -> None:
     slow = sample(d(24), approved=d(18))
     assert ls.judge(slow, read(d(18)), DAYS).step == "licensor_approval"
     ours = sample(d(24), approved=d(18), submissions=2,
                   reviews=[(d(1), d(3)), (d(17), d(18))], revisions=[(d(3), d(17))])
-    verdict = ls.judge(ours, read(d(18)), DAYS)
-    assert verdict.step == "cause_not_known"
-    assert verdict.spans["our_revision"] == {"actual": 14}
+    assert ls.judge(ours, read(d(18)), DAYS).step == "our_revision"
+
+
+def test_every_cause_the_owner_asked_about_can_be_named() -> None:
+    """Owner ruling 2026-12-24 (docs/owner-rulings.md, #2197): Oracle must say whether the
+    factory, the licensor or our own design files and changes held a sample up. Never answer
+    a review finding by removing one of these causes; change the allowed days instead."""
+    ours = sample(d(24), approved=d(18), submissions=2,
+                  reviews=[(d(1), d(3)), (d(17), d(18))], revisions=[(d(3), d(17))])
+    named = {
+        ls.judge(sample(d(24)), read(d(4)), DAYS).step,
+        ls.judge(sample(d(24), approved=d(18)), read(d(18)), DAYS).step,
+        ls.judge(sample(d(28)), read(d(23)), DAYS).step,
+        ls.judge(ours, read(d(18)), DAYS).step,
+    }
+    assert named == {"factory", "licensor_approval", "files_sent", "our_revision"}
+    assert named <= set(ls.STEP_WORDS)  # and each can be told to a person
+
+
+def test_files_within_the_agreed_days_are_shown_and_not_called_late() -> None:
+    sent = d(3) + timedelta(days=ls.FILES_ALLOWED_DAYS)
+    verdict = ls.judge(sample(d(24)), read(sent), DAYS)
+    assert verdict.step == "factory"
+    assert verdict.spans["files_sent"] == {"actual": 4, "allowed": 4}
 
 
 def test_on_time_is_not_late() -> None:
@@ -67,16 +89,16 @@ def test_waiting_for_an_order_is_not_lateness() -> None:
     assert ls.judge(waited, read(d(2, 5)), DAYS).step == "waiting_for_order"
     # An order placed after our files excuses nothing.
     after = sample(d(8, 5), ordered=d(6, 5))
-    assert ls.judge(after, read(d(2, 5)), DAYS).step == "cause_not_known"
+    assert ls.judge(after, read(d(2, 5)), DAYS).step == "files_sent"
     # Without a files date nothing shows that the order held us up.
     assert ls.judge(waited, read(None), DAYS).step == "cause_not_known"
 
 
-def test_early_files_do_not_prove_the_factory_started_before_approval() -> None:
+def test_files_sent_before_the_approval_start_the_factorys_time() -> None:
     beside = sample(d(24), approved=d(18))
     verdict = ls.judge(beside, read(d(2)), DAYS)
-    assert verdict.step == "cause_not_known"
-    assert verdict.spans["factory"] == {"actual": 6, "allowed": 6}
+    assert verdict.step == "factory"
+    assert verdict.spans["factory"] == {"actual": 22, "allowed": 6}
     assert verdict.spans["licensor_approval"]["actual"] == 1  # only until our files went out
     # The same slow approval is the cause when our files waited for it.
     assert ls.judge(beside, read(d(18)), DAYS).step == "licensor_approval"
@@ -86,8 +108,8 @@ def test_our_changes_after_the_files_are_not_the_factorys_days() -> None:
     changed = sample(d(24), approved=d(20), submissions=2,
                      reviews=[(d(1), d(4)), (d(19), d(20))], revisions=[(d(4), d(19))])
     verdict = ls.judge(changed, read(d(2)), DAYS)
-    assert verdict.step == "cause_not_known"
-    assert verdict.spans["factory"]["actual"] == 4
+    assert verdict.step == "our_revision"
+    assert verdict.spans["factory"]["actual"] == 7
 
 
 def test_photos_before_the_approval_never_blame_the_licensor() -> None:
@@ -96,7 +118,7 @@ def test_photos_before_the_approval_never_blame_the_licensor() -> None:
         ("Concept Approved", d(30), "Marvel"),
     ])
     assert built is not None and (built.approved, built.licensor) == (d(30), "MARVEL")
-    assert ls.judge(built, read(d(3)), DAYS).step == "cause_not_known"
+    assert ls.judge(built, read(d(3)), DAYS).step == "factory"
     assert ls.judge(built, read(None), DAYS).step == "cause_not_known"
 
 
@@ -190,8 +212,8 @@ def test_short_quote_cannot_hide_pending_item_in_full_mail() -> None:
 
 def test_designflows_own_files_date_wins_over_the_mail() -> None:
     recorded = sample(d(24), files_sent=d(20))
-    assert ls.judge(recorded, read(d(4)), DAYS).step == "cause_not_known"
-    assert ls.judge(recorded, read(None), DAYS).step == "cause_not_known"
+    assert ls.judge(recorded, read(d(4)), DAYS).step == "files_sent"
+    assert ls.judge(recorded, read(None), DAYS).step == "files_sent"
 
 
 def test_unlisted_product_type_and_reason_are_dropped() -> None:

@@ -53,6 +53,10 @@ MAX_LINES = 150
 MAX_LINE_CHARS = 600
 MAX_PASSAGES = 6
 MAX_PASSAGE_CHARS = 1500
+# Days we may take to send our files once the design is approved. DesignFlow plans none.
+# Agreed for now (#2197): up to 4 days is shown and not called late, more is late, because
+# the owner asked for this cause by name. One number to change when he rules on it.
+FILES_ALLOWED_DAYS = 4
 MIN_BATCHES = 5  # fewer says nothing about how a step usually runs
 
 SUBMITTED = ("Concept Submitted", "Concept Resubmitted")
@@ -481,8 +485,8 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
     if order and files and ready < order <= files:
         ready = order
     wait = (ready - sample.approved).days
-    # Early files do not establish whether sampling started or awaited approval.
-    # Leave the overlap unattributed.
+    # Files sent, or photos taken, before the approval: sampling ran beside it, so the
+    # licensor's days held up nothing after our files went out.
     beside = sample.approved > min(files or sample.photos, sample.photos)
     held = (files or sample.submitted) if beside else sample.approved
     spans = {
@@ -490,34 +494,33 @@ def judge(sample: Sample, reading: Reading, days: StageDays) -> Verdict:
             "actual": _days(sample.reviews, sample.submitted, held), "allowed": review_allowed,
         },
         "our_revision": {
-            "actual": _days(sample.revisions, sample.submitted, sample.photos),
+            "actual": _days(sample.revisions, sample.submitted, sample.photos), "allowed": 0,
         },
     }
     if files:
         spans["files_sent"] = {
-            "actual": max(0, (files - ready).days),
+            "actual": max(0, (files - ready).days), "allowed": FILES_ALLOWED_DAYS,
         }
-        start = max(files, sample.approved)
+        # Days we spent changing the design after the files went out are not the factory's.
+        changing = _days(sample.revisions, files, sample.photos)
         spans["factory"] = {
-            "actual": max(0, (sample.photos - start).days), "allowed": making_allowed,
+            "actual": (sample.photos - files).days - changing, "allowed": making_allowed,
         }
     else:
         spans["cause_not_known"] = {
             "actual": (sample.photos - (sample.submitted if beside else ready)).days,
-            "allowed": making_allowed,
+            "allowed": FILES_ALLOWED_DAYS + making_allowed,
         }
-    # DesignFlow budgets only review and sampling. Show other elapsed time,
-    # but never rank it against an invented deadline.
-    allowed = review_allowed + making_allowed
+    allowed = review_allowed + FILES_ALLOWED_DAYS + making_allowed
     total = (sample.photos - sample.submitted).days
     if total <= allowed:
         return Verdict("on_time", total - allowed, spans)
     if total - wait <= allowed:
         return Verdict("waiting_for_order", total - wait - allowed, spans)
-    over = {step: s["actual"] - s["allowed"] for step, s in spans.items() if "allowed" in s}
+    over = {step: s["actual"] - s["allowed"] for step, s in spans.items()}
     worst = max(over, key=lambda step: over[step])
     # Days no recorded step covers, such as an approved design opened again.
-    unseen = total - wait - sum(spans[step]["actual"] for step in over)
+    unseen = total - wait - sum(s["actual"] for s in spans.values())
     step = worst if over[worst] > max(0, unseen) else "cause_not_known"
     return Verdict(step, total - wait - allowed, spans)
 
@@ -635,6 +638,8 @@ def refresh_late_samples(settings: Settings | None = None) -> dict[str, int]:
 
 STEP_WORDS = {
     "licensor_approval": "the licensor's approval",
+    "our_revision": "our revision after the licensor asked for changes",
+    "files_sent": "sending our design files to the factory",
     "factory": "making the sample at the factory",
 }
 
@@ -646,6 +651,8 @@ def _suggestion(step: str, by: str, name: str, spans: list[dict[str, int]]) -> s
     middle = statistics.median(actual)
     if middle <= allowed:
         return ""
+    if step in ("files_sent", "our_revision"):
+        return f"Shorten this step: it usually takes {middle:g} days, against {allowed}."
     if (step, by) not in (("factory", "product_type"), ("licensor_approval", "licensor")):
         return ""
     needed = actual[math.ceil(0.75 * len(actual)) - 1]
