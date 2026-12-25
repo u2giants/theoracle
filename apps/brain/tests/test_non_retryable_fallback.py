@@ -139,6 +139,14 @@ def test_pop_admin_fallback_precedes_builtin(monkeypatch: pytest.MonkeyPatch) ->
     )
 
 
+def test_no_builtin_backup_is_a_retired_model() -> None:
+    from brain import seats
+
+    tables = [*seats._STAGE_RUNNER_UPS.values(), seats._GENERIC_RUNNER_UPS]
+    named = {name for table in tables for pair in table.items() for name in pair}
+    assert not [name for name in named if name.endswith("muse-spark-1.3-contributor")]
+
+
 @pytest.mark.parametrize("status", [400, 401, 403, 404])
 def test_embeddings_do_not_retry_non_retryable_http(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     calls = 0

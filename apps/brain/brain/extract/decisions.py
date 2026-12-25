@@ -33,7 +33,7 @@ import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import find_quote
@@ -55,7 +55,7 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "decision_extrac
 KINDS = ("decision", "approval", "exception", "override")
 ELIGIBLE_PASSAGE_KINDS = ("process", "responsibility", "rule")
 # Use the same PostgreSQL predicate for extraction and chain healing.
-_ELIGIBLE_CHUNK_SQL = "(c.passage_kind = ANY(%s) OR c.text ~* %s)"
+_ELIGIBLE_CHUNK_SQL = f"({PASSAGE_KIND_SQL} = ANY(%s) OR c.text ~* %s)"
 _MENTION_PATTERN = (
     r"\m(decid\w*|decisions?|approv\w*|exceptions?|overrid\w*|waiv(e\w*|ing)|"
     r"sign(ed)?[- ]?off)\M"
@@ -495,7 +495,7 @@ def _load_source(conn: Any, source_id: str) -> SourceInfo | None:
 def eligible_chunks(conn: Any, source_id: str, p_hash: str) -> list[ChunkRow]:
     """Map-eligible chunks worth asking, not yet done under this prompt."""
     rows = conn.execute(
-        "SELECT c.id::text, c.text, c.locator, c.passage_kind FROM cmap.chunk c "
+        f"SELECT c.id::text, c.text, c.locator, {PASSAGE_KIND_SQL} FROM cmap.chunk c "
         f"WHERE c.source_id = %s AND {_ELIGIBLE_CHUNK_SQL} "
         "AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
         "  WHERE e.chunk_id = c.id AND e.stage = 'decision' AND e.prompt_hash = %s) "

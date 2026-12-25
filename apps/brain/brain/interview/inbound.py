@@ -589,7 +589,7 @@ def handle_inbound(
                 "employee_id": employee_id,
             }
         paused = conn.execute(
-            "SELECT COALESCE(bool_or(interviews_paused), false) FROM cmap.employee_flags "
+            "SELECT COALESCE(bool_or(interviews_paused), true) FROM cmap.employee_flags "
             "WHERE employee_id = %s",
             (employee_id,),
         ).fetchone()[0]

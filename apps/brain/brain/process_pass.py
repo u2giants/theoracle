@@ -39,7 +39,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
-from brain.db import get_pool
+from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.extract.normalize import normalize_name
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
@@ -221,8 +221,8 @@ def _load_chunks(
     conn: Any, source_id: str
 ) -> list[tuple[str, int, str, str | None, dict[str, Any]]]:
     rows = conn.execute(
-        "SELECT id::text, ordinal, text, passage_kind, locator "
-        "FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
+        f"SELECT id::text, ordinal, text, {PASSAGE_KIND_SQL}, locator "
+        "FROM cmap.chunk c WHERE source_id = %s ORDER BY ordinal",
         (source_id,),
     ).fetchall()
     return [(str(r[0]), int(r[1]), str(r[2]), r[3], r[4] or {}) for r in rows]
@@ -1090,7 +1090,7 @@ def _pending_source_ids(
         "SELECT s.id::text FROM cmap.source s "
         "WHERE (s.read_notes->'process_pass'->>'prompt_hash' IS DISTINCT FROM %s) "
         "AND (EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
-        "      AND (c.passage_kind = 'process' OR c.locator->>'visual' = 'true'))) "
+        f"      AND ({PASSAGE_KIND_SQL} = 'process' OR c.locator->>'visual' = 'true'))) "
         f"{filter_sql} ORDER BY s.created_at",
         params,
     ).fetchall()
