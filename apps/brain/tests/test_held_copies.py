@@ -11,7 +11,9 @@ import httpx
 import pytest
 
 from brain import storage as storage_mod
+from brain.db import run_sql
 from brain.intake import collect, held_copies, ingest, mail_copies
+from brain.migrate import SQL_DIR
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
 PRIVATE = ("Priya", "zebra", "example.test", "box-", "secret-host", "Subjectline")
@@ -697,6 +699,8 @@ def test_a_later_source_does_not_prove_the_earlier_one(
 
 def test_the_queries_do_not_read_whole_tables(db: Any) -> None:
     """#2271: both ran into the time limit on the live database."""
+    # Start-up leaves CONCURRENTLY files to a background step; build it here.
+    run_sql(SQL_DIR / "149_mail_occurrence_every_copy_index.sql")
 
     def plan(sql: str, params: Any) -> str:
         rows = db.execute("EXPLAIN " + sql, params).fetchall()
