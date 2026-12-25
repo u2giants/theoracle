@@ -391,7 +391,7 @@ def test_communities_queues_recommend(monkeypatch: pytest.MonkeyPatch, db: Any) 
     """The ``recommend`` job runs after ``communities`` and deduplicates queued copies."""
     from brain.graph import communities as communities_mod
 
-    monkeypatch.setattr(communities_mod, "run_communities", lambda: {"reports": 0})
+    monkeypatch.setattr(communities_mod, "run_communities", lambda **_: {"reports": 0})
     communities_mod.handle_communities({"id": None})
     communities_mod.handle_communities({"id": None})
     rows = db.execute("SELECT id, state FROM cmap.job WHERE kind = 'recommend'").fetchall()

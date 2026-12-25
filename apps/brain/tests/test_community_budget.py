@@ -23,15 +23,18 @@ def test_partial_chunk_preserves_reserve():
 )
 def test_continuation_requires_progress(monkeypatch, completed, remaining, prior, continues):
     stats = {"l0_completed": completed, "l0_deferred": remaining, "l0_remaining": remaining}
-    monkeypatch.setattr(communities, "run_communities", lambda: stats)
+    monkeypatch.setattr(communities, "run_communities", lambda **_: stats)
     monkeypatch.setattr(communities, "get_pool", MagicMock())
     queue = MagicMock()
     monkeypatch.setattr(communities, "_enqueue_communities", queue)
     recommend = MagicMock()
     monkeypatch.setattr(communities, "_enqueue_recommend", recommend)
-    communities.handle_communities({"id": "source", "payload": {"l0_remaining": prior}})
+    payload = {"l0_remaining": prior, "build_since": "2026-01-01"}
+    communities.handle_communities({"id": "source", "payload": payload})
     if continues:
-        queue.assert_called_once_with({"continuation_of": "source", "l0_remaining": remaining})
+        queue.assert_called_once_with(
+            {"continuation_of": "source", "l0_remaining": remaining, "build_since": "2026-01-01"}
+        )
     else:
         queue.assert_not_called()
     recommend.assert_called_once_with()
