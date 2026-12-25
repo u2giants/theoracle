@@ -81,6 +81,18 @@ class Cut(NamedTuple):
     lines: int  # how many lines were removed
 
 
+def with_title(turns: list[Turn], title: str | None) -> list[Turn]:
+    """The subject or task name goes first, so it is checked with the rest."""
+    return [{"speaker": "Subject", "text": title}, *turns] if title else turns
+
+
+def split_title(turns: list[Turn]) -> tuple[str | None, list[Turn]]:
+    """What is left of the title, and the messages."""
+    if turns and "timestamp" not in turns[0]:
+        return turns[0]["text"], turns[1:]
+    return None, turns
+
+
 def _lines(turns: list[Turn]) -> list[tuple[int, int, str]]:
     """Every sentence with its turn and its line inside that turn."""
     return [
@@ -110,14 +122,16 @@ def questions(turns: list[Turn], origin: str) -> list[Question]:
 
 
 def _marks(reply: str, question: Question) -> Marks:
+    marks: Marks = {}
     try:
-        return {
-            line: str(item.get("kind") or "other")
-            for item in parse_json_reply(reply)["private"]
-            for line in range(
-                max(question.first, int(item["first"])), min(question.last, int(item["last"])) + 1
-            )
-        }
+        for item in parse_json_reply(reply)["private"]:
+            first, last = int(item["first"]), int(item["last"])
+            if not question.first - CONTEXT_LINES <= first <= last <= question.last + CONTEXT_LINES:
+                raise ValueError
+            # A marked context line belongs to the question before or after.
+            for line in range(max(question.first, first), min(question.last, last) + 1):
+                marks[line] = str(item.get("kind") or "other")
+        return marks
     except (ValueError, KeyError, TypeError, AttributeError):
         # Not chained: the original error may quote the reply.
         raise UnusableReplyError("the private-talk check gave no usable reply") from None
@@ -186,7 +200,7 @@ def cut(turns: list[Turn], asked: list[Question], answers: dict[str, Marks]) -> 
                 continue
             turn = {**turn, "text": text}
         out.append(turn)
-    if not any(re.search(r"\w", _FILE_NOTE.sub("", turn["text"] or "")) for turn in out):
+    if not any(re.search(r"\w", _FILE_NOTE.sub("", turn["text"] or "")) for turn in split_title(out)[1]):
         out = []
     return Cut(out, len(gone))
 
@@ -210,8 +224,7 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
     """
     cfg = get_settings()
     if not stage_model(cfg, "flat"):
-        logger.warning("private-talk check skipped: no model is set for stage flat")
-        return Cut(turns, 0)
+        raise PrivateTalkError("no model is set for stage flat")
     asked = questions(turns, origin)
     answers = kept_answers(conn, asked)
     missing = [q for q in asked if q.sha not in answers]
@@ -245,7 +258,7 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
 
 
 _STORED_SQL = (
-    "SELECT id::text, origin, thread_key, COALESCE(ended_at, started_at, updated_at) "
+    "SELECT id::text, origin, thread_key, COALESCE(ended_at, started_at, updated_at), title "
     "FROM cmap.intake_thread WHERE verdict = 'kept' AND source_id IS NOT NULL "
     "AND (%(at)s::timestamptz IS NULL OR "
     "(COALESCE(ended_at, started_at, updated_at), id) < (%(at)s::timestamptz, %(id)s::uuid)) "
@@ -300,7 +313,7 @@ def check_stored(cfg: Settings, state: dict[str, Any], render: Render) -> dict[s
                 threads = conn.execute(_STORED_SQL, {"at": at, "id": last, "n": size}).fetchall()
                 if not threads:
                     return finish("done")
-                read = [(t, render(conn, t[1], t[2])) for t in threads]
+                read = [(t, with_title(render(conn, t[1], t[2]), t[4])) for t in threads]
                 asked = {t[0]: questions(turns, t[1]) for t, turns in read}
                 every = {q.sha: q for found in asked.values() for q in found}
                 answers = kept_answers(conn, list(every.values()))

@@ -117,6 +117,24 @@ def test_the_month_has_a_limit(
     db.rollback()
 
 
+def test_line_numbers_that_cannot_be_right_are_no_answer() -> None:
+    question = private_talk.Question("s", "p", 40, 79)
+    for first, last in ((60, 50), (5, 9), (100, 120)):
+        reply = json.dumps({"private": [{"first": first, "last": last}]})
+        with pytest.raises(private_talk.UnusableReplyError):
+            private_talk._marks(reply, question)
+    # A context line is judged by the neighbouring question.
+    reply = json.dumps({"private": [{"first": 38, "last": 40, "kind": "pay"}]})
+    assert private_talk._marks(reply, question) == {40: "pay"}
+
+
+def test_without_a_model_nothing_passes(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(private_talk, "stage_model", lambda *_a: None)
+    with pytest.raises(PrivateTalkError):
+        drop_private(db, _turns("PO 4471"), "email")
+    db.rollback()
+
+
 @pytest.fixture()
 def chat(db: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[bytes]]:
     key = f"synthetic-{uuid4()}"
@@ -182,6 +200,23 @@ def test_a_stored_chat_gets_a_clean_version_and_the_old_one_is_withdrawn(
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
     live = "SELECT count(*) FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL"
     assert db.execute(live, (key,)).fetchone()[0] == 2
+    db.rollback()
+
+
+def test_a_private_subject_goes_and_a_business_one_stays(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, _ = chat
+    _since(db, "-infinity")
+    titles = "SELECT title FROM cmap.source WHERE external_ref = %s ORDER BY title"
+    ingest.ingest_thread(db, "teams_chat", key, "PO 4471", T0)
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, raw, "
+        "content_hash) VALUES ('teams_chat', %s, %s, %s, 'It shipped', '{}', 'h')",
+        (f"{key}-2", key, T0),
+    )
+    ingest.ingest_thread(db, "teams_chat", key, PRIVATE, T0)
+    assert db.execute(titles, (key,)).fetchall() == [("PO 4471",), ("teams_chat thread",)]
     db.rollback()
 
 

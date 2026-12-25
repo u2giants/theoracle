@@ -39,7 +39,7 @@ from brain.db import get_pool, insert_job
 from brain.intake.clean import _SECRET, thread_evidence
 from brain.intake.gate import gate_pending_threads, without_erased_quotes
 from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
-from brain.intake.private_talk import applies, drop_private
+from brain.intake.private_talk import applies, drop_private, split_title, with_title
 from brain.intake.retract import (
     lock_intake_source_changes,
     retract_or_delete_source_data,
@@ -420,7 +420,9 @@ def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
         retract_or_delete_source_data(conn, [row[0] for row in live])
 
 
-def _ask_ahead(conn: Any, origin: str, key: str, now: datetime) -> bool | None:
+def _ask_ahead(
+    conn: Any, origin: str, key: str, title: str | None, now: datetime
+) -> bool | None:
     """Ask what both checks need before the lock is taken; the answers are kept.
 
     Returns whether the conversation gets the private-talk check, or None when
@@ -432,7 +434,7 @@ def _ask_ahead(conn: Any, origin: str, key: str, now: datetime) -> bool | None:
     if not applies(conn, origin, [r["collected_at"] for r in rows]):
         return False
     turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
-    return None if drop_private(conn, turns, origin) is None else True
+    return None if drop_private(conn, with_title(turns, title), origin) is None else True
 
 
 def _settle_versions(conn: Any, origin: str, key: str, source_id: str, cut_lines: int) -> None:
@@ -531,7 +533,7 @@ def ingest_thread(
     outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted' or 'capped'.
     """
     messages = origin in ("email", "teams_chat")
-    check_private = _ask_ahead(conn, origin, key, now)
+    check_private = _ask_ahead(conn, origin, key, title, now)
     if check_private is None:
         return "capped", 0
     lock_intake_source_changes(conn)
@@ -551,10 +553,11 @@ def ingest_thread(
     turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
     cut_lines = 0
     if check_private:
-        private = drop_private(conn, turns, origin)
+        private = drop_private(conn, with_title(turns, title), origin)
         if private is None:
             return "capped", 0
-        turns, cut_lines = private
+        cut_lines = private.lines
+        title, turns = split_title(private.turns)
         if not turns:
             _withdraw_uncut(conn, origin, key, None)
             return "empty", 0

@@ -1,5 +1,5 @@
 ---
-summary: "Finding private talk in email and Teams chats: the rule that does not mistake a repaid work cost for pay, tested on Muse Ember 1.1 and on its backup GLM-5.3 Flash."
+summary: "The rule that finds private talk in email and chats without mistaking a repaid work cost for pay, on Muse Ember 1.1 and GLM-5.3 Flash."
 kind: decision
 status: current
 read-when: changing the private-talk rule for messages, its model or its backup
