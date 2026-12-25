@@ -824,7 +824,7 @@ def test_one_bad_document_does_not_stop_the_process_pass(
         db.execute(
             "UPDATE cmap.source SET created_at = now() - make_interval(hours => %s) "
             "WHERE title = %s",
-            (10 - n, f"flows turn-{n}"),
+            (n + 1, f"flows turn-{n}"),  # the newest is read first
         )
     db.commit()
     bad = {"0"}
@@ -907,6 +907,15 @@ def test_the_sweep_takes_flowcharts_and_texts_that_name_a_process_and_steps(db: 
         return {str(row[0]) for row in rows}
 
     assert titles() == {"flows whole", "flows chart"}
+    # A file sent with a message is read only once it passed the private-paper check.
+    for check in (None, "private", "passed"):
+        db.execute(
+            "UPDATE cmap.source SET origin = 'email', provider_item_type = 'attachment', "
+            "file_check = %s WHERE id = %s",
+            (check, chart),
+        )
+        shown = {"flows chart"} if check == "passed" else set()
+        assert titles() == {"flows whole"} | shown and titles(chart) == shown
     assert titles(chart) == {"flows chart"} and titles(table) == set()
     context = process_pass_mod._load_context(db, chart)
     assert context.flow_bearing and '"Ask" -> b "Approve"' in context.outline
@@ -931,13 +940,14 @@ def test_a_sweep_that_leaves_documents_queues_the_next(
         ).fetchone()[0]
         db.commit()
         handle_process_pass({"id": job_id, "payload": payload})
-        waiting = db.execute(
-            "SELECT count(*) FROM cmap.job WHERE kind = 'process_pass' AND state = 'queued'"
-        ).fetchone()[0]
+        queued = db.execute(
+            "SELECT payload FROM cmap.job WHERE kind = 'process_pass' AND state = 'queued'"
+        ).fetchall()
+        assert all(row[0].get("runs_per_day") == payload.get("runs_per_day") for row in queued)
         db.execute("DELETE FROM cmap.job WHERE state = 'queued'")
         db.execute("UPDATE cmap.job SET state = 'done' WHERE state = 'running'")
         db.commit()
-        return int(waiting)
+        return len(queued)
 
     assert run({"limit": 20}) == 0  # a check of a few stays a check
     assert run({"source_id": "x"}) == 0
@@ -948,5 +958,7 @@ def test_a_sweep_that_leaves_documents_queues_the_next(
     result.update(left=0)
     assert run({}) == 0
     result.update(left=5)
-    # The fifth sweep of the day queues no other.
+    # The fifth sweep of the day queues no other, unless its job allows more.
     assert run({}) == 0
+    assert run({"runs_per_day": 7}) == 1
+    assert run({"runs_per_day": 7}) == 0

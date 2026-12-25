@@ -55,8 +55,15 @@ MAX_TOKENS = 8000
 # One run's documents; the job's payload may set another ``limit``. The rest waits
 # for the next run, so a backlog never becomes one very long or costly job.
 MAX_SOURCES_PER_RUN = 100
-# While documents are left, a run queues the next one, so many times a day.
+# While documents are left, a run queues the next one, so many times a day. A
+# job's payload may set another ``runs_per_day``; the next one takes it over.
 MAX_RUNS_PER_DAY = 5
+# A process is shown to everyone, so a file sent along with a message is read only
+# once it passed the private-paper check, whatever the switch in ``checked_file_sql``.
+PASSED_FILE_SQL = (
+    "(s.provider_item_type IS DISTINCT FROM 'attachment' "
+    "OR s.file_check IS NOT DISTINCT FROM 'passed')"
+)
 # So many failed calls in a row: the provider refuses, it is not the document.
 MAX_FAILURES_IN_A_ROW = 3
 # Drop reasons counted per source in ``read_notes['process_pass']`` (plan E2,
@@ -1126,7 +1133,7 @@ def _pending_source_ids(
     vis_sql, _ = source_visible_sql("s")
     pending = (
         "(s.read_notes->'process_pass'->>'prompt_hash' IS DISTINCT FROM %s) "
-        f"AND {vis_sql}"
+        f"AND {vis_sql} AND {PASSED_FILE_SQL}"
     )
     if source_id:
         rows = conn.execute(
@@ -1155,9 +1162,10 @@ def _pending_source_ids(
             ") SELECT s.id::text FROM cmap.source s JOIN bearing b ON b.source_id = s.id "
             "LEFT JOIN named n ON n.source_id = s.id "
             f"WHERE {pending} AND (b.flowchart OR n.source_id IS NOT NULL) "
-            # One that failed last time goes last, so it never blocks the others.
+            # Newest first: the first source of a flow gives it its title. One that
+            # failed last time goes last, so it never blocks the others.
             "ORDER BY s.read_notes->'process_pass'->>'status' IS NOT DISTINCT FROM 'failed', "
-            "s.created_at",
+            "COALESCE(s.effective_date::timestamptz, s.created_at) DESC, s.id",
             (prompt_hash,),
         ).fetchall()
     return [str(row[0]) for row in rows]
@@ -1193,6 +1201,10 @@ def run_process_pass(
         # Load, then release the connection before the model call: holding it
         # idle in transaction across the call starved the shared pool (#768).
         with get_pool().connection() as conn:
+            # The list can be many minutes old: ask again before the words go out.
+            if not _pending_source_ids(conn, prompt_hash, target):
+                conn.commit()
+                continue
             context = _load_context(conn, target)
             conn.commit()
         if not context.flow_bearing:
@@ -1277,7 +1289,7 @@ def handle_process_pass(job: dict[str, Any]) -> None:
     """Job ``process_pass``: one source (``source_id``) or the whole sweep.
 
     A sweep that leaves documents queues the next one; not after a failed call,
-    not when its payload sets a ``limit``, and at most ``MAX_RUNS_PER_DAY`` a day.
+    not when its payload sets a ``limit``, and at most ``runs_per_day`` in 24 hours.
     """
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "") or None
@@ -1300,7 +1312,10 @@ def handle_process_pass(job: dict[str, Any]) -> None:
                     "WHERE kind = 'process_pass' AND NOT payload ? 'source_id' "
                     "AND created_at > now() - interval '1 day'"
                 ).fetchone()
-                if runs < MAX_RUNS_PER_DAY and not waiting:
-                    insert_job(conn, "process_pass", {})
+                per_day = payload.get("runs_per_day")
+                if runs < int(per_day or MAX_RUNS_PER_DAY) and not waiting:
+                    insert_job(
+                        conn, "process_pass", {"runs_per_day": per_day} if per_day else {}
+                    )
             conn.commit()
     logger.info("process_pass job=%s stats=%s", job_id, stats)
