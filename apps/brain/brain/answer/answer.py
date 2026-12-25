@@ -103,10 +103,9 @@ from brain.item_journey import (
     item_trace_items,
     journey_items,
 )
-from brain.lang import is_cjk
 from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
-from brain.mail_privacy import withheld_ids
+from brain.own_words import Texts, codes, copies, folded, withheld_texts
 from brain.questions import answering
 from brain.scoring import (
     effective_authority_multiplier,
@@ -116,7 +115,7 @@ from brain.scoring import (
 )
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.text_util import count_units, fold_key, sentence_slices, simplified_fold
+from brain.text_util import count_units, fold_key, sentence_slices
 from brain.versions import superseded_source_ids
 from brain.visibility import source_visible_sql
 
@@ -804,66 +803,18 @@ def _check_calculations(
     return ok, failed
 
 
-# This many ordinary words in a row shared with a withheld source is a copy.
-COPIED_WORDS = 6
-_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
-_FOLD_BREAK = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
 LEFT_OUT = "A detail was left out: it could only be given in a private message's own words."
 
 
-def _words(text: str) -> list[str]:
-    """Whitespace words, with every CJK character a word of its own."""
-    return "".join(f" {ch} " if is_cjk(ch) else ch for ch in text).split()
+def _copied(sentence: str, withheld: Texts, shown: Texts) -> bool:
+    return copies(_MARKER.sub("", sentence), withheld, shown)
 
 
-def _folded(text: str) -> str:
-    """``fold_key`` split into words, fast enough for a 9 MB spreadsheet."""
-    plain = simplified_fold(text.casefold().replace("'", "").replace("’", ""))
-    return f" {_FOLD_BREAK.sub(' ', _CJK_CHAR.sub(' \\g<0> ', plain)).strip()} "
+def _codes(sentence: str) -> set[str]:
+    return codes(_MARKER.sub("", sentence))
 
 
-def _ordinary(word: str) -> float:
-    """What a word adds to a copied run: names, numbers and codes add nothing."""
-    if is_cjk(word[0]):
-        return 0.5
-    letters = [ch for ch in word if ch.isalnum()]
-    if not letters or any(ch.isdigit() for ch in letters):
-        return 0
-    return letters[0].islower() or (len(letters) > 1 and word.isupper())
-
-
-def _copies(text: str, withheld: str, shown: str) -> bool:
-    """Whether ``text`` repeats a long run of a withheld source word for word.
-
-    ``withheld`` and ``shown`` are folded texts; words an open source also says
-    may be repeated.
-    """
-    if not withheld:
-        return False
-    words = [(_folded(w).strip(), _ordinary(w)) for w in _words(_MARKER.sub("", text))]
-    words = [item for item in words if item[0]]
-    for start in range(len(words)):
-        total = 0.0
-        for end in range(start, len(words)):
-            total += words[end][1]
-            if total >= COPIED_WORDS:
-                run = f" {' '.join(word for word, _ in words[start : end + 1])} "
-                if run in withheld and run not in shown:
-                    return True
-                break
-    return False
-
-
-def _codes(text: str) -> set[str]:
-    """The numbers, dates and codes a sentence states, without its markers."""
-    return {
-        word.casefold()
-        for word in re.findall(r"\w+(?:[-./,:]\w+)*", _MARKER.sub("", text))
-        if any(ch.isdigit() for ch in word)
-    }
-
-
-def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tuple[str, str]:
+def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tuple[Texts, Texts]:
     """Folded raw text of the withheld sources, and the quotes of open ones.
 
     A cited source counts whole, not only its quote; of the others, the passages
@@ -879,23 +830,13 @@ def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tupl
         with contextlib.suppress(ValueError):
             ids.add(str(uuid.UUID(str(cite.get("source_id") or ""))))
     if not ids and not passages:
-        return "", ""
+        return (), ()
     with get_pool().connection() as conn:
-        hidden, hidden_passages = withheld_ids(conn, ids, passages)
-        rows = (
-            conn.execute(
-                "SELECT text FROM cmap.chunk WHERE source_id = ANY(%s::uuid[]) "
-                "UNION SELECT text FROM cmap.chunk WHERE id = ANY(%s::uuid[])",
-                (sorted(ids & hidden.keys()), sorted(hidden_passages)),
-            ).fetchall()
-            if hidden
-            else []
-        )
+        withheld, hidden = withheld_texts(conn, ids, passages)
     shown = [
         str(c.get("quote") or "") for c in citations if str(c.get("source_id")) not in hidden
     ]
-    # "|" keeps a run from spanning two passages.
-    return "|".join(_folded(str(row[0])) for row in rows), "|".join(map(_folded, shown))
+    return tuple(withheld), tuple(map(folded, shown))
 
 
 def _verify_support(
@@ -919,7 +860,7 @@ def _verify_support_inner(
     copied = {
         index
         for index, (sentence, _separator) in enumerate(slices)
-        if _copies(sentence, withheld, shown)
+        if _copied(sentence, withheld, shown)
     }
     calc_ok, calc_failed = _check_calculations(slices, usage)
     verified_at = datetime.now(UTC).isoformat()
@@ -966,7 +907,7 @@ def _verify_support_inner(
                 continue
             if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
                 continue
-            if _copies(rewritten, withheld, shown):
+            if _copied(rewritten, withheld, shown):
                 continue
             # Only its wording was wrong, so every number and code must survive.
             if verdicts.get(index) == "supported" and not (
@@ -983,6 +924,23 @@ def _verify_support_inner(
     pieces: list[str] = []
     dropped = 0
     kept_calc_ids: list[str] = []
+    # A calculation whose sources cannot be shown takes its sentence with it.
+    calc_ids = {index: calc.CALC_MARKER.findall(slices[index][0]) for index in sorted(calc_ok)}
+    references = (
+        {
+            item["id"]: item
+            for item in _build_calculation_references(
+                [cid for ids in calc_ids.values() for cid in ids],
+                verified_at,
+                calc.visible_source_ids(_EMPLOYEE_ID.get()),
+            )
+        }
+        if calc_ids
+        else {}
+    )
+    unshown = {index for index, ids in calc_ids.items() if not references.keys() >= set(ids)}
+    calc_ok -= unshown
+    calc_failed |= unshown
     unknowns = list(result.get("unknowns") or [])
     if calc_failed:
         unknowns = ["Could not verify a calculation."]
@@ -1032,17 +990,11 @@ def _verify_support_inner(
             f"the remaining details.\n\n{verified_md}"
         )
     result["answer_md"] = verified_md
-    result["calculations"] = (
-        _build_calculation_references(
-            kept_calc_ids, verified_at, calc.visible_source_ids(_EMPLOYEE_ID.get())
-        )
-        if kept_calc_ids
-        else []
-    )
+    result["calculations"] = [references[cid] for cid in dict.fromkeys(kept_calc_ids)]
     result["supported_share"] = supported_share_of(verified_md, result["citations"])
     result["unknowns"] = list(
         dict.fromkeys(
-            LEFT_OUT if _copies(str(item), withheld, shown) else item for item in unknowns
+            LEFT_OUT if _copied(str(item), withheld, shown) else item for item in unknowns
         )
     )
     usage["support_calls"] = (

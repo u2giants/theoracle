@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -171,6 +172,19 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
     return bool(captured)
 
 
+def same_text(a: str | None, b: str | None) -> bool:
+    """True when two copies read the same, whatever address each link leads to.
+
+    Bulk senders give every recipient their own tracking address for one link
+    (#2271). A link that only one copy has is still a difference.
+    """
+    first, second = (
+        " ".join(re.sub(r"https?://[^\s<>\"]+", "<link>", text or "", flags=re.I).split())
+        for text in (a, b)
+    )
+    return first == second
+
+
 def record_occurrence(
     conn: Any,
     *,
@@ -226,10 +240,15 @@ def record_occurrence(
         return item_id
     # Contradictory sender or material body variant: keep, but restricted review.
     # Cleaning may have shortened body_text. Compare provider replies when available.
-    if original is not None:
-        have_hash = hashlib.sha256(original.replace("\r\n", "\n").strip().encode()).hexdigest()
-    different_history = history is not None and raw.get("body") is not None and history != raw["body"]
-    conflict = different_history or (have_hash != digest) or (
+    different_text = (
+        not same_text(original, body_text) if original is not None else have_hash != digest
+    )
+    different_history = (
+        history is not None
+        and raw.get("body") is not None
+        and not same_text(history.get("content"), raw["body"].get("content"))
+    )
+    conflict = different_history or different_text or (
         sender and have_sender and have_sender != sender.lower()
     )
     if conflict:

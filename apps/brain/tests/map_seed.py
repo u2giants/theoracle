@@ -492,13 +492,14 @@ def seed_recommendations(db: Any) -> dict[str, Any]:
             "owner_role": "Licensing Manager",
         }
         db.execute(
-            "INSERT INTO cmap.recommendation (problem, explanations, options, experiment) "
-            "VALUES (%s, %s, %s, %s)",
+            "INSERT INTO cmap.recommendation (problem, explanations, options, experiment, "
+            "source_ids) VALUES (%s, %s, %s, %s, %s::uuid[])",
             (
                 problem,
                 json.dumps(explanations),
                 json.dumps(options),
                 json.dumps(experiment),
+                cited,
             ),
         )
     db.commit()

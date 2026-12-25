@@ -185,7 +185,10 @@ def daily_stream_anomalies(
         )
 
     # #520 J3: whether a carried-out recommendation worked.
-    findings += recent_results(conn)
+    for result in recent_results(conn):
+        # Withdrawing one of its sources then withdraws this summary too.
+        source_ids.update(result.pop("source_ids"))
+        findings.append(result)
 
     # Gauges from other steps, each only when that step's data exists.
     row = conn.execute(
