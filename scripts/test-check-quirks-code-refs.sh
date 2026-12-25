@@ -101,6 +101,26 @@ Code: `onlyInDocs`
 EOF
 expect name_only_in_markdown_fails 1 "name \`onlyInDocs\` is not in the repository"
 
+new_repo name_only_in_tests_fails
+mkdir -p "$REPO/tests"
+printf 'onlyInTests()\n' >"$REPO/tests/app.ts"
+guide <<'EOF'
+## Quirk E
+Code: `onlyInTests`
+EOF
+expect name_only_in_tests_fails 1 "name \`onlyInTests\` is not in the repository"
+
+new_repo unquoted_reference_fails
+guide <<'EOF'
+## Quirk F
+Code: `getUser`, goneThing
+EOF
+expect unquoted_reference_fails 1 "text outside backticks: goneThing"
+
+new_repo empty_guide_fails
+guide </dev/null
+expect empty_guide_fails 1 "the guide has no sections"
+
 if [ "$failures" -gt 0 ]; then
   echo "FAILED: ${failures} quirks code-reference case(s) did not behave as required" >&2
   exit 1

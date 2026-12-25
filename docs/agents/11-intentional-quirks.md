@@ -113,7 +113,7 @@ Why:
 Tables were added by hand-written SQL, and the old system was removed without a generated migration. Snapshots `0007` to `0009` were reconciled by hand for the same reason; `0008` and `0009` contain no SQL on purpose.
 
 Do not change because:
-Never commit the full output of a `generate`. Trim it to your own new objects, as `0007` was. Committing the rest replays objects that exist, which breaks `pnpm db:migrate`, or drops tables nobody reviewed.
+Never commit the full output of a `generate`. Trim it to your own new objects before its first commit, as `0007` was. That is the only hand edit allowed: once committed, a generated file is never changed. Committing the rest replays objects that exist, which breaks `pnpm db:migrate`, or drops tables nobody reviewed.
 
 ### Microsoft Graph Teams transcripts arrive after the call
 
@@ -148,7 +148,7 @@ Reverting to `FlatCompat` reintroduces the circular-structure crash; reverting t
 
 ### The Oracle MCP server is lazy-loaded on purpose — `tools/list` stays at five tools
 
-Code: `apps/brain/brain/api/mcp.py`, `apps/web/app/api/mcp/[transport]/route.ts`, `test_mcp_tools_list_exact_five_readonly`, `ORACLE_MCP_TOKEN`
+Code: `apps/brain/brain/api/mcp.py`, `apps/web/app/api/mcp/[transport]/route.ts`, `apps/brain/tests/test_mcp.py`, `ORACLE_MCP_TOKEN`
 
 Looks like:
 `apps/brain/brain/api/mcp.py` keeps its real read-only operations in a hidden `CAPABILITIES` registry, and `tools/list` shows only five generic tools (`health`, `list_capabilities`, `tool_search`, `get_capability_details`, `invoke_tool`). It looks like indirection that could be simplified by registering each operation as its own MCP tool.
@@ -400,7 +400,7 @@ Code: `apps/brain/brain/ai_cost.py`, `log_openrouter_call`, `ai_cost_daily`, `li
 
 ## A recommendation can disappear by itself (#2263, 2026-12-25)
 
-Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `135_recommendation_known_sources.sql`
+Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `apps/brain/brain/sql/135_recommendation_known_sources.sql`
 
 - A card is shown only while the reader may read every document its finding came from. Its status never changes, so it comes back when the documents can be read again. An administrator gets no exception.
 - An empty `source_ids` on `cmap.recommendation` means "not known", and the card is hidden from everyone. This is so for cards written before December 25, 2026. Do not fill the list from the documents a card cites: other documents may have shaped its words.
