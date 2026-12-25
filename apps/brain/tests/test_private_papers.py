@@ -19,6 +19,7 @@ PAPERS = {
     "person_tax": "Form 1040 estimate for Jane and John Sample. Taxable income 90,000",
     "person_medical": "Patient: Jane Sample. Diagnosis: sprained wrist. Physician: Dr. Test",
     "person_retirement": "401(k) distribution election. Participant: Jane Sample. Lump sum",
+    "person_employment": "Performance improvement plan. Employee: Jane Sample. Final warning",
     "person_identity": "Passport of Jane Sample, born 1 January 1980",
     "person_bank": "Direct deposit form for Jane Sample, routing number and account number",
     "unsure": "Jane Sample 4,120.55 paid from account ending 11",

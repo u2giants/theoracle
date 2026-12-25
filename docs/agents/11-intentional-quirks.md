@@ -332,8 +332,8 @@ wording so that they fail. Test reports, expense reports, price quotes and other
   and keeps any passages it already has. A later email or Teams message that allows it queues it again.
 - Files read before this check stay as they are.
 - The email's text cannot show that a file is private, so `brain/intake/private_papers.py` checks the
-  opened file itself, before any passage is stored: pay, personal tax, medical, retirement, identity and
-  personal bank papers, and any social security number. Unsure means refuse, and with no answer from the
+  opened file itself, before any passage is stored: pay, personal tax, medical, retirement, employment,
+  identity and personal bank papers, and any social security number. Unsure means refuse, and with no answer from the
   model nothing is stored. A new file is removed and leaves the gap `private_paper:<kind>`. A file that
   already has passages becomes `restricted` with `quarantine_reason = 'private_paper'`, so it can be
   opened again. Business royalty, sales and audit reports must still pass (Q111). Email bodies, Teams

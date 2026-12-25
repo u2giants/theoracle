@@ -78,10 +78,14 @@ CRITERIA: dict[str, str] = {
         "rollover, loan, balance or beneficiary form, or a list of plan members with "
         "their amounts."
     ),
+    "person_employment": (
+        "A paper about one employee or job applicant: a performance improvement plan, "
+        "warning, review of a named employee, complaint, discipline, termination, leave or "
+        "time off record, job offer, employment terms or a resume."
+    ),
     IDENTITY: (
         "A paper that proves who a person is, or lists such details: a passport, driver's "
-        "license, visa, immigration or work permit form, birth certificate, social security card, background check, or a "
-        "job applicant's resume."
+        "license, visa, immigration or work permit form, birth certificate, social security card or background check."
     ),
     "person_bank": (
         "A person's own bank or card details: a direct deposit form, a personal check, or "
