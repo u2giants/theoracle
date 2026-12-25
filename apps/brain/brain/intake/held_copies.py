@@ -29,6 +29,7 @@ from brain.graph_ms import GRAPH, GraphPagingError, get_retry
 from brain.intake.clean import capture_body
 from brain.intake.graph_mail import TEXT_BODY, _excluded_folder_ids, _item
 from brain.intake.mail_copies import record_occurrence, same_text
+from brain.intake.passwords import strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
 
@@ -379,6 +380,7 @@ def _reopen(
     pool: Any, item_id: str, key: str, mailbox: str, employee: str, m: dict[str, Any]
 ) -> bool:
     """Record the copy just found and rebuild its conversation."""
+    strip_passwords([m])  # before the lock: it may ask a model
     it = _item(m)
     with pool.connection() as conn:
         lock_intake_source_changes(conn)

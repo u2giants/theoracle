@@ -38,6 +38,7 @@ from brain.config import Settings, get_settings, intake_spend_cap, openai_api_ke
 from brain.db import get_pool, insert_job
 from brain.intake.clean import _SECRET, thread_evidence
 from brain.intake.gate import gate_pending_threads
+from brain.intake.passwords import strip_passwords
 from brain.intake.retract import lock_intake_source_changes, thread_source_ids
 from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget
@@ -448,6 +449,10 @@ def ingest_thread(
 
     outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted' or 'capped'.
     """
+    messages = origin in ("email", "teams_chat")
+    if messages:
+        # Asks its questions before the lock; the call below finds the answers kept.
+        strip_passwords(_items(conn, origin, key))
     lock_intake_source_changes(conn)
     thread = conn.execute(
         "SELECT verdict, source_id FROM cmap.intake_thread "
@@ -460,6 +465,8 @@ def ingest_thread(
     rows = _items(conn, origin, key)
     if not any(r["drop_reason"] is None for r in rows):
         return "empty", 0
+    if messages:
+        strip_passwords(rows)  # messages stored before collection did this
     turns = _turns(rows, origin, now)
     rendered = json.dumps(turns, ensure_ascii=False, indent=0)
     data = rendered.encode("utf-8")

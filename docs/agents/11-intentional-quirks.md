@@ -351,3 +351,13 @@ Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `135_rec
 - A card is shown only while the reader may read every document its finding came from. Its status never changes, so it comes back when the documents can be read again. An administrator gets no exception.
 - An empty `source_ids` on `cmap.recommendation` means "not known", and the card is hidden from everyone. This is so for cards written before December 25, 2026. Do not fill the list from the documents a card cites: other documents may have shaped its words.
 - The words of a hidden card are not compared, embedded or sent to a model. A decided hidden card still blocks a repeat, by its area and documents.
+
+## A password sent without a label is taken out before a message is stored (Q115, 2026-12-25)
+
+Code: `intake/passwords.py`, `intake/screen.py`
+
+- `screen` still blanks a whole message that labels its credential ("password: x"). `strip_passwords` handles the rest: a value on its own line, in the next message, or a login code. It removes only the value and leaves `[password removed]`.
+- It runs where Teams and Outlook messages are fetched, before the intake lock, and again when a conversation is turned into a source, because older stored messages were never checked. The stored originals are not rewritten. ClickUp is not covered.
+- A cheap word check picks the lines to ask about, so most messages cost nothing.
+- When the model cannot be reached the read fails and is tried again. When it answers but the answer is unusable, every value with a digit in those lines is removed: one message must not stop a mailbox.
+- Its errors never quote the reply, because the reply holds the password.

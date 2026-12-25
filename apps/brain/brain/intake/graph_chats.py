@@ -31,6 +31,7 @@ from psycopg.types.json import Json
 from brain.config import get_settings
 from brain.graph_ms import GRAPH, graph_pages, graph_token
 from brain.intake.clean import html_to_text
+from brain.intake.passwords import strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.screen import safe_title, screen
 from brain.intake.sizing import THREAD_GAP, resolve_people
@@ -189,6 +190,7 @@ def collect(
                 key = f"{chat.get('chatType') or 'unknown'}:{reason}"
                 stats.refused_by[key] = stats.refused_by.get(key, 0) + 1
                 continue
+            strip_passwords(msgs)
             stats.chats_read += 1
             chat_threads = split_threads(chat, msgs)
             stats.threads += len(chat_threads)
