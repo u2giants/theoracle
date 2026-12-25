@@ -2287,3 +2287,17 @@ def test_the_pool_takes_the_long_limit_back(db: Any) -> None:
         db_mod._restore_session(conn)
         assert conn.execute("SHOW statement_timeout").fetchone()[0] == usual
 
+
+def test_a_parent_report_is_shown_which_source_stands_behind_each_finding() -> None:
+    """#2448: one pooled list per topic report left the writer to guess."""
+    invoices = "11111111-0000-0000-0000-000000000000"
+    samples = "22222222-0000-0000-0000-000000000000"
+    findings = [
+        {"kind": "rule", "text": "Invoices wait for proof.", "source_ids": [invoices]},
+        {"kind": "flow", "text": "Samples go to Design.", "source_ids": [samples]},
+    ]
+    row = {"title": "T", "summary": "S", "findings": findings, "source_ids": [invoices, samples]}
+    block = communities_mod._render_report_block([row], {})
+    line = next(line for line in block if "Invoices wait" in line)
+    assert invoices in line  # the true citation
+    assert samples not in line  # the other finding's source would be a wrong one
