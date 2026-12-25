@@ -65,6 +65,7 @@ from brain import passage_index
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
+from brain.answer.numbers import stored_number_items
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
@@ -102,8 +103,10 @@ from brain.item_journey import (
     item_trace_items,
     journey_items,
 )
+from brain.lang import is_cjk
 from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
+from brain.mail_privacy import withheld_ids
 from brain.questions import answering
 from brain.scoring import (
     effective_authority_multiplier,
@@ -113,7 +116,7 @@ from brain.scoring import (
 )
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.text_util import count_units, fold_key, sentence_slices
+from brain.text_util import count_units, fold_key, sentence_slices, simplified_fold
 from brain.versions import superseded_source_ids
 from brain.visibility import source_visible_sql
 
@@ -801,6 +804,100 @@ def _check_calculations(
     return ok, failed
 
 
+# This many ordinary words in a row shared with a withheld source is a copy.
+COPIED_WORDS = 6
+_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+_FOLD_BREAK = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+LEFT_OUT = "A detail was left out: it could only be given in a private message's own words."
+
+
+def _words(text: str) -> list[str]:
+    """Whitespace words, with every CJK character a word of its own."""
+    return "".join(f" {ch} " if is_cjk(ch) else ch for ch in text).split()
+
+
+def _folded(text: str) -> str:
+    """``fold_key`` split into words, fast enough for a 9 MB spreadsheet."""
+    plain = simplified_fold(text.casefold().replace("'", "").replace("’", ""))
+    return f" {_FOLD_BREAK.sub(' ', _CJK_CHAR.sub(' \\g<0> ', plain)).strip()} "
+
+
+def _ordinary(word: str) -> float:
+    """What a word adds to a copied run: names, numbers and codes add nothing."""
+    if is_cjk(word[0]):
+        return 0.5
+    letters = [ch for ch in word if ch.isalnum()]
+    if not letters or any(ch.isdigit() for ch in letters):
+        return 0
+    return letters[0].islower() or (len(letters) > 1 and word.isupper())
+
+
+def _copies(text: str, withheld: str, shown: str) -> bool:
+    """Whether ``text`` repeats a long run of a withheld source word for word.
+
+    ``withheld`` and ``shown`` are folded texts; words an open source also says
+    may be repeated.
+    """
+    if not withheld:
+        return False
+    words = [(_folded(w).strip(), _ordinary(w)) for w in _words(_MARKER.sub("", text))]
+    words = [item for item in words if item[0]]
+    for start in range(len(words)):
+        total = 0.0
+        for end in range(start, len(words)):
+            total += words[end][1]
+            if total >= COPIED_WORDS:
+                run = f" {' '.join(word for word, _ in words[start : end + 1])} "
+                if run in withheld and run not in shown:
+                    return True
+                break
+    return False
+
+
+def _codes(text: str) -> set[str]:
+    """The numbers, dates and codes a sentence states, without its markers."""
+    return {
+        word.casefold()
+        for word in re.findall(r"\w+(?:[-./,:]\w+)*", _MARKER.sub("", text))
+        if any(ch.isdigit() for ch in word)
+    }
+
+
+def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tuple[str, str]:
+    """Folded raw text of the withheld sources, and the quotes of open ones.
+
+    A cited source counts whole, not only its quote; of the others, the passages
+    the prompt showed, since the model may copy what it does not cite. Which
+    sources are withheld is ``mail_privacy``'s decision (#2053).
+    """
+    passages = {
+        str(item["id"])
+        for item in (result.get("_trace") or {}).get("items_kept_in_budget") or []
+    }
+    ids: set[str] = set()
+    for cite in citations:
+        with contextlib.suppress(ValueError):
+            ids.add(str(uuid.UUID(str(cite.get("source_id") or ""))))
+    if not ids and not passages:
+        return "", ""
+    with get_pool().connection() as conn:
+        hidden, hidden_passages = withheld_ids(conn, ids, passages)
+        rows = (
+            conn.execute(
+                "SELECT text FROM cmap.chunk WHERE source_id = ANY(%s::uuid[]) "
+                "UNION SELECT text FROM cmap.chunk WHERE id = ANY(%s::uuid[])",
+                (sorted(ids & hidden.keys()), sorted(hidden_passages)),
+            ).fetchall()
+            if hidden
+            else []
+        )
+    shown = [
+        str(c.get("quote") or "") for c in citations if str(c.get("source_id")) not in hidden
+    ]
+    # "|" keeps a run from spanning two passages.
+    return "|".join(_folded(str(row[0])) for row in rows), "|".join(map(_folded, shown))
+
+
 def _verify_support(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
@@ -818,6 +915,12 @@ def _verify_support_inner(
         item for item in (result.get("citations") or []) if isinstance(item, dict)
     ]
     slices = _support_slices(answer_md)
+    withheld, shown = _read_texts(result, citations)
+    copied = {
+        index
+        for index, (sentence, _separator) in enumerate(slices)
+        if _copies(sentence, withheld, shown)
+    }
     calc_ok, calc_failed = _check_calculations(slices, usage)
     verified_at = datetime.now(UTC).isoformat()
     planned: list[tuple[int, str, list[str]]] = []
@@ -843,7 +946,8 @@ def _verify_support_inner(
     failed = [
         index
         for index, _sentence, _quotes in planned
-        if verdicts.get(index) in ("partly", "not") and index not in calc_ok
+        if (verdicts.get(index) in ("partly", "not") or index in copied)
+        and index not in calc_ok
     ]
     adopted: dict[int, str] = {}
     rechecks: list[tuple[int, str, list[str]]] = []
@@ -861,6 +965,13 @@ def _verify_support_inner(
             if rewritten is None:
                 continue
             if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
+                continue
+            if _copies(rewritten, withheld, shown):
+                continue
+            # Only its wording was wrong, so every number and code must survive.
+            if verdicts.get(index) == "supported" and not (
+                _codes(original) <= _codes(rewritten)
+            ):
                 continue
             rechecks.append((index, rewritten, quotes_by_index[index]))
         if rechecks:
@@ -880,7 +991,7 @@ def _verify_support_inner(
     for index, (sentence, separator) in enumerate(slices):
         if index in adopted:
             pieces.append(adopted[index] + separator)
-        elif index in calc_failed or (
+        elif index in calc_failed or index in copied or (
             verdicts.get(index) != "supported"
             and (
                 index in sentence_by_index
@@ -929,7 +1040,11 @@ def _verify_support_inner(
         else []
     )
     result["supported_share"] = supported_share_of(verified_md, result["citations"])
-    result["unknowns"] = list(dict.fromkeys(unknowns))
+    result["unknowns"] = list(
+        dict.fromkeys(
+            LEFT_OUT if _copies(str(item), withheld, shown) else item for item in unknowns
+        )
+    )
     usage["support_calls"] = (
         usage.get("support_calls", 0) + len(planned) + len(rechecks)
     )
@@ -992,6 +1107,18 @@ def _build_calculation_references(
             )
         )
     return output
+
+
+def _measured_items(question: str) -> tuple[list[str], list[None]]:
+    """Numbers an answer may state as measured: ClickUp timings and stored metrics."""
+    timing, timing_evidence = clickup_duration_items(question)
+    try:
+        stored, stored_evidence = stored_number_items(question)
+    except PostgresError:
+        # Numbers missing is a gap in the answer; the ClickUp timings still stand.
+        logger.warning("stored numbers could not be read", exc_info=True)
+        stored, stored_evidence = [], []
+    return timing + stored, timing_evidence + stored_evidence
 
 
 # ------------------------------------------------------------------- routing
@@ -3884,7 +4011,7 @@ def _local_answer(
     # with graph, chunks and each other, instead of one after another.
     early = {
         "item_trace": _prefetch(lambda: item_trace_items(question)),
-        "clickup_duration": _prefetch(lambda: clickup_duration_items(question)),
+        "clickup_duration": _prefetch(lambda: _measured_items(question)),
         "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
         "decisions": _prefetch(
             lambda: _select_decisions(vector, function_ids, include_history, settings)
@@ -4018,7 +4145,7 @@ def _local_answer(
     company_evidence = item_evidence + company_evidence
     duration_lines, duration_evidence = _optional(
         "clickup_duration",
-        lambda: clickup_duration_items(question),
+        lambda: _measured_items(question),
         ([], []),
         strategies,
         arms_started,
@@ -4688,7 +4815,7 @@ def _global_answer(
     item_lines, item_evidence = item_trace_items(question)
     company_lines = item_lines + company_lines
     company_evidence = item_evidence + company_evidence
-    duration_lines, duration_evidence = clickup_duration_items(question)
+    duration_lines, duration_evidence = _measured_items(question)
     company_lines = duration_lines + company_lines
     company_evidence = duration_evidence + company_evidence
     try:

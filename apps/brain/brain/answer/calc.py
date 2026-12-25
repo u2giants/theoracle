@@ -24,7 +24,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-KINDS = frozenset({"count", "rate", "median", "p90", "mean", "first_action"})
+# "metric" is one stored number (cmap.metric_value). It rests on no document, so
+# it needs ``inputs_current`` to read the store again (#520 J2).
+KINDS = frozenset({"count", "rate", "median", "p90", "mean", "first_action", "metric"})
 CALC_MARKER = re.compile(r"\[calc:([0-9a-f]{8})\]")
 GROUPED_CITATION = re.compile(r"\[(\d+(?:\s*,\s*\d+)+)\]")
 CALC_TAG = "(calculated)"
@@ -41,6 +43,7 @@ _STATISTICS = {
     "count": "count",
     "rate": "rate",
     "first_action": "recommended first action",
+    "metric": "stored number",
 }
 METHOD_LABELS = {
     "count": "count",
@@ -49,6 +52,7 @@ METHOD_LABELS = {
     "p90": "90th percentile (linear interpolation)",
     "mean": "arithmetic mean",
     "first_action": "ranked first action by evidenced count",
+    "metric": "stored company number",
 }
 _UNIT_WORDS = {"hours": r"(?:hours?|hrs?)", "days": r"days?", "percent": r"(?:%|percent)"}
 
@@ -109,8 +113,11 @@ class Calculation:
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ValueError(f"unknown calculation kind {self.kind}")
-        had_inputs = bool(self.inputs)
-        self.inputs = dedupe_inputs(self.inputs)
+        if self.kind == "metric" and self.inputs_current is None:
+            raise ValueError("a stored number must be read again before it is stated")
+        had_inputs = bool(self.inputs) and self.kind != "metric"
+        if self.kind != "metric":
+            self.inputs = dedupe_inputs(self.inputs)
         if had_inputs and not self.inputs:
             self.result, self.denominator = None, 0
         elif self.kind == "first_action":
@@ -260,7 +267,11 @@ def check_computed_claim(
         if recompute(calc, visible) is None:
             return "inputs not reproducible for this reader"
         return None
-    if calc.kind == "count":
+    if calc.kind == "metric":
+        pattern = (
+            rf"(?:the )?{label}(?: was | is |: ?)(?P<value>{_NUMBER}) ?{unit} in {population}"
+        )
+    elif calc.kind == "count":
         pattern = rf"{prefix}(?P<value>{_INTEGER}) {population}"
     else:
         connector = "of" if calc.kind == "rate" else "across"
@@ -272,7 +283,7 @@ def check_computed_claim(
     match = re.fullmatch(pattern, " ".join(bare.split()), re.I)
     if match is None:
         return "calculation wording does not match"
-    if calc.kind != "count" and int(match["count"].replace(",", "")) != calc.denominator:
+    if calc.kind not in ("count", "metric") and int(match["count"].replace(",", "")) != calc.denominator:
         return "denominator missing or changed"
     result = recompute(calc, visible)
     if result is None:

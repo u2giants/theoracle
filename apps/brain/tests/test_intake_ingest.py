@@ -141,6 +141,7 @@ def test_ingest_reassembles_without_deleting_the_retracted_version(
         ("kept", "latest-source"),
         ("earlier-source", "full", True, "read", NOW),
         (True,),
+        (False,),  # no identical text was permanently erased
         None,
     ]
     monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)

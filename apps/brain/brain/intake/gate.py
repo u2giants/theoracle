@@ -708,6 +708,7 @@ def gate_pending_threads(  # noqa: C901 - over the limit before the check existe
                 prompt=prompt,
                 max_output_tokens=GATE_MAX_OUTPUT_TOKENS,
                 reasoning_effort="low",
+                stage="intake_gate",
             )
             for cid, _cand, _hdr, _sliced, prompt in prepared
         ]

@@ -398,6 +398,29 @@ def email_visibility(
     return scope, allowed, qreason
 
 
+# The other conversations that ever used one source, because their text matched.
+_SHARERS_SQL = (
+    "i.origin = %(o)s AND i.thread_key <> %(k)s AND i.thread_key IN ("
+    "SELECT external_ref FROM cmap.source WHERE id = %(s)s "
+    "UNION SELECT thread_key FROM cmap.intake_thread "
+    "WHERE origin = %(o)s AND source_id = %(s)s "
+    "UNION SELECT n.external_ref FROM cmap.source_version v "
+    "JOIN cmap.source n ON n.id = v.source_id "
+    "WHERE v.supersedes_source_id = %(s)s AND v.origin = 'intake_update')"
+)
+
+
+def _erased_elsewhere(conn: Any, origin: str, key: str, source_id: str) -> bool:
+    """True when identical text was permanently erased in another conversation."""
+    if origin not in ("email", "teams_chat"):
+        return False
+    return conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM cmap.intake_item i "
+        f"WHERE i.withdrawal_reason = 'mandatory_erasure' AND {_SHARERS_SQL})",
+        {"o": origin, "k": key, "s": source_id},
+    ).fetchone()[0]
+
+
 def _hidden_by_shared_text(
     conn: Any, origin: str, key: str, source_id: str, retracted_at: datetime
 ) -> bool:
@@ -419,14 +442,7 @@ def _hidden_by_shared_text(
         "SELECT 1 FROM cmap.mail_occurrence o JOIN cmap.intake_item own "
         "ON own.id = o.intake_item_id "
         "WHERE own.origin = 'email' AND own.thread_key = %(k)s)) "
-        "FROM cmap.intake_item i WHERE i.origin = %(o)s AND i.thread_key <> %(k)s "
-        "AND i.thread_key IN ("
-        "SELECT external_ref FROM cmap.source WHERE id = %(s)s "
-        "UNION SELECT thread_key FROM cmap.intake_thread "
-        "WHERE origin = %(o)s AND source_id = %(s)s "
-        "UNION SELECT n.external_ref FROM cmap.source_version v "
-        "JOIN cmap.source n ON n.id = v.source_id "
-        "WHERE v.supersedes_source_id = %(s)s AND v.origin = 'intake_update')",
+        f"FROM cmap.intake_item i WHERE {_SHARERS_SQL}",
         {"o": origin, "k": key, "s": source_id, "at": retracted_at},
     ).fetchone()[0]
 
@@ -502,6 +518,9 @@ def ingest_thread(
             "withdrawal_evidence->'restored_retractions' @> jsonb_build_array(%s::timestamptz)))",
             (origin, key, existing[4], existing[4]),
         ).fetchone()[0]
+        # Its own mail coming back never brings back erased text (#2330).
+        if item_retraction and _erased_elsewhere(conn, origin, key, existing[0]):
+            return "retracted", 0
         shared = not item_retraction and _hidden_by_shared_text(
             conn, origin, key, existing[0], existing[4]
         )

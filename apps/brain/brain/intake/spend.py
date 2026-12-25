@@ -39,17 +39,23 @@ def price_key(model: str) -> str:
     return f"{vendor}{sep}{rest}"
 
 
+def list_endpoints(key: str) -> list[Any]:
+    """OpenRouter's live endpoints for one catalog id; raises when it cannot say."""
+    vendor, _, name = key.partition("/")
+    url = _ENDPOINTS_URL.format(
+        model=f"{quote(vendor, safe='')}/{quote(name, safe='')}"
+    )
+    response = httpx.get(url, timeout=15.0)
+    response.raise_for_status()
+    return (response.json().get("data") or {}).get("endpoints") or []
+
+
 def _fetch_price(key: str) -> tuple[float, float] | None:
     vendor, _, name = key.partition("/")
     if not vendor or not name:
         return None
-    url = _ENDPOINTS_URL.format(
-        model=f"{quote(vendor, safe='')}/{quote(name, safe='')}"
-    )
     try:
-        response = httpx.get(url, timeout=15.0)
-        response.raise_for_status()
-        endpoints = (response.json().get("data") or {}).get("endpoints") or []
+        endpoints = list_endpoints(key)
     except Exception as exc:  # noqa: BLE001 - leave unpriced models pending
         logger.warning("intake spend: no price for %s: %s", key, exc)
         return None

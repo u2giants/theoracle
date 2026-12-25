@@ -8,13 +8,18 @@ left out.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+from redis.exceptions import RedisError
 
 from brain.flow_understanding import is_stale, load_main_flows
 from brain.gaps import load_gaps
 from brain.graph.query import linked_things
 from brain.insights import load_insights
 from brain.visibility import source_visible_sql
+
+logger = logging.getLogger(__name__)
 
 JOB_TYPES = ("Role", "Person")
 # What a linked thing means to somebody who does this job.
@@ -96,14 +101,13 @@ def _part_in(flow: dict[str, Any], me: set[str]) -> dict[str, Any] | None:
 
 
 def _linked_things(
-    conn: Any, scope: list[str], employee_id: str | None
+    conn: Any, links: list[dict[str, Any]], employee_id: str | None
 ) -> dict[str, list[dict[str, Any]]]:
     """Rules, systems, exceptions and problems tied to the job or its processes.
 
     The links come from the graph: joining them live took over a minute for a
     busy job. The sources are checked live, so a withdrawn one never shows.
     """
-    links = linked_things(scope, list(LINKS), list(SECTIONS))
     vis_sql, vis_params = source_visible_sql("src", employee_id)
     sources = {
         r[0]: {"id": r[1], "title": r[2], "kind": r[3], "origin": r[4]}
@@ -146,11 +150,19 @@ def build_playbook(
     flows = load_main_flows(conn, employee_id, performers=sorted(me))
     parts = {f["id"]: p for f in flows if (p := _part_in(f, me))}
     processes = [f["process_entity_id"] for f in flows if f["id"] in parts]
+    try:
+        links = linked_things([*me, *processes], list(LINKS), list(SECTIONS))
+        links_missing = False
+    except (RedisError, OSError) as exc:
+        # The steps are what people open the page for; the page says what is missing.
+        logger.warning("job page without its links, the graph did not answer: %s", exc)
+        links, links_missing = [], True
     names = {job["name"], *(r["name"] for r in job["linked"] if job["type"] == "Person")}
     return {
         "job": job,
         "processes": list(parts.values()),
-        **_linked_things(conn, [*me, *processes], employee_id),
+        "links_missing": links_missing,
+        **_linked_things(conn, links, employee_id),
         "weak_points": [
             {k: i[k] for k in ("id", "title", "detail", "sources")}
             for i in load_insights(conn, employee_id)

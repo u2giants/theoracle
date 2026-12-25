@@ -595,10 +595,12 @@ def get_community(
 @router.get("/contradictions")
 def list_contradictions(
     user: Annotated[User, Depends(current_user)],
+    timeline: bool | None = None,
 ) -> dict[str, Any]:
     """Contradictions between documents the reader may open, with both quotes."""
     with get_pool().connection() as conn:
-        return {"contradictions": list_rows(conn, employee_id=user.employee_id)}
+        rows = list_rows(conn, employee_id=user.employee_id, timeline=timeline)
+    return {"contradictions": rows}
 
 
 @router.get("/entities/{entity_id}")

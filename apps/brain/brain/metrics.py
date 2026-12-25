@@ -267,7 +267,43 @@ def load_metrics(conn: Any, function_ids: list[str] | None = None) -> list[dict[
     ]
 
 
+def monthly(metric: dict[str, Any]) -> list[tuple[str, float]]:
+    """The metric's own months, oldest first; rows split by a dimension are parts."""
+    return [(v["period"], float(v["value"])) for v in metric["values"] if not v["dims"]]
+
+
+def month_name(period: str) -> str:
+    return f"{date.fromisoformat(period + '-01'):%b %Y}"
+
+
+def plain(value: float) -> str:
+    return f"{value:,.1f}".removesuffix(".0")
+
+
+def recent_change(metric: dict[str, Any]) -> tuple[float, float] | None:
+    """The newest month and the average of the three before it."""
+    values = [v for _period, v in monthly(metric)]
+    if len(values) < 2:
+        return None
+    before = values[-4:-1]
+    return values[-1], sum(before) / len(before)
+
+
+def describe(metric: dict[str, Any]) -> str:
+    """The newest number with its month and system, and how it compares."""
+    period, value = monthly(metric)[-1]
+    said = (
+        f"{metric['name']} was {plain(value)} {metric['unit']} in {month_name(period)} "
+        f"according to {metric['source_system']}."
+    )
+    change = recent_change(metric)
+    if change is None:
+        return said
+    return f"{said} The months just before averaged {plain(change[1])}."
+
+
 __all__ = [
-    "BadRows", "MetricSpec", "load_metrics", "load_upload", "parse_rows",
-    "refresh_order_to_invoice", "save_metric",
+    "BadRows", "MetricSpec", "describe", "load_metrics", "load_upload", "month_name",
+    "monthly", "parse_rows", "plain", "recent_change", "refresh_order_to_invoice",
+    "save_metric",
 ]

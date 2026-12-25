@@ -40,6 +40,7 @@ from brain.intake.clickup_inventory import (
     extract_comment_attachments,
 )
 from brain.intake.retract import (
+    preclear_descriptions,
     quarantine_or_revoke_source,
     retract_or_delete_source_data,
 )
@@ -757,13 +758,30 @@ def reconcile_file_links(
         f"AND s.provider_item_type IS DISTINCT FROM 'doc_page' AND {parent_sql}",
         (workspace_id, param),
     ).fetchall()
+    # A link stored before provider ids were kept proves nothing by absence.
+    rows = [
+        row
+        for row in rows
+        if denied_reason is not None
+        or (row[4] is not None and (row[2], row[3], row[4]) not in seen)
+    ]
+    # Every file about to lose its last link, before the first one takes a lock.
+    gone = [row[0] for row in rows]
+    preclear_descriptions(
+        conn,
+        [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT l.source_id::text FROM cmap.source_parent_link l "
+                "WHERE l.id = ANY(%(gone)s) AND NOT EXISTS ("
+                "SELECT 1 FROM cmap.source_parent_link o WHERE o.source_id = l.source_id "
+                "AND o.retracted_at IS NULL AND o.id <> ALL(%(gone)s))",
+                {"gone": gone},
+            ).fetchall()
+        ],
+    )
     dropped = 0
-    for link_id, source_id, surface, parent_id, provider_id in rows:
-        # A link stored before provider ids were kept proves nothing by absence.
-        if denied_reason is None and (
-            provider_id is None or (surface, parent_id, provider_id) in seen
-        ):
-            continue
+    for link_id, source_id, _surface, _parent_id, provider_id in rows:
         conn.execute(
             "UPDATE cmap.source_parent_link SET retracted_at = now() WHERE id = %s",
             (link_id,),
@@ -1080,6 +1098,13 @@ def ingest_attachment_candidate(
             is not None
         )
 
+    # Text copies stored before #2044 carry the digest of the PDF they came from.
+    # Relabel this one, or it counts as the stored PDF and is never replaced (#1108).
+    conn.execute(
+        "UPDATE cmap.source SET sha256 = %s WHERE sha256 = %s "
+        "AND retracted_at IS NULL AND right(storage_path, %s) = %s",
+        (f"extracted:{sha}", sha, len(EXTRACTED_PDF_SUFFIX), EXTRACTED_PDF_SUFFIX),
+    )
     too_large = len(raw_bytes) > MAX_RAW_STORAGE_BYTES
     if not too_large and not _stored(sha):
         try:

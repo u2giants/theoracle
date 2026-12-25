@@ -131,7 +131,7 @@ def _clean_cmap() -> None:
             "cmap.clickup_content_item, cmap.source_parent_link, "
             "cmap.openai_batch_item, cmap.flex_result_cache, cmap.model_route_guard, "
             "cmap.email_conversation_alias, cmap.community_clustering, "
-            "cmap.entity_recount CASCADE"
+            "cmap.entity_recount, cmap.ai_cost_daily CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by) "
@@ -434,6 +434,15 @@ def _no_retention_list(monkeypatch):
     from brain import provider_registry  # noqa: PLC0415
 
     monkeypatch.setattr(provider_registry, "_ZDR_CACHE", (time.monotonic(), frozenset()))
+
+
+@pytest.fixture(autouse=True)
+def _no_cost_thread(monkeypatch):
+    """Tests save AI cost totals themselves, never from a background thread."""
+    from brain import ai_cost  # noqa: PLC0415
+
+    ai_cost._totals.clear()
+    monkeypatch.setattr(ai_cost, "_start_flusher", lambda: None)
 
 
 @pytest.fixture(autouse=True)

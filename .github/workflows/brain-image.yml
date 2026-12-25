@@ -20,8 +20,10 @@ on:
 permissions:
   contents: read
 
+# On main every commit builds on its own: in one shared group a newer merge
+# cancelled the waiting build of the commit about to be released (#768).
 concurrency:
-  group: brain-image-${{ github.ref }}
+  group: brain-image-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: false
 
 jobs:

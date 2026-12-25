@@ -5,6 +5,7 @@ All IDs, names, emails and URLs here are strictly synthetic.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 from collections.abc import Callable
@@ -195,6 +196,21 @@ def test_scan_keeps_seen_links_and_refusal_quarantines(db: Any, storage: Any) ->
         (sid,),
     ).fetchone()
     assert row is None or row[0] == "quarantined" or row[1] is not None
+
+
+def test_a_file_losing_its_last_link_is_cleared_ahead(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = _ingest(db, _candidate("a1", "T1"))["source_id"]
+    _ingest(db, _candidate("a2", "T2"))
+    asked: list[list[str]] = []
+    monkeypatch.setattr(
+        clickup_files, "preclear_descriptions", lambda _c, ids: asked.append(ids)
+    )
+    clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T2")
+    clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T1")
+    db.commit()
+    assert asked == [[], [sid]]
 
 
 @pytest.mark.parametrize("refused", [None, "http_403_denied"])
@@ -501,6 +517,37 @@ def test_storage_refusal_keeps_a_pdfs_text_with_its_pages(
     monkeypatch.setattr(storage, "upload", upload)
     again = _ingest(db, _candidate("a1"), data)
     assert again["source_id"] != res["source_id"]
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_text_copy_under_the_pdfs_own_digest_is_replaced(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, refused: bool
+) -> None:
+    """#1108: a copy stored before #2044 is not taken for the PDF itself."""
+    data = _text_pdf(2)
+    upload = storage.upload
+
+    def refuse_pdf(key: str, body: bytes, content_type: str) -> None:
+        if body == data:
+            raise storage_mod.StoragePayloadTooLargeError("too large")
+        upload(key, body, content_type)
+
+    monkeypatch.setattr(storage, "upload", refuse_pdf)
+    old = _ingest(db, _candidate("a1"), data)
+    db.execute(
+        "UPDATE cmap.source SET sha256 = %s WHERE id = %s::uuid",
+        (hashlib.sha256(data).hexdigest(), old["source_id"]),
+    )
+    if not refused:
+        monkeypatch.setattr(storage, "upload", upload)
+
+    new = _ingest(db, _candidate("a1"), data)
+    assert (new["status"], new["source_id"] != old["source_id"]) == ("versioned", True)
+    assert db.execute(
+        "SELECT kind, retracted_at IS NULL FROM cmap.source ORDER BY created_at"
+    ).fetchall() == [("text", False), ("text" if refused else "pdf", True)]
+    # The replacement is stable: the same bytes change nothing the next time.
+    assert _ingest(db, _candidate("a1"), data)["status"] == "unchanged"
 
 
 # --- Discovery --------------------------------------------------------------
