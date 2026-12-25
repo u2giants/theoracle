@@ -717,6 +717,47 @@ def test_a_possible_deletion_keeps_an_email_closed(
     assert _saved(db, "withdrawn_copy_release")["held"] == ({item: held} if held else {})
 
 
+@pytest.mark.parametrize("deleted", [False, True])
+def test_an_older_version_does_not_hide_a_deletion(
+    db: Any, boxes: dict[str, Any], deleted: bool
+) -> None:
+    """#2473: the version live at the hold outlives the deletion of a newer one."""
+    from brain.intake.retract import retract_or_delete_source_data
+
+    item = _held(db, "x", ["a"])
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
+        "withdrawal_reason = 'unknown_legacy' WHERE id = %s",
+        (item,),
+    )
+
+    def version(name: str, hours: int, before: str | None) -> str:
+        new = db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+            "external_ref, created_at) VALUES ('transcript', 't', %s, %s, 1, 'email', 'x', "
+            "now() + %s * interval '1 hour') RETURNING id::text",
+            (name, name, hours),
+        ).fetchone()[0]
+        db.execute("UPDATE cmap.intake_thread SET source_id = %s", (new,))
+        if before:
+            db.execute(
+                "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, "
+                "decided_at) VALUES (%s, %s, 'intake_update', now())",
+                (new, before),
+            )
+        return str(new)
+
+    first = version("first", -2, None)
+    second = version("second", 1, first)
+    if deleted:
+        retract_or_delete_source_data(db, [second], hard_delete=True)
+    version("third", 2, None if deleted else second)
+    db.commit()
+    _run(mode="withdrawn_copy_release")
+    held = _saved(db, "withdrawn_copy_release")["held"]
+    assert held == ({item: ["no_source_then"]} if deleted else {})
+
+
 def test_the_queries_do_not_read_whole_tables(db: Any) -> None:
     """#2271: both ran into the time limit on the live database."""
     # Start-up leaves CONCURRENTLY files to a background step; build it here.
