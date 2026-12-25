@@ -339,7 +339,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             if is_checked_file and chunks:
                 checked = check_new_text(
                     source_id,
-                    split_papers((c.text, c.locator.get("archive_member")) for c in chunks),
+                    split_papers((c.text, c.locator) for c in chunks),
                 )
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)

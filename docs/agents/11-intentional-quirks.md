@@ -380,7 +380,7 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   picture, that has not passed is not shown and not used for answers. It changes no file, so off brings all back.
   `source_visible_sql` and `LIVE_SOURCE_SQL` carry it. Code that builds or keeps stored text passes
   `unchecked_files=True` or keeps its own filter, so the switch never clears or rewrites a report.
-- A business paper is asked about once more when an amount stands near a pay word, also in its file name: one
+- A business paper is asked about once more when an amount stands near a pay word, also in its file name or the name of a sheet: one
   line with a named person's pay closes the whole file (Q126). A total for a company or department does not. The
   staff expense form with a salary filled in (`PAY_LINE`) is closed without asking, because the model passes it.
 - Each paper inside a ZIP is judged by itself, and one private paper refuses the whole ZIP.

@@ -520,6 +520,11 @@ def test_one_persons_pay_inside_a_business_account_closes_it(
     sheet = "| Sample Stores | 40,000.00 | 1,200.00 |"
     assert private_papers.verdict([sheet]) == private_papers.PASSED
     assert private_papers.verdict([sheet], "Jane_Commission_May.xlsx") == private_papers.PAY
+    # Or the name of the sheet, when it holds only names, dates and amounts.
+    rows = "| | Jane Sample |\n| 3/1 - 3/14 | 2,398.58 |"
+    for name, found in (("Employees", private_papers.PAY), ("Sales", private_papers.PASSED)):
+        papers = private_papers.split_papers([(company, {"sheet": "Bank"}), (rows, {"sheet": name})])
+        assert private_papers.verdict_on(papers) == found
 
 
 # Functions that read documents without the shared rule, and why that is right.

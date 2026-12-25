@@ -56,9 +56,11 @@ PAY_LINE = re.compile(
 # Words beside which a business paper may still state one person's pay (Q126).
 PAY_CUE = re.compile(
     r"\b(?:salary|salaries|payroll|bonus(?:es)?|wages?|commissions?|comm|hourly rate|gross pay|"
-    r"net pay|raise)\b|工资|奖金|薪|佣金|提成",
-    re.IGNORECASE,
+    r"net pay|raise)\b|^SHEET NAME: |工资|奖金|薪|佣金|提成",
+    re.IGNORECASE | re.MULTILINE,
 )
+# A pay table can hold only names, dates and amounts; then the sheet's name says what it is.
+_PAY_SHEET = re.compile(r"employee|staff|payroll|salar|wage|commission|bonus|timesheet", re.IGNORECASE)
 _AMOUNT = re.compile(r"\d[.,]\d|[$¥€]\s?\d|\d{3}")
 PAY_WINDOW = 300
 PAY_BLOCK = 3500
@@ -89,8 +91,9 @@ PAY_CRITERIA = {
     PAY: (
         "Yes: an amount of salary, wage, bonus, commission or hourly pay stands next to a "
         "person or belongs to one: a bank transfer to a person marked salary, a line with a "
-        "person's name and a payroll cost, a salesperson's own commission report, a salary "
-        "line on one person's expense form or invoice."
+        "person's name and a payroll cost, a salesperson's own commission report, a bill or "
+        "payment marked as one person's commission, a salary line on one person's expense form "
+        "or invoice, a sheet about employees with their names and an amount for each pay period."
     ),
     BUSINESS: (
         "No: totals for a company or department, names of ledger accounts, a factory audit "
@@ -275,11 +278,14 @@ def _ask(text: str, criteria: dict[str, str], instructions: str = QUESTION) -> s
     return choice
 
 
-def split_papers(passages: Iterable[tuple[str, str | None]]) -> list[list[str]]:
+def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[str]]:
     """The passages of each paper: a ZIP holds several, and one can hide among the others."""
     papers: dict[str | None, list[str]] = {}
-    for text, member in passages:
-        papers.setdefault(member, []).append(text)
+    for text, locator in passages:
+        sheet = str(locator.get("sheet") or "")
+        if _PAY_SHEET.search(sheet):
+            text = f"SHEET NAME: {sheet}\n{text}"
+        papers.setdefault(locator.get("archive_member"), []).append(text)
     return list(papers.values())
 
 
@@ -331,7 +337,7 @@ def stored_verdict(source_id: str) -> str | None:
 
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT c.text, c.locator->>'archive_member', s.original_filename "
+            "SELECT c.text, c.locator, s.original_filename "
             "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
             "WHERE c.source_id = %s::uuid ORDER BY c.ordinal",
             (source_id,),
