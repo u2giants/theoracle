@@ -36,6 +36,7 @@ def stage_chat(
     task_scopes: tuple[str, ...] = ("text",),
     before_send: Callable[[dict[str, Any]], None] | None = None,
     never_model: str | None = None,
+    tested_models: frozenset[str] | None = None,
     _allow_model_fallback: bool = True,
 ) -> dict[str, Any]:
     """Send ``messages`` for ``stage`` and return the response body.
@@ -47,6 +48,10 @@ def stage_chat(
 
     ``never_model`` is a model this job must not use even as a backup; when the
     backup is that model, a refused call fails instead.
+
+    ``tested_models`` are the only models this job accepts, by bare name. Any
+    other choice on POP Admin is refused before a call is sent, and an untested
+    backup is never used: the call fails and the work waits.
 
     With ``parse``, a reply that is not the wanted JSON gets one repair re-ask
     (``llm.post_chat_json_body``). ``parse`` must raise ``error_cls`` for a bad
@@ -61,12 +66,18 @@ def stage_chat(
         raise error_cls(
             missing_model or f"no model is set for stage {stage} on POP Admin AI Settings"
         )
-    if never_model:
+    if never_model or tested_models is not None:
         backup = seats.stage_fallback_model(
             settings, stage, primary_model=model, task_scopes=task_scopes
         )
-        if backup and route_guard._norm_model(backup) == route_guard._norm_model(never_model):
+        if never_model and backup and route_guard._norm_model(backup) == route_guard._norm_model(never_model):
             _allow_model_fallback = False
+        if tested_models is not None:
+            tested = {route_guard._norm_model(name) for name in tested_models}
+            if route_guard._norm_model(model) not in tested:
+                raise error_cls(f"{model} was not tested for {label}; choose a tested model for stage {stage}")
+            if not backup or route_guard._norm_model(backup) not in tested:
+                _allow_model_fallback = False
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,

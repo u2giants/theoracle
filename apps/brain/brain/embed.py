@@ -161,6 +161,7 @@ def _post_embeddings_once(
             mark_non_retryable(err, status_code=response.status_code, error_code=reason,
                                provider="openrouter", request_id=request_id)
         elif response.status_code == 402:
+            err.http_status = 402  # type: ignore[attr-defined] # the job keeps its tries
             report_billing_refusal("openrouter", err, settings)
         raise err
     try:

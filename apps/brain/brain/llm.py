@@ -1101,6 +1101,29 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
         credit_only_backup = not is_last and chain[index + 1][0] == STRAITLY_BASE_URL
         # A credit-only backup cannot take over for a rate-limited route.
         last_for_rate_limits = is_last or credit_only_backup
+        muse_stand_in = base_url == OPENROUTER_BASE_URL and "muse-" in model.lower()
+        if muse_stand_in and (
+            ai_cost.muse_openrouter_today() >= settings.brain_muse_openrouter_daily_stop_usd
+        ):
+            stop = error_cls(
+                f"{label} call not sent: today's stop of "
+                f"${settings.brain_muse_openrouter_daily_stop_usd:.0f} for Muse through OpenRouter "
+                "is reached; it ends at midnight in New York"
+            )
+            # Counts as a billing refusal: the job waits and keeps its tries.
+            stop.http_status = 402  # type: ignore[attr-defined]
+            fb = _resolve_second_best() if is_last else None
+            from brain import route_guard  # noqa: PLC0415
+
+            route_guard.report_billing_refusal(
+                route_guard.MUSE_DAILY_STOP, stop, settings, fallback_model=fb
+            )
+            if not is_last:
+                continue
+            if fb is None:
+                raise stop
+            fallback_target = (fb, "daily stop", provider_name(base_url))
+            break
         if credit_calls_blocked(base_url):
             if not is_last:
                 continue
@@ -1159,6 +1182,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 attempt_payload: dict[str, Any] = attempt_payload,
                 base_url: str = base_url,
                 api_key: str | None = api_key,
+                muse_stand_in: bool = muse_stand_in,
             ) -> dict[str, Any]:
                 token = _CALL_STAGE.set(stage)
                 try:
@@ -1177,6 +1201,8 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     _CALL_STAGE.reset(token)
                 _credit_probe_answered(base_url)
                 route_guard.billing_recovered(provider_name(base_url))
+                if muse_stand_in:
+                    route_guard.billing_recovered(route_guard.MUSE_DAILY_STOP)
                 return body
 
             # These providers already handle retries and Retry-After in _post_chat_to.

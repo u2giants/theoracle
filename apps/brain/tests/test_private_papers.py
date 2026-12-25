@@ -448,3 +448,46 @@ def test_every_serving_route_uses_the_shared_rule() -> None:
             if READS_FILES.search(text) and not names & RULES:
                 without.setdefault(path.relative_to(root).as_posix(), set()).add(func.name)
     assert without == WITHOUT_RULE
+
+
+def test_a_private_paper_inside_a_zip_refuses_the_zip(
+    db: Any, storage: Any, seen: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each paper is judged by itself: a long report beside it must not hide it (#2426)."""
+    from brain.read.chunk import Chunk
+
+    hidden = "Jane Sample 4,120.55 paid from account ending 11"
+    chunks = [
+        Chunk(text=text, locator={"archive_member": member}, token_count=5)
+        for member, text in [
+            ("sales.xlsx", REPORTS["sales"] + " units" * 2000),
+            ("scan.pdf", hidden),
+            ("audit.pdf", REPORTS["audit"] + " goods" * 2000),
+        ]
+    ]
+    monkeypatch.setattr(pipeline, "read_chunks", lambda *a, **k: chunks)
+    sid = _read(db, storage, monkeypatch, "zip")
+    assert [hidden in text for text in seen] == [False, True]
+    assert _count(db, "source", "id", sid) == 0
+
+
+def test_each_paper_of_a_stored_zip_is_judged(db: Any, seen: list[str]) -> None:
+    sid = _stored(db, REPORTS["sales"])
+    db.execute("UPDATE cmap.chunk SET locator = '{\"archive_member\": \"a.xlsx\"}'")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s::uuid, 1, '{\"archive_member\": \"b.pdf\"}', %s, 5)",
+        (sid, PAPERS["person_pay"]),
+    )
+    db.commit()
+    assert private_papers.stored_verdict(sid) == "person_pay"
+    assert len(seen) == 2
+
+
+def test_a_stored_password_is_closed_without_asking_the_model(
+    db: Any, seen: list[str]
+) -> None:
+    """#2441: files stored before the credential check existed."""
+    sid = _stored(db, "Portal notes\nPassword: made-up-77-x")
+    assert check_stored(10, write=True) == {"login_details": 1}
+    assert _scope(db, sid) == CLOSED and seen == []

@@ -224,3 +224,20 @@ def test_embed_429_respects_retry_after_and_parallel_preserves_order(
     assert vecs == [[float(i)] * 4 for i in range(135)]
     assert delays == [4.0]
     assert usage == {"embedding_batches": 3, "embedding_tokens": 135}
+
+
+def test_embedding_billing_refusal_is_recognised_by_the_worker(monkeypatch) -> None:
+    """Its text says neither "HTTP 402" nor a known credit phrase (#2503)."""
+    import httpx
+
+    from brain.config import Settings
+    from brain.extract.relations import _is_billing_error
+
+    monkeypatch.setattr(embed_mod, "stage_model", lambda *_a: "voyageai/voyage-4-lite")
+    monkeypatch.setattr(embed_mod, "_embeddings_payload", lambda *_a: {})
+    monkeypatch.setattr(embed_mod, "_embeddings_request", lambda *_a: httpx.Response(402, text="Top up."))
+    monkeypatch.setattr(embed_mod, "log_openrouter_call", lambda **_kw: None)
+    monkeypatch.setattr(embed_mod, "report_billing_refusal", lambda *_a: None)
+    with pytest.raises(EmbedError) as refused:
+        embed_mod._post_embeddings_once(["text"], Settings(openrouter_api_key="k"))
+    assert _is_billing_error(refused.value)

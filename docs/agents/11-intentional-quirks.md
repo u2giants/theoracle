@@ -125,7 +125,7 @@ Why:
 Native live spoken awareness would require Microsoft media-bot infrastructure. Recall provides the audio and speech-to-text without changing Oracle's infrastructure.
 
 Do not change because:
-Do not confuse the two paths, and do not promise live reactions from either. Both end as a finished transcript in the brain's meeting list. Oracle then removes private talk and reads the rest (`apps/brain/brain/meetings/private.py`, owner Q115, 2026-12-24).
+Do not confuse the two paths, and do not promise live reactions from either. Both end as a finished transcript in the brain's meeting list. Oracle then removes private talk and reads the rest (`apps/brain/brain/meetings/private.py`, owner Q115, 2026-12-24). The model comes from the `private_talk` seat on POP Admin, but each filter names the models that passed its own test (`tested_models` in `stage_chat`): any other choice or backup is refused and the text waits, on purpose.
 
 ### ESLint config imports eslint-config-next natively, not via FlatCompat
 
@@ -374,7 +374,9 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   picture, that has not passed is not shown and not used for answers. It changes no file, so off brings all back.
   `source_visible_sql` and `LIVE_SOURCE_SQL` carry it. Code that builds or keeps stored text passes
   `unchecked_files=True` or keeps its own filter, so the switch never clears or rewrites a report.
-- Email and chat conversations themselves, and ClickUp files, are not covered.
+- Each paper inside a ZIP is judged by itself, and one private paper refuses the whole ZIP.
+- Email and chat conversations themselves are not covered. ClickUp files are checked, but the switch above
+  does not hide them.
 
 ## AI cost totals are estimates and never stop a call (#520 H5, 2026-12-25)
 
