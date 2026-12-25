@@ -1450,9 +1450,7 @@ def test_a_file_replaced_by_a_newer_copy_does_not_hide_a_question(db: Any) -> No
     def copy(title: str, *, gone: bool) -> str:
         sid = _seed_source(db, title, "2026-03-01")
         db.execute(
-            "UPDATE cmap.source SET origin = 'clickup', provider_workspace_id = 'w', "
-            "provider_item_type = 'attachment', provider_item_id = 'att', "
-            "retracted_at = CASE WHEN %s THEN now() END WHERE id = %s",
+            "UPDATE cmap.source SET retracted_at = CASE WHEN %s THEN now() END WHERE id = %s",
             (gone, sid),
         )
         return sid
@@ -1473,6 +1471,9 @@ def test_a_file_replaced_by_a_newer_copy_does_not_hide_a_question(db: Any) -> No
 
     assert not shown()  # withdrawn, with no newer copy
     new = copy("Price list v2", gone=False)
+    db.commit()
+    assert not shown()  # a live file that did not take its place changes nothing
+    db.execute("UPDATE cmap.source SET replaced_by = %s WHERE id = %s", (new, old))
     db.commit()
     assert shown()
     _narrow(db, new, "restricted", [ADMIN_ID])

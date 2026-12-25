@@ -38,24 +38,21 @@ def source_visible_sql(
     """SQL predicate and params restricting ``cmap.source`` rows to ``employee_id``.
 
     Fail-closed:
-    - Withdrawn sources are never visible (``_open_to_sql`` is the rest).
     - ``quarantined`` sources are never visible on any serving route.
     - ``restricted`` sources are visible only when ``employee_id`` is a valid
       UUID present in ``allowed_employee_ids``.
     - ``workspace`` sources are visible to any active employee (or service path
       with ``employee_id=None``).
     """
-    open_sql, params = _open_to_sql(alias, employee_id)
-    return f"{alias}.retracted_at IS NULL AND {open_sql}", params
-
-
-def _open_to_sql(alias: str, employee_id: str | None) -> tuple[str, list[Any]]:
-    """Whether a source's access lets ``employee_id`` in, withdrawn or not."""
     uid = _valid_uuid(employee_id)
     if uid is None:
-        return f"{alias}.visibility_scope = 'workspace'", []
+        return (
+            f"{alias}.retracted_at IS NULL AND {alias}.visibility_scope = 'workspace'",
+            [],
+        )
     return (
-        f"({alias}.visibility_scope = 'workspace' OR "
+        f"{alias}.retracted_at IS NULL AND ("
+        f"{alias}.visibility_scope = 'workspace' OR "
         f"({alias}.visibility_scope = 'restricted' AND %s::uuid = ANY({alias}.allowed_employee_ids))"
         f")",
         [uid],
@@ -70,22 +67,16 @@ def written_from_visible_sql(
     Its words mix all of them, so one withdrawn source hides it. An empty
     ``source_ids`` passes: where that means "not known", check it as well.
 
-    A file that only gave way to a newer copy still counts (#2342): the same
-    attachment or page has a live copy, and this employee may read both. A
-    conversation has no such key. Its old version is withdrawn only when one of
-    its messages was, so that does hide the text.
+    A source that only gave way to a newer copy still counts while this employee
+    may open that copy (``replaced_visible_sql``).
     """
-    open_sql, open_params = _open_to_sql("seen", employee_id)
-    newer_sql, newer_params = source_visible_sql("newer", employee_id)
+    vis_sql, vis_params = source_visible_sql("seen", employee_id)
+    newer_sql, newer_params = replaced_visible_sql("used.id", employee_id)
     return (
         f"NOT EXISTS (SELECT 1 FROM unnest({alias}.source_ids) used(id) WHERE NOT EXISTS ("
-        f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {open_sql} "
-        "AND (seen.retracted_at IS NULL OR EXISTS ("
-        "SELECT 1 FROM cmap.source newer WHERE newer.origin = seen.origin "
-        "AND newer.provider_workspace_id = seen.provider_workspace_id "
-        "AND newer.provider_item_type = seen.provider_item_type "
-        f"AND newer.provider_item_id = seen.provider_item_id AND {newer_sql}))))",
-        open_params + newer_params,
+        f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}) "
+        f"AND NOT {newer_sql})",
+        vis_params + newer_params,
     )
 
 
