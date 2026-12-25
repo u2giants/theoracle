@@ -2444,7 +2444,9 @@ def _resolve_loop(
     return loaded
 
 
-def run_resolve(settings: Settings | None = None) -> dict[str, int]:
+def run_resolve(
+    settings: Settings | None = None, *, walk_first: bool = True
+) -> dict[str, int]:
     """Resolve every unresolved mention; return counts per rule plus usage."""
     cfg = settings if settings is not None else get_settings()
     frontier = _Frontier(cfg)
@@ -2453,6 +2455,13 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
         corrections = load_corrections(conn)
     vec_cache = get_entity_vector_cache(cfg)
     walked = dict(_walk_after)
+    # A walk a restart cut short goes on first: a batch can take longer than the
+    # time to the next release, and the walk behind it then never moved (#768).
+    if not _known_after:
+        _load_known_after()
+    walk_open = walk_first and bool(_known_after)
+    if walk_open:
+        _link_known_names(corrections, vec_cache, stats)
     try:
         loaded = _resolve_batch(
             cfg, frontier, stats, corrections, limit=RESOLVE_BATCH_MENTIONS
@@ -2462,12 +2471,12 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
         _walk_after.clear()
         _walk_after.update(walked)
         # Known names need no model: a refused call must not stop them (#768).
-        if isinstance(exc, (ResolveError, httpx.HTTPError)):
+        if isinstance(exc, (ResolveError, httpx.HTTPError)) and not walk_open:
             _link_known_names(corrections, vec_cache, stats)
             logger.info("resolve: the model failed; stats=%s", stats)
         raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
-    if stats["more_pending"]:
+    if stats["more_pending"] and not walk_open:
         _link_known_names(corrections, vec_cache, stats)
     if rare_names_may_wait():
         _link_waiting_names(corrections, vec_cache, stats)
@@ -2542,7 +2551,9 @@ def handle_resolve(job: dict[str, Any]) -> None:
 
         handle_count_repairs(job)
         return
-    stats = run_resolve()
+    # A run that was cut short counts as a try, so the next one starts with the
+    # other part: neither known nor new names can be cut off every time (#768).
+    stats = run_resolve(walk_first=int(job.get("attempts") or 1) % 2 == 1)
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:
