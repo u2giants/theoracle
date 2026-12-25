@@ -372,6 +372,14 @@ def retract_intake_item(
         from brain.intake.reopen import reopen_on_change  # noqa: PLC0415
 
         reopen_on_change(conn, origin, thread_key)
+        # #2030: identical conversations share one source, so rebuild the others
+        # from their own messages.
+        for (other,) in conn.execute(
+            "SELECT thread_key FROM cmap.intake_thread WHERE origin = %s "
+            "AND thread_key <> %s AND verdict = 'kept' AND source_id = ANY(%s::uuid[])",
+            (origin, thread_key, source_ids),
+        ).fetchall():
+            queue_thread_reassembly(conn, origin, other)
     if live:
         queue_thread_reassembly(conn, origin, thread_key)
     return True
