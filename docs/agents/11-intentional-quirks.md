@@ -332,6 +332,8 @@ on an email follow the same answer. Teams and ClickUp files do not.
 
 ## AI cost totals are estimates and never stop a call (#520 H5, 2026-12-25)
 
+Code: `apps/brain/brain/ai_cost.py`, `log_openrouter_call`, `ai_cost_daily`, `list_endpoints`
+
 - `brain/ai_cost.py` counts every answered AI call in memory; one thread per process saves the totals to `cmap.ai_cost_daily` every 30 seconds. `record` must stay free of network and database work and must never raise.
 - `log_openrouter_call` records chat, embedding and decision calls. `llm_batch.py` and `read/attachment_batch.py` read OpenAI batch files themselves, so they record there. A new route that skips the shared log must call `ai_cost.record`, or its money is missing from the health panel.
 - The provider's own figure wins; otherwise the live OpenRouter list price of the vendor's standard endpoint, halved for batch and flex. `intake/spend.py` still uses the highest listed price, because a cap must trip early while a total must be close.
