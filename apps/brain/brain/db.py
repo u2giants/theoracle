@@ -25,6 +25,9 @@ _question_pool: ConnectionPool | None = None
 # their own too, so a slow page cannot use up the questions' connections.
 _page_pool: ConnectionPool | None = None
 _USED_BY: ContextVar[str] = ContextVar("connections_used_by", default="jobs")
+logger = logging.getLogger(__name__)
+# The health check logs only when the database turns unhealthy, not on every probe.
+_database_unhealthy = False
 
 
 @contextmanager
@@ -143,6 +146,7 @@ def get_pool(settings: Settings | None = None) -> ConnectionPool:
 
 def check_database(settings: Settings | None = None) -> bool:
     """Return True when Postgres answers SELECT 1."""
+    global _database_unhealthy
     cfg = settings if settings is not None else get_settings()
     if cfg.database_url is None:
         return False
@@ -152,8 +156,12 @@ def check_database(settings: Settings | None = None) -> bool:
         # Leave room in the five-second probe for graph connect and read (2s each).
         with question_connections(), get_pool(cfg).connection(timeout=0.5) as conn:
             conn.execute("SELECT 1")
-    except Exception:
+    except Exception as exc:
+        if not _database_unhealthy:
+            logger.warning("database health check failed (%s); reporting unhealthy", type(exc).__name__)
+        _database_unhealthy = True
         return False
+    _database_unhealthy = False
     return True
 
 
