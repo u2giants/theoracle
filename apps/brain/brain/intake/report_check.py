@@ -157,9 +157,10 @@ def _count(rows: list[tuple[Any, ...]]) -> dict[str, Any]:
             counts["lines"] += len(texts)
             counts["questions"] += len(asked) - len(private_talk.kept_answers(conn, asked))
             counts["money_lines"] += sum(_speaks_of_money(t) for t in texts)
-        each = conn.execute(
+        row = conn.execute(
             "SELECT avg(usd) FROM cmap.private_check WHERE rule = 'private' AND usd > 0"
-        ).fetchone()[0]
+        ).fetchone()
+        each = row[0] if row else None
     counts["estimated_usd"] = round(
         counts["questions"] * float(each or private_talk.EST_USD)
         + counts["money_lines"] * EST_PAY_USD,
