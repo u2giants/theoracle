@@ -2444,7 +2444,9 @@ def _resolve_loop(
     return loaded
 
 
-def run_resolve(settings: Settings | None = None) -> dict[str, int]:
+def run_resolve(
+    settings: Settings | None = None, *, walk_first: bool = True
+) -> dict[str, int]:
     """Resolve every unresolved mention; return counts per rule plus usage."""
     cfg = settings if settings is not None else get_settings()
     frontier = _Frontier(cfg)
@@ -2457,7 +2459,7 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
     # time to the next release, and the walk behind it then never moved (#768).
     if not _known_after:
         _load_known_after()
-    walk_open = bool(_known_after)
+    walk_open = walk_first and bool(_known_after)
     if walk_open:
         _link_known_names(corrections, vec_cache, stats)
     try:
@@ -2549,7 +2551,9 @@ def handle_resolve(job: dict[str, Any]) -> None:
 
         handle_count_repairs(job)
         return
-    stats = run_resolve()
+    # A run that was cut short counts as a try, so the next one starts with the
+    # other part: neither known nor new names can be cut off every time (#768).
+    stats = run_resolve(walk_first=int(job.get("attempts") or 1) % 2 == 1)
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

@@ -1463,6 +1463,30 @@ def test_an_unfinished_walk_goes_on_before_the_batch(
     assert seen == ["None", smith]
 
 
+def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every try is cut off in the walk; the second one takes its batch first."""
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    resolve_mod._save_known_after((0, ""))
+    steps: list[str] = []
+
+    def batch(*_args: Any, **_kwargs: Any) -> int:
+        steps.append("batch")
+        return resolve_mod.RESOLVE_BATCH_MENTIONS
+
+    def cut_off(*_args: Any, **_kwargs: Any) -> None:
+        steps.append("walk")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(resolve_mod, "_resolve_batch", batch)
+    monkeypatch.setattr(resolve_mod, "_link_known_names", cut_off)
+    for attempts in (1, 2, 3):
+        with pytest.raises(KeyboardInterrupt):
+            handle_resolve({"payload": {}, "attempts": attempts})
+    assert steps == ["walk", "batch", "walk", "walk"]
+
+
 @pytest.fixture()
 def rare_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """As on the live database, where start-up has built the two indexes."""
