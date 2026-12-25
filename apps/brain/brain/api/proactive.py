@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from brain.api.deps import User, require_admin
 from brain.config import get_settings
 from brain.db import get_pool
+from brain.late_samples import admin_report
 from brain.proactive import feed
 
 router = APIRouter()
@@ -28,6 +29,10 @@ def list_runs(
     del user
     with get_pool().connection() as conn:
         runs = feed(conn, limit)
+        if report := admin_report(conn):
+            runs.append(report)
+            runs.sort(key=lambda run: run["started_at"], reverse=True)
+            runs = runs[:limit]
         jobs = conn.execute(
             "SELECT key, name, schedule_cron, delivery, enabled, max_usd_per_run, last_run_at "
             "FROM cmap.proactive_job ORDER BY key"
