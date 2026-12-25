@@ -776,6 +776,9 @@ def _record(
         "surface = EXCLUDED.surface, name_key = EXCLUDED.name_key, "
         "sha256 = EXCLUDED.sha256, status = EXCLUDED.status, gap_reason = EXCLUDED.gap_reason, "
         "source_id = EXCLUDED.source_id, revision_of = NULL, "
+        "replaced_source_id = CASE WHEN cmap.message_file.source_id IS NOT NULL "
+        "AND cmap.message_file.source_id IS DISTINCT FROM EXCLUDED.source_id "
+        "THEN cmap.message_file.source_id ELSE cmap.message_file.replaced_source_id END, "
         # Attempts count one unbroken run of the same failure.
         "attempts = CASE WHEN cmap.message_file.gap_reason IS NOT DISTINCT FROM "
         "EXCLUDED.gap_reason THEN cmap.message_file.attempts + 1 ELSE 1 END, "
@@ -1090,7 +1093,16 @@ def withdraw_message_files(
         else:
             orphaned.append(sid)
     if orphaned:
-        retract_or_delete_source_data(conn, orphaned)
+        # A file this message now carries in another copy was replaced, not lost.
+        replaced_by = dict(
+            conn.execute(
+                "SELECT replaced_source_id::text, source_id::text FROM cmap.message_file "
+                "WHERE origin = %s AND message_ref = %s AND status = 'ready' "
+                "AND source_id IS NOT NULL AND replaced_source_id = ANY(%s::uuid[])",
+                (origin, message_ref, orphaned),
+            ).fetchall()
+        )
+        retract_or_delete_source_data(conn, orphaned, replaced_by=replaced_by)
     return unusable
 
 

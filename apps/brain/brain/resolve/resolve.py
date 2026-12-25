@@ -1101,6 +1101,47 @@ def _describe_conn(
             yield pooled
 
 
+def _drop_unrewritable(conn: psycopg.Connection, entity_ids: list[str]) -> None:
+    """Clear a kept description with nothing left to rewrite it from (#1921).
+
+    It was kept because its source was replaced. No shared quote names the
+    entity now, so once the new copy has been processed none will. The caller
+    commits.
+    """
+    dead = [
+        row[0]
+        for row in conn.execute(
+            "UPDATE cmap.entity e SET description = NULL, described_at_count = NULL, "
+            "rewrite_sources = NULL "
+            "WHERE e.id = ANY(%s::uuid[]) AND e.rewrite_sources IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.mention m "
+            "JOIN cmap.chunk c ON c.id = m.chunk_id "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            f"WHERE m.entity_id = e.id AND {SHARED_SOURCE_SQL}) "
+            # The new copy may still be on its way to naming this entity.
+            "AND NOT EXISTS (SELECT 1 FROM cmap.source s "
+            "WHERE s.id = ANY(e.rewrite_sources) AND s.retracted_at IS NULL "
+            "AND (s.read_state IN ('queued', 'reading', 'extracting') OR EXISTS ("
+            "SELECT 1 FROM cmap.job j "
+            "WHERE j.kind IN ('read_source', 'classify_extract', 'relations') "
+            "AND j.state IN ('queued', 'running') "
+            "AND j.payload->>'source_id' = s.id::text) "
+            # Read, but its names are not linked yet.
+            "OR EXISTS (SELECT 1 FROM cmap.chunk c "
+            "JOIN cmap.mention m ON m.chunk_id = c.id "
+            "WHERE c.source_id = s.id AND m.entity_id IS NULL))) "
+            "RETURNING e.id::text",
+            (entity_ids,),
+        ).fetchall()
+    ]
+    if dead:
+        conn.execute(
+            "DELETE FROM cmap.translation "
+            "WHERE kind = 'entity' AND ref_id = ANY(%s::uuid[])",
+            (dead,),
+        )
+
+
 def _describe(  # noqa: C901 - over the limit before the check existed
     conn: psycopg.Connection | None,
     frontier: _Frontier,
@@ -1111,16 +1152,19 @@ def _describe(  # noqa: C901 - over the limit before the check existed
     Describes at first threshold (3 mentions) and refreshes when mention count
     doubles, running frontier calls and embeddings in parallel batches outside
     the entity write lock. An entity whose description a withdrawal cleared
-    (``described_at_count = 0``) goes first, whatever its mention count. Only
-    quotes a shared report may rest on are read (#1921).
+    (``described_at_count = 0``) goes first, whatever its mention count, then
+    one kept from a replaced source (``rewrite_sources``). Only quotes a shared
+    report may rest on are read (#1921).
     """
     with _describe_conn(conn) as rconn:
         rows = rconn.execute(
             "SELECT id::text, entity_type, mention_count, canonical_name, description "
             "FROM cmap.entity "
-            "WHERE described_at_count = 0 OR (mention_count >= %s "
+            "WHERE described_at_count = 0 OR rewrite_sources IS NOT NULL "
+            "OR (mention_count >= %s "
             "AND (described_at_count IS NULL OR mention_count >= described_at_count * 2)) "
-            "ORDER BY (described_at_count IS NOT DISTINCT FROM 0) DESC, id",
+            "ORDER BY (described_at_count IS NOT DISTINCT FROM 0) DESC, "
+            "(rewrite_sources IS NOT NULL) DESC, id",
             (DESCRIBE_MIN_MENTIONS,),
         ).fetchall()
     if not rows:
@@ -1160,6 +1204,11 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                 read_mentions[str(cid)].add(mention_id)
             by_eid[str(cid)].append((str(sname), str(quote)))
             sources_by_eid[str(cid)].add(source_id)
+        unquoted = [cid for cid in chunk_ids if not by_eid[cid]]
+        if unquoted:
+            with _describe_conn(conn, lock=True) as wconn:
+                _drop_unrewritable(wconn, unquoted)
+                wconn.commit()
 
         prompts: list[tuple[str, str, int, str, str | None, str]] = []
         for eid, etype, mcount, old_name, old_desc in chunk:
@@ -1282,11 +1331,15 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                     # An empty answer leaves a cleared entity waiting.
                     "described_at_count = CASE WHEN e.described_at_count = 0 "
                     "AND v.descr = '' THEN 0 ELSE GREATEST(v.mcount, 1) END, "
+                    # The mark goes only when new text is stored.
+                    "rewrite_sources = CASE WHEN v.descr = '' "
+                    "THEN e.rewrite_sources END, "
                     "embedding = v.vec "
                     "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[]) "
                     "AS v(id, name, descr, mcount, vec) "
                     "WHERE e.id = v.id AND v.id = ANY(%s::uuid[]) "
-                    "RETURNING e.id::text, e.entity_type, e.described_at_count",
+                    "RETURNING e.id::text, e.entity_type, e.described_at_count, "
+                    "e.rewrite_sources IS NOT NULL",
                     (eids_u, names_u, descs_u, counts_u, vecs_u, sorted(usable)),
                 ).fetchall()
                 for eid_s, _et, _mc, _nm, canon_desc, desc, desc_zh, _fn in prepared:
@@ -1308,7 +1361,7 @@ def _describe(  # noqa: C901 - over the limit before the check existed
             if vec_cache is not None and updated_rows:
                 vec_by_id = dict(zip(eids_u, vectors, strict=True))
                 cache_entries = []
-                for uid, utype, ucount in updated_rows:
+                for uid, utype, ucount, _ in updated_rows:
                     raw_v = vec_by_id.get(str(uid))
                     if raw_v is not None:
                         arr = np.asarray(raw_v, dtype=np.float32)
@@ -1321,7 +1374,7 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                     vec_cache.add_vectors(cache_entries)
 
             # An empty answer leaves its entity waiting, so it is not progress.
-            written += sum(1 for row in updated_rows if row[2])
+            written += sum(1 for row in updated_rows if row[2] and not row[3])
         if cap_exc is not None:
             cap_exc.described = written
             raise cap_exc

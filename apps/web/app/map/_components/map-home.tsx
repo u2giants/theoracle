@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { brainGet, type Finding } from './brain';
-import { LoadState, Markdown, SourceChip, StanceBadge } from './bits';
+import { LoadState, Markdown, RewritingNotice, SourceChip, StanceBadge } from './bits';
 
 // Repair C5: the map page is organised by business function. Left stays the
 // company report; the centre column is one card per curated function with its
@@ -16,6 +16,7 @@ type Company = {
   title: string;
   summary: string;
   report_md: string;
+  rewriting?: boolean;
   issues: Finding[];
 };
 
@@ -155,6 +156,7 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
           {company && (
             <>
               <h2 className="text-lg font-semibold">{company.title}</h2>
+              <RewritingNotice show={company.rewriting} />
               <Markdown text={company.summary} />
               <div>
                 <h2 className="mb-2 font-semibold">Top issues</h2>

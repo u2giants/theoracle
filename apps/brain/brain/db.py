@@ -91,6 +91,14 @@ def _configure_connection(conn: psycopg.Connection) -> None:
             conn.rollback()
 
 
+def _restore_session(conn: psycopg.Connection) -> None:
+    """Undo a session limit a borrower set, before the next one gets it (#1921)."""
+    if getattr(conn, "limits_set", False):
+        conn.execute("RESET idle_in_transaction_session_timeout")
+        conn.commit()
+        conn.limits_set = False
+
+
 _held = threading.local()
 
 
@@ -133,6 +141,7 @@ def get_pool(settings: Settings | None = None) -> ConnectionPool:
                 "jobs": cfg.brain_db_pool_size,
             }[used_by],
             configure=_configure_connection,
+            reset=_restore_session,
             open=True,
         )
         if used_by == "questions":
