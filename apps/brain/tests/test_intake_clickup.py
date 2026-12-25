@@ -561,6 +561,25 @@ def test_workspace_limit_stops_and_the_next_run_goes_on(
     assert stored() == ["w0", "w1", "w2", "w3", "w4"]
     assert comments_read == ["w0", "w1", "w2", "w3", "w4"]
 
+    # #2565: a protected task never takes ClickUp's new date. It must not fill
+    # the batch, or the tasks listed after it are never reached.
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
+        "raw = jsonb_set(raw, '{date_updated}', '\"0\"') WHERE external_id = 'task:w0:header'"
+    )
+    db.commit()
+    listed += [make_task("w5", date_updated="6"), make_task("w6", date_updated="7")]
+    for expected in ("w5", "w6"):
+        run = collect.run_clickup_workspace(settings, limit=1)
+        assert (run["new_tasks"], run["stopped_at_limit"]) == (1, True)
+        assert stored()[-1] == expected
+    held = db.execute(
+        "SELECT suppress_recollect, raw->>'date_updated' FROM cmap.intake_item "
+        "WHERE external_id = 'task:w0:header'"
+    ).fetchone()
+    db.rollback()
+    assert held == (True, "0")
+
 
 # --- a person who left ClickUp (#768) ---------------------------------------
 

@@ -1133,8 +1133,10 @@ def run_clickup_workspace(
 
     Open, closed and archived tasks with all comments. Tasks already stored
     with the same ``date_updated`` are skipped, so the job resumes cheaply.
-    ``limit`` ends the run after that many tasks were stored; the same request
-    again takes the next ones, newest first as ClickUp lists them (#2555).
+    ``limit`` ends the run after that many new tasks were stored; the same
+    request again takes the next ones, newest first as ClickUp lists them (#2555).
+    A task stored before does not count: a protected one (withdrawn, or blanked
+    for a credential) never takes the new date and would fill every run (#2565).
     Commits every task. Counts only in the report.
     """
     from brain.intake import clickup
@@ -1142,7 +1144,7 @@ def run_clickup_workspace(
     if not settings.clickup_api_token:
         raise RuntimeError("CLICKUP_API_TOKEN is not set")
     counts = clickup.Counts()
-    written = 0
+    written = new = 0
     with get_pool(settings).connection() as conn:
         known = {
             k: v or ""
@@ -1158,13 +1160,15 @@ def run_clickup_workspace(
                 clickup.store_task(conn, task, items)
                 conn.commit()
                 written += 1
-                if limit is not None and written >= limit:
+                new += str(task["id"]) not in known
+                if limit is not None and new >= limit:
                     break
     report = {
         "mode": "workspace",
         "tasks_seen": counts.tasks,
         "threads_written": written,
-        "stopped_at_limit": limit is not None and written >= limit,
+        "new_tasks": new,
+        "stopped_at_limit": limit is not None and new >= limit,
         "comment_errors": counts.comment_errors,
     }
     if written and settings.brain_intake_enabled and settings.brain_intake_max_usd:
