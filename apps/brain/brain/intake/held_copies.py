@@ -37,6 +37,7 @@ from brain.intake.retract import (
 )
 
 MAX_ITEMS = 300
+MAX_RESTORE = 50  # emails one job may change; 20 of each step are read by hand
 RELEASE_SECONDS = 900.0
 
 
@@ -352,10 +353,13 @@ def release_held_copies(
 ) -> dict[str, Any]:
     """Release held emails whose every copy still matches what is stored, only if ``act``.
 
-    With ``withdrawn``, the ones the hold also withdrew. With ``ids``, no others.
+    With ``withdrawn``, the ones the hold also withdrew. With ``ids``, no others;
+    a release needs them, at most ``MAX_RESTORE``.
     A released email is stamped ``held_copy_released`` in its evidence, so the
     release can be found and undone, and its conversation is rebuilt.
     """
+    if act and (ids is None or len(ids) > MAX_RESTORE):
+        raise ValueError(f"a restore needs a list of at most {MAX_RESTORE} ids")
     copies_sql = _COPIES_SQL + _HELD[withdrawn] + _COPIES_ORDER
     folders = _Folders(client)
 
