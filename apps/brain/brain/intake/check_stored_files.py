@@ -1,0 +1,60 @@
+"""Check the email and chat files already stored for private papers (#2047).
+
+Run inside the brain container:
+
+    python -m brain.intake.check_stored_files --limit 1000            counts only
+    python -m brain.intake.check_stored_files --limit 1000 --write    keeps the answers
+
+``--write`` marks a file ``passed`` or ``unreadable`` and closes a private one the
+reversible way (``visibility.close_private_paper``). It takes files not checked
+yet, so it can stop and go on at any time. Prints counts, never names.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
+from brain.db import get_pool
+from brain.intake import private_papers as papers
+
+THREADS = 4
+
+PENDING_SQL = """
+SELECT s.id::text FROM cmap.source s
+WHERE s.origin = ANY(%s) AND s.provider_item_type = 'attachment'
+AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' AND s.file_check IS NULL
+AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id)
+ORDER BY s.id LIMIT %s
+"""
+
+
+def _check(source_id: str, write: bool) -> str:
+    try:
+        checked = papers.verdict(papers.stored_texts(source_id))
+        if write:
+            papers.settle(source_id, checked)
+    except Exception as exc:  # noqa: BLE001 - one file must not stop the rest; it stays unchecked
+        return f"failed: {type(exc).__name__}"
+    return checked
+
+
+def run(limit: int, *, write: bool = False) -> Counter[str]:
+    with get_pool().connection() as conn:
+        rows = conn.execute(PENDING_SQL, (list(papers.CHECKED_ORIGINS), limit)).fetchall()
+    with ThreadPoolExecutor(THREADS) as pool:
+        return Counter(pool.map(lambda row: _check(row[0], write), rows))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--limit", type=int, required=True)
+    parser.add_argument("--write", action="store_true")
+    args = parser.parse_args()
+    for name, count in run(args.limit, write=args.write).most_common():
+        print(f"{count:6} {name}")
+
+
+if __name__ == "__main__":
+    main()

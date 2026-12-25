@@ -51,6 +51,7 @@ from brain.extract.normalize import normalize_name
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
 from brain.intake import email_files
+from brain.intake.private_papers import CHECKED_ORIGINS, closed_as_private
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.job_usage import record_job_usage
 from brain.llm import (
@@ -2573,6 +2574,8 @@ def handle_relations(job: dict[str, Any]) -> None:
     )
     origin = _source_origin(source_id)
     if origin == "email" and email_files.skip_unless_allowed(source_id):
+        return
+    if origin in CHECKED_ORIGINS and closed_as_private(source_id):
         return
     if "skipped" in payload:
         note_skipped(job.get("id"), None)

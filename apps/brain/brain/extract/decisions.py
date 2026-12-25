@@ -38,6 +38,7 @@ from brain.embed import EmbedError, embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import find_quote
 from brain.intake import email_files
+from brain.intake.private_papers import CHECKED_ORIGINS, closed_as_private
 from brain.llm import (
     is_account_or_route_error,
     is_non_retryable_exception,
@@ -730,6 +731,8 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         if src is None:
             return {"skipped": True}
     if src.origin == "email" and not email_files.may_read(source_id):
+        return {"skipped": True}
+    if src.origin in CHECKED_ORIGINS and closed_as_private(source_id):
         return {"skipped": True}
     with pool.connection() as conn:
         chunks = eligible_chunks(conn, source_id, p_hash)

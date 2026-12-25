@@ -332,15 +332,29 @@ wording so that they fail. Test reports, expense reports, price quotes and other
   on `cmap.source_parent_link.locator`. A refused file becomes `skipped` with `skipped:email_text`
   and keeps any passages it already has. A later email or Teams message that allows it queues it again.
 - Files read before this check stay as they are.
-- The email's text cannot show that a file is private, so `brain/intake/private_papers.py` checks the
-  opened file itself, before any passage is stored: pay, personal tax, medical, retirement, employment,
-  identity and personal bank papers, and any social security number. Unsure means refuse, and with no answer from the
-  model nothing is stored. A new file is removed and leaves the gap `private_paper:<kind>`. A file that
-  already has passages becomes `restricted` with `quarantine_reason = 'private_paper'`, so it can be
-  opened again. Business royalty, sales and audit reports must still pass (Q111). Email bodies, Teams
-  and ClickUp files are not covered.
 - On 560 emails the wording was not tuned on, about 5% passed. A very low pass rate is expected.
 - `cmap.relation_fact` holds each relation's fact key and source so the status recompute does not read the mention and passage tables. Only the recompute writes it. Writers just note changes in `cmap.relation_fact_dirty` (`sql/113`). Do not make a trigger lock or update existing rows: a relation writer and resolve could deadlock that way (#1920).
+
+## Private papers in email and chat files are refused or closed (#2047, 2026-12-25)
+
+Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked_file_sql`, `close_private_paper`, `hide_unchecked_files`, `apps/brain/brain/intake/check_stored_files.py`
+
+- The message cannot show that a file is private, so the opened file itself is checked before any passage is
+  stored: pay, personal tax, medical, retirement, employment, identity and personal bank papers, passwords and
+  other login details, and any social security number. Unsure means refuse. With no answer from the model nothing
+  is stored. Business royalty, sales and audit reports must still pass (Q111).
+- A new file is removed and leaves the gap `private_paper:<kind>`. A file that already has passages is closed
+  instead: `restricted`, nobody allowed, `quarantine_reason = 'private_paper'`, `file_check = 'private'`. The same
+  bytes in another message never open it. To open a wrongly closed file, set `file_check = 'passed'` and
+  `file_check_version = 'hand'` with the scope, or it is closed again. A pass given by hand always wins.
+- `cmap.source.file_check` keeps the answer. `unreadable` (broken or almost no text) is never `passed`, and
+  short words on a picture end there too. That is intended. `NULL` means not checked. A file read before the
+  check is checked before its passages are used for names, relations or decisions.
+- `cmap.worker_setting.hide_unchecked_files` is off by default. On, an email file of any kind, or a chat's PDF or
+  picture, that has not passed is not shown and not used for answers. It changes no file, so off brings all back.
+  `source_visible_sql` and `LIVE_SOURCE_SQL` carry it. Code that builds or keeps stored text passes
+  `unchecked_files=True` or keeps its own filter, so the switch never clears or rewrites a report.
+- Email and chat conversations themselves, and ClickUp files, are not covered.
 
 ## AI cost totals are estimates and never stop a call (#520 H5, 2026-12-25)
 

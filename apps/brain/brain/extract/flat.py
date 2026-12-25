@@ -42,6 +42,7 @@ from brain.extract.structured import (
 )
 from brain.extract.tables import save_plan, source_plan, without_blank_columns
 from brain.intake import email_files
+from brain.intake.private_papers import closed_as_private
 from brain.job_usage import record_job_usage
 from brain.llm import (
     is_billing_refusal,
@@ -727,7 +728,7 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         raise ValueError("classify_extract job has no source_id")
     settings = get_settings()
     sliced = should_pause is not None
-    if email_files.skip_unless_allowed(source_id):
+    if email_files.skip_unless_allowed(source_id) or closed_as_private(source_id):
         return FlatProgress({}) if sliced else None
     checkpoint = (payload.get("flat_checkpoint") or {}) if sliced else {}
     generation = _source_generation(source_id) if sliced else None

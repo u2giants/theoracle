@@ -12,6 +12,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from brain.db import checked_file_sql
 from brain.intake.retract import (
     _clear_orphan_entities,
     _queue_project,
@@ -21,6 +22,7 @@ from brain.intake.retract import (
 )
 
 VISIBILITY_SCOPES = frozenset({"workspace", "restricted", "quarantined"})
+PRIVATE_PAPER = "private_paper"
 
 
 def _valid_uuid(value: str | None) -> str | None:
@@ -33,7 +35,7 @@ def _valid_uuid(value: str | None) -> str | None:
 
 
 def source_visible_sql(
-    alias: str = "s", employee_id: str | None = None
+    alias: str = "s", employee_id: str | None = None, *, unchecked_files: bool = False
 ) -> tuple[str, list[Any]]:
     """SQL predicate and params restricting ``cmap.source`` rows to ``employee_id``.
 
@@ -43,15 +45,20 @@ def source_visible_sql(
       UUID present in ``allowed_employee_ids``.
     - ``workspace`` sources are visible to any active employee (or service path
       with ``employee_id=None``).
+    - While the switch is on, a file that has not passed the private-paper check
+      is not visible (``checked_file_sql``). ``unchecked_files=True`` leaves that
+      out. It is only for code that builds or keeps stored text, so that the
+      switch never clears or rewrites any; never use it to show or answer.
     """
+    checked = "" if unchecked_files else f" AND {checked_file_sql(alias)}"
     uid = _valid_uuid(employee_id)
     if uid is None:
         return (
-            f"{alias}.retracted_at IS NULL AND {alias}.visibility_scope = 'workspace'",
+            f"{alias}.retracted_at IS NULL AND {alias}.visibility_scope = 'workspace'{checked}",
             [],
         )
     return (
-        f"{alias}.retracted_at IS NULL AND ("
+        f"{alias}.retracted_at IS NULL{checked} AND ("
         f"{alias}.visibility_scope = 'workspace' OR "
         f"({alias}.visibility_scope = 'restricted' AND %s::uuid = ANY({alias}.allowed_employee_ids))"
         f")",
@@ -68,9 +75,10 @@ def written_from_visible_sql(
     ``source_ids`` passes: where that means "not known", check it as well.
 
     A source that only gave way to a newer copy still counts while this employee
-    may open that copy (``replaced_visible_sql``).
+    may open that copy (``replaced_visible_sql``). A file not checked yet still
+    counts: the switch hides files, not stored reports.
     """
-    vis_sql, vis_params = source_visible_sql("seen", employee_id)
+    vis_sql, vis_params = source_visible_sql("seen", employee_id, unchecked_files=True)
     newer_sql, newer_params = replaced_visible_sql("used.id", employee_id)
     return (
         f"NOT EXISTS (SELECT 1 FROM unnest({alias}.source_ids) used(id) WHERE NOT EXISTS ("
@@ -90,7 +98,9 @@ def replaced_visible_sql(
     everyone and was replaced. False for a live source, and after deletion,
     refusal, restriction or erasure of the source or of its newest copy.
     """
-    newest_sql, params = source_visible_sql("newest_copy", employee_id)
+    newest_sql, params = source_visible_sql(
+        "newest_copy", employee_id, unchecked_files=True
+    )
     return (
         "EXISTS (SELECT 1 FROM cmap.source replaced_copy "
         "JOIN cmap.source newest_copy ON newest_copy.id = replaced_copy.replaced_by "
@@ -229,6 +239,21 @@ def _linked_visibility(
     return merged
 
 
+def is_private_paper(conn: Any, source_id: str) -> bool:
+    """Whether the check, or a person, closed this file as somebody's private paper."""
+    row = conn.execute(
+        "SELECT COALESCE(file_check = 'private' OR quarantine_reason = %s, false) "
+        "FROM cmap.source WHERE id = %s::uuid",
+        (PRIVATE_PAPER, source_id),
+    ).fetchone()
+    return bool(row and row[0])
+
+
+def close_private_paper(conn: Any, source_id: str) -> None:
+    """Close a file to everyone, keeping its passages, so it can be opened again."""
+    _set_visibility(conn, source_id, "restricted", [], PRIVATE_PAPER, False)
+
+
 def _set_visibility(
     conn: Any,
     source_id: str,
@@ -238,6 +263,9 @@ def _set_visibility(
     map_eligible: bool,
 ) -> None:
     """Store one source's audience and forget shared text it may no longer feed."""
+    if is_private_paper(conn, source_id):
+        # The same bytes in another message never open a private paper again.
+        scope, allowed, reason = "restricted", [], PRIVATE_PAPER
     if scope != "workspace" and conn.execute(
         "SELECT 1 FROM cmap.source WHERE id = %s::uuid AND visibility_scope = 'workspace'",
         (source_id,),
@@ -618,6 +646,9 @@ def upsert_provider_source(
     if by_sha is not None and by_sha[4] is not None:
         # Re-activating identical bytes that were previously retracted: restore row cleanly.
         restored_id = by_sha[0]
+        if is_private_paper(conn, restored_id):
+            scope, allowed, reason = "restricted", [], PRIVATE_PAPER
+            effective_map = False
         conn.execute(
             "UPDATE cmap.source SET origin = %s, external_ref = %s, "
             "provider_workspace_id = %s, provider_item_type = %s, "

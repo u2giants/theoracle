@@ -322,12 +322,18 @@ def understand_flows(
 
 
 def evidence_sources(
-    conn: Any, evidence_ids: set[str], employee_id: str | None = None
+    conn: Any,
+    evidence_ids: set[str],
+    employee_id: str | None = None,
+    *,
+    unchecked_files: bool = False,
 ) -> dict[str, dict[str, dict[str, str]]]:
     """Evidence id → {source id: {id, title, kind, date}}, live and visible only."""
     if not evidence_ids:
         return {}
-    vis_sql, vis_params = source_visible_sql("src", employee_id)
+    vis_sql, vis_params = source_visible_sql(
+        "src", employee_id, unchecked_files=unchecked_files
+    )
     ids = sorted(evidence_ids)
     rows = conn.execute(
         "SELECT x.id::text, src.id::text, src.title, src.kind, src.effective_date FROM ("
@@ -354,10 +360,13 @@ def load_main_flows(
     employee_id: str | None = None,
     flow_id: str | None = None,
     performers: list[str] | None = None,
+    *,
+    unchecked_files: bool = False,
 ) -> list[dict[str, Any]]:
     """Repeatable processes with their main steps, traceable to live sources.
 
     ``performers`` keeps only processes with a step done by one of them.
+    ``unchecked_files`` is for code that stores what it finds (``source_visible_sql``).
 
     A step whose every source is withdrawn or hidden from this employee is left
     out, and so is a flow with no step left. ``n`` keeps the stored numbering.
@@ -374,7 +383,10 @@ def load_main_flows(
     ).fetchall()
     all_steps = [s for r in rows for s in (r[4] or [])]
     sources = evidence_sources(
-        conn, {e for s in all_steps for e in s["evidence_ids"]}, employee_id
+        conn,
+        {e for s in all_steps for e in s["evidence_ids"]},
+        employee_id,
+        unchecked_files=unchecked_files,
     )
     entity_ids = {s[k] for s in all_steps for k in ("performer_id", "system_id")} - {None}
     entities = {
