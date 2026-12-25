@@ -615,6 +615,8 @@ def test_a_reply_added_later_is_stored_and_a_deleted_one_is_withdrawn(
     state: dict[str, Any] = {"count": None, "status": 200}
 
     def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/v2/task/aaa/comment":
+            return httpx.Response(404)
         if req.url.path == "/api/v2/task/reply1/comment":
             count = len(replies) if state["count"] is None else state["count"]
             parent = {**_comment(1, 1790000600000), "reply_count": str(count)}
@@ -691,9 +693,29 @@ def test_a_reply_added_later_is_stored_and_a_deleted_one_is_withdrawn(
         "WHERE external_id = 'comment:1'"
     )
     db.commit()
-    assert reread(limit=5)["tasks"] == 1
+    # A task ClickUp refuses comes first and must not use up the batch.
+    clickup.store_task(
+        db,
+        make_task("aaa"),
+        clickup.task_items(make_task("aaa"), [{**_comment(77, 1), "reply_count": "1"}]),
+    )
+    db.execute(
+        "UPDATE cmap.intake_item SET collected_at = now() - interval '2 days' "
+        "WHERE thread_key = 'aaa'"
+    )
+    db.commit()
+    first = reread(limit=1)
+    assert (first["tasks"], first["skipped"]) == (1, 1)
     assert live() == ["comment:1", "comment:2", "comment:4"]
     assert reread(limit=5)["tasks"] == 0
+
+
+@pytest.mark.parametrize("answer", [{}, {"comments": [_comment(i, 5) for i in range(25)]}])
+def test_an_incomplete_comment_list_raises(answer: dict) -> None:
+    """#2634: no list, or the same full page again, must not pass as complete."""
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=answer))
+    with httpx.Client(transport=transport) as c, pytest.raises(RuntimeError):
+        sizing.task_comments(c, "X1")
 
 
 def test_a_deleted_comment_leaves_with_its_replies_but_only_after_a_full_read(
@@ -718,6 +740,8 @@ def test_a_deleted_comment_leaves_with_its_replies_but_only_after_a_full_read(
     assert gone([], clickup.Counts(unread={"gone1"})) == []
     # The replies of a listed comment were refused: they stay.
     assert gone([kept, {**deleted, "reply_count": "1"}], clickup.Counts()) == []
+    # No count at all proves nothing either.
+    assert gone([kept, deleted], clickup.Counts()) == []
     db.rollback()
 
 
