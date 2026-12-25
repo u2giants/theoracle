@@ -598,9 +598,16 @@ def _flat_json_field(content: str, field: str) -> str | None:
     return None
 
 
+# Prompts whose reply came back without a usable value, for the check's log.
+_EMPTY_REPLIES: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "empty_replies", default=None
+)
+
+
 def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, int]:
     """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure."""
     total = 0
+    empty = _EMPTY_REPLIES.get()
     for _attempt in range(SUPPORT_ATTEMPTS):
         if _time_left() <= 0:
             break
@@ -615,16 +622,16 @@ def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, 
         try:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            continue
+            content = None
         if isinstance(content, list):
             content = "".join(
                 str(part.get("text", "")) for part in content if isinstance(part, dict)
             )
-        if not isinstance(content, str):
-            continue
-        value = _flat_json_field(content, field)
+        value = _flat_json_field(content, field) if isinstance(content, str) else None
         if value is not None:
             return value, total
+        if empty is not None:
+            empty.append(prompt)
     return None, total
 
 
@@ -674,6 +681,15 @@ def _has_factual_content(text: str) -> bool:
     if marker:
         text = text[marker.end() :]
     return any(ch.isalnum() for ch in _MARKER.sub("", text))
+
+
+def _is_heading(text: str) -> bool:
+    """A heading, a lead-in ending in a colon or a bare list number: it claims nothing."""
+    text = text.removesuffix(UNCITED_TAG).strip()
+    bare = text.strip("*_# \t")
+    if not _has_factual_content(bare) or text.startswith("#") or bare.endswith((":", "：")):
+        return True
+    return bool(re.fullmatch(rf"(?:{_LIST_MARKER})?\*\*[^*]*[^*.!?。！？]\*\*", text))
 
 
 def _needs_priority(sentence: str) -> bool:
@@ -926,6 +942,48 @@ def _state_offered_numbers(
     return stated
 
 
+def _verify_support(
+    result: dict[str, Any], settings: Settings, usage: dict[str, int]
+) -> dict[str, Any]:
+    """Keep verified sentences and move unresolved topics to unknowns."""
+    token = _EMPTY_REPLIES.set([])
+    try:
+        with _timed("verify_support"):
+            return _verify_support_inner(result, settings, usage)
+    finally:
+        _EMPTY_REPLIES.reset(token)
+
+
+def _log_checks(
+    planned: list[tuple[int, str, list[str]]],
+    verdicts: dict[int, str | None],
+    copied: set[int],
+    adopted: dict[int, str],
+    calc_ok: set[int],
+    rechecked: dict[int, str],
+) -> None:
+    """One line per checked sentence, numbers and outcomes only, never its text."""
+    empty = _EMPTY_REPLIES.get() or []
+    for index, sentence, quotes in planned:
+        asked = {sentence, rechecked.get(index, sentence)}
+        if index in adopted:
+            outcome = "reworded"
+        elif index in copied:
+            outcome = "left_out_private_wording"
+        elif verdicts.get(index) == "supported" or index in calc_ok:
+            outcome = "kept"
+        else:
+            outcome = "left_out" if verdicts.get(index) else "left_out_unchecked"
+        logger.info(
+            "sentence check: verdict=%s private_wording=%s quote_chars=%d rechecked=%s "
+            "empty_replies=%d outcome=%s",
+            verdicts.get(index) or "none", index in copied, sum(map(len, quotes)),
+            index in rechecked,
+            sum(f"SENTENCE:\n{text}\n" in prompt for prompt in empty for text in asked),
+            outcome,
+        )
+
+
 def _check_and_rewrite(
     planned: list[tuple[int, str, list[str]]],
     copied: set[int],
@@ -1037,14 +1095,6 @@ def _check_and_rewrite(
     return verdicts, adopted, tokens, failed, rechecks
 
 
-def _verify_support(
-    result: dict[str, Any], settings: Settings, usage: dict[str, int]
-) -> dict[str, Any]:
-    """Keep verified sentences and move unresolved topics to unknowns."""
-    with _timed("verify_support"):
-        return _verify_support_inner(result, settings, usage)
-
-
 def _verify_support_inner(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
@@ -1080,7 +1130,7 @@ def _verify_support_inner(
         planned, copied, calc_ok, withheld, shown, settings
     )
     pieces: list[str] = []
-    dropped = 0
+    lost = uncited = 0
     kept_calc_ids: list[str] = []
     # A calculation whose sources cannot be shown takes its sentence with it.
     calc_ids = {index: calc.CALC_MARKER.findall(slices[index][0]) for index in sorted(calc_ok)}
@@ -1115,9 +1165,13 @@ def _verify_support_inner(
                 or _MARKER.search(sentence)
             )
         ):
-            # One the check never reached says nothing about what is known.
-            dropped += index not in sentence_by_index or verdicts.get(index) is not None
-            if not calc_failed and _has_factual_content(
+            heading = UNCITED_TAG in sentence and _is_heading(sentence)
+            if UNCITED_TAG in sentence:
+                uncited += not heading
+            else:
+                # One the check never reached says nothing about what is known.
+                lost += index not in sentence_by_index or verdicts.get(index) is not None
+            if not calc_failed and not heading and _has_factual_content(
                 sentence.removesuffix(UNCITED_TAG)
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
@@ -1133,8 +1187,18 @@ def _verify_support_inner(
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
-    # #520 H2: a draft that lost most of its statements did not answer the question.
-    abstained = abstained or dropped > sum(1 for p in pieces if _has_factual_content(p))
+    # #520 H2: a draft that lost most of its statements did not answer the question,
+    # nor did one made mostly of statements without a source. The two are counted
+    # apart: a few remarks must not tip an answer that lost little.
+    kept = sum(1 for p in pieces if _has_factual_content(p))
+    _log_checks(
+        planned, verdicts, copied, adopted, calc_ok, {i: text for i, text, _ in rechecks}
+    )
+    logger.info(
+        "sentence checks: kept=%d lost=%d uncited=%d calculations_failed=%d writer_abstained=%s",
+        kept, lost, uncited, len(calc_failed), abstained,
+    )
+    abstained = abstained or max(lost, uncited) > kept
     result["answered"] = (
         result.get("answered", True) and not abstained and _has_factual_content(verified_md)
     )
