@@ -153,3 +153,110 @@ def test_the_log_holds_outcomes_and_no_text(
         "rechecked=True empty_replies=0 outcome=left_out",
         "sentence checks: kept=0 lost=1 uncited=0 calculations_failed=0 writer_abstained=False",
     ]
+
+
+def test_a_gap_is_said_plainly_and_not_called_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _check(monkeypatch, f"The DATA does not compare the two.\n\n{FACT}")
+    assert result["answered"] is True
+    assert result["answer_md"] == answer_mod.NOT_FULLY_ANSWERED + FACT
+    assert result["supported_share"] == 1.0
+    assert result["unknowns"] == ["Not answered: The data does not compare the two."]
+
+
+def test_a_later_gap_leaves_the_answer_as_it_is(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _check(monkeypatch, f"{FACT}\n\nThe data does not show a date.")
+    assert result["answer_md"] == FACT
+
+
+def test_a_sentence_goes_with_the_one_it_points_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    draft = f"{FACT} The robot signs it. [1] That describes a habit. [1]\n\nIt follows delivery. [1]"
+    result = _check(monkeypatch, draft)
+    assert result["answer_md"] == f"{FACT}\n\nIt follows delivery. [1]"
+
+
+BILLS = "Coldlion bills customers only after proof of delivery arrives."
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "quote", "dropped"),
+    [
+        (
+            "Coldlion charges clients solely once delivery confirmation is received. [1]",
+            "Coldlion sends bills to its customers solely following receipt of delivery "
+            "confirmation. [1]",
+            BILLS,
+            {0},
+        ),
+        # Two facts of one quote, told alike: neither goes.
+        (
+            "The buyer approves sample photos first. [1]",
+            "The licensor approves sample photos first. [1]",
+            "The buyer and the licensor approve sample photos first.",
+            set(),
+        ),
+        (
+            "Disney allows five days for approval. [1]",
+            "Marvel allows five days for approval. [1]",
+            "Five days for approval, for any of them.",
+            set(),
+        ),
+        (
+            "The factory ships samples to the buyer. [1]",
+            "The factory never ships samples to the buyer. [1]",
+            BILLS,
+            set(),
+        ),
+        (
+            "Approval takes 5 days for the licensor. [1]",
+            "Approval takes 7 days for the licensor. [1]",
+            BILLS,
+            set(),
+        ),
+        # Two sources saying the same are both shown.
+        ("Coldlion bills after delivery. [1]", "Coldlion bills after delivery. [2]", BILLS, set()),
+        (
+            "1. **Billing.** Coldlion bills after delivery. [1]",
+            "2. **Rule.** Coldlion bills after delivery. [1]",
+            BILLS,
+            set(),
+        ),
+    ],
+)
+def test_only_a_true_repeat_is_dropped(
+    first: str, second: str, quote: str, dropped: set[int]
+) -> None:
+    texts = {0: first, 1: second}
+    quotes = {0: [quote], 1: [quote]}
+    assert answer_mod._repeats(texts, quotes, {1}) == dropped
+    assert answer_mod._repeats(texts, quotes, set()) == set()
+
+
+def test_a_rewrite_about_its_evidence_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        answer_mod,
+        "_support_verdict",
+        lambda sentence, *_: ("not" if "robot" in sentence else "supported", 1),
+    )
+    for rewrite, used in (
+        ("The cited question seeks confirmation of the terms. [1]", False),
+        ("The terms need confirmation. [1]", True),
+    ):
+        monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_, r=rewrite: (r, 1))
+        _verdicts, adopted, *_rest = answer_mod._check_and_rewrite(
+            [(0, "The robot sets the terms. [1]", [QUOTE])], set(), set(), (), (),
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+        assert bool(adopted) is used
+
+
+def test_a_finding_copied_without_its_tail_still_counts() -> None:
+    whole = "2. Design and artwork is done by QC staff and the buyer. PLM records cover it: source x"
+    head = whole.split(" PLM")[0]
+    assert answer_mod._shown_finding(head, [whole, "other"]) == whole
+    assert answer_mod._shown_finding(whole, [whole]) == whole
+    assert answer_mod._shown_finding("QC staff", [whole]) == ""
+    assert answer_mod._shown_finding("2. Design and artwork is done by the factory alone", [whole]) == ""
+    assert answer_mod._shown_finding(head, [whole, whole + " y"]) == ""
+    assert answer_mod._shown_finding("  ", ["  "]) == ""

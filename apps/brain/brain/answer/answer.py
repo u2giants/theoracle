@@ -54,6 +54,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import partial
+from itertools import combinations
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from typing import Any
@@ -642,6 +643,78 @@ def _render_support(template: str, sentence: str, quotes: list[str]) -> str:
     )
 
 
+# A rewrite that talks about its evidence tells the reader nothing about the work.
+_ABOUT_EVIDENCE = re.compile(
+    r"\b(?:cited|quoted?|quotation|evidence|excerpt|passage|fragment|sentence|question)\b", re.I
+)
+# A draft sentence saying the material lacks something: a gap, not a failed claim.
+_GAP = re.compile(
+    r"[\s*_-]*(?:(?:the|this|these)\s+(?:\w+\s+)?(?:data|records?|sources?|passages?)\s+"
+    r"(?:(?:do|does|did|is|are)(?:\s+not|n['’]t)|(?:contains?|gives?|shows?|has|have)\s+no)\b"
+    r"|I\s+(?:can(?:not|['’]t)|could(?:\s+not|n['’]t))"
+    r"\s+(?:determine|tell|say|verify|confirm|answer)\b)",
+    re.I,
+)
+# Opens by pointing at the sentence before it.
+_POINTS_BACK = re.compile(r"\s*(?:That|This|These|Those|They|It|The same)\b")
+_FILLER = frozenset(
+    "the an and or of to in on for from by with at as is are was were be been being it its "
+    "this that these those then than there also both only solely just so such which who whom "
+    "whose what when where while has have had do does did can could may will would about "
+    "once per".split()
+)
+
+
+def _content_words(text: str) -> set[str]:
+    """Words that carry meaning, cut to five letters so "billing" meets "bills"."""
+    words = re.findall(r"[^\W_]+", _MARKER.sub("", text).casefold())
+    return {word[:5] for word in words if word not in _FILLER}
+
+
+def _says_the_same(short: str, full: str, quotes: list[str]) -> bool:
+    """True when ``full`` already tells the reader everything ``short`` does.
+
+    A word only ``short`` has must be its own wording: one its evidence uses, a
+    name, a number or a negation is a fact ``full`` does not state.
+    """
+    marks, words = set(_MARKER.findall(short)), _content_words(short)
+    if not marks or not quotes or not marks <= set(_MARKER.findall(full)) or len(words) < 3:
+        return False
+    if bool(_NEGATION.search(short)) != bool(_NEGATION.search(full)):
+        return False
+    if not _codes(short) <= _codes(full):
+        return False
+    alone = words - _content_words(full)
+    named = _content_words(
+        " ".join(re.findall(r"\b[A-Z]\w*|\w*\d\w*", _MARKER.sub("", short)))
+    )
+    return len(alone) * 5 <= len(words) * 2 and not alone & (
+        named | _content_words(" ".join(quotes))
+    )
+
+
+def _repeats(
+    texts: dict[int, str], quotes: dict[int, list[str]], reworded: set[int]
+) -> set[int]:
+    """Kept sentences to drop because another kept one says the same.
+
+    Sentences are reworded one by one from shared evidence, so two can end up
+    alike. A sentence with a heading or a list number stays: it holds its place.
+    """
+    gone: set[int] = set()
+    for first, second in combinations(sorted(texts), 2):
+        if first in gone or second in gone or not {first, second} & reworded:
+            continue
+        for short, full in ((second, first), (first, second)):
+            text = texts[short]
+            if _LIST_PREFIX.match(text) or "**" in text:
+                continue
+            if _says_the_same(text, texts[full], quotes[short]):
+                gone.add(short)
+                break
+    return gone
+
+
 def _support_verdict(
     sentence: str, quotes: list[str], settings: Settings
 ) -> tuple[str | None, int]:
@@ -894,6 +967,23 @@ PARTLY_VERIFIED = (
     "I couldn't verify a complete answer. Ask your manager who can confirm "
     "the remaining details.\n\n"
 )
+NOT_FULLY_ANSWERED = "The records do not fully answer this question.\n\n"
+GAP_PREFIX = "Not answered: "
+
+
+def _unknown_line(topic: str) -> str:
+    """What was left out, as one line: a gap in the records or a failed claim."""
+    if _GAP.match(topic):
+        return GAP_PREFIX + topic.replace("DATA", "data")
+    return f"Could not verify: {topic}"
+
+
+def _opens_with_gap(slices: list[tuple[str, str]]) -> bool:
+    """True when the draft's first statement says the records lack the answer."""
+    first = next(
+        (s for s, _ in slices if _has_factual_content(s) and not _is_heading(s)), ""
+    )
+    return UNCITED_TAG in first and bool(_GAP.match(first))
 
 
 def _state_offered_numbers(
@@ -927,7 +1017,9 @@ def _state_offered_numbers(
             "citations": [],
             "answered": True,
             "unknowns": [
-                item for item in result["unknowns"] if not str(item).startswith("Could not verify")
+                item
+                for item in result["unknowns"]
+                if not str(item).startswith(("Could not verify", GAP_PREFIX))
             ],
         },
         settings,
@@ -1022,6 +1114,8 @@ def _check_and_rewrite(
         if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
             return False
         if _copied(rewritten, withheld, shown):
+            return False
+        if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
             return False
         # Only its wording was wrong, so every number and code must survive.
         return not (verdict == "supported" and not _codes(original) <= _codes(rewritten))
@@ -1164,8 +1258,24 @@ def _verify_support_inner(
         unknowns = ["Could not verify a calculation."]
     abstained = bool(result.pop("_abstained", False))
     result.pop("_abstention", None)
+    repeats = _repeats(
+        {
+            index: adopted.get(index, sentence)
+            for index, sentence, _quotes in planned
+            if index in adopted
+            or (verdicts.get(index) == "supported" and index not in copied | calc_ok)
+        },
+        {index: quotes for index, _sentence, quotes in planned},
+        set(adopted),
+    )
+    before_cut = False  # the sentence before this one, in its paragraph, was left out
     for index, (sentence, separator) in enumerate(slices):
-        if index in adopted:
+        orphan = before_cut and index not in calc_ok and _POINTS_BACK.match(sentence)
+        count = len(pieces)
+        if index in repeats or orphan:
+            if pieces and "\n" in separator:
+                pieces[-1] = pieces[-1].rstrip() + separator
+        elif index in adopted:
             pieces.append(adopted[index] + separator)
         elif index in calc_failed or index in copied or (
             verdicts.get(index) != "supported"
@@ -1185,7 +1295,7 @@ def _verify_support_inner(
                 sentence.removesuffix(UNCITED_TAG).strip().strip("*_# ")
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
-                unknowns.append(f"Could not verify: {topic}")
+                unknowns.append(_unknown_line(topic))
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
         elif index in calc_ok:
@@ -1193,6 +1303,9 @@ def _verify_support_inner(
             pieces.append(calc.CALC_MARKER.sub(calc.CALC_TAG, sentence) + separator)
         else:
             pieces.append(calc.CALC_MARKER.sub("", sentence) + separator)
+        before_cut = (
+            len(pieces) == count and index not in repeats and "\n" not in separator
+        )
     verified_md = "".join(pieces).strip()
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
@@ -1214,9 +1327,11 @@ def _verify_support_inner(
         verified_md = NOT_VERIFIED
     elif abstained:
         verified_md = PARTLY_VERIFIED + verified_md
+    result["supported_share"] = supported_share_of(verified_md, result["citations"])
+    if result["answered"] and _opens_with_gap(slices):
+        verified_md = NOT_FULLY_ANSWERED + verified_md
     result["answer_md"] = verified_md
     result["calculations"] = [references[cid] for cid in dict.fromkeys(kept_calc_ids)]
-    result["supported_share"] = supported_share_of(verified_md, result["citations"])
     result["unknowns"] = list(
         dict.fromkeys(
             LEFT_OUT if _copied(str(item), withheld, shown) else item for item in unknowns
@@ -1496,6 +1611,21 @@ def _keep_referenced_citations(
     )
 
 
+def _shown_finding(finding: str, shown: list[str]) -> str:
+    """The shown finding this citation copies, whole; empty when there is none.
+
+    The writer often leaves out a finding's tail, such as its source line. The
+    check still reads the whole finding, so nothing left out can hide.
+    """
+    if finding.strip() and finding in shown:
+        return finding
+    finding = finding.strip()
+    if count_units(" ".join(re.findall(r"[^\W_]+", finding))) < MIN_CITATION_UNITS:
+        return ""
+    whole = {text for text in shown if finding in text}
+    return whole.pop() if len(whole) == 1 else ""
+
+
 def _finalize_citations(
     answer_md: str,
     raw_citations: list[dict[str, Any]],
@@ -1562,10 +1692,10 @@ def _finalize_citations(
             if source_id not in allowed:
                 continue
             finding = str(cite.get("finding") or "")
-            if bind_findings and (
-                not finding.strip() or finding not in texts_by_source[source_id]
-            ):
-                continue
+            if bind_findings:
+                finding = _shown_finding(finding, texts_by_source[source_id])
+                if not finding:
+                    continue
             try:
                 uuid.UUID(source_id)
             except ValueError:
