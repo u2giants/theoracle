@@ -42,7 +42,12 @@ def _reset_jobs(db: Any) -> None:
         "UPDATE cmap.proactive_job SET enabled = false, last_run_at = NULL, "
         "max_usd_per_run = CASE WHEN key = 'doctor_remediate' THEN 1.0 ELSE 0.25 END"
     )
-    db.execute("UPDATE cmap.connector_state SET status = 'healthy', last_error = NULL")
+    # Seeded connectors never succeeded, so one with a roster entry left by another
+    # test file would be reported as stalled.
+    db.execute(
+        "UPDATE cmap.connector_state SET status = 'healthy', last_error = NULL, "
+        "last_success_at = now()"
+    )
     db.commit()
 
 

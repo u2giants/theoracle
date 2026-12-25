@@ -17,7 +17,3 @@ def test_every_file_is_in_exactly_one_share() -> None:
 def test_a_share_that_does_not_exist_is_refused() -> None:
     with pytest.raises(ValueError):
         files_in_share({"test_a.py": 1}, 3, 3)
-
-
-def test_temporary_proof_that_a_failing_share_turns_the_check_red() -> None:
-    raise AssertionError("on purpose; removed in the next commit")
