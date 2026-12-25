@@ -13,6 +13,7 @@ the file, so it is ``UNREADABLE``: never refused, and never passed either.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
 from typing import Any
 
@@ -31,7 +32,7 @@ PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
 VERSION = "2"  # stored with each verdict; raise it when the question changes
-BY_HAND = "hand"  # the version of a verdict a person gave; it always wins
+BY_HAND = "hand"  # someone looked at the file; no later check replaces it
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
 
@@ -153,6 +154,11 @@ def excerpt(texts: list[str]) -> str:
     return "\n[...]\n".join(parts)
 
 
+def without_broken_signs(text: str) -> str:
+    """The text without the invisible signs a broken PDF font leaves for letters."""
+    return "".join(" " if unicodedata.category(c)[0] == "C" and c != "\n" else c for c in text)
+
+
 def readable(texts: list[str]) -> bool:
     """Whether there is enough real text to judge the file by."""
     signs = [c for t in texts for c in t if not c.isspace() and c not in "|-_.*#"]
@@ -168,14 +174,24 @@ def verdict(texts: list[str]) -> str:
         return UNREADABLE
     if all(BARCODE.fullmatch(t) for t in texts):
         return PASSED
+    choice = _ask(texts, CRITERIA)
+    clean = [without_broken_signs(t) for t in texts]
+    if choice == UNREADABLE and readable(clean):
+        # Enough text to ask once more. Scrambled private papers come out as nothing
+        # personal here, so that answer still says nothing about the file (#2047).
+        choice = _ask(clean, {k: v for k, v in CRITERIA.items() if k != UNREADABLE})
+        if choice == NOTHING_PERSONAL:
+            return UNREADABLE
+    if choice not in KEEP:
+        return choice
+    return PASSED if readable(clean if choice == BUSINESS else texts) else UNREADABLE
+
+
+def _ask(texts: list[str], criteria: dict[str, str]) -> str:
     from brain.config import get_settings  # noqa: PLC0415
     from brain.decisions import post_decision  # noqa: PLC0415
 
-    question: dict[str, Any] = {
-        "type": "choice",
-        "instructions": QUESTION,
-        "criteria": CRITERIA,
-    }
+    question: dict[str, Any] = {"type": "choice", "instructions": QUESTION, "criteria": criteria}
     answer = post_decision(
         f"FILE TEXT:\n{excerpt(texts)}",
         {"paper": question},
@@ -184,11 +200,9 @@ def verdict(texts: list[str]) -> str:
         label="private paper check",
     )
     choice = str(((answer.get("answers") or {}).get("paper") or {}).get("choice") or "")
-    if choice not in CRITERIA:
+    if choice not in criteria:
         raise PrivateCheckUnavailableError("the private paper check gave no usable answer")
-    if choice not in KEEP:
-        return choice
-    return PASSED if readable(texts) else UNREADABLE
+    return choice
 
 
 def split_papers(passages: Iterable[tuple[str, str | None]]) -> list[list[str]]:
