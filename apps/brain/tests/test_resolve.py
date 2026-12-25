@@ -1825,8 +1825,11 @@ def test_a_description_never_reads_a_source_reports_may_not(
     fake = _fake(monkeypatch, names={"System": "Artwork Log"})
     fake_embeddings(monkeypatch)
     _kept, gone = _two_sources(db)
+    run_resolve()  # links both; a closed source's names are not linked later
     db.execute(exclude, (gone,))
+    db.execute("UPDATE cmap.entity SET described_at_count = 0")
     db.commit()
+    fake.describe_prompts.clear()
     run_resolve()
     assert len(fake.describe_prompts) == 1
     assert "WITHDRAWN" not in fake.describe_prompts[0]
