@@ -10,6 +10,7 @@ rule (dates differ -> not a conflict) runs in code and never reaches a model.
 from __future__ import annotations
 
 import json
+import random
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 from typing import Any
@@ -754,7 +755,7 @@ def test_gap_target_skips_paused_employees(db: Any) -> None:
 def test_write_gap_deduplicates_identical_open_question(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#587: multiple PRECEDES edge-tuples over the same steps write one open_question."""
+    """#587: several statements of the same loop are one cycle and one open_question."""
     step_a = _seed_entity(db, "Step A", "Step")
     step_b = _seed_entity(db, "Step B", "Step")
     step_c = _seed_entity(db, "Step C", "Step")
@@ -767,9 +768,10 @@ def test_write_gap_deduplicates_identical_open_question(
     fake = FakeClassifier("same")
     monkeypatch.setattr(cx, "_post_chat", fake)
     stats = cx.run_contradictions()
-    assert stats["cycles"] > 1
+    assert stats["cycles"] == 1
     assert stats["gaps"] == 1
     assert len(_gap_rows(db)) == 1
+    assert cx.run_contradictions()["cycles"] == 0
 
 
 def test_self_loop_cycle_does_not_create_gap(
@@ -1373,11 +1375,11 @@ def test_a_question_of_unknown_origin_takes_the_documents_of_its_conflict(
 def test_narrowing_a_middle_step_removes_the_cycle_and_keeps_it_out(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    steps = [_seed_entity(db, f"Step {n}") for n in "ABCD"]
-    sources = [_seed_source(db, f"Order note {n}", "2026-03-01") for n in range(4)]
+    steps = [_seed_entity(db, f"Step {n}") for n in "ABC"]
+    sources = [_seed_source(db, f"Order note {n}", "2026-03-01") for n in range(3)]
     for i, source in enumerate(sources):
         _seed_relation(
-            db, source, steps[i], steps[(i + 1) % 4], "next", f"order {i}",
+            db, source, steps[i], steps[(i + 1) % 3], "next", f"order {i}",
             rel_type="PRECEDES",
         )
     _fake_classifier(monkeypatch, "same")
@@ -1482,3 +1484,126 @@ def test_a_file_replaced_by_a_newer_copy_does_not_hide_a_question(db: Any) -> No
     db.execute("UPDATE cmap.source SET visibility_scope = 'quarantined' WHERE id = %s", (old,))
     db.commit()
     assert not shown()
+
+
+def _all_relations(db: Any) -> list[dict[str, Any]]:
+    """Every current relation in one statement, as the scan read them before."""
+    keys = (
+        "id", "rel_type", "stance", "from_entity", "to_entity", "from_type", "to_type",
+        "source_id", "effective_date",
+    )
+    return [
+        dict(zip(keys, row, strict=True))
+        for row in db.execute(
+            "SELECT r.id::text, r.rel_type, r.stance, fm.entity_id::text, tm.entity_id::text, "
+            "fm.entity_type, tm.entity_type, c.source_id::text, s.effective_date "
+            "FROM cmap.relation r JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+            "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE r.status = 'current' AND r.valid_to IS NULL AND r.retracted_at IS NULL "
+            "AND s.retracted_at IS NULL AND fm.entity_id IS NOT NULL "
+            "AND tm.entity_id IS NOT NULL ORDER BY s.created_at, r.id"
+        ).fetchall()
+    ]
+
+
+def test_short_reads_find_the_same_pairs_as_the_whole_map(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan in short statements, whole or for one source, misses no pair."""
+    pick = random.Random(7)
+    kinds = ["Process", "Rule", "Metric", "Product", "Step"]
+    names = [(_seed_entity(db, f"Name {n}", kinds[n % 5]), kinds[n % 5]) for n in range(10)]
+    sources = [_seed_source(db, f"Paper {n}", f"2026-03-0{n % 3 + 1}") for n in range(8)]
+    for n in range(160):
+        (a, kind_a), (b, kind_b) = pick.sample(names, 2)
+        rel = _seed_relation(
+            db, pick.choice(sources), a, b, f"Claim {n}", f"Quote {n}",
+            rel_type=pick.choice(["OWNS", "PRECEDES", "APPLIES_TO", "USES", "PART_OF"]),
+            stance=pick.choice(["policy", "practice", "report", "report"]),
+        )
+        for side, kind in (("from", kind_a), ("to", kind_b)):
+            db.execute(
+                f"UPDATE cmap.mention SET entity_type = %s WHERE id = "
+                f"(SELECT {side}_mention_id FROM cmap.relation WHERE id = %s)",
+                (kind, rel),
+            )
+        if n % 20 == 0:  # no longer current
+            db.execute("UPDATE cmap.relation SET retracted_at = now() WHERE id = %s", (rel,))
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (sources[7],))
+    db.commit()
+    monkeypatch.setattr(cx, "CHUNKS_PER_READ", 7)
+
+    def pairs(relations: list[dict[str, Any]], source: str | None) -> list[tuple[str, str, str]]:
+        return [(a["id"], b["id"], kind) for a, b, kind in cx.candidate_pairs(relations, source)]
+
+    whole = _all_relations(db)
+    assert len(pairs(whole, None)) > 50
+    for source in (None, *sources):
+        read = cx._load_relations(db, source)
+        assert pairs(read, source) == pairs(whole, source)
+        # Loops are looked for in every step order, also for one source.
+        assert {r["id"] for r in read if r["rel_type"] == "PRECEDES"} == {
+            r["id"] for r in whole if r["rel_type"] == "PRECEDES"
+        }
+    assert len(cx._load_relations(db, sources[0])) < len(cx._load_relations(db))
+
+
+def test_a_run_asks_the_model_only_so_often(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rest waits for the next run; pairs decided by their dates do not count."""
+    a, b = _seed_entity(db, "Name a"), _seed_entity(db, "Name b")
+    for n, day in enumerate(["2026-03-01"] * 4 + ["2026-04-01"]):
+        source = _seed_source(db, f"Paper {n}", day)
+        _seed_relation(db, source, a, b, f"Claim {n}", f"Quote {n}")
+    fake = _fake_classifier(monkeypatch, "same")
+    monkeypatch.setattr(cx, "MAX_MODEL_PAIRS_PER_RUN", 4)
+    first, second, third = (cx.run_contradictions() for _ in range(3))
+    assert (first["left_for_next_run"], first["changed_over_time"]) == (2, 4)
+    assert first["same_or_refinement"] == 4
+    assert (second["left_for_next_run"], second["compared"], third["compared"]) == (0, 2, 0)
+    assert len(fake.prompts) == 6
+
+
+def test_the_loop_search_ends_on_a_tangled_map() -> None:
+    """Every step before every other: all loops together would never be listed."""
+    steps = [f"{n:02d}" for n in range(30)]
+    relations = [
+        {"id": f"{a}-{b}", "rel_type": "PRECEDES", "from_entity": a, "to_entity": b}
+        for a in steps
+        for b in steps
+        if a != b
+    ]
+    started = monotonic()
+    cycles = cx.precedes_cycles(relations)
+    assert monotonic() - started < 10
+    assert {len(c["entities"]) for c in cycles} == {2, 3}
+    assert len(cycles) == 30 * 29 // 2 + 30 * 29 * 28 // 3
+
+
+def test_a_private_paper_is_never_compared(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source closed to everyone reaches no model and no summary (#2399)."""
+    a, b = _seed_entity(db, "Name a"), _seed_entity(db, "Name b")
+    papers = [_seed_source(db, f"Paper {n}", "2026-03-01") for n in range(2)]
+    for n, paper in enumerate(papers):
+        _seed_relation(db, paper, a, b, f"Claim {n}", f"Quote {n}")
+        _seed_relation(db, paper, b, a, f"Order {n}", f"Order {n}", rel_type="PRECEDES")
+    _seed_relation(db, papers[0], a, b, "Order back", "Order back", rel_type="PRECEDES")
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = '{}' "
+        "WHERE id = %s",
+        (papers[0],),
+    )
+    db.commit()
+    fake = _fake_classifier(monkeypatch, "true contradiction")
+    for source in (None, *papers):
+        assert cx.run_contradictions(source_id=source)["compared"] == 0
+    assert fake.prompts == [] and _contradictions(db) == []
+    # One that closes between the search and the comparison is left out too.
+    rel_a, rel_b = ({"id": r[0]} for r in db.execute(
+        "SELECT id::text FROM cmap.relation WHERE rel_type = 'OWNS'"
+    ).fetchall())
+    assert cx._with_words(db, rel_a, rel_b) is None

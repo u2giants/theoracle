@@ -24,6 +24,7 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.intake.passwords import PASSWORD_REMOVED
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import (
     _queue_project,
@@ -175,13 +176,18 @@ def same_text(a: str | None, b: str | None) -> bool:
     """True when two copies read the same, whatever address each link leads to.
 
     Bulk senders give every recipient their own tracking address for one link
-    (#2271). A link that only one copy has is still a difference.
+    (#2271). A link that only one copy has is still a difference. A password
+    already removed from one copy is not.
     """
     first, second = (
         " ".join(re.sub(r"https?://[^\s<>\"]+", "<link>", text or "", flags=re.I).split())
         for text in (a, b)
     )
-    return first == second
+    return first == second or any(
+        PASSWORD_REMOVED in cut
+        and re.fullmatch(".{1,200}?".join(map(re.escape, cut.split(PASSWORD_REMOVED))), whole)
+        for cut, whole in ((first, second), (second, first))
+    )
 
 
 def record_occurrence(
