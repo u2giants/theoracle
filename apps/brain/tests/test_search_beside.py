@@ -7,6 +7,8 @@ connection free they run after the graph step, as before.
 from __future__ import annotations
 
 import threading
+import time
+from concurrent.futures import Future
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
@@ -181,3 +183,62 @@ def test_a_failed_graph_step_does_not_leave_the_search_waiting(db: Any) -> None:
         raise RuntimeError("graph step")
     assert beside.future is not None
     assert isinstance(beside.future.exception(timeout=20), answer_mod.AnswerError)
+
+
+def test_the_linked_search_does_not_wait_for_the_others(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It runs as soon as the graph step ends, so the time limit cannot starve it."""
+    functions, linked = _seed(db)
+    graph: Future[answer_mod._GraphPart] = Future()
+    ran: list[str] = []
+    real_rows = answer_mod._bounded_rows
+
+    def rows(conn: Any, name: str, *args: Any, **kwargs: Any) -> list[Any]:
+        ran.append(name)
+        if not graph.done():
+            graph.set_result(([linked], [], time.monotonic()))
+        return real_rows(conn, name, *args, **kwargs)
+
+    monkeypatch.setattr(answer_mod, "_bounded_rows", rows)
+    answer_mod._select_chunks(
+        _direction(0.0),
+        [],
+        function_ids=functions,
+        question=QUESTION,
+        strategies=[],
+        graph=graph,
+    )
+    assert ran[:2] == ["passages_authoritative", "passages_linked"]
+
+
+@pytest.mark.parametrize("beside", [False, True])
+def test_the_linked_passages_survive_when_the_time_runs_out(
+    db: Any, monkeypatch: pytest.MonkeyPatch, beside: bool
+) -> None:
+    """A later search uses up the limit: what the linked search found is kept."""
+    functions, linked = _seed(db)
+    graph: Future[answer_mod._GraphPart] | None = Future() if beside else None
+    strategies: list[str] = []
+    real_rows = answer_mod._bounded_rows
+    monkeypatch.setattr(answer_mod, "CHUNK_SEARCH_S", 2.0)
+
+    def rows(conn: Any, name: str, *args: Any, **kwargs: Any) -> list[Any]:
+        if graph is not None and not graph.done():
+            graph.set_result(([linked], [], time.monotonic()))
+        if name == "passages_rules":
+            time.sleep(2.5)
+        return real_rows(conn, name, *args, **kwargs)
+
+    monkeypatch.setattr(answer_mod, "_bounded_rows", rows)
+    hits = answer_mod._select_chunks(
+        _direction(0.0),
+        [] if beside else [linked],
+        function_ids=functions,
+        question=QUESTION,
+        strategies=strategies,
+        graph=graph,
+    )
+    assert linked in {hit["source_id"] for hit in hits}
+    assert "skipped_passages_open_timeout" in strategies
+    assert "skipped_passages_linked_timeout" not in strategies

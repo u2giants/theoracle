@@ -3238,6 +3238,34 @@ def _merge_arms(
     return hits, distances
 
 
+def _run_searches(
+    steps: list[Callable[[], None]],
+    graph: Future[_GraphPart] | None,
+    link: Callable[[list[str]], None],
+    nodes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Run the searches, and the linked one once a graph step beside them ends.
+
+    It goes between two of them as soon as it can, never before the first: left
+    to the end it would get only what the others left of the time limit. Returns
+    the graph's nodes.
+    """
+    if graph is None:
+        for step in steps:
+            step()
+        return nodes
+    part: _GraphPart | None = None
+    for number, step in enumerate([*steps, None]):
+        if part is None and (step is None or (number and graph.done())):
+            part = graph.result(timeout=ANSWER_BUDGET_S)
+            if part[0]:
+                link(part[0])
+        if step is not None:
+            step()
+    assert part is not None  # the last turn always takes it
+    return part[1]
+
+
 def _select_chunks(
     vector: list[float],
     source_ids: list[str],
@@ -3376,12 +3404,12 @@ def _select_chunks(
                     conn, name, sql, params, deadline=limit, strategies=strategies
                 )
 
-        for query in queries:
-            run(*query)
         lexical_hits: list[dict[str, Any]] = []
         fired: list[str] = []
         named_hits: list[dict[str, Any]] = []
-        if question:
+
+        def by_word() -> None:
+            nonlocal lexical_hits, fired
             lexical_hits, fired = _lexical_arms(
                 conn,
                 question,
@@ -3394,6 +3422,9 @@ def _select_chunks(
                 by_text=vector if by_text else None,
                 scoped=function_ids is not None,
             )
+
+        def by_title() -> None:
+            nonlocal named_hits
             named_hits = _named_document_hits(
                 conn,
                 question,
@@ -3403,10 +3434,13 @@ def _select_chunks(
                 deadline=deadline(),
                 strategies=strategies,
             )
-        if graph is not None:
-            source_ids, nodes, _ = graph.result(timeout=ANSWER_BUDGET_S)
-            if source_ids:
-                run(*linked(source_ids))
+
+        steps = [partial(run, *query) for query in queries]
+        if question:
+            steps += [by_word, by_title]
+        nodes = _run_searches(
+            steps, graph, lambda sources: run(*linked(sources)), nodes or []
+        )
         vector_hits, distances = _merge_arms(arm_rows)
         # After every arm: an earlier one may have taken the passage first.
         for item in vector_hits:
