@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from flow_seed import source
 
 from brain import llm
 from brain.config import get_settings
@@ -114,7 +115,7 @@ def test_meetings_api_admin_only_and_hides_text(client, db, admin_headers, user_
     r = client.get("/meetings", headers=admin_headers)
     assert r.status_code == 200
     row = next(x for x in r.json() if x["title"] == "Teams call")
-    assert row["summary"] == "A summary."
+    assert row["summary"] is None, "nothing is shown before the private-talk check"
     assert "raw_text" not in row and "secret words" not in json.dumps(row)
 
 
@@ -316,7 +317,7 @@ def test_run_sweep_retries_failed_vtt_download(
     first = sweep.run_sweep(get_settings())
     assert first["new"] == 2
     assert first["failed"] == 1
-    assert first["summarized"] == 1
+    assert first["summarized"] == 0, "only a checked call is summarized"
 
     row = db.execute(
         "SELECT state, raw_text, error, summary FROM cmap.transcript_candidate "
@@ -334,7 +335,7 @@ def test_run_sweep_retries_failed_vtt_download(
     second = sweep.run_sweep(get_settings())
     assert second["new"] == 1
     assert second["failed"] == 0
-    assert second["summarized"] == 1
+    assert second["summarized"] == 0
     assert requested == ["https://graph/fail"]
 
     retried = db.execute(
@@ -345,23 +346,35 @@ def test_run_sweep_retries_failed_vtt_download(
     assert retried[0] == "new"
     assert "Jessica Cortazar:" in retried[1]
     assert retried[2] is None
-    assert retried[3] == "Concise meeting summary."
+    assert retried[3] is None
     assert retried[4] == [{"name": "Jessica Cortazar"}, {"name": "Albert Hazan"}]
 
 
-def test_summarize_pending_updates_skips_failed_and_retries_after_the_untried(
+def test_only_what_oracle_kept_is_summarized_and_failures_go_last(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _clear_candidates(db)
-    db.execute(
-        "INSERT INTO cmap.transcript_candidate "
-        "(external_ref, source_kind, title, raw_text, state, summarized_at) VALUES "
-        "('s-ok', 'graph', 'OK', 'Alice: hello', 'new', NULL), "
-        "('s-err', 'graph', 'Err', 'Bob: fail me', 'new', NULL), "
-        "('s-failed', 'graph', 'Failed', 'Carol: ignored', 'failed', NULL), "
-        "('s-recent', 'graph', 'Recent', 'Dave: just tried', 'new', now() - interval '5 minutes'), "
-        "('s-old', 'graph', 'Old', 'Eve: retry me', 'new', now() - interval '7 hours')"
-    )
+    for ref, kept, state, tried in (
+        ("s-ok", "Alice: hello", "ingested", None),
+        ("s-err", "Bob: fail me", "ingested", None),
+        ("s-new", None, "new", None),
+        ("s-left-out", None, "skipped", None),
+        ("s-recent", "Dave: just tried", "ingested", "5 minutes"),
+        ("s-old", "Eve: retry me", "ingested", "7 hours"),
+    ):
+        source_id = source(db, ref, "transcript") if kept else None
+        for ordinal, text in enumerate(kept.split(": ") if kept else []):
+            db.execute(
+                "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+                "VALUES (%s, %s, '{}'::jsonb, %s, 5)",
+                (source_id, ordinal, text),
+            )
+        db.execute(
+            "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, title, raw_text, "
+            "state, source_id, summarized_at) "
+            "VALUES (%s, 'graph', 't', 'Private words', %s, %s, now() - %s::interval)",
+            (ref, state, source_id, tried),
+        )
     db.commit()
 
     seen_texts: list[str] = []
@@ -375,8 +388,9 @@ def test_summarize_pending_updates_skips_failed_and_retries_after_the_untried(
     monkeypatch.setattr(sweep, "summarize", fake_summarize)
     result = sweep.summarize_pending(get_settings())
     assert result == {"summarized": 3, "summary_failed": 1}
-    assert set(seen_texts[:2]) == {"Alice: hello", "Bob: fail me"}
-    assert seen_texts[2:] == ["Eve: retry me", "Dave: just tried"]
+    # The text Oracle kept, in order; never the call as it was said.
+    assert set(seen_texts[:2]) == {"Alice\nhello", "Bob\nfail me"}
+    assert seen_texts[2:] == ["Eve\nretry me", "Dave\njust tried"]
 
     rows = {
         r[0]: r[1:]
@@ -393,7 +407,7 @@ def test_summarize_pending_updates_skips_failed_and_retries_after_the_untried(
     assert rows["s-err"][1] == "boom"
     assert rows["s-err"][2] is not None
 
-    assert rows["s-failed"] == (None, None, None)
+    assert rows["s-new"] == rows["s-left-out"] == (None, None, None)
     assert rows["s-recent"][0] == "Clean meeting summary."
     assert rows["s-old"][0] == "Clean meeting summary."
     assert rows["s-old"][1] is None

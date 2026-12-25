@@ -311,12 +311,15 @@ def stage_recall_transcript(text: str, title: str) -> dict[str, Any]:
 
 
 def summarize_pending(cfg: Settings) -> dict[str, int]:
+    """Summarize each call Oracle reads, from the text left after the private-talk check."""
     done = failed = 0
     pool = get_pool(cfg)
     with pool.connection() as conn:
         rows = conn.execute(
-            "SELECT id, raw_text FROM cmap.transcript_candidate WHERE summary IS NULL "
-            "AND state <> 'failed' AND length(raw_text) > 0 "
+            "SELECT t.id, kept.text FROM cmap.transcript_candidate t CROSS JOIN LATERAL "
+            "(SELECT string_agg(c.text, E'\\n' ORDER BY c.ordinal) AS text "
+            " FROM cmap.chunk c WHERE c.source_id = t.source_id) kept "
+            "WHERE t.summary IS NULL AND t.state = 'ingested' AND kept.text IS NOT NULL "
             # One that failed is tried again at the next sweep, after the untried ones.
             "ORDER BY summarized_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
             (MAX_SUMMARIES_PER_RUN,),
