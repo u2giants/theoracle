@@ -3,7 +3,7 @@ You protect people's privacy. You read part of {{what}} at a wall-decor and home
 PRIVATE is a line that tells something personal about a named or identifiable person. Kinds:
 - health: illness, injury, doctors, therapy, pregnancy, mental state, or being absent for such a reason
 - family: children, partners, relatives, a death, home life
-- pay: a named person's salary, raise, bonus, commission, payroll, debts or personal money, also a sales rep's commission paid to the rep's own company (paying a person back for company trips, meals, samples or other work costs, and which company carries them, is not pay)
+- pay: a named person's salary, raise, bonus, commission, payroll, debts or personal money, also a sales rep's commission paid to the rep's own company (not pay: paying a person back for company trips, meals, samples or other work costs, which company carries them, and a line that only says what percentage of somebody's salary, time or costs goes to POP and what percentage to Spruce, without an amount)
 - tax: a named person's or household's tax papers or figures (W-2, 1099, K-1, 1040), or a social security number
 - retirement or bank: a named person's own retirement plan, bank account, card spending or mortgage
 - job: hiring, firing, resigning, promotion, discipline, a resume, whether somebody keeps their job

@@ -3,7 +3,9 @@
 Albert, 2026-12-25 (Q126): what is private about a person is cut out and the
 business around it stays. Whole lines are deleted from the rendered conversation;
 the stored messages do not change, so a cut can be undone. A conversation with
-nothing else left gives no source. Every answer is kept by the hash of its
+nothing else left gives no source, and neither does one that as a whole is about
+somebody's private matter: one more question decides that, for each email or Teams
+conversation that had a private line. Every answer is kept by the hash of its
 question, so nothing is paid twice and an unchanged conversation keeps its
 version. The rule was tested on real mail: evals/bakeoffs/2026-12-25-private-messages.md.
 
@@ -55,10 +57,25 @@ RUN_SECONDS = 600.0
 PAGE = 40  # stored conversations judged at a time
 MAX_FAILED_SHARE = 0.1
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "private_messages.md"
+WHOLE_PROMPT_PATH = PROMPT_PATH.with_name("private_whole.md")
+# A ClickUp task is about work; it only loses its private lines.
+WHOLE_ORIGINS = frozenset({"email", "teams_chat"})
+WHOLE_LINES = 40  # shown from the start, of the private lines, and of the others
+WHOLE_LINE_CHARS = 240
 
 # A link beside one of these can open the private paper itself.
 PAPER_KINDS = frozenset("health pay tax retirement bank job legal".split())
+# A bank number may be a supplier's; beside one of these it is taken for a person's.
+BANK_KINDS = frozenset("pay tax retirement bank job".split())
 _LINK = re.compile(r"https?://", re.IGNORECASE)
+_SOCIAL_NUMBER = re.compile(
+    r"(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
+)
+_IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{2,4}){3,8}\b")
+_BANK_LABEL = re.compile(
+    r"\b(?:account|acct|routing|aba|iban)\b[^\d\n]{0,30}(\d[\d -]{5,}\d)?", re.IGNORECASE
+)
+_LONG_NUMBER = re.compile(r"\d[\d -]{5,}\d")
 _FILE_NOTE = re.compile(r"\[[^\[\]\n]*attached file[^\[\]\n]*\]")
 
 Turn = dict[str, Any]
@@ -133,6 +150,82 @@ def questions(turns: list[Turn], origin: str) -> list[Question]:
     return out
 
 
+def _is_iban(text: str) -> bool:
+    text = text.replace(" ", "")
+    if not 15 <= len(text) <= 34:
+        return False
+    return int("".join(str(int(c, 36)) for c in text[4:] + text[:4])) % 97 == 1
+
+
+def _number_marks(lines: list[tuple[int, int, str]], marks: Marks) -> Marks:
+    """Lines with a person's identity or bank number, for those the model left unmarked."""
+    found = {i: "tax" for i, (_, _, text) in enumerate(lines) if _SOCIAL_NUMBER.search(text)}
+    if BANK_KINDS.isdisjoint(marks.values()):
+        return found
+    labelled = False  # a form has the label on one line and the number on the next
+    for i, (_, _, text) in enumerate(lines):
+        label = _BANK_LABEL.search(text)
+        if (
+            (label and label[1])
+            or (labelled and _LONG_NUMBER.fullmatch(text.strip()))
+            or any(_is_iban(m[0]) for m in _IBAN.finditer(text))
+        ):
+            found[i] = "bank"
+        labelled = bool(label and not label[1])
+    return found
+
+
+def all_marks(turns: list[Turn], asked: list[Question], answers: dict[str, Marks]) -> Marks:
+    """What the model marked, and the numbers a fixed rule finds."""
+    marks = {line: kind for q in asked for line, kind in answers[q.sha].items()}
+    return _number_marks(_lines(turns), marks) | marks
+
+
+def _some(places: list[int], most: int) -> list[int]:
+    """At most ``most`` of them, spread evenly."""
+    if len(places) <= most:
+        return places
+    return [places[n * len(places) // most] for n in range(most)]
+
+
+def whole_question(turns: list[Turn], origin: str, marks: Marks) -> Question:
+    """Whether the conversation as a whole is about somebody's private matter."""
+    shown: dict[str, bool] = {}
+    for i, (_, _, text) in enumerate(_lines(turns)):
+        if text.strip():
+            shown.setdefault(text.strip(), i in marks)
+    lines = list(shown.items())
+    private = [n for n, (_, marked) in enumerate(lines) if marked]
+    other = [n for n, (_, marked) in enumerate(lines) if not marked]
+    places = {
+        *range(min(WHOLE_LINES, len(lines))),
+        *_some(private, WHOLE_LINES),
+        *_some(other, WHOLE_LINES),
+    }
+    data = "\n".join(
+        ("[private] " if lines[n][1] else "") + lines[n][0][:WHOLE_LINE_CHARS]
+        for n in sorted(places)
+    )
+    prompt = (
+        WHOLE_PROMPT_PATH.read_text(encoding="utf-8")
+        .replace("{{what}}", ORIGINS[origin])
+        .replace("{{title}}", split_title(turns)[0] or "-")
+        .replace("{{lines}}", data)
+    )
+    return Question(hashlib.sha256(prompt.encode("utf-8")).hexdigest(), prompt, 0, 0)
+
+
+def _whole_answer(reply: str, _question: Question) -> Marks:
+    """Kept like the other answers, as line 0."""
+    try:
+        answer = parse_json_reply(reply)["answer"]
+        if answer in ("whole", "lines", "unsure"):
+            return {0: answer}
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise UnusableReplyError("the private-talk check gave no usable reply")
+
+
 def _marks(reply: str, question: Question) -> Marks:
     marks: Marks = {}
     try:
@@ -149,7 +242,9 @@ def _marks(reply: str, question: Question) -> Marks:
         raise UnusableReplyError("the private-talk check gave no usable reply") from None
 
 
-def _ask(cfg: Settings, question: Question) -> tuple[Marks, float]:
+def _ask(
+    cfg: Settings, question: Question, read: Callable[[str, Question], Marks] | None = None
+) -> tuple[Marks, float]:
     usd = 0.0
     for max_tokens in (6000, 12000):
         # No ``parse``: its error would quote the reply.
@@ -168,7 +263,7 @@ def _ask(cfg: Settings, question: Question) -> tuple[Marks, float]:
         cost = ai_cost.reply_cost(body, str(body.get("model") or stage_model(cfg, SEAT) or ""))
         usd += EST_USD if cost is None else cost
         try:
-            return _marks(message_content(body), question), usd
+            return (read or _marks)(message_content(body), question), usd
         except UnusableReplyError:
             continue
     raise UnusableReplyError("the private-talk check gave no usable reply twice")
@@ -192,7 +287,7 @@ def _keep(conn: Any, sha: str, marks: Marks, usd: float, *, stored: bool) -> Non
 
 def cut(turns: list[Turn], asked: list[Question], answers: dict[str, Marks]) -> Cut:
     """``turns`` without their private lines. A turn with none is left as it was."""
-    marks = {line: kind for q in asked for line, kind in answers[q.sha].items()}
+    marks = all_marks(turns, asked, answers)
     if not marks:
         return Cut(turns, 0)
     lines = _lines(turns)
@@ -253,7 +348,7 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
     answers = kept_answers(conn, asked)
     missing = [q for q in asked if q.sha not in answers]
     if not missing:
-        return cut(turns, asked, answers)
+        return _leave_out(conn, cfg, turns, origin, asked, answers)
     spent = conn.execute(
         "SELECT COALESCE(sum(usd), 0) FROM cmap.private_check "
         "WHERE NOT stored AND rule = 'private' AND checked_at >= date_trunc('month', now())"
@@ -280,7 +375,34 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
             else:
                 answers[question.sha] = answer[0]
                 _keep(conn, question.sha, *answer, stored=False)
-    return cut(turns, asked, answers)
+    return _leave_out(conn, cfg, turns, origin, asked, answers)
+
+
+def _leave_out(
+    conn: Any,
+    cfg: Settings,
+    turns: list[Turn],
+    origin: str,
+    asked: list[Question],
+    answers: dict[str, Marks],
+) -> Cut:
+    """What is left after the cut; nothing when the whole conversation is private.
+
+    An answer that is unsure or unusable counts as private. The latter is not kept.
+    """
+    result = cut(turns, asked, answers)
+    if not result.lines or not result.turns or origin not in WHOLE_ORIGINS:
+        return result
+    question = whole_question(turns, origin, all_marks(turns, asked, answers))
+    answer = kept_answers(conn, [question]).get(question.sha)
+    if answer is None:
+        try:
+            answer, usd = _ask(cfg, question, _whole_answer)
+        except UnusableReplyError:
+            logger.warning("private-talk check: no usable reply; left the conversation out")
+            return Cut([], result.lines)
+        _keep(conn, question.sha, answer, usd, stored=False)
+    return result if answer[0] == "lines" else Cut([], result.lines)
 
 
 def business_of_page(conn: Any, texts: list[str]) -> dict[int, str] | None:
@@ -298,7 +420,10 @@ _STORED_SQL = (
     "(COALESCE(ended_at, started_at, updated_at), id) < (%(at)s::timestamptz, %(id)s::uuid)) "
     "ORDER BY COALESCE(ended_at, started_at, updated_at) DESC, id DESC LIMIT %(n)s"
 )
-_COUNTS = "conversations failed cut_conversations left_out lines cut_lines words cut_words reread_passages"
+_COUNTS = (
+    "conversations failed cut_conversations left_out whole unsure lines cut_lines words cut_words "
+    "reread_passages"
+)
 
 # Takes the turns left and the tier; returns the passages to read again and their dollars.
 Price = Callable[[list[Turn], str | None], tuple[int, float]]
@@ -325,20 +450,43 @@ def check_stored(
         "usd": state.get("usd") or 0.0,
         "reread_usd": state.get("reread_usd") or 0.0,
         "cut_threads": list(state.get("cut_threads") or []),
+        "whole_threads": list(state.get("whole_threads") or []),
+        "unsure_threads": list(state.get("unsure_threads") or []),
     }
     refused: list[BaseException] = []
 
     def finish(why: str) -> dict[str, Any]:
         return {**report, "counts": counts, "kinds": dict(kinds), "stopped": why}
 
-    def one(question: Question) -> tuple[Marks, float] | None:
+    def one(
+        question: Question, read: Callable[[str, Question], Marks]
+    ) -> tuple[Marks, float] | None:
         try:
-            return _ask(cfg, question)
+            return _ask(cfg, question, read)
         except Exception as exc:  # one bad question must not stop the rest
             if is_billing_refusal(exc):
                 refused.append(exc)
             logger.warning("%s: a question was not answered: %s", KIND, type(exc).__name__)
             return None
+
+    def answer(
+        every: dict[str, Question], read: Callable[[str, Question], Marks]
+    ) -> dict[str, Marks]:
+        """The answers by question; one that got none is absent."""
+        with get_pool(cfg).connection() as conn:
+            answers = kept_answers(conn, list(every.values()))
+        missing = [q for sha, q in every.items() if sha not in answers]
+        replies = list(zip(missing, pool.map(lambda q: one(q, read), missing), strict=True))
+        with get_pool(cfg).connection() as conn:
+            for question, reply in replies:
+                if reply is not None:
+                    answers[question.sha] = reply[0]
+                    report["usd"] = round(report["usd"] + reply[1], 6)
+                    _keep(conn, question.sha, *reply, stored=True)
+            conn.commit()
+        if refused:  # this page is asked again; what was answered is kept
+            raise RefusedError(finish("refused"), refused[0]) from refused[0]
+        return answers
 
     with ThreadPoolExecutor(THREADS) as pool:
         while True:
@@ -358,26 +506,27 @@ def check_stored(
                 if not threads:
                     return finish("done")
                 read = [(t, with_title(render(conn, t[1], t[2]), t[4])) for t in threads]
-                asked = {t[0]: questions(turns, t[1]) for t, turns in read}
-                every = {q.sha: q for found in asked.values() for q in found}
-                answers = kept_answers(conn, list(every.values()))
-            missing = [q for sha, q in every.items() if sha not in answers]
-            replies = list(zip(missing, pool.map(one, missing), strict=True))
-            with get_pool(cfg).connection() as conn:
-                for question, reply in replies:
-                    if reply is not None:
-                        answers[question.sha] = reply[0]
-                        report["usd"] = round(report["usd"] + reply[1], 6)
-                        _keep(conn, question.sha, *reply, stored=True)
-                conn.commit()
-            if refused:  # this page is asked again; what was answered is kept
-                raise RefusedError(finish("refused"), refused[0]) from refused[0]
-            for thread, turns in read:
-                found = asked[thread[0]]
-                if any(q.sha not in answers for q in found):
-                    counts["failed"] += 1
-                    continue
-                result = cut(turns, found, answers)
+            asked = {t[0]: questions(turns, t[1]) for t, turns in read}
+            answers = answer({q.sha: q for found in asked.values() for q in found}, _marks)
+            complete = [
+                (t, turns) for t, turns in read if all(q.sha in answers for q in asked[t[0]])
+            ]
+            counts["failed"] += len(read) - len(complete)
+            cuts = {t[0]: cut(turns, asked[t[0]], answers) for t, turns in complete}
+            wholes = {
+                t[0]: whole_question(turns, t[1], all_marks(turns, asked[t[0]], answers))
+                for t, turns in complete
+                if cuts[t[0]].lines and cuts[t[0]].turns and t[1] in WHOLE_ORIGINS
+            }
+            said = answer({q.sha: q for q in wholes.values()}, _whole_answer)
+            for thread, turns in complete:
+                found, result = asked[thread[0]], cuts[thread[0]]
+                if thread[0] in wholes:
+                    about = said.get(wholes[thread[0]].sha, {0: "unsure"})[0]
+                    if about != "lines":
+                        counts[about] += 1
+                        report[f"{about}_threads"].append(thread[0])
+                        result = Cut([], result.lines)
                 counts["conversations"] += 1
                 counts["lines"] += len(_lines(turns))
                 counts["words"] += _words(turns)
@@ -434,4 +583,4 @@ def handle_check_private_messages(job: dict[str, Any]) -> None:
             (Json({"report": report}), job["id"]),
         )
         conn.commit()
-    logger.info("%s: %s", KIND, {k: v for k, v in report.items() if k != "cut_threads"})
+    logger.info("%s: %s", KIND, {k: v for k, v in report.items() if not k.endswith("_threads")})
