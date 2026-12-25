@@ -347,7 +347,7 @@ def _threads(
 
 def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT author_ref, sent_at, body_text, raw, drop_reason, collected_at, "
+        "SELECT id, author_ref, sent_at, body_text, raw, drop_reason, collected_at, "
         # B3: files on the message: how many are readable, which could not be.
         "(SELECT jsonb_build_object('read', count(*) FILTER (WHERE f.status = 'ready'), "
         "'gaps', COALESCE(jsonb_agg(DISTINCT f.gap_reason) FILTER (WHERE f.status = 'gap'), "
@@ -360,8 +360,32 @@ def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
         "ORDER BY sent_at NULLS LAST, id",
         (origin, key),
     ).fetchall()
-    cols = ("author_ref", "sent_at", "body_text", "raw", "drop_reason", "collected_at", "files")
+    cols = (
+        "id", "author_ref", "sent_at", "body_text", "raw", "drop_reason", "collected_at", "files",
+    )
     return [dict(zip(cols, r, strict=True)) for r in rows]
+
+
+def _strip_stored(conn: Any, rows: list[dict[str, Any]]) -> None:
+    """Take passwords out of messages stored before collection did it.
+
+    The stored message changes too: the model may answer differently next time,
+    and the conversation must not get a new version each time it does.
+    """
+    before = [(r["body_text"], r["raw"]) for r in rows]
+    if not strip_passwords(rows):
+        return
+    for r, old in zip(rows, before, strict=True):
+        if (r["body_text"], r["raw"]) != old:
+            conn.execute(
+                "UPDATE cmap.intake_item SET body_text = %s, raw = %s, content_hash = %s "
+                "WHERE id = %s",
+                (r["body_text"], Json(r["raw"]), _sha256(r["body_text"] or ""), r["id"]),
+            )
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
@@ -466,7 +490,7 @@ def ingest_thread(
     if not any(r["drop_reason"] is None for r in rows):
         return "empty", 0
     if messages:
-        strip_passwords(rows)  # messages stored before collection did this
+        _strip_stored(conn, rows)
     turns = _turns(rows, origin, now)
     rendered = json.dumps(turns, ensure_ascii=False, indent=0)
     data = rendered.encode("utf-8")

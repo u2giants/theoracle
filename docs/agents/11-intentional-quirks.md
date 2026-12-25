@@ -358,7 +358,7 @@ Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `135_rec
 Code: `strip_passwords`, `contains_secret`, `apps/brain/brain/intake/passwords.py`
 
 - `screen` still blanks a whole message that labels its credential ("password: x"). `strip_passwords` handles the rest: a value on its own line, in the next message, or a login code. It removes only the value and leaves `[password removed]`.
-- It runs where Teams and Outlook messages are fetched, before the intake lock, and again when a conversation is turned into a source, because older stored messages were never checked. The stored originals are not rewritten. ClickUp is not covered.
+- It runs where Teams and Outlook messages are fetched, before the intake lock, and again when a conversation is turned into a source, because older stored messages were never checked. A cleaned message is also saved clean: the model can answer differently next time, and an unchanged conversation must not get a new version. ClickUp is not covered.
 - A cheap word check picks the lines to ask about, so most messages cost nothing.
-- When the model cannot be reached the read fails and is tried again. When it answers but the answer is unusable, every value with a digit in those lines is removed: one message must not stop a mailbox.
+- When the model cannot be reached the read fails and is tried again. When it answers but the answer is unusable, `_suspects` removes what the word check itself points at: one message must not stop a mailbox. That can cost a real number, so it must stay rare.
 - Its errors never quote the reply, because the reply holds the password.

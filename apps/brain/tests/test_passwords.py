@@ -97,7 +97,7 @@ def test_every_field_of_a_provider_message_is_cleaned(asked: list[str]) -> None:
     assert "Thanks" in message["body"]["content"]  # type: ignore[index]
 
 
-def test_no_answer_raises_and_an_unusable_one_loses_the_numbers(
+def test_no_answer_raises_and_an_unusable_one_loses_the_suspects(
     asked: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def down(*_a: Any, **_k: Any) -> dict[str, Any]:
@@ -109,9 +109,11 @@ def test_no_answer_raises_and_an_unusable_one_loses_the_numbers(
     monkeypatch.setattr(
         passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "no"}}]}
     )
-    rows = _rows("password", PW, "thanks")
+    rows = _rows("password", PW, "thanks", "PO 4471 ships 11/14")
     strip_passwords(rows)
-    assert [r["body_text"] for r in rows] == ["password", PASSWORD_REMOVED, "thanks"]
+    assert [r["body_text"] for r in rows] == [
+        "password", PASSWORD_REMOVED, "thanks", "PO 4471 ships 11/14",
+    ]
 
 
 def test_chat_collection_hands_on_no_password(asked: list[str]) -> None:
@@ -181,4 +183,36 @@ def test_rereading_an_old_chat_does_not_bring_it_back(
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
     assert PW.encode() not in saved[0] and b"it works, thanks" in saved[0]
     assert len(asked) == 1  # answered before the lock, reused under it
+
+    # The model misses it next time: the same version stands.
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "stage_chat", _finds_nothing)
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "unchanged"
     db.rollback()
+
+
+def _finds_nothing(*_a: Any, **_k: Any) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": '{"secrets": []}'}}]}
+
+
+def test_an_unchanged_chat_collected_again_does_not_change(db: Any) -> None:
+    key = f"synthetic-{uuid4()}"
+
+    def collect(text: str, etag: str) -> tuple[Any, ...]:
+        item = graph_chats.Item(key, key, None, T0, text, {"etag": etag, "text": text}, text)
+        graph_chats.store(db, [graph_chats.Thread(key, "t", [item])])
+        return db.execute(
+            "SELECT body_text, raw->>'text', content_hash FROM cmap.intake_item "
+            "WHERE external_id = %s",
+            (key,),
+        ).fetchone()
+
+    try:
+        cut = f"use {PASSWORD_REMOVED}"
+        assert collect(cut, "1") == (cut,) * 3
+        assert collect(f"use {PW}", "1") == (cut,) * 3  # missed this time
+        assert collect("edited", "2") == ("edited",) * 3
+    finally:
+        db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
+        db.commit()

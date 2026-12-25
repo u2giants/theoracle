@@ -78,6 +78,23 @@ def _worth_asking(lines: list[str]) -> list[int]:
     return sorted(shown)
 
 
+def _suspects(lines: tuple[str, ...]) -> list[tuple[int, str]]:
+    """What the word check itself points at, for when the model has no answer.
+
+    Values with a digit on a password line or the two after it, codes sent alone
+    and password shapes. Order and item numbers elsewhere stay.
+    """
+    out: list[tuple[int, str]] = []
+    for n, line in enumerate(lines):
+        if any(_WORD.search(near) for near in lines[max(0, n - 2) : n + 1]):
+            out += [(n, word) for word in _HAS_DIGIT.findall(line)]
+        elif _CODE_ALONE.fullmatch(line):
+            out.append((n, line.strip()))
+        else:
+            out += [(n, match.group()) for match in _SHAPE.finditer(line)]
+    return out
+
+
 @lru_cache(maxsize=4096)  # A chat is collected again on every run.
 def _ask(lines: tuple[str, ...]) -> tuple[tuple[int, str], ...]:
     """The line and exact text of each secret in ``lines``."""
@@ -106,10 +123,11 @@ def _ask(lines: tuple[str, ...]) -> tuple[tuple[int, str], ...]:
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
     if marks is None:
-        # One message the model cannot answer for must not stop the mailbox:
-        # lose its numbers and codes instead.
-        logger.warning("password check: no usable reply; removed every value with a digit")
-        marks = [(n, word) for n, line in enumerate(lines) for word in _HAS_DIGIT.findall(line)]
+        # One message the model cannot answer for must not stop the mailbox.
+        logger.warning("password check: no usable reply; removed every suspect value")
+        marks = _suspects(lines)
+    else:
+        logger.info("password check: answered, %d value(s) found", len(marks))
     return tuple(
         (n, value)
         for n, value in marks
