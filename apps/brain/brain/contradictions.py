@@ -43,7 +43,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
-from brain.resolve.waiting import MENTION_DUE
+from brain.resolve.waiting import names_are_due
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql, written_from_visible_sql
@@ -599,16 +599,7 @@ def run_contradictions(
     """Classify pending pairs, flag PRECEDES cycles, write gaps."""
     cfg = settings if settings is not None else get_settings()
     with get_pool().connection() as conn:
-        if source_id is not None:
-            unresolved = conn.execute(
-                "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-                f"WHERE {MENTION_DUE} AND c.source_id = %s::uuid LIMIT 1",
-                (source_id,),
-            ).fetchone()
-        else:
-            unresolved = conn.execute(
-                f"SELECT 1 FROM cmap.mention m WHERE {MENTION_DUE} LIMIT 1"
-            ).fetchone()
+        unresolved = names_are_due(conn, source_id)
     if unresolved:
         # The immediate interview path must not wait for the debounced resolve.
         from brain.resolve.resolve import run_resolve

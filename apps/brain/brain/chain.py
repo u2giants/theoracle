@@ -31,7 +31,7 @@ from brain.db import get_pool
 from brain.function_assign import function_assign_prompt_hash
 from brain.interview.conversation import awaits_reply
 from brain.read.state import set_read_state
-from brain.resolve.waiting import MENTION_DUE
+from brain.resolve.waiting import names_are_due
 
 logger = logging.getLogger(__name__)
 
@@ -213,11 +213,8 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
 
 
 def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
-    unresolved = conn.execute(
-        f"SELECT 1 FROM cmap.mention m WHERE {MENTION_DUE} LIMIT 1"
-    ).fetchone()
     if (
-        unresolved
+        names_are_due(conn)
         and not _active(conn, "resolve")
         and not _recently_failed(conn, "resolve")
     ):
