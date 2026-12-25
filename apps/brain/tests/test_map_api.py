@@ -244,6 +244,26 @@ def test_function_cards_carry_counts_and_top_issues(
     )
 
 
+def test_function_cards_read_the_stored_name_counts(
+    seeded_with_issues: dict[str, Any],
+    db: Any,
+    client: TestClient,
+    user_headers: dict[str, str],
+) -> None:
+    """#1920: counting on each visit read two whole tables."""
+    del seeded_with_issues
+    db.execute(
+        "UPDATE cmap.function SET entity_counts = CASE key WHEN 'licensing' THEN "
+        "'{\"entities\": 70, \"processes\": 8, \"people\": 9}'::jsonb ELSE '{}' END"
+    )
+    db.commit()
+    cards = client.get("/map/functions", headers=user_headers).json()["functions"]
+    card = next(c for c in cards if c["key"] == "licensing")
+    assert (card["entity_count"], card["process_count"], card["person_count"]) == (70, 8, 9)
+    assert (card["source_count"], card["open_contradictions"], card["open_gaps"]) == (3, 1, 1)
+    assert all(c["entity_count"] == 0 for c in cards if c["key"] != "licensing")
+
+
 def test_function_cards_hide_restricted_conflicts(
     seeded_with_issues: dict[str, Any],
     db: Any,
