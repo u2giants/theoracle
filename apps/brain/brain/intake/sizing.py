@@ -215,7 +215,7 @@ def _all_comments(c: httpx.Client, url: str) -> list[dict]:
     params: dict[str, Any] = {}
     while True:
         page = get_retry(c, url, params=params or None).json().get("comments")
-        if page is None:
+        if not isinstance(page, list):
             raise RuntimeError("ClickUp answered without a comment list")
         fresh = [cm for cm in page if str(cm.get("id")) not in seen]
         if not fresh:

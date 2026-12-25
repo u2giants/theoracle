@@ -710,7 +710,10 @@ def test_a_reply_added_later_is_stored_and_a_deleted_one_is_withdrawn(
     assert reread(limit=5)["tasks"] == 0
 
 
-@pytest.mark.parametrize("answer", [{}, {"comments": [_comment(i, 5) for i in range(25)]}])
+@pytest.mark.parametrize(
+    "answer",
+    [{}, {"comments": {}}, {"comments": ""}, {"comments": [_comment(i, 5) for i in range(25)]}],
+)
 def test_an_incomplete_comment_list_raises(answer: dict) -> None:
     """#2634: no list, or the same full page again, must not pass as complete."""
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=answer))
