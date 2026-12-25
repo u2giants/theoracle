@@ -44,7 +44,7 @@ from brain.intake.retract import (
     quarantine_or_revoke_source,
     retract_or_delete_source_data,
 )
-from brain.intake.sizing import CLICKUP, task_comments
+from brain.intake.sizing import CLICKUP, comment_replies, task_comments
 from brain.read.attachment_relevance import (
     CLICKUP_IMAGE_DISABLED_REASON,
     EXTRACTED_PDF_SUFFIX,
@@ -663,12 +663,7 @@ def discover_task_attachments(  # noqa: C901 - over the limit before the check e
             if include_replies and comment.get("id") is not None:
                 cid = str(comment["id"])
                 try:
-                    replies = (
-                        get_retry(client, f"{CLICKUP}/comment/{cid}/reply")
-                        .json()
-                        .get("comments")
-                        or []
-                    )
+                    replies = comment_replies(client, cid)
                 except httpx.HTTPStatusError as exc:
                     if exc.response.status_code not in (403, 404):
                         raise

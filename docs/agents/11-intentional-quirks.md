@@ -113,7 +113,7 @@ Why:
 Tables were added by hand-written SQL, and the old system was removed without a generated migration. Snapshots `0007` to `0009` were reconciled by hand for the same reason; `0008` and `0009` contain no SQL on purpose.
 
 Do not change because:
-Never commit the full output of a `generate`. Trim it to your own new objects, as `0007` was. Committing the rest replays objects that exist, which breaks `pnpm db:migrate`, or drops tables nobody reviewed.
+Never commit the full output of a `generate`. Trim it to your own new objects, as `0007` was, before it is first applied or committed. After that a generated file is never changed. Committing the rest replays objects that exist, which breaks `pnpm db:migrate`, or drops tables nobody reviewed.
 
 ### Microsoft Graph Teams transcripts arrive after the call
 
@@ -148,7 +148,7 @@ Reverting to `FlatCompat` reintroduces the circular-structure crash; reverting t
 
 ### The Oracle MCP server is lazy-loaded on purpose — `tools/list` stays at five tools
 
-Code: `apps/brain/brain/api/mcp.py`, `apps/web/app/api/mcp/[transport]/route.ts`, `test_mcp_tools_list_exact_five_readonly`, `ORACLE_MCP_TOKEN`
+Code: `apps/brain/brain/api/mcp.py`, `apps/web/app/api/mcp/[transport]/route.ts`, `apps/brain/tests/test_mcp.py`, `ORACLE_MCP_TOKEN`
 
 Looks like:
 `apps/brain/brain/api/mcp.py` keeps its real read-only operations in a hidden `CAPABILITIES` registry, and `tools/list` shows only five generic tools (`health`, `list_capabilities`, `tool_search`, `get_capability_details`, `invoke_tool`). It looks like indirection that could be simplified by registering each operation as its own MCP tool.
@@ -346,6 +346,15 @@ asks for proof in the email's text for a report is wrong (#2470, undone by #2492
 name for the stored answer asks every file again, so do not rename it. Test reports, expense
 reports, price quotes and other files still follow Q66.
 
+Owner ruling Q155 (2026-12-25): manuals, guides and written instructions from customers, licensors,
+carriers and testing companies are read, known by subject, file name or the start of the file, also
+when the email's text is silent. Contracts are not, unless the text shows that they help. This last
+question needs the start of the file, so an attached document that failed the other two is downloaded,
+looked at and not kept. Do not go back to the name alone: of 35 files that looked like a guide by name,
+only 7 did by their first page. `python -m brain.intake.judge_email_files ID ... --write` judges stored
+refused files again and keeps only a yes. With `--by-hand` it allows a file a person looked at; that mark
+(`email_file_by_hand` beside the answer) outlives later judging.
+
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.
@@ -380,7 +389,15 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
   picture, that has not passed is not shown and not used for answers. It changes no file, so off brings all back.
   `source_visible_sql` and `LIVE_SOURCE_SQL` carry it. Code that builds or keeps stored text passes
   `unchecked_files=True` or keeps its own filter, so the switch never clears or rewrites a report.
-- Each paper inside a ZIP is judged by itself, and one private paper refuses the whole ZIP.
+- A business paper is asked about once more when an amount stands near a pay word, also in its file name or the name of a sheet: one
+  line with a named person's pay closes the whole file (Q126). A total for a company or department does not. The
+  staff expense form with a salary filled in (`PAY_LINE`) is closed without asking, because the model passes it.
+- Each file inside a ZIP, each sheet and each 4,000-character stretch of a document without sheets is judged by
+  itself. One private part refuses the whole file, and it passes only when every readable part passes. A table is always asked
+  about pay as well, because a staff sheet can hold only names, dates and amounts under any sheet name. More than
+  `MAX_PARTS` parts is `too_long`: refused, never passed unseen. After the check changes, raise `VERSION`;
+  `check_stored_files --again tables` (or `all`) judges the stored files again.
+- Bills and payment slips for one person's own work are refused too, and so is a contract that states what one freelancer charges, also under a one-person company's name (owner ruling Q157). A supplier or factory that is not one person passes.
 - Email and chat conversations themselves are not covered. Of the ClickUp files,
   the switch above hides only `unreadable` ones that nobody looked at (`file_check_version = 'hand'`).
 - `cmap.worker_setting.hide_refused_files` is off by default. On, a file whose email did not allow it (owner
@@ -400,7 +417,7 @@ Code: `apps/brain/brain/ai_cost.py`, `log_openrouter_call`, `ai_cost_daily`, `li
 
 ## A recommendation can disappear by itself (#2263, 2026-12-25)
 
-Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `135_recommendation_known_sources.sql`
+Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `apps/brain/brain/sql/135_recommendation_known_sources.sql`
 
 - A card is shown only while the reader may read every document its finding came from. Its status never changes, so it comes back when the documents can be read again. An administrator gets no exception.
 - An empty `source_ids` on `cmap.recommendation` means "not known", and the card is hidden from everyone. This is so for cards written before December 25, 2026. Do not fill the list from the documents a card cites: other documents may have shaped its words.
@@ -434,3 +451,4 @@ Code: `drop_private`, `check_stored`, `apps/brain/brain/intake/private_talk.py`,
 - A ClickUp page is checked in `read_source`, where it becomes passages. ClickUp files and pictures have the private-paper check instead.
 - A stretch the model gives no usable answer for is removed whole and asked about again next time. When $30 of a month is spent, a conversation with a new question waits and `/health` says so; the others go on. Unchecked messages are never stored as sources.
 - The passage searches that need only the question start on a second connection while the graph step runs, and only the linked search and the steps after it wait for the graph (`_SearchBeside` in `brain/answer/answer.py`). Rows are merged by search, not by finishing order, so the passages and their order match a run one after another; do not merge them as they arrive. With no connection to spare they run after the graph step: never make an answer wait for one (#1920).
+- `cmap.entity_vector` repeats each entity's vector in half precision, kept in the row (`sql/158`, `brain/entity_vector.py`): scoring entities by id on `cmap.entity` read about ten pages each, the copy one. A trigger keeps it, touching only the copy row of the entity being written, and readers use it only once the one-time fill has checked every entity. Do not store names, permissions or state in it: what may be shown is decided on `cmap.entity`. The fill locks with `SKIP LOCKED` so it can never deadlock with a writer (#1920).

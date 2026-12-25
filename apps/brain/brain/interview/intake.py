@@ -42,7 +42,6 @@ REPLY_INTRO = _EN.reply_intro
 REPLY_INTRO_SHORT = _EN.reply_intro_short
 REPLY_ACK = _EN.reply_ack
 REPLY_DONE = _EN.reply_done
-REPLY_NOTHING_OPEN = _EN.reply_nothing_open
 
 _GREETINGS = {
     "hi",

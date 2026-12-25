@@ -172,6 +172,7 @@ def ask_company_map(args: dict[str, Any]) -> dict[str, Any]:
     from brain.answer.lenses import lens_keys  # noqa: PLC0415
     from brain.conversations import CUT_SHORT_WARNING, cut_short  # noqa: PLC0415
     from brain.intake.mail_copies import safe_mail_freshness  # noqa: PLC0415
+    from brain.mail_privacy import again_if_rights_moved  # noqa: PLC0415
 
     question = _text(args, "question", limit=MAX_QUESTION)
     mode = str(args.get("mode") or "auto")
@@ -183,7 +184,11 @@ def ask_company_map(args: dict[str, Any]) -> dict[str, Any]:
     with answering():
         usage: dict[str, int] = {}
         try:
-            result = answer_question(question, mode, [], usage=usage, lens=lens, surface="mcp")
+            result = again_if_rights_moved(
+                lambda: answer_question(
+                    question, mode, [], usage=usage, lens=lens, surface="mcp"
+                )
+            )
         except AnswerError as exc:
             raise CapabilityError(f"the Company Map could not answer: {str(exc)[:200]}") from exc
         tokens = int(usage.get("frontier_tokens", 0)) + int(usage.get("support_tokens", 0))

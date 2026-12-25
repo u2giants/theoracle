@@ -193,17 +193,27 @@ def window_tasks(c: httpx.Client, team_id: str, since: datetime) -> Iterator[dic
 
 
 def task_comments(c: httpx.Client, task_id: str) -> list[dict]:
-    """Every comment of one task, oldest first.
+    """Every comment of one task, oldest first, without the replies inside them."""
+    return _all_comments(c, f"{CLICKUP}/task/{task_id}/comment")
 
-    ClickUp returns the 25 newest comments; older pages are asked for with the
-    oldest comment's ``date`` and ``id`` as ``start`` and ``start_id``.
+
+def comment_replies(c: httpx.Client, comment_id: str) -> list[dict]:
+    """Every reply inside one comment, oldest first (#2596)."""
+    return _all_comments(c, f"{CLICKUP}/comment/{comment_id}/reply")
+
+
+def _all_comments(c: httpx.Client, url: str) -> list[dict]:
+    """All pages of one comment listing.
+
+    ClickUp returns the 25 newest; older pages are asked for with the oldest
+    one's ``date`` and ``id`` as ``start`` and ``start_id``.
     """
     out: list[dict] = []
     seen: set[str] = set()
     params: dict[str, Any] = {}
     while True:
         page = (
-            get_retry(c, f"{CLICKUP}/task/{task_id}/comment", params=params or None)
+            get_retry(c, url, params=params or None)
             .json()
             .get("comments", [])
         )

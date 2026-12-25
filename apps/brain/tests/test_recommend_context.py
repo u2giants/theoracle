@@ -180,8 +180,7 @@ def test_experiment_cannot_borrow_option_citations(support):
     answer = _answer("Approvals wait.", support=support)
     card = recommend._normalise(answer, {"s"}, [])
     assert card is not None, "a card is not lost over its experiment's sources"
-    assert card["experiment"]["support"] == []
-    assert card["experiment"]["change"] == "Run it for 4 weeks"
+    assert card["experiment"] == {}
     assert card["options"][0]["support"] == ["s"]
 
 
