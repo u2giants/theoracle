@@ -14,6 +14,7 @@ from brain import passage_index, worker
 from brain.answer import answer as A
 from brain.config import get_settings
 from brain.embed import vector_literal
+from brain.intake.retract import retract_or_delete_source_data
 
 ALICE = "11111111-1111-4111-8111-111111111111"
 SHARED = "The warehouse releases a shipment only after the deposit clears."
@@ -392,3 +393,111 @@ def test_rewriting_every_signature_does_not_grow_the_table(db: Any) -> None:
         )
         db.commit()
     assert db.execute(size).fetchone()[0] <= before * 1.25
+
+
+@pytest.mark.parametrize("pool", [1, 60])
+def test_word_search_through_signatures_keeps_permissions(
+    db: Any, monkeypatch: pytest.MonkeyPatch, pool: int
+) -> None:
+    """#1920: with a full pool the signature rows are used, else the exact search."""
+    shared = _passage(db, "The deposit clears before release.", "lex-shared", 0.3)
+    _passage(
+        db, "The secret deposit terms.", "lex-hidden", 0.0,
+        visibility_scope="restricted",
+    )
+    _passage(db, OTHER, "lex-other", 0.0)
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+    monkeypatch.setattr(A, "LEXICAL_CANDIDATE_POOL", pool)
+    statements: list[str] = []
+    real = A._bounded_rows
+
+    def record(conn: Any, name: str, sql: str, params: Any, **kwargs: Any) -> list[Any]:
+        if name == "lexical_en":
+            statements.append(sql)
+        return real(conn, name, sql, params, **kwargs)
+
+    monkeypatch.setattr(A, "_bounded_rows", record)
+    chunks = A._select_chunks(_direction(0.0), [], False, None, "deposit")
+
+    assert [c["source_id"] for c in chunks if "lexical" in c["arms"]] == [shared]
+    assert any("cmap.passage_signature" in sql for sql in statements)
+    assert any("OFFSET 0) m" in sql for sql in statements) is (pool == 60)
+
+
+def test_closest_texts_of_the_whole_brain_are_distinct_and_nearest_first(db: Any) -> None:
+    for tag, text, theta in (("a", SHARED, 0.0), ("b", SHARED, 0.0), ("c", OTHER, 0.5)):
+        _passage(db, text, f"closest-{tag}", theta)
+    vector = _direction(0.0)
+
+    found = passage_index.closest_texts(db, vector, vec=vector_literal(vector), limit=4)
+
+    assert found == [SHARED, OTHER]
+
+
+@pytest.mark.parametrize("hard_delete", [False, True])
+def test_closest_texts_never_return_a_withdrawn_source(db: Any, hard_delete: bool) -> None:
+    """The withdrawn texts are the nearest ones and must not take result places."""
+    withdrawn = [
+        _passage(db, f"Withdrawn note number {n}.", f"gone-{n}", 0.0) for n in range(4)
+    ]
+    _passage(db, SHARED, "kept-a", 0.5)
+    _passage(db, OTHER, "kept-b", 0.8)
+    retract_or_delete_source_data(db, withdrawn, hard_delete=hard_delete)
+    db.commit()
+    vector = _direction(0.0)
+
+    found = passage_index.closest_texts(db, vector, vec=vector_literal(vector), limit=4)
+
+    assert found == [SHARED, OTHER]
+
+
+def test_word_search_in_a_small_function_looks_inside_the_function(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: nearer texts outside the function must not use up the candidates."""
+    small, large = _seed_functions(db).values()
+    monkeypatch.setattr(passage_index, "CANDIDATES", 2)
+    inside = _passage(db, "Deposit rule of the small function.", "scope-in", 0.9)
+    outside = [
+        _passage(db, f"Deposit note {n} of another function.", f"scope-out-{n}", 0.0)
+        for n in range(3)
+    ]
+    for source_id, function_id in [(inside, small), *((o, large) for o in outside)]:
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight) VALUES (%s, %s, 0.9)",
+            (_chunk(db, source_id), function_id),
+        )
+    db.commit()
+    superseded, where, params = A._retrieval_filters(False, [small])
+    vector = _direction(0.0)
+    sql, values = passage_index.matching(
+        vector,
+        vec=vector_literal(vector),
+        word_column="fts_en",
+        word_query="to_tsquery('english', %s)",
+        word_params=["deposit"],
+        where=where,
+        where_params=params,
+        scoped=True,
+        limit=60,
+    )
+
+    found = [row[0] for row in db.execute(sql, values).fetchall()]
+
+    assert found == [_chunk(db, inside)]
+
+
+def test_a_failed_signature_lookup_loses_only_its_own_arm(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database error there is logged and skipped, as for every word search."""
+    coded = _passage(db, "Item MQZ48-001 ships after the deposit clears.", "fail-code", 0.4)
+    other = _passage(db, OTHER, "fail-other", 0.0)
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+    monkeypatch.setattr(passage_index, "matching", lambda *a, **k: ("SELECT 1 / 0", []))
+
+    chunks = A._select_chunks(_direction(0.0), [], False, None, "deposit for MQZ48-001")
+
+    found = {c["source_id"]: c["arms"] for c in chunks}
+    assert other in found
+    assert "lexical" in found[coded]

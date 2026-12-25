@@ -152,6 +152,83 @@ _COPIES = (
 )
 
 
+# The texts whose signatures are closest, with each one's exact distance.
+_RERANK_SQL = (
+    "SELECT v.key, v.embedding <=> %s::halfvec(1024) AS distance "
+    "FROM picked JOIN cmap.passage_vector v USING (key) ORDER BY distance, v.key"
+)
+_CLOSEST_SQL = (
+    "WITH picked AS MATERIALIZED (SELECT key FROM cmap.passage_signature "
+    "ORDER BY bits <~> %s::bit(1024), key LIMIT %s) " + _RERANK_SQL
+)
+
+
+def _closest_params(vector: list[float], vec: str) -> list[Any]:
+    return ["".join("1" if value > 0 else "0" for value in vector), CANDIDATES, vec]
+
+
+def closest_texts(conn: Any, vector: list[float], *, vec: str, limit: int) -> list[str]:
+    """The ``limit`` distinct passage texts of the whole brain nearest ``vector``.
+
+    No permission filter: for background work that reads the whole brain.
+    """
+    # A withdrawn text keeps its vector but no passage: it must not take a place.
+    rows = conn.execute(
+        "WITH ranked AS MATERIALIZED (SELECT n.key, n.distance FROM ("
+        + _CLOSEST_SQL
+        + ") n WHERE EXISTS (SELECT 1 FROM cmap.chunk_passage cp WHERE cp.key = n.key) "
+        "ORDER BY n.distance, n.key LIMIT %s) "
+        "SELECT one.text FROM ranked r CROSS JOIN LATERAL "
+        "(SELECT c.text FROM cmap.chunk_passage cp JOIN cmap.chunk c ON c.id = cp.chunk_id "
+        "WHERE cp.key = r.key LIMIT 1) one ORDER BY r.distance, r.key",
+        [*_closest_params(vector, vec), limit],
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def matching(
+    vector: list[float],
+    *,
+    vec: str,
+    word_column: str,
+    word_query: str,
+    word_params: list[Any],
+    where: str,
+    where_params: list[Any],
+    scoped: bool,
+    limit: int,
+) -> tuple[str, list[Any]]:
+    """One permitted passage per distinct text holding the words, nearest first.
+
+    Only the ``CANDIDATES`` closest texts are looked at, so fewer than
+    ``limit`` rows means the words must be searched for on their own. With
+    ``scoped`` they are the closest among the texts ``where`` permits: a
+    function may hold 1% of the texts, so the closest of all would miss it.
+    """
+    closest, params = _CLOSEST_SQL, _closest_params(vector, vec)
+    if scoped:
+        closest = (
+            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{where}), "
+            "picked AS MATERIALIZED (SELECT g.key FROM cmap.passage_signature g "
+            "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
+            "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s) "
+            + _RERANK_SQL
+        )
+        params = [*where_params, *params]
+    sql = (
+        "WITH ranked AS MATERIALIZED (" + closest + ") "
+        "SELECT hit.id::text FROM ranked r CROSS JOIN LATERAL (SELECT c.id FROM "
+        "(SELECT chunk_id AS id, source_id, key FROM cmap.chunk_passage) c "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        "JOIN cmap.chunk ch ON ch.id = c.id "
+        "WHERE s.ingest_tier != 'rag_only'" + where + " AND c.key = r.key "
+        f"AND ch.{word_column} @@ {word_query} "
+        "ORDER BY (s.authority_tier = 'authoritative') DESC NULLS LAST, "
+        "s.effective_date DESC NULLS LAST, c.id LIMIT 1) hit LIMIT %s"
+    )
+    return sql, [*params, *where_params, *word_params, limit]
+
+
 def search(
     run: Callable[[str, list[Any]], list[Any]],
     vector: list[float],
