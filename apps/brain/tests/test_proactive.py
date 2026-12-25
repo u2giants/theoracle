@@ -423,7 +423,7 @@ def test_admin_feed_is_proactive_run_rows_only(
     assert client.get("/proactive/runs", headers=user_headers).status_code == 403
     body = client.get("/proactive/runs", headers=admin_headers).json()
     assert [r["summary_md"] for r in body["runs"]] == ["- shown"]
-    assert {j["key"] for j in body["jobs"]} == set(pro.JOB_KEYS)
+    assert {j["key"] for j in body["jobs"]} == set(pro.JOBS)
     assert all(j["delivery"] == "admin_feed" and not j["enabled"] for j in body["jobs"])
     res = client.put(
         "/proactive/jobs/doctor_remediate",
@@ -440,7 +440,7 @@ def test_admin_feed_is_proactive_run_rows_only(
 
 
 def test_zero_findings_is_skipped_and_silent(on, db, client, admin_headers) -> None:
-    for key in pro.JOB_KEYS:
+    for key in pro.JOBS:
         _enable(db, key)
         assert pro.run_job(key)["status"] == "skipped", key
     assert (

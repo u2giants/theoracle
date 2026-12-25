@@ -803,23 +803,6 @@ def reconcile_file_links(
     return dropped
 
 
-def probe_parent_attachments(
-    client: httpx.Client, parent_type: str, parent_id: str
-) -> list[dict[str, Any]]:
-    """Gracefully probe parent-level attachment endpoints; return [] when unsupported."""
-    try:
-        resp = get_retry(client, f"{CLICKUP}/{parent_type}/{parent_id}/attachment")
-        body = resp.json()
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code in (400, 403, 404, 405):
-            return []
-        raise
-    if isinstance(body, dict):
-        items = body.get("attachments") or body.get("data") or []
-        return [i for i in items if isinstance(i, dict)]
-    return []
-
-
 def candidates_from_doc_media(
     workspace_id: str, media_links: list[dict[str, Any]]
 ) -> list[AttachmentCandidate]:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from brain.lang import cjk_ratio, detect_language, is_cjk
+from brain.lang import detect_language, is_cjk
 
 
 def test_zh_detected() -> None:
@@ -37,7 +37,3 @@ def test_helpers() -> None:
     assert is_cjk("a") is False
     assert is_cjk("。") is False
     assert is_cjk("采购") is False
-    assert cjk_ratio("采购流程") == 1.0
-    assert cjk_ratio("purchasing") == 0.0
-    assert cjk_ratio("采 a") == 0.5
-    assert cjk_ratio("") == 0.0

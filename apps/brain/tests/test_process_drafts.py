@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from brain.eval.process_drafts import process_examples, refresh
+from brain.eval.process_drafts import _cases, refresh
 from brain.eval.run import B1_SEED_PATH, SEED_PATH, load_seed
 from brain.extract.designflow_licensing import Item, ingest_item
 
@@ -31,7 +31,7 @@ def test_refresh_uses_actual_chronology_and_preserves_edited_drafts(db, tmp_path
             dict(id=key, status=status, when=when, by="Test party", package=packaging)
         )
     ingest_item(db, item)
-    examples = process_examples(db)
+    examples = [case for rank, case in _cases(db) if rank == 1]
     assert len(examples) == 1
     question, points, sources, _ = examples[0]
     assert "TEST-41" in question and "product licensing" in question
@@ -70,7 +70,7 @@ APPROVED = ("Concept Approved", "11/2/2026, 10:00:00 AM")
 )
 def test_no_example_depends_on_a_date_without_a_time(db, records):
     ingest_item(db, _item(*records))
-    assert process_examples(db) == []
+    assert [case for rank, case in _cases(db) if rank == 1] == []
 
 
 def _rows(db):

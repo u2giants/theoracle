@@ -101,11 +101,6 @@ def _queue_unscoped_ingest(conn: Any) -> None:
     )
 
 
-def backoff_seconds(failures: int) -> int:
-    """``min(30 min, 5 min x 2^failures)`` for the failure count before this one."""
-    return int(min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * 2 ** max(failures, 0)))
-
-
 def no_account(exc: BaseException) -> bool:
     """The person has no mailbox or Teams user (Graph 404).
 

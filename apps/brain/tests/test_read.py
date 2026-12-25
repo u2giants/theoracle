@@ -55,7 +55,7 @@ from brain.read.attachment_relevance import (
     CLICKUP_IMAGE_DISABLED_REASON,
     is_routine_design_attachment,
 )
-from brain.read.chunk import WINDOW_TOKENS, pack_units
+from brain.read.chunk import WINDOW_TOKENS, iter_packed_units
 from brain.read.image import read_image
 from brain.read.office import PICTURE_GAP, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
@@ -158,7 +158,7 @@ def test_table_chunk_overlap_advances_when_two_rows_cannot_fit() -> None:
         spans.append((first, last))
         return {"row": first + 1}
 
-    chunks = pack_units(rows, locator)
+    chunks = list(iter_packed_units(rows, locator))
     assert spans == [(0, 0), (1, 1)]
     assert [chunk.text for chunk in chunks] == [row.strip() for row in rows]
 

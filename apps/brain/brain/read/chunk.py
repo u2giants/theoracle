@@ -176,14 +176,6 @@ def window_chunks(text: str, locator: dict[str, Any]) -> list[Chunk]:
     return chunks
 
 
-def pack_units(
-    units: Sequence[str],
-    locator_for: Callable[[int, int], dict[str, Any]],
-) -> list[Chunk]:
-    """Collect the whole-unit chunks from ``iter_packed_units``."""
-    return list(iter_packed_units(units, locator_for))
-
-
 def iter_packed_units(
     units: Sequence[str],
     locator_for: Callable[[int, int], dict[str, Any]],

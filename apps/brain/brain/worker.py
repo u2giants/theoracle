@@ -444,11 +444,6 @@ RETRY_BASE_SECONDS = 300.0
 RETRY_MAX_SECONDS = 1800.0
 
 
-def retry_delay_seconds(attempts: int) -> float:
-    """Backoff before the next try: 5 min x 4^(attempts-1), never over 30 min."""
-    return min(RETRY_BASE_SECONDS * 4 ** (max(attempts, 1) - 1), RETRY_MAX_SECONDS)
-
-
 # A job that found no free database connection did nothing wrong (#1922): it
 # goes back without using up a try, for this long, then counts as any failure.
 POOL_WAIT_RETRY_SECONDS = 60

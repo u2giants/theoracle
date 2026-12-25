@@ -435,7 +435,7 @@ def _pack_with_headers(
     """Pack whole units and repeat each table's header in every chunk.
 
     ``headers[i]`` is the Markdown header block of the table that unit ``i``
-    is a row of, or ``None`` for ordinary text. Packing is ``pack_units``:
+    is a row of, or ``None`` for ordinary text. Packing is ``iter_packed_units``:
     a row is never split unless it alone is larger than the window.
     With ``render=False``, packing still charges the output budget and skips
     building the final header-prefixed chunks.

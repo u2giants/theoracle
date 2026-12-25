@@ -1137,7 +1137,7 @@ def test_sorting_sends_the_stage_that_supplied_the_model(
 
     def classify(origin: str | None) -> None:
         functions = [{"key": "k", "id": "1", "name": "K", "description": "d"}]
-        fa_mod.classify_chunk("text", functions, {}, Settings(), origin=origin)
+        fa_mod._classify_chunk_with_model("text", functions, {}, Settings(), origin=origin)
 
     classify(None)
     classify("teams")
