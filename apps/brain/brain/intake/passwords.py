@@ -1,4 +1,4 @@
-"""Take passwords and login codes out of chats and email before they are stored.
+"""Take passwords and login codes out of chats, email and ClickUp before they are stored.
 
 ``screen`` blanks a message whose text labels its credential ("password: x").
 People also send the value alone, on the next line or in the next message. Here
@@ -34,8 +34,9 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "passwords.md"
 
 _WORD = re.compile(
     r"pass\s?word|\bpass[ :=]+(?=\S*\d)|pass\s?code|passwd|\bpwd?\b"
-    r"|\blog[ -]?in\b|\bsign[ -]?in\b|credential|user\s?name|\b(api|access|secret|security|license|product|activation) ?key\b"
-    r"|\btoken\b|verification|\b(2fa|mfa|otp|pin)\b|one[- ]time"
+    r"|\blog[ -]?in\b|\bsign[ -]?in\b|credential|user\s?name"
+    r"|(?<![A-Za-z])(api|access|secret|security|license|product|activation|private|system)[ _-]?keys?\b"
+    r"|(?<![A-Za-z])(token|secret)s?\b|verification|\b(2fa|mfa|otp|pin)\b|one[- ]time"
     r"|密码|口令|验证码|账号|contrase[nñ]a|\bclave\b",
     re.IGNORECASE,
 )
@@ -48,6 +49,10 @@ _SHAPE = re.compile(
     r"(?=\S*[!@$%^&*])\S{8,40}(?!\S)"
 )
 _HAS_DIGIT = re.compile(r"\S*\d\S*")
+# Provider ids, dates and links: a code such as "2026" must not break them.
+_NOT_TEXT = re.compile(r"(^|_)(id|at|hash|etag)$|Id$|DateTime$|^(changeKey|webUrl|webLink)$")
+_KEY_START = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 
 
 class Removed(NamedTuple):
@@ -60,7 +65,9 @@ class PasswordCheckError(RuntimeError):
 
 
 def _text(record: dict[str, Any]) -> str:
-    """A provider message or a stored row as plain lines."""
+    """A provider message, a stored row or a passage as plain lines."""
+    if "passage" in record:
+        return str(record["passage"])
     raw = record["raw"] or {} if "raw" in record else record
     parts = [record.get("body_text"), raw.get("subject")]
     parts += [(raw.get(k) or {}).get("content") for k in ("uniqueBody", "body")]
@@ -69,6 +76,7 @@ def _text(record: dict[str, Any]) -> str:
 
 def _worth_asking(lines: list[str]) -> list[int]:
     """The lines to show the model: each suspect with its neighbours."""
+    lines = [line.replace(PASSWORD_REMOVED, "") for line in lines]  # our mark is no suspect
     code_near: set[int] = set()
     for i, line in enumerate(lines):
         if _CODE_WORD.search(line):
@@ -101,6 +109,15 @@ def _suspects(lines: tuple[str, ...]) -> list[tuple[int, str]]:
     return out
 
 
+def _placed(lines: tuple[str, ...], n: int, value: str) -> tuple[int, str]:
+    """The mark on a line that holds its value; an invented value is no answer."""
+    if len(value) >= MIN_CHARS and not (0 <= n < len(lines) and value in lines[n]):
+        n = next((i for i, line in enumerate(lines) if value in line), -1)
+        if n < 0:
+            raise ValueError("a mark names a value that is not in the lines")
+    return n, value
+
+
 @lru_cache(maxsize=4096)  # A chat is collected again on every run.
 def _ask(lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...], bool]:
     """The line and exact text of each secret in ``lines``, and whether it was a guess."""
@@ -122,7 +139,7 @@ def _ask(lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...], bool]:
         )
         try:
             marks = [
-                (int(mark["line"]), str(mark["value"]).strip())
+                _placed(lines, int(mark["line"]), str(mark["value"]).strip())
                 for mark in parse_json_reply(message_content(body))["secrets"]
             ]
             break
@@ -151,7 +168,10 @@ def _without(value: Any, secrets: list[str]) -> Any:
                 value = re.sub(rf"(?<!\w){re.escape(form)}(?!\w)", PASSWORD_REMOVED, value)
         return value
     if isinstance(value, dict):
-        return {k: _without(v, secrets) for k, v in value.items()}
+        return {
+            k: v if isinstance(v, str) and _NOT_TEXT.search(k) else _without(v, secrets)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_without(v, secrets) for v in value]
     return value
@@ -173,8 +193,7 @@ def strip_passwords(records: Iterable[dict[str, Any]]) -> Removed:
     if not ask:
         return Removed(0, False)
     if not stage_model(get_settings(), "flat"):
-        logger.warning("password check skipped: no model is set for stage flat")
-        return Removed(0, False)
+        raise PasswordCheckError("the password check has no model")
     guess = False
     everywhere: set[str] = set()
     only_in: dict[int, set[str]] = {}
@@ -192,7 +211,7 @@ def strip_passwords(records: Iterable[dict[str, Any]]) -> Removed:
         if not secrets:
             continue
         record.update(_without(record, secrets))
-        left = _text(record)
+        left = "" if "passage" in record else _text(record)
         if any(re.search(rf"(?<!\w){re.escape(s)}(?!\w)", left) for s in secrets):
             # Formatting splits the value inside the HTML: keep the plain text only.
             raw = record["raw"] if "raw" in record else record
@@ -201,3 +220,30 @@ def strip_passwords(records: Iterable[dict[str, Any]]) -> Removed:
                     text = _without(html_to_text(str(raw[key].get("content") or "")), secrets)
                     raw[key] = {"contentType": "text", "content": text}
     return Removed(len(everywhere) + sum(map(len, only_in.values())), guess)
+
+
+def _without_private_keys(texts: list[str]) -> list[str]:
+    """Cut each private key as a whole, also one that runs on into the next passages."""
+    out: list[str] = []
+    inside = False
+    for text in texts:
+        if inside:
+            end = _KEY_END.search(text)
+            text = PASSWORD_REMOVED + (text[end.end() :] if end else "")
+            inside = end is None
+        while start := _KEY_START.search(text):
+            end = _KEY_END.search(text, start.end())
+            text = text[: start.start()] + PASSWORD_REMOVED + (text[end.end() :] if end else "")
+            inside = end is None
+        # The end of a key that an overlapping passage begins with.
+        while end := _KEY_END.search(text):
+            text = PASSWORD_REMOVED + text[end.end() :]
+        out.append(text)
+    return out
+
+
+def clean_passages(texts: list[str]) -> list[str]:
+    """One source's passages without their secrets."""
+    records = [{"passage": text} for text in _without_private_keys(texts)]
+    strip_passwords(records)
+    return [record["passage"] for record in records]

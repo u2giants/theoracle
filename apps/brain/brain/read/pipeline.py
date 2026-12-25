@@ -27,6 +27,7 @@ from brain.intake.message_files import (
     withhold_private_paper,
     withhold_secret_file,
 )
+from brain.intake.passwords import clean_passages
 from brain.intake.private_papers import (
     CHECKED_ORIGINS,
     KEPT,
@@ -56,7 +57,7 @@ from brain.read.attachment_relevance import (
     TASK_CONTEXT_SQL,
     is_routine_design_attachment,
 )
-from brain.read.chunk import Chunk, window_chunks
+from brain.read.chunk import Chunk, count_tokens, window_chunks
 from brain.read.cleanup import drop_orphaned, touched_entities
 from brain.read.dates import resolve_and_store, upload_floor
 from brain.read.detect import (
@@ -327,6 +328,13 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 # B2/B3: a credential seen only after reading removes the file;
                 # nothing reaches chunks or models.
                 raise PictureSecretError("the file shows a credential")
+            if origin == "clickup":
+                # Pages, tasks and files: only the value goes, the rest is read.
+                texts = clean_passages([c.text for c in chunks])
+                chunks = [
+                    c if c.text == text else Chunk(c.locator, text, count_tokens(text))
+                    for c, text in zip(chunks, texts, strict=True)
+                ]
             checked = None
             if is_checked_file and chunks:
                 checked = check_new_text(
