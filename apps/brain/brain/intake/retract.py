@@ -241,6 +241,7 @@ def retract_or_delete_source_data(
         "WHERE id = ANY(%(ids)s::uuid[])",
         p,
     )
+    _record_replacements(conn, ids, kept)
     # #1921: no report keeps text built from a retracted source, any origin.
     from brain.intake.mail_copies import drop_reports_for_sources, keep_replaced_reports
 
@@ -502,6 +503,36 @@ def _readable_replacements(
         ).fetchall()
     }
     return {old: new for old, new in pairs.items() if new in shared}
+
+
+def forget_replacements(conn: Any, source_ids: list[str]) -> None:
+    """Drop what these sources name as their replacement, and pointers to them."""
+    conn.execute(
+        "UPDATE cmap.source SET replaced_by = NULL WHERE replaced_by IS NOT NULL "
+        "AND (id = ANY(%s::uuid[]) OR replaced_by = ANY(%s::uuid[]))",
+        (source_ids, source_ids),
+    )
+
+
+def _record_replacements(conn: Any, ids: list[str], kept: dict[str, str]) -> None:
+    """A replaced source names its newest copy (#1921); read-time checks use it.
+
+    Every other withdrawal forgets it.
+    """
+    gone = [i for i in ids if i not in kept]
+    if gone:
+        forget_replacements(conn, gone)
+    for old, new in kept.items():
+        # Current again, if it was itself replaced earlier.
+        conn.execute(
+            "UPDATE cmap.source SET replaced_by = NULL WHERE id = %s::uuid", (new,)
+        )
+        conn.execute(
+            "UPDATE cmap.source SET replaced_by = %(new)s::uuid "
+            "WHERE (id = %(old)s::uuid OR replaced_by = %(old)s::uuid) "
+            "AND id <> %(new)s::uuid",
+            {"old": old, "new": new},
+        )
 
 
 def preclear_descriptions(conn: Any, ids: list[str]) -> None:
