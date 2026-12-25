@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from unittest.mock import Mock
 
@@ -2289,6 +2290,25 @@ def test_policy_practice_labelled() -> None:
     )
     assert "somebody reported it" not in text
     assert answer_mod._stance_words("{}") == ""
+
+
+def test_map_lines_show_how_old_their_evidence_is() -> None:
+    nodes = [
+        {"id": key, "name": key, "type": "Step", "description": ""} for key in ("a", "b")
+    ]
+    edge = {
+        "from": "a", "to": "b", "rel_type": "PRECEDES", "weight": 1, "score": 1.0,
+        "descriptions": ["A comes first"], "stances": "{}",
+    }
+    recent = datetime.now(UTC).date() - timedelta(days=answer_mod.STALE_DAYS)
+    text = answer_mod._render_graph(
+        nodes,
+        [{**edge, "evidence_date": date(2023, 2, 13)}, {**edge, "evidence_date": recent}, edge],
+    )
+    old_line, recent_line, undated = text.split("EDGES:\n")[1].split("\n")
+    assert "[latest evidence 2023-02-13, more than 18 months old" in old_line
+    assert f"[latest evidence {recent.isoformat()}] A comes first" in recent_line
+    assert "evidence" not in undated
 
 
 def test_followup_uses_server_history(

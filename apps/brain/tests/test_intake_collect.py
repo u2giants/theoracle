@@ -711,6 +711,19 @@ def test_hard_deleted_source_refs_are_dropped(db: Any) -> None:
     assert drop_retracted_refs([edge]) == []
 
 
+def test_a_map_line_is_dated_by_its_newest_live_evidence(db: Any) -> None:
+    older, ent = _seed_graph(db)
+    newer, _ = _seed_graph(db)
+    gone, _ = _seed_graph(db)
+    for src, day in ((older, "2020-01-05"), (newer, "2022-05-20"), (gone, "2026-01-01")):
+        db.execute("UPDATE cmap.source SET effective_date = %s WHERE id = %s", (day, src))
+    retract_or_delete_source_data(db, [gone])
+    db.commit()
+    refs = [{"source_id": src} for src in (older, newer, gone)]
+    (edge,) = drop_retracted_refs([{"from": ent, "to": ent, "source_refs": refs}])
+    assert edge["evidence_date"].isoformat() == "2022-05-20"
+
+
 def test_flow_backed_only_by_retracted_sources_is_forgotten(db: Any) -> None:
     src, ent = _seed_graph(db)
     other, _ = _seed_graph(db)
