@@ -57,9 +57,12 @@ def misfiled(conn: Any) -> list[dict[str, Any]]:
 def refile(row: dict[str, Any]) -> str:
     """Store the answer under its real question and withdraw the wrong source."""
     with get_pool().connection() as conn:
-        name = conn.execute(
+        employee = conn.execute(
             "SELECT name FROM public.employees WHERE id = %s", (row["employee_id"],)
-        ).fetchone()[0]
+        ).fetchone()
+    if employee is None:
+        raise LookupError(f"employee {row['employee_id']} is not in the directory")
+    name = employee[0]
     answer = re.sub(r"<quoted [^>]*>\s*", "", row["answer"]).strip()
     source = ingest_bytes(
         kind="transcript",
