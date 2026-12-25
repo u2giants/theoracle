@@ -155,7 +155,7 @@ None of these deploys:
   "Require brain tests", no bypass, since 2026-12-13; auto-merge enabled). The review fixer had merged
   [#1429](https://github.com/u2giants/theoracle/pull/1429) before its tests finished, breaking live retraction and
   email collection. Keep the check reporting on every PR: filter paths in its scope job, never in `on:`.
-- `brain-image.yml` — builds the brain image on PRs; publishes to GHCR on `main`.
+- `brain-image.yml` — builds the brain image on PRs; publishes to GHCR on `main`. Each commit on `main` builds on its own, so a newer merge never cancels an older build (#768); builds can finish out of order, so always release a commit SHA, never `:latest`.
 - `ai-review.yml`, `review-fixer.yml` — advisory AI review and its fixer.
 
 There is no checked-in workflow for DB migrations.
