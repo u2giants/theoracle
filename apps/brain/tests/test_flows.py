@@ -974,14 +974,13 @@ def test_a_sweep_that_leaves_documents_queues_the_next(
 def test_what_says_nothing_about_how_work_is_done_leaves_the_flows(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
-    """#520: one order's status and screenshots had become steps of a process."""
+    """#520: the status of one order had become steps of a process."""
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
     get_settings.cache_clear()
     names = ["Check order", "Enter order"]
     first = _seed_flow_source(db, "rules", "Order entry", names)
     ids = first["entity_ids"]
     status = _seed_flow_source(db, "status", "Order entry", [*names, "Ship"], ids)["source_id"]
-    shot = _seed_flow_source(db, "shot", "Order entry", [*names, "Pending"], ids)["source_id"]
     db.commit()
     other: set[str] = set()
 
@@ -1003,15 +1002,9 @@ def test_what_says_nothing_about_how_work_is_done_leaves_the_flows(
 
     fake = fake_process_pass(monkeypatch, builder)
     handle_process_pass({"payload": {}})
-    assert flow() == ({*names, "Ship", "Pending"}, {first["source_id"], status, shot})
+    assert flow() == ({*names, "Ship"}, {first["source_id"], status})
 
-    # Read again with new instructions, the status is no way of working; the picture
-    # was read before pictures were left out.
-    db.execute(
-        "UPDATE cmap.source SET kind = 'image', provider_item_type = 'attachment', "
-        "file_check = 'passed' WHERE id = %s",
-        (shot,),
-    )
+    # Read again with new instructions, the status is no way of working.
     db.execute(
         "UPDATE cmap.source SET read_notes = "
         "jsonb_set(read_notes, '{process_pass,prompt_hash}', '\"old\"')"

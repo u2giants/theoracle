@@ -1116,28 +1116,6 @@ def _leave_former_flow(conn: Any, source_id: str, process_entity_id: str | None)
         forget_flow_words(conn, [source_id])
 
 
-def forget_sent_pictures() -> int:
-    """Take the steps of pictures read before ``SENT_PICTURE_SQL`` out of the flows (#520)."""
-    with get_pool().connection() as conn:
-        pictures = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT s.id::text FROM cmap.source s WHERE s.read_notes ? 'process_pass' "
-                f"AND s.read_notes->'process_pass' ? 'process_entity_id' AND {SENT_PICTURE_SQL}"
-            ).fetchall()
-        ]
-        conn.commit()
-    for picture in pictures:
-        with get_pool().connection() as conn:
-            forget_flow_words(conn, [picture])
-            conn.execute(
-                "UPDATE cmap.source SET read_notes = read_notes - 'process_pass' WHERE id = %s",
-                (picture,),
-            )
-            conn.commit()
-    return len(pictures)
-
-
 # --------------------------------------------------------------------- runs
 
 
@@ -1361,13 +1339,11 @@ def handle_process_pass(job: dict[str, Any]) -> None:
     """
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "") or None
-    pictures = 0 if source_id else forget_sent_pictures()
     repointed = 0 if source_id else follow_rebuilt_conversations()
     limit = int(payload.get("limit") or MAX_SOURCES_PER_RUN)
     stats = {
         **run_process_pass(source_id=source_id, limit=limit),
         "steps_repointed": repointed,
-        "pictures_forgotten": pictures,
     }
     job_id = job.get("id")
     if job_id is not None:
