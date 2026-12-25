@@ -349,7 +349,7 @@ def test_run_sweep_retries_failed_vtt_download(
     assert retried[4] == [{"name": "Jessica Cortazar"}, {"name": "Albert Hazan"}]
 
 
-def test_summarize_pending_updates_skips_failed_and_respects_retry_window(
+def test_summarize_pending_updates_skips_failed_and_retries_after_the_untried(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _clear_candidates(db)
@@ -359,7 +359,7 @@ def test_summarize_pending_updates_skips_failed_and_respects_retry_window(
         "('s-ok', 'graph', 'OK', 'Alice: hello', 'new', NULL), "
         "('s-err', 'graph', 'Err', 'Bob: fail me', 'new', NULL), "
         "('s-failed', 'graph', 'Failed', 'Carol: ignored', 'failed', NULL), "
-        "('s-recent', 'graph', 'Recent', 'Dave: too soon', 'new', now() - interval '2 hours'), "
+        "('s-recent', 'graph', 'Recent', 'Dave: just tried', 'new', now() - interval '5 minutes'), "
         "('s-old', 'graph', 'Old', 'Eve: retry me', 'new', now() - interval '7 hours')"
     )
     db.commit()
@@ -374,8 +374,9 @@ def test_summarize_pending_updates_skips_failed_and_respects_retry_window(
 
     monkeypatch.setattr(sweep, "summarize", fake_summarize)
     result = sweep.summarize_pending(get_settings())
-    assert result == {"summarized": 2, "summary_failed": 1}
-    assert set(seen_texts) == {"Alice: hello", "Bob: fail me", "Eve: retry me"}
+    assert result == {"summarized": 3, "summary_failed": 1}
+    assert set(seen_texts[:2]) == {"Alice: hello", "Bob: fail me"}
+    assert seen_texts[2:] == ["Eve: retry me", "Dave: just tried"]
 
     rows = {
         r[0]: r[1:]
@@ -393,12 +394,12 @@ def test_summarize_pending_updates_skips_failed_and_respects_retry_window(
     assert rows["s-err"][2] is not None
 
     assert rows["s-failed"] == (None, None, None)
-    assert rows["s-recent"][0] is None
+    assert rows["s-recent"][0] == "Clean meeting summary."
     assert rows["s-old"][0] == "Clean meeting summary."
     assert rows["s-old"][1] is None
 
 
-def test_maybe_queue_meeting_sweep_single_enqueue_and_hourly_dedup(
+def test_maybe_queue_meeting_sweep_single_enqueue_and_dedup(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _configure_graph_env(monkeypatch)
@@ -417,18 +418,18 @@ def test_maybe_queue_meeting_sweep_single_enqueue_and_hourly_dedup(
     db.commit()
     assert sweep.maybe_queue_meeting_sweep(get_settings()) is False
 
-    # Finished within the past hour still blocks queueing.
+    # One that has just finished still blocks queueing.
     db.execute(
-        "UPDATE cmap.job SET state = 'done', finished_at = now() - interval '30 minutes' "
+        "UPDATE cmap.job SET state = 'done', finished_at = now() - interval '20 minutes' "
         "WHERE id = %s",
         (jobs[0][0],),
     )
     db.commit()
     assert sweep.maybe_queue_meeting_sweep(get_settings()) is False
 
-    # Finished over an hour ago allows queueing the next sweep.
+    # No call waits longer than 30 minutes for its next try.
     db.execute(
-        "UPDATE cmap.job SET finished_at = now() - interval '2 hours' WHERE id = %s",
+        "UPDATE cmap.job SET finished_at = now() - interval '26 minutes' WHERE id = %s",
         (jobs[0][0],),
     )
     db.commit()

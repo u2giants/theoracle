@@ -1,4 +1,4 @@
-"""Hourly sweep of every Teams meeting and call transcript in the tenant.
+"""Half-hourly sweep of every Teams meeting and call transcript in the tenant.
 
 Lists each enabled user, asks Graph for the transcripts of meetings and ad-hoc
 calls that user organized, stores each new transcript once (keyed by its Graph
@@ -33,7 +33,8 @@ from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
-SWEEP_INTERVAL_SECONDS = 3600
+# Measured from the end of a run, so a call that failed waits at most 30 minutes.
+SWEEP_INTERVAL_SECONDS = 1500
 MAX_NEW_PER_RUN = 200
 MAX_SUMMARIES_PER_RUN = 40
 # One user at a time, listing the tenant took about 30 minutes (Nov-Dec 2026).
@@ -314,8 +315,8 @@ def summarize_pending(cfg: Settings) -> dict[str, int]:
         rows = conn.execute(
             "SELECT id, raw_text FROM cmap.transcript_candidate WHERE summary IS NULL "
             "AND state <> 'failed' AND length(raw_text) > 0 "
-            "AND (summarized_at IS NULL OR summarized_at < now() - interval '6 hours') "
-            "ORDER BY meeting_at DESC NULLS LAST LIMIT %s",
+            # One that failed is tried again at the next sweep, after the untried ones.
+            "ORDER BY summarized_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
             (MAX_SUMMARIES_PER_RUN,),
         ).fetchall()
     for row_id, text in rows:
@@ -340,7 +341,7 @@ def handle_meeting_sweep(job: dict[str, Any]) -> None:
 
 
 def maybe_queue_meeting_sweep(settings: Settings | None = None) -> bool:
-    """Queue one ``meeting_sweep`` when Graph is configured and the last finished an hour ago."""
+    """Queue one ``meeting_sweep`` when Graph is configured and none is running or just done."""
     if not graph_configured():
         return False
     cfg = settings if settings is not None else get_settings()
