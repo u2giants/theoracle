@@ -349,6 +349,11 @@ def test_report_findings_cite_sources(monkeypatch: pytest.MonkeyPatch, db: Any) 
     assert questions == [
         ("Who owns the sign-off?", "Licensing approval hand-off", "open")
     ]
+    # It keeps the documents of its report that it can come from (#2342).
+    assert db.execute(
+        "SELECT cardinality(q.source_ids) > 0 AND EXISTS (SELECT 1 FROM cmap.community c "
+        "WHERE c.title = q.why AND c.source_ids @> q.source_ids) FROM cmap.open_question q"
+    ).fetchall() == [(True,)]
     company_prompt = fake.prompts[-1]
     assert "Top 10 cross-department issues" in company_prompt
     assert "the whole company" in company_prompt
@@ -425,7 +430,7 @@ def test_question_the_brain_can_answer_is_not_stored(
         "open_questions": ["Who owns the sign-off?", "When is the cutoff?"],
     }
     written = comm._store_open_questions(
-        db, report, [], _Frontier(get_settings(), "reports"), get_settings(), set()
+        db, report, [], [], _Frontier(get_settings(), "reports"), get_settings(), set()
     )
     db.commit()
     rows = [
@@ -452,7 +457,7 @@ def test_only_the_few_important_questions_are_kept(
         "open_questions": ["trivia one?", "ok a?", "ok b?", "ok c?", "core gap?"],
     }
     written = comm._store_open_questions(
-        db, report, [], _Frontier(get_settings(), "reports"), get_settings(), set()
+        db, report, [], [], _Frontier(get_settings(), "reports"), get_settings(), set()
     )
     db.commit()
     rows = db.execute(
@@ -478,7 +483,7 @@ def test_failed_knowledge_check_stores_nothing(
     monkeypatch.setattr(resolve_mod, "_post_chat", _boom)
     report = {"title": "r", "open_questions": ["When is the cutoff?"]}
     written = comm._store_open_questions(
-        db, report, [], _Frontier(get_settings(), "reports"), get_settings(), set()
+        db, report, [], [], _Frontier(get_settings(), "reports"), get_settings(), set()
     )
     assert written == 0
 
@@ -1581,6 +1586,7 @@ def test_store_open_questions_chunk_dedupes_and_inserts(
     written = comm._store_open_questions_chunk(
         db,
         entries,
+        [[], []],
         _Frontier(get_settings(), "reports"),
         get_settings(),
         seen,

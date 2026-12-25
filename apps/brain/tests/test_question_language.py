@@ -121,7 +121,7 @@ def test_stored_question_is_always_english(
     monkeypatch.setattr(resolve_mod, "_post_chat", _fake_post_chat)
     report = {"title": "r", "open_questions": [RU_QUESTION, ZH_QUESTION]}
     written = _store_open_questions(
-        db, report, [], _Frontier(get_settings(), "reports"), get_settings(), set()
+        db, report, [], [], _Frontier(get_settings(), "reports"), get_settings(), set()
     )
     db.commit()
     rows = [
@@ -151,7 +151,7 @@ def test_untranslatable_question_is_never_stored(
     monkeypatch.setattr(resolve_mod, "_post_chat", _fake_post_chat)
     report = {"title": "r", "open_questions": [RU_QUESTION]}
     written = _store_open_questions(
-        db, report, [], _Frontier(get_settings(), "reports"), get_settings(), set()
+        db, report, [], [], _Frontier(get_settings(), "reports"), get_settings(), set()
     )
     db.commit()
     rows = db.execute("SELECT question FROM cmap.open_question").fetchall()

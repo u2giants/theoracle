@@ -35,8 +35,9 @@ def seeded_with_issues(db: Any, seeded: dict[str, Any]) -> dict[str, Any]:
     seed_contradictions(db)
     db.execute(
         "INSERT INTO cmap.open_question (question, why, entity_ids, state, department, "
-        "source_ids) VALUES (%s, 'Sources disagree: fixture', '{}', 'open', %s, '{}')",
-        (INTERVIEW_OPEN, LICENSING_TITLE),
+        "source_ids) VALUES (%s, 'Sources disagree: fixture', '{}', 'open', %s, "
+        "ARRAY[%s]::uuid[])",
+        (INTERVIEW_OPEN, LICENSING_TITLE, seeded["pdf_id"]),
     )
     db.commit()
     return seeded

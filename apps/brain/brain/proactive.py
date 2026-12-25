@@ -100,14 +100,18 @@ def _open_question(
     why: str,
     entity_ids: list[str],
     department: str | None = None,
+    source_ids: list[str] | None = None,
 ) -> bool:
-    """Insert one ``open`` question unless the same question already exists in any state."""
+    """Insert one ``open`` question unless the same question already exists in any state.
+
+    ``source_ids``: every document it quotes from; ``None`` when it quotes none.
+    """
     row = conn.execute(
-        "INSERT INTO cmap.open_question (question, why, entity_ids, state, department) "
-        "SELECT %s, %s, %s::uuid[], 'open', %s WHERE NOT EXISTS ("
+        "INSERT INTO cmap.open_question (question, why, entity_ids, state, department, "
+        "source_ids) SELECT %s, %s, %s::uuid[], 'open', %s, %s::uuid[] WHERE NOT EXISTS ("
         "  SELECT 1 FROM cmap.open_question WHERE question = %s) "
         "RETURNING id",
-        (question, why, entity_ids, department, question),
+        (question, why, entity_ids, department, source_ids, question),
     ).fetchone()
     return row is not None
 
@@ -445,9 +449,9 @@ def offboarding_handover_check(
             ).fetchall()
         if not flows and not decisions:
             continue
-        for _, _, flow_sources in flows:
-            source_ids.update(flow_sources)
-        source_ids.update(d[2] for d in decisions)
+        quoted = {sid for flow in flows for sid in flow[2] or []}
+        quoted.update(d[2] for d in decisions if d[2])
+        source_ids.update(quoted)
         titles = [f[1] for f in flows] + [d[1] for d in decisions]
         question = (
             f"{name} has left. Who now owns: "
@@ -456,7 +460,11 @@ def offboarding_handover_check(
             + "?"
         )
         created = _open_question(
-            conn, question, "offboarding: departed person still owns active work", ids
+            conn,
+            question,
+            "offboarding: departed person still owns active work",
+            ids,
+            source_ids=sorted(quoted),
         )
         findings.append(
             {
