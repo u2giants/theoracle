@@ -636,7 +636,10 @@ def test_a_decided_card_is_never_merged_away(db: Any, monkeypatch: pytest.Monkey
     insight = _insight(db, "One approver", sources, key="key_person:y")
     ids = [
         rec_mod._store(
-            db, None, {"problem": p, "explanations": [], "options": [], "experiment": {}}
+            db,
+            None,
+            {"problem": p, "explanations": [], "options": [], "experiment": {}},
+            sources[:1],
         )
         for p in ("first", "second")
     ]
@@ -686,7 +689,10 @@ def test_followup_check_scheduled_and_recorded(
     ]
     insight = _insight(db, "One approver", sources, key="key_person:z")
     rec_id = rec_mod._store(
-        db, None, {"problem": "Artwork waits", "explanations": [], "options": [], "experiment": {}}
+        db,
+        None,
+        {"problem": "Artwork waits", "explanations": [], "options": [], "experiment": {}},
+        sources,
     )
     rec_mod._link(db, rec_id, insight, sources)
     db.commit()
@@ -722,3 +728,204 @@ def test_followup_check_scheduled_and_recorded(
     # Undoing "done" takes the checks with it.
     post(status="running")
     assert card()["checks"] == []
+
+
+# ------------------------------- #2263: text from withdrawn or restricted sources
+
+
+def _card(db: Any, problem: str, sources: list[str], community: str | None = None) -> str:
+    rec = {
+        "problem": problem,
+        "explanations": [],
+        "options": [{"option": "Try it", "support": sources[:1]}],
+        "experiment": {},
+    }
+    rec_id = rec_mod._store(db, community, rec, sources)
+    db.commit()
+    return rec_id
+
+
+def _reader(client: Any, headers: Any) -> Any:
+    def problems() -> set[str]:
+        reply = client.get("/recommendations", headers=headers)
+        assert reply.status_code == 200, reply.text
+        return {card["problem"] for card in reply.json()["recommendations"]}
+
+    return problems
+
+
+def _set(db: Any, source_id: str, change: str) -> None:
+    db.execute(f"UPDATE cmap.source SET {change} WHERE id = %s", (source_id,))
+    db.commit()
+
+
+def test_new_recommendation_stores_the_findings_sources(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed(db, monkeypatch)
+    monkeypatch.setattr(resolve_mod, "_post_chat", FakeRecommend())
+    findings = {tuple(c["source_ids"]) for c in rec_mod._candidates(db)}
+    db.commit()
+    assert run_recommend()["recommendations"] >= 1
+    stored = db.execute("SELECT source_ids::text[] FROM cmap.recommendation").fetchall()
+    assert stored
+    for (sources,) in stored:
+        assert any(set(finding) <= set(sources) for finding in findings)
+    with pytest.raises(ValueError, match="sources"):
+        _card(db, "No sources", [])
+
+
+def test_withdrawn_source_hides_the_recommendation(
+    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any, user_headers: Any
+) -> None:
+    """Also when the card cites only its other source, and it comes back unchanged."""
+    _seed(db, monkeypatch)
+    cited, uncited = _all_sources(db)[:2]
+    rec_id = _card(db, "Artwork waits", [cited, uncited])
+    db.execute("UPDATE cmap.recommendation SET status = 'accepted' WHERE id = %s", (rec_id,))
+    db.commit()
+    problems = _reader(client, user_headers)
+    assert "Artwork waits" in problems()
+    _set(db, uncited, "retracted_at = now()")
+    assert "Artwork waits" not in problems()
+    _set(db, uncited, "retracted_at = NULL")
+    assert "Artwork waits" in problems()
+    row = db.execute("SELECT status FROM cmap.recommendation WHERE id = %s", (rec_id,)).fetchone()
+    assert row[0] == "accepted"
+    # Erased for good: the id points at nothing, which must not read as visible.
+    db.execute(
+        "UPDATE cmap.recommendation SET source_ids = source_ids || gen_random_uuid() "
+        "WHERE id = %s",
+        (rec_id,),
+    )
+    db.commit()
+    assert "Artwork waits" not in problems()
+
+
+def test_restricted_source_hides_the_recommendation_from_others(
+    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any, user_headers: Any, admin_headers: Any
+) -> None:
+    from brain.recommend.follow_up import card_shown_sql
+
+    _seed(db, monkeypatch)
+    first, second = _all_sources(db)[:2]
+    _card(db, "Artwork waits", [first, second])
+    insider, outsider = "11111111-1111-4111-8111-111111111111", (
+        "22222222-2222-4222-8222-222222222222"
+    )
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[%s::uuid] WHERE id = %s",
+        (insider, second),
+    )
+    db.commit()
+    assert "Artwork waits" not in _reader(client, user_headers)()
+    # An administrator is an outsider too.
+    assert "Artwork waits" not in _reader(client, admin_headers)()
+    for reader, shown in ((insider, True), (outsider, False), (None, False)):
+        sql, params = card_shown_sql("r", reader)
+        row = db.execute(
+            f"SELECT count(*) FROM cmap.recommendation r WHERE {sql}", params
+        ).fetchone()
+        assert bool(row[0]) is shown
+
+
+def test_recommendation_without_known_sources_is_hidden(
+    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any, user_headers: Any
+) -> None:
+    """A card from before 130 stays unknown even after a repeat added its sources."""
+    from pathlib import Path
+
+    _seed(db, monkeypatch)
+    sources = _all_sources(db)
+    insight = _insight(db, "One approver", sources, key="key_person:old")
+    old, new = _card(db, "Old card", sources[:1]), _card(db, "New card", sources[:1])
+    db.execute(
+        "UPDATE cmap.recommendation SET options = '[{\"option\": \"Try it\"}]', "
+        "insight_id = %s WHERE id = %s",
+        (insight, old),
+    )
+    script = Path(rec_mod.__file__).parents[1] / "sql/134_recommendation_known_sources.sql"
+    for _ in range(2):
+        db.execute(script.read_text(encoding="utf-8"))
+    db.commit()
+    rows = db.execute(
+        "SELECT id::text, cardinality(source_ids), insight_id FROM cmap.recommendation"
+    ).fetchall()
+    assert {(r[0], r[1], r[2]) for r in rows} == {(old, 0, None), (new, 1, None)}
+    assert _reader(client, user_headers)() == {"New card"}
+
+
+def test_a_hidden_card_does_not_swallow_a_new_one(
+    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any, user_headers: Any
+) -> None:
+    _seed(db, monkeypatch)
+    closed, still_open = _all_sources(db)[:2]
+    insight = _insight(db, "One approver", [still_open], key="key_person:swallow")
+    holder = _card(db, "Holder", [closed])
+    merged = _card(db, "Merged earlier", [still_open])
+    rec_mod._link(db, holder, insight, [closed])
+    assert rec_mod._link(db, merged, insight, [still_open]) is True
+    db.commit()
+    problems = _reader(client, user_headers)
+    assert problems() == {"Holder"}
+    _set(db, closed, "retracted_at = now()")
+    assert problems() == {"Merged earlier"}
+    later = _card(db, "Later", [still_open])
+    assert rec_mod._link(db, later, insight, [still_open]) is False
+    db.commit()
+    assert "Later" in problems()
+
+
+def test_hidden_words_are_not_sent_to_the_model(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed(db, monkeypatch)
+    closed, still_open = _all_sources(db)[:2]
+    _card(db, "CLOSED-CARD words", [closed])
+    _card(db, "OPEN-CARD words", [still_open])
+    _insight(db, "CLOSED-POINT words", _all_sources(db), key="key_person:closed")
+    _set(db, closed, "visibility_scope = 'restricted'")
+    # The seeded findings lean on every source, so keep one that is still open.
+    candidate = {
+        "community_id": None,
+        "level": 1,
+        "entity_ids": [],
+        "finding": {"kind": "bottleneck", "text": "Artwork waits", "stance": "report"},
+        "source_ids": [still_open],
+    }
+    monkeypatch.setattr(rec_mod, "_candidates", lambda conn: [candidate])
+    fake = FakeRecommend(problem="Something else entirely")
+    monkeypatch.setattr(resolve_mod, "_post_chat", fake)
+    run_recommend()
+    assert len(fake.prompts) == 1
+    assert "OPEN-CARD" in fake.prompts[0]
+    assert "CLOSED-CARD" not in fake.prompts[0]
+    assert "CLOSED-POINT" not in fake.prompts[0]
+
+
+@pytest.mark.parametrize(("status", "asked"), [("rejected", 0), ("proposed", 1)])
+def test_hidden_rejected_recommendation_is_not_written_again(
+    monkeypatch: pytest.MonkeyPatch, db: Any, status: str, asked: int
+) -> None:
+    """A decision survives hiding; an undecided card is written again without the source."""
+    _seed(db, monkeypatch)
+    closed, still_open = _all_sources(db)[:2]
+    community = db.execute("SELECT id::text FROM cmap.community WHERE level = 2").fetchone()[0]
+    rec_id = _card(db, "Artwork waits", [closed, still_open], community)
+    db.execute("UPDATE cmap.recommendation SET status = %s WHERE id = %s", (status, rec_id))
+    db.commit()
+    _set(db, closed, "retracted_at = now()")
+    candidate = {
+        "community_id": community,
+        "level": 2,
+        "entity_ids": [],
+        "finding": {"kind": "bottleneck", "text": "Artwork waits", "stance": "report"},
+        "source_ids": [still_open],
+    }
+    monkeypatch.setattr(rec_mod, "_candidates", lambda conn: [candidate])
+    fake = FakeRecommend(problem="Artwork waits")
+    monkeypatch.setattr(resolve_mod, "_post_chat", fake)
+    stats = run_recommend()
+    assert len(fake.prompts) == asked
+    assert (stats["recommendations"], stats["duplicates"]) == (asked, 1 - asked)

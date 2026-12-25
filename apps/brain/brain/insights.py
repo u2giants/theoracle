@@ -35,7 +35,7 @@ from brain.graph.version import current_graph_version
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.visibility import source_visible_sql
+from brain.visibility import source_visible_sql, written_from_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -605,25 +605,11 @@ def refresh_patterns(settings: Settings | None = None) -> dict[str, int]:
 # ------------------------------------------------------------------ reading
 
 
-def insight_shown_sql(alias: str = "i", employee_id: str | None = None) -> tuple[str, list[Any]]:
-    """True while this employee may still read every source an insight was written from.
-
-    Its words mix all of them, so one withdrawn source hides it until the next
-    daily recount writes it again without that source.
-    """
-    vis_sql, vis_params = source_visible_sql("seen", employee_id)
-    return (
-        f"NOT EXISTS (SELECT 1 FROM unnest({alias}.source_ids) used(id) WHERE NOT EXISTS ("
-        f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}))",
-        vis_params,
-    )
-
-
 def load_insights(
     conn: Any, employee_id: str | None = None, function_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
     """Current insights, widest first, each with the sources this employee may see."""
-    shown_sql, shown_params = insight_shown_sql("i", employee_id)
+    shown_sql, shown_params = written_from_visible_sql("i", employee_id)
     rows = conn.execute(
         "SELECT i.id::text, i.kind, i.title, i.detail, i.score, i.evidence, "
         "i.first_seen_at, i.function_ids::text[], found.sources "

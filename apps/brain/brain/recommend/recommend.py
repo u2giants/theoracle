@@ -11,6 +11,10 @@ stored (any status, so a rejected card is never re-proposed) are dropped.
 #520 I3: every option and the experiment cite the sources that suggest them,
 and a card is linked to the weak point (``cmap.insight``) it would solve. One
 weak point has one card: a later card for it is merged into the first.
+
+#2263: a card keeps the ids of every source its finding came from. While one of
+them cannot be read by everyone, its words are not shown, compared or sent to
+the model.
 """
 
 from __future__ import annotations
@@ -28,7 +32,9 @@ from brain.constitution import framing_block
 from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.embed import embed_texts
 from brain.graph.communities import _cosine, _fit
+from brain.recommend.follow_up import card_shown_sql
 from brain.resolve.resolve import FrontierCapReached, _Frontier
+from brain.visibility import written_from_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -443,9 +449,11 @@ def _context(
 
 def _insights(conn: psycopg.Connection, source_ids: list[str]) -> list[dict[str, str]]:
     """The weak points that share evidence with a finding, most shared first."""
+    shown_sql, _ = written_from_visible_sql("i")
     rows = conn.execute(
         "SELECT i.id::text, i.title FROM cmap.insight i "
-        "WHERE i.resolved_at IS NULL AND i.source_ids && %(ids)s::uuid[] "
+        f"WHERE i.resolved_at IS NULL AND {shown_sql} "
+        "AND i.source_ids && %(ids)s::uuid[] "
         "ORDER BY (SELECT count(*) FROM unnest(i.source_ids) s "
         "          WHERE s = ANY(%(ids)s::uuid[])) DESC, i.score DESC, i.key LIMIT %(n)s",
         {"ids": source_ids, "n": MAX_INSIGHTS},
@@ -459,7 +467,8 @@ def _link(
     """Add a finding's evidence to its card and tie the card to the weak point.
 
     True when the card was merged into the one that already covers that weak
-    point. A card somebody has decided on is never merged away.
+    point. A card somebody has decided on is never merged away, and none is
+    merged into a hidden card, where nobody would see it.
     """
     conn.execute(
         "UPDATE cmap.recommendation SET source_ids = ARRAY("
@@ -468,9 +477,10 @@ def _link(
     )
     if insight_id is None:
         return False
+    shown_sql, _ = card_shown_sql("r")
     holder = conn.execute(
-        "SELECT id::text FROM cmap.recommendation "
-        "WHERE insight_id = %s AND merged_into IS NULL",
+        f"SELECT r.id::text, {shown_sql} FROM cmap.recommendation r "
+        "WHERE r.insight_id = %s AND r.merged_into IS NULL",
         (insight_id,),
     ).fetchone()
     if holder is None:
@@ -480,7 +490,7 @@ def _link(
             (insight_id, rec_id),
         )
         return False
-    if holder[0] == rec_id:
+    if holder[0] == rec_id or not holder[1]:
         return False
     merged = conn.execute(
         "UPDATE cmap.recommendation SET merged_into = %s, insight_id = %s "
@@ -494,19 +504,41 @@ def _link(
     return True
 
 
-def _store(conn: psycopg.Connection, community_id: str, rec: dict[str, Any]) -> str:
+def _store(
+    conn: psycopg.Connection, community_id: str, rec: dict[str, Any], source_ids: list[str]
+) -> str:
+    if not source_ids:
+        raise ValueError("a recommendation needs the sources it was written from")
     row = conn.execute(
         "INSERT INTO cmap.recommendation (community_id, problem, explanations, options, "
-        "experiment) VALUES (%s, %s, %s, %s, %s) RETURNING id::text",
+        "experiment, source_ids) VALUES (%s, %s, %s, %s, %s, %s::uuid[]) RETURNING id::text",
         (
             community_id,
             rec["problem"],
             json.dumps(rec["explanations"], ensure_ascii=False),
             json.dumps(rec["options"], ensure_ascii=False),
             json.dumps(rec["experiment"], ensure_ascii=False),
+            source_ids,
         ),
     ).fetchone()
     return str(row[0])
+
+
+def _already_decided(
+    conn: psycopg.Connection, community_id: str, source_ids: list[str]
+) -> bool:
+    """A hidden card somebody decided on already covers this finding.
+
+    Its words may not be compared, so the area and the sources are: after a
+    withdrawal the same finding comes back from what is left of them.
+    """
+    shown_sql, _ = card_shown_sql("r")
+    row = conn.execute(
+        "SELECT 1 FROM cmap.recommendation r WHERE r.community_id = %s "
+        f"AND r.status <> 'proposed' AND r.source_ids @> %s::uuid[] AND NOT {shown_sql} LIMIT 1",
+        (community_id, source_ids),
+    ).fetchone()
+    return row is not None
 
 
 def _existing_block(problems: list[str]) -> str:
@@ -549,8 +581,10 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
     pool = get_pool(cfg)
     with pool.connection() as conn:
         candidates = _candidates(conn)
+        shown_sql, _ = card_shown_sql("r")
         stored = conn.execute(
-            "SELECT id::text, problem FROM cmap.recommendation ORDER BY created_at, id"
+            "SELECT r.id::text, r.problem FROM cmap.recommendation r "
+            f"WHERE {shown_sql} ORDER BY r.created_at, r.id"
         ).fetchall()
     existing_ids = [row[0] for row in stored]
     existing_problems = [str(row[1]) for row in stored]
@@ -560,6 +594,9 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         with pool.connection() as conn:
             titles = _titles(conn, candidate["source_ids"])
             if len(titles) != len(candidate["source_ids"]):
+                continue
+            if _already_decided(conn, candidate["community_id"], candidate["source_ids"]):
+                stats["duplicates"] += 1
                 continue
             quotes = _quotes(conn, candidate)
             insights = _insights(conn, candidate["source_ids"])
@@ -616,7 +653,7 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
         )
         with pool.connection() as conn:
             rec_id = (
-                _store(conn, candidate["community_id"], rec)
+                _store(conn, candidate["community_id"], rec, candidate["source_ids"])
                 if same is None
                 else existing_ids[same]
             )

@@ -57,6 +57,22 @@ def source_visible_sql(
     )
 
 
+def written_from_visible_sql(
+    alias: str, employee_id: str | None = None
+) -> tuple[str, list[Any]]:
+    """True while this employee may still read every source a text was written from.
+
+    Its words mix all of them, so one withdrawn source hides it. An empty
+    ``source_ids`` passes: where that means "not known", check it as well.
+    """
+    vis_sql, vis_params = source_visible_sql("seen", employee_id)
+    return (
+        f"NOT EXISTS (SELECT 1 FROM unnest({alias}.source_ids) used(id) WHERE NOT EXISTS ("
+        f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}))",
+        vis_params,
+    )
+
+
 def enforce_map_eligibility(
     visibility_scope: str, requested_map_eligible: bool
 ) -> bool:

@@ -41,12 +41,11 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.function_assign import function_for_label
-from brain.insights import insight_shown_sql
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.visibility import source_visible_sql
+from brain.visibility import source_visible_sql, written_from_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -471,7 +470,7 @@ def question_shown_sql(
     A question from a disagreement whose documents are unknown is not shown;
     questions from anything else are unaffected.
     """
-    shown, params = insight_shown_sql(alias, employee_id)
+    shown, params = written_from_visible_sql(alias, employee_id)
     return (
         f"({alias}.source_ids IS NOT NULL "
         f"OR NOT starts_with(COALESCE({alias}.why, ''), '{GAP_WHY_PREFIX}')) AND {shown}",

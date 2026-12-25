@@ -14,10 +14,21 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.db import LIVE_SOURCE_SQL, get_pool
+from brain.visibility import written_from_visible_sql
 
 CHECK_DAYS = (30, 60, 90)
 MIN_EVIDENCE = 4  # sources in both periods together
 CLEAR_CHANGE = 0.3  # share by which the count must move to mean anything
+
+
+def card_shown_sql(alias: str, employee_id: str | None = None) -> tuple[str, list[Any]]:
+    """True while this employee may read every source a recommendation came from.
+
+    A card whose sources are not known is shown to nobody (#2263). Hiding never
+    changes its status, so it returns when its sources can be read again.
+    """
+    shown, params = written_from_visible_sql(alias, employee_id)
+    return f"(cardinality({alias}.source_ids) > 0 AND {shown})", params
 
 
 def record_status(
