@@ -53,6 +53,10 @@ _SHAPE = re.compile(
     r"(?=\S*[!@$%^&*])\S{8,40}(?!\S)"
 )
 _HAS_DIGIT = re.compile(r"\S*\d\S*")
+_LABELLED = re.compile(
+    r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|密码|口令|contrase[nñ]a)\s*(?:[:=：]|\bis\b)\s*(\S+)",
+    re.IGNORECASE,
+)
 # Provider ids, dates and links: a code such as "2026" must not break them.
 _NOT_TEXT = re.compile(r"(^|_)(id|at|hash|etag)$|Id$|DateTime$|^(changeKey|webUrl|webLink)$")
 _KEY_START = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
@@ -101,11 +105,13 @@ def _worth_asking(lines: list[str]) -> list[int]:
 def _suspects(lines: tuple[str, ...]) -> list[tuple[int, str]]:
     """What the word check itself points at, for when the model has no answer.
 
-    Values with a digit on a password line or the two after it, codes sent alone
-    and password shapes. Order and item numbers elsewhere stay.
+    What stands after a password label, values with a digit on a password line or
+    the two after it, codes sent alone and password shapes. Order and item numbers
+    elsewhere stay.
     """
     out: list[tuple[int, str]] = []
     for n, line in enumerate(lines):
+        out += [(n, match[1]) for match in _LABELLED.finditer(line)]
         if any(_WORD.search(near) for near in lines[max(0, n - 2) : n + 1]):
             out += [(n, word) for word in _HAS_DIGIT.findall(line)]
         elif _CODE_ALONE.fullmatch(line):
@@ -187,7 +193,11 @@ def _ask(lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...], bool]:
     found = tuple(
         (n, value)
         for n, value in marks
-        if 0 <= n < len(lines) and MIN_CHARS <= len(value) <= MAX_CHARS and value in lines[n]
+        if 0 <= n < len(lines)
+        and len(value) >= MIN_CHARS
+        # A long text is no value, but a long token in one piece is.
+        and (len(value) <= MAX_CHARS or not re.search(r"\s", value))
+        and value in lines[n]
     )
     return found, guessed
 
