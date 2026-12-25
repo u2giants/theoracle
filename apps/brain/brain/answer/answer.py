@@ -65,7 +65,7 @@ from brain import passage_index
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
-from brain.answer.numbers import stored_number_items
+from brain.answer.numbers import offered_sentences, stored_number_items
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
@@ -131,6 +131,7 @@ GLOBAL_PROMPT_PATH = PROMPTS_DIR / "answer_global.md"
 MAP_PROMPT_PATH = PROMPTS_DIR / "answer_map.md"
 SUPPORT_CHECK_PROMPT_PATH = PROMPTS_DIR / "support_check.md"
 SUPPORT_REWRITE_PROMPT_PATH = PROMPTS_DIR / "support_rewrite.md"
+NUMBER_PICK_PROMPT_PATH = PROMPTS_DIR / "number_pick.md"
 
 TOP_ENTITIES = 8
 # #1920: entities the compact (binary) vector index hands to the exact ranking and
@@ -840,6 +841,49 @@ def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tupl
     return tuple(withheld), tuple(map(folded, shown))
 
 
+NOT_VERIFIED = "I couldn't verify an answer. Ask your manager who can confirm it."
+
+
+def _state_offered_numbers(
+    question: str, result: dict[str, Any], settings: Settings, usage: dict[str, int]
+) -> dict[str, Any]:
+    """Give an answer that lost every sentence the stored numbers that answer it.
+
+    The draft may state a stored number in its own words, which the check never
+    lets through. The model then only chooses among the offered sentences: the
+    reader gets them as stored, after the same check.
+    """
+    offered = offered_sentences()
+    if result.get("answer_md") != NOT_VERIFIED or not offered:
+        return result
+    prompt = (
+        NUMBER_PICK_PROMPT_PATH.read_text(encoding="utf-8")
+        .replace("{{question}}", question)
+        .replace("{{sentences}}", "\n".join(f"{i}. {s}" for i, s in enumerate(offered, 1)))
+    )
+    picked, tokens = _flat_ask(prompt, settings, "numbers")
+    usage["support_calls"] = usage.get("support_calls", 0) + 1
+    usage["support_tokens"] = usage.get("support_tokens", 0) + tokens
+    chosen = {int(n) for n in re.findall(r"\d+", picked or "")}
+    sentences = [s for i, s in enumerate(offered, 1) if i in chosen]
+    if not sentences:
+        return result
+    stated = _verify_support(
+        {
+            **result,
+            "answer_md": "\n\n".join(sentences),
+            "citations": [],
+            "answered": True,
+            "unknowns": [
+                item for item in result["unknowns"] if not str(item).startswith("Could not verify")
+            ],
+        },
+        settings,
+        usage,
+    )
+    return stated if stated["answered"] else result
+
+
 def _verify_support(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
@@ -982,9 +1026,7 @@ def _verify_support_inner(
         result.get("answered", True) and not abstained and _has_factual_content(verified_md)
     )
     if not _has_factual_content(verified_md):
-        verified_md = (
-            "I couldn't verify an answer. Ask your manager who can confirm it."
-        )
+        verified_md = NOT_VERIFIED
     elif abstained:
         verified_md = (
             "I couldn't verify a complete answer. Ask your manager who can confirm "
@@ -5324,6 +5366,7 @@ def _answer_question_inner(
         result = _answer_core(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
+        result = _state_offered_numbers(text, result, cfg, counters)
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)

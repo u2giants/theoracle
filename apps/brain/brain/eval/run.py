@@ -82,6 +82,7 @@ HASHED_PROMPTS = (
     "decline_check.md",
     "support_check.md",
     "support_rewrite.md",
+    "number_pick.md",
 )
 SEED_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.seed.json"
 B1_SEED_PATH = Path(__file__).resolve().parents[2] / "eval" / "questions.b1.json"

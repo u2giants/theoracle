@@ -233,6 +233,7 @@ def test_eval_fixture_mean_at_least_08(
         "decline_check.md",
         "support_check.md",
         "support_rewrite.md",
+        "number_pick.md",
     }
     assert stored[0][3] == run["graph_version"]
     models = stored[0][4]
