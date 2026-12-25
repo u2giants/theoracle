@@ -9,6 +9,20 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-25 ~2:07 PM EST — older email files, guides, and what freelancers charge (Q151, Q155, Q157)
+
+Albert's exact words, typed in chat:
+
+"Q151: yes"
+"Q157: B"
+"Q155: A"
+
+What each answer means:
+
+- **Q151, files of older emails.** The question was whether Oracle may read files from emails between August 24 and November 23, 2026. "Yes" did not name one of the two yes-choices. The smaller, recommended one is applied: one month at a time, newest first. October 24 to November 23 is read with a stop at $25; Albert sees the true cost and what it added before the next month starts.
+- **Q155, manuals and guides.** Oracle may read manuals, guides and written instructions from customers, licensors, carriers and testing companies that are attached to emails, recognized from the subject, the file name or the start of the file, also when the email's text does not mention them. Contracts stay out unless the email's text shows that they help. It extends Q66 and Q111. Company rule: [OPS-14](https://github.com/popcre/shared-db/blob/main/docs/business-rules/company-operations-and-systems-of-record.md#ops-14-which-email-attachments-oracle-may-read).
+- **Q157, freelancers.** B was: "Everything a freelancer charges is private. Oracle uses only the project details, once the amounts can be cut out." It covers an hourly rate, a fixed monthly amount and a price per artwork or project, and a one-person company that carries its owner's name. Until the amounts can be cut out, the whole invoice stays out. It extends Q126. Not covered: a supplier or factory that is not one person.
+
 ## 2026-12-25 ~11:00 AM EST — delivery date by shipping term, and the sample factory (Q143, Q144, Q145)
 
 Albert's exact words, typed in chat:
