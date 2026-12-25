@@ -1,0 +1,115 @@
+"""An answer never repeats a withheld source word for word (#2053). Synthetic text."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from test_answer import _seed_text
+
+from brain.answer import answer as answer_mod
+from brain.config import get_settings
+
+RAW = (
+    "Hi all, please hold the blue canvas samples for order QX-4417 until the "
+    "buyer at Northgate confirms the new carton size. Thanks for your help."
+)
+COPY = (
+    "Please hold the blue canvas samples for order QX-4417 until the buyer at "
+    "Northgate confirms the new carton size. [1]"
+)
+OWN = "Samples of QX-4417 in blue wait on Northgate approving a different carton. [1]"
+
+
+@pytest.fixture()
+def ask(db: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Check one draft against ``RAW`` from ``origin``; every sentence is supported."""
+
+    def run(
+        origin: str | None,
+        draft: str = COPY,
+        rewrite: str | None = OWN,
+        unknowns: list[str] | None = None,
+        also_open: str | None = None,
+    ) -> dict[str, Any]:
+        source = _seed_text(db, RAW, "own-words")
+        db.execute("UPDATE cmap.source SET origin = %s WHERE id = %s", (origin, source))
+        citations = [{"source_id": source, "quote": RAW[8:60]}]
+        if also_open:
+            citations.append(
+                {"source_id": _seed_text(db, also_open, "open"), "quote": also_open}
+            )
+        db.commit()
+        rewritten: list[str] = []
+
+        def fake_rewrite(sentence: str, *_: Any) -> tuple[str | None, int]:
+            rewritten.append(sentence)
+            return rewrite, 0
+
+        monkeypatch.setattr(answer_mod, "_support_verdict", lambda *_: ("supported", 0))
+        monkeypatch.setattr(answer_mod, "_rewrite_sentence", fake_rewrite)
+        result = answer_mod._verify_support(
+            {"answer_md": draft, "citations": citations, "unknowns": unknowns or []},
+            get_settings(),
+            {},
+        )
+        return result | {"_rewritten": rewritten}
+
+    return run
+
+
+@pytest.mark.parametrize("origin", ["email", "teams_chat", "clickup"])
+def test_a_withheld_source_is_put_in_other_words(ask: Any, origin: str) -> None:
+    out = ask(origin)
+    assert out["_rewritten"] == [COPY]
+    assert out["answer_md"] == OWN
+    assert out["answered"] is True and out["unknowns"] == []
+
+
+def test_an_open_source_may_still_be_quoted(ask: Any) -> None:
+    out = ask(None)
+    assert out["_rewritten"] == []
+    assert out["answer_md"] == COPY
+
+
+def test_words_an_open_source_also_says_may_be_repeated(ask: Any) -> None:
+    out = ask("email", draft=COPY.replace("[1]", "[1] [2]"), also_open=RAW)
+    assert out["_rewritten"] == []
+
+
+@pytest.mark.parametrize(
+    "rewrite",
+    [
+        None,
+        COPY,
+        # Still six ordinary words in a row.
+        "Everyone must hold the blue canvas samples for order QX-4417. [1]",
+        # The order number is lost.
+        "Samples in blue wait on Northgate approving a different carton. [1]",
+    ],
+)
+def test_a_sentence_that_still_copies_is_left_out(ask: Any, rewrite: str | None) -> None:
+    out = ask("email", rewrite=rewrite)
+    assert "carton" not in out["answer_md"] and "samples" not in out["answer_md"]
+    # Nor does its text come back as an open question.
+    assert out["unknowns"] == [answer_mod.LEFT_OUT]
+
+
+def test_the_models_own_unknowns_do_not_copy_either(ask: Any) -> None:
+    kept = "Whether the carton size changed."
+    out = ask("email", draft=OWN, unknowns=[COPY.removesuffix(" [1]"), kept])
+    assert out["answer_md"] == OWN
+    assert out["unknowns"] == [answer_mod.LEFT_OUT, kept]
+
+
+def test_names_numbers_and_codes_are_not_a_copy() -> None:
+    line = "Order QX-4417 QX-4418 QX-4419 for Northgate Blue Canvas Wall Art Set, 12/03/2026, 4,800 pcs"
+    withheld = answer_mod._folded(f"see {line} today")
+    assert not answer_mod._copies(line + " [1]", withheld, "")
+
+
+def test_chinese_copies_are_found() -> None:
+    raw = "请在买家确认新的纸箱尺寸之前保留蓝色样品"
+    withheld = answer_mod._folded(raw)
+    assert answer_mod._copies(f"工厂说{raw}。[1]", withheld, "")
+    assert not answer_mod._copies("纸箱尺寸未定，蓝色样品先不寄。[1]", withheld, "")
