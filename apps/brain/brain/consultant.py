@@ -27,6 +27,7 @@ from brain.gaps import refresh_coverage_scores, refresh_gaps
 from brain.insights import refresh_insights, refresh_patterns
 from brain.late_samples import refresh_late_samples
 from brain.metrics import refresh_order_to_invoice
+from brain.recommend.follow_up import run_due_checks
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("gaps", refresh_gaps),
     ("unanswered", refresh_unanswered),
     ("coverage", refresh_coverage_scores),
+    ("follow_up", run_due_checks),
 )
 
 

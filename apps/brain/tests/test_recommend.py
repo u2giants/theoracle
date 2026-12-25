@@ -58,7 +58,9 @@ class FakeRecommend:
         option_text: str = "Add a backup approver",
         problem: str | None = None,
         duplicate_of: int | None = None,
+        insight: int | None = None,
     ):
+        self.insight = insight
         self.option_text = option_text
         self.problem = problem
         self.duplicate_of = duplicate_of
@@ -75,6 +77,7 @@ class FakeRecommend:
         answer = {
             "problem": self.problem or f"Problem: {finding}",
             "duplicate_of": self.duplicate_of,
+            "insight": self.insight,
             "explanations": [
                 {
                     "hypothesis": "Only one person can sign off, so work queues behind her.",
@@ -88,12 +91,19 @@ class FakeRecommend:
                 },
             ],
             "options": [
-                {"option": self.option_text, "effort": "low", "risk": "Training time."},
+                {
+                    "option": self.option_text,
+                    "effort": "low",
+                    "risk": "Training time.",
+                    "support": sources[:1],
+                },
                 {
                     "option": "Batch submissions weekly",
                     "effort": "med",
                     "risk": "Delays.",
+                    "support": sources[:1],
                 },
+                {"option": "Hire a consultant", "effort": "high", "risk": "Cost."},
             ],
             "experiment": {
                 "change": "Name a backup approver for four weeks.",
@@ -237,8 +247,8 @@ def test_numbers_in_data_are_kept() -> None:
             {"hypothesis": "One approver", "support": ["a"], "against": []}
         ],
         "options": [
-            {"option": "Cut it by 50%", "effort": "low"},
-            {"option": "Add a second approver", "effort": "med"},
+            {"option": "Cut it by 50%", "effort": "low", "support": ["a"]},
+            {"option": "Add a second approver", "effort": "med", "support": ["a"]},
         ],
         "experiment": {"metric": "days", "baseline_needed": False},
     }
@@ -557,3 +567,158 @@ def test_no_connection_held_during_a_model_call(
     stats = run_recommend()
     assert stats["recommendations"] >= 1
     assert during and set(during) == {0}
+
+
+# ------------------------------------------------------------- #520 I3
+
+
+def _insight(db: Any, title: str, sources: list[str], key: str = "key_person:x") -> str:
+    row = db.execute(
+        "INSERT INTO cmap.insight (key, kind, title, score, source_ids) "
+        "VALUES (%s, 'key_person', %s, 40, %s::uuid[]) RETURNING id::text",
+        (key, title, sources),
+    ).fetchone()
+    db.commit()
+    return str(row[0])
+
+
+def _all_sources(db: Any) -> list[str]:
+    return [str(r[0]) for r in db.execute("SELECT id FROM cmap.source ORDER BY title").fetchall()]
+
+
+def test_every_option_cited(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
+    _seed(db, monkeypatch)
+    monkeypatch.setattr(resolve_mod, "_post_chat", FakeRecommend())
+    run_recommend()
+    known = set(_all_sources(db))
+    rows = _rows(db)
+    assert rows
+    for rec in rows:
+        for item in [*rec["options"], rec["experiment"]]:
+            assert item["support"] and set(item["support"]) <= known
+        assert "Hire a consultant" not in {o["option"] for o in rec["options"]}
+
+
+def test_one_recommendation_per_insight(
+    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any, user_headers: Any
+) -> None:
+    _seed(db, monkeypatch)
+    db.execute("DELETE FROM cmap.insight")
+    insight = _insight(db, "Only one person approves artwork", _all_sources(db))
+    texts = iter(
+        ["Artwork waits on one approver", "Buyers chase sample dates", *(f"w{n}" for n in range(9))]
+    )
+
+    class Several(FakeRecommend):
+        def __call__(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.problem = next(texts)
+            return super().__call__(*args, **kwargs)
+
+    fake = Several(insight=1)
+    monkeypatch.setattr(resolve_mod, "_post_chat", fake)
+    stats = run_recommend()
+    assert "1. Only one person approves artwork" in fake.prompts[0]
+    assert stats["recommendations"] >= 2 and stats["merged"] == stats["recommendations"] - 1
+    cards = client.get("/recommendations", headers=user_headers).json()["recommendations"]
+    assert [c["problem"] for c in cards] == ["Artwork waits on one approver"]
+    assert cards[0]["weak_point"]["id"] == insight
+    # The merged card's evidence is not lost.
+    merged = db.execute(
+        "SELECT source_ids::text[] FROM cmap.recommendation WHERE merged_into IS NOT NULL"
+    ).fetchall()
+    kept = {s["id"] for s in cards[0]["sources"]}
+    assert all(set(r[0]) <= kept for r in merged)
+
+
+def test_a_decided_card_is_never_merged_away(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed(db, monkeypatch)
+    sources = _all_sources(db)
+    insight = _insight(db, "One approver", sources, key="key_person:y")
+    ids = [
+        rec_mod._store(
+            db, None, {"problem": p, "explanations": [], "options": [], "experiment": {}}
+        )
+        for p in ("first", "second")
+    ]
+    assert rec_mod._link(db, ids[0], insight, sources[:1]) is False
+    db.execute("UPDATE cmap.recommendation SET status = 'accepted' WHERE id = %s", (ids[1],))
+    assert rec_mod._link(db, ids[1], insight, sources[:1]) is False
+
+
+def test_worth_weighs_score_reach_and_effort() -> None:
+    from brain.api.recommend import _worth
+
+    low, high = [{"effort": "low"}], [{"effort": "high"}]
+    assert _worth(40, 2, 1, low) > _worth(40, 1, 1, low) > _worth(40, 1, 1, high)
+    assert _worth(None, 0, 9, low) > _worth(None, 0, 1, low)
+    # Doing nothing is always easy; it must not make a hard change look easy.
+    assert _worth(40, 1, 1, [*high, {"effort": "low", "includes_no_change": True}]) == (
+        _worth(40, 1, 1, high)
+    )
+
+
+def test_followup_check_scheduled_and_recorded(
+    db: Any,
+    client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    admin_headers: Any,
+    user_headers: Any,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from brain.recommend.follow_up import run_due_checks
+
+    _seed(db, monkeypatch)
+    now = datetime.now(UTC)
+    template = _all_sources(db)[0]
+    # Five sources about the problem in the month before, one in the month after.
+    sources = [
+        str(
+            db.execute(
+                "INSERT INTO cmap.source (kind, title, sha256, storage_path, bytes, "
+                "map_eligible, effective_date) "
+                "SELECT kind, %s, %s, 'x', 1, true, %s::date FROM cmap.source WHERE id = %s "
+                "RETURNING id",
+                (f"I3 {day}", f"i3-{day}", now + timedelta(days=day), template),
+            ).fetchone()[0]
+        )
+        for day in (-20, -15, -10, -5, -2, 12)
+    ]
+    insight = _insight(db, "One approver", sources, key="key_person:z")
+    rec_id = rec_mod._store(
+        db, None, {"problem": "Artwork waits", "explanations": [], "options": [], "experiment": {}}
+    )
+    rec_mod._link(db, rec_id, insight, sources)
+    db.commit()
+
+    def card() -> dict[str, Any]:
+        cards = client.get("/recommendations", headers=user_headers).json()["recommendations"]
+        return next(c for c in cards if c["id"] == rec_id)
+
+    def post(**body: Any) -> None:
+        reply = client.post(
+            f"/recommendations/{rec_id}/status", json=body, headers=admin_headers
+        )
+        assert reply.status_code == 200, reply.text
+
+    post(status="accepted", owner="Art Director", target_date="2027-01-31", note="Worth trying")
+    assert card()["checks"] == []
+    post(status="implemented")
+    post(status="implemented")  # pressing it twice must not move the dates
+    assert [c["after_days"] for c in card()["checks"]] == [30, 60, 90]
+    assert run_due_checks(now + timedelta(days=5)) == {"checks": 0}
+    assert run_due_checks(now + timedelta(days=31)) == {"checks": 1}
+    first = card()["checks"][0]
+    assert first["verdict"] == "better"
+    assert "5 in the 30 days before the change, 1 in the 30 days after" in first["summary"]
+    assert card()["status"] == "implemented"
+    assert run_due_checks(now + timedelta(days=91)) == {"checks": 2}
+    done = card()
+    assert done["status"] == "measured"
+    assert (done["owner"], done["decision_note"]) == ("Art Director", "Worth trying")
+    assert [h["status"] for h in done["history"]] == [
+        "accepted", "implemented", "implemented", "measured",
+    ]
+    # Undoing "done" takes the checks with it.
+    post(status="running")
+    assert card()["checks"] == []
