@@ -208,7 +208,7 @@ def _contradiction_gaps(conn: Any) -> Iterable[Gap]:
         yield Gap(
             "contradiction", contradiction_id,
             f"Which is right today? {summary}",
-            "The written rule and the practice differ." if practice else "Two sources disagree.",
+            "The written rule and the practice differ." if practice else "What is on record is disputed.",
             "none", 45, function_ids[0] if len(function_ids) == 1 else None,
             source_ids=[source_a, source_b],
         )

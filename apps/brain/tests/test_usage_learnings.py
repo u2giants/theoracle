@@ -222,8 +222,6 @@ def test_curate_prunes_contradictory_and_retracted_learnings(on: Any, db: Any) -
         "SELECT status FROM cmap.usage_learning WHERE normalized_term = 'ship window'"
     ).fetchone()
     assert status[0] == "superseded"
-    # zero dependency on #520 feedback tables while they do not exist
-    assert lm._mine_feedback(db) == 0
 
 
 def test_offline_trigger_specificity() -> None:

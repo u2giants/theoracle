@@ -5,6 +5,7 @@ import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from 'r
 import ReactMarkdown from 'react-markdown';
 import { Button } from '@/components/ui/button';
 import { brainDelete, brainGet, brainPost, sourceHref } from './brain';
+import { AnswerFeedback } from './answer-feedback';
 import { OnboardingCard } from './onboarding-card';
 
 type Citation = {
@@ -47,6 +48,7 @@ type Answer = {
   trace_id?: string;
   strategies_fired?: string[];
   conversation_id?: string;
+  turn_id?: string;
   noted?: string;
   records_freshness?: {
     checked_through: string | null;
@@ -350,6 +352,13 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           <p data-testid="context-tokens">Context tokens: {answer.context_tokens}</p>
         )}
       </div>
+      {answer.turn_id && (
+        <AnswerFeedback
+          key={answer.turn_id}
+          turnId={answer.turn_id}
+          citations={answer.citations}
+        />
+      )}
       {isAdmin && answer.trace_id && <RetrievalTrace traceId={answer.trace_id} />}
     </div>
   );

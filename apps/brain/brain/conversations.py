@@ -17,9 +17,12 @@ import time
 import uuid
 from typing import Any
 
+from psycopg.types.json import Json
+
 from brain.answer import lexical
 from brain.answer.answer import HISTORY_TURNS, answer_question
 from brain.db import get_pool, question_connections
+from brain.feedback import cited_facts
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -119,12 +122,12 @@ def record_turn(
     conversation_id: str, question: str, result: dict[str, Any]
 ) -> dict[str, str]:
     """Log one question with its answer; an unanswered one becomes a gap."""
-    calculations = result.get("calculations") or []
-    used = [
-        *(result.get("citations") or []),
-        *(s for c in calculations for s in c.get("input_sources") or []),
+    citations = [
+        {**c, "chunk_id": _uuid(c.get("chunk_id"))} for c in result.get("citations") or []
     ]
-    sources = {_uuid(item.get("source_id")) for item in used}
+    calculations = result.get("calculations") or []
+    used = [*citations, *(s for c in calculations for s in c.get("input_sources") or [])]
+    sources = sorted({i for item in used if (i := _uuid(item.get("source_id")))})
     # Without the full list of sources nothing could later withdraw the answer.
     whole = not any(c.get("input_sources_truncated") for c in calculations)
     found = (_uuid(f.get("id")) for f in result.get("functions_consulted") or [])
@@ -135,11 +138,11 @@ def record_turn(
             gap_id = _note_gap(conn, question, functions[0] if len(functions) == 1 else None)
         row = conn.execute(
             "INSERT INTO cmap.conversation_turn (conversation_id, question, answer_md, answered, "
-            "source_ids, function_ids, supported_share, trace_id, gap_id) "
-            "VALUES (%s, %s, %s, %s, %s::uuid[], %s::uuid[], %s, %s, %s) RETURNING id::text",
+            "source_ids, cited_facts, function_ids, supported_share, trace_id, gap_id) VALUES "
+            "(%s, %s, %s, %s, %s::uuid[], %s, %s::uuid[], %s, %s, %s) RETURNING id::text",
             (conversation_id, question, result["answer_md"] if whole else "",
              bool(result.get("answered", True)),
-             sorted(s for s in sources if s), functions, result.get("supported_share"),
+             sources, Json(cited_facts(conn, citations)), functions, result.get("supported_share"),
              _uuid(result.get("trace_id")), gap_id),
         ).fetchone()
         conn.commit()
