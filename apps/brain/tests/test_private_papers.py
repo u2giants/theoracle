@@ -671,7 +671,10 @@ WITHOUT_RULE = {
     "api/colab.py": {"colab_status"},  # counts
     "api/decisions.py": {"distinct_decisions_sql"},  # the caller passes the rule
     "api/functions.py": {"set_source_functions"},  # an administrator's change
-    "api/map.py": {"_entity_search_sql"},  # the caller passes the rule
+    "api/map.py": {
+        "_entity_search_sql",  # the caller passes the rule
+        "get_function_cards",  # stored report text only; reads sources just to hide it
+    },
     "api/mcp_capabilities.py": {"get_process_flow"},  # provenance() applies the rule
     "api/sources.py": {
         "ingest_source_transaction", "delete_source", "update_source_authority",
