@@ -1,11 +1,13 @@
 ---
 summary: "The answer's sentence check: Muse Ember through OpenRouter judges far better than GLM-5.3 Flash; GLM at low effort accepts the most unsupported sentences."
 kind: decision
-status: current
+status: superseded
 read-when: changing the model or effort of the answer's sentence check or rewrite
 ---
 
 # The answer's sentence check (2026-12-25)
+
+Superseded by the [eleven-model test](2026-12-25-answer-sentence-check-wide.md) of the same day.
 
 Tracking issue: [#1920](https://github.com/u2giants/theoracle/issues/1920). The release coordinator chose the three setups.
 
