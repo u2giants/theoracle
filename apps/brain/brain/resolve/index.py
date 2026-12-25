@@ -455,6 +455,27 @@ class EntityVectorCache:
                 self._type_dirty.add(etype)
         self._save(added)
 
+    def load_all(self, conn: psycopg.Connection) -> dict[str, np.ndarray]:
+        """Every stored name vector by entity id, as held here (float16) (#1921).
+
+        Report grouping uses the same ones, so they are not read a second time.
+        """
+        live = {
+            str(eid): (str(etype), version)
+            for eid, etype, version in conn.execute(
+                "SELECT id::text, entity_type, described_at_count FROM cmap.entity"
+            ).fetchall()
+        }
+        with self._lock:
+            # One without a vector may have got it since, without a new version.
+            for eid in [e for e, entry in self._by_id.items() if entry[2] is None]:
+                del self._by_id[eid]
+        self.sync(conn, live)
+        with self._lock:
+            return {
+                eid: vec for eid, (_type, _ver, vec) in self._by_id.items() if vec is not None
+            }
+
     def _matrix_for(self, entity_type: str) -> tuple[list[str], np.ndarray] | None:
         with self._lock:
             if entity_type not in self._type_dirty and entity_type in self._type_matrices:

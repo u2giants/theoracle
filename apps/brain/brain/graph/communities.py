@@ -81,6 +81,7 @@ from brain.lang import detect_language, looks_english
 from brain.mail_privacy import withheld_ids
 from brain.own_words import SourceTexts, Texts, folded, reword
 from brain.questions import pause_job_thread
+from brain.resolve.index import get_entity_vector_cache
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
 
@@ -101,7 +102,6 @@ RESOLUTION_L0 = 1.0
 MIN_COMMUNITY = 3
 MAX_MERGED_COMMUNITY = 60
 MAX_COMMUNITY = 150
-ENTITY_VECTOR_BATCH_SIZE = 2_500
 # #1921: measured inputs reach 48,000 tokens (topics) and about 45,000
 # (departments); under this they are read whole, which also costs less than
 # summarising them first. The report model accepts far more.
@@ -1260,49 +1260,6 @@ def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
             )
             for entity_id, source_id in cursor:
                 out.setdefault(str(entity_id), set()).add(str(source_id))
-    return out
-
-
-def _entity_vectors(
-    conn: psycopg.Connection, entity_ids: Sequence[str] | None = None
-) -> dict[str, Any]:
-    """Entity id -> embedding, for folding entities no edge or source can reach.
-
-    float32, as the database stores them: all departments share these (#1890).
-    """
-    out: dict[str, Any] = {}
-    if entity_ids is not None:
-        ids = list(entity_ids)
-        for offset in range(0, len(ids), ENTITY_VECTOR_BATCH_SIZE):
-            pause_job_thread()  # a live question comes first (#1920)
-            rows = conn.execute(
-                "SELECT id::text, embedding::text FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[]) AND embedding IS NOT NULL",
-                (ids[offset : offset + ENTITY_VECTOR_BATCH_SIZE],),
-            ).fetchall()
-            for entity_id, raw in rows:
-                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float32)
-    else:
-        last_id: str | None = None
-        while True:
-            if last_id is None:
-                rows = conn.execute(
-                    "SELECT id::text, embedding::text FROM cmap.entity "
-                    "WHERE embedding IS NOT NULL ORDER BY id LIMIT %s",
-                    (ENTITY_VECTOR_BATCH_SIZE,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT id::text, embedding::text FROM cmap.entity "
-                    "WHERE embedding IS NOT NULL AND id > %s::uuid "
-                    "ORDER BY id LIMIT %s",
-                    (last_id, ENTITY_VECTOR_BATCH_SIZE),
-                ).fetchall()
-            if not rows:
-                break
-            for entity_id, raw in rows:
-                out[str(entity_id)] = np.asarray(json.loads(str(raw)), dtype=np.float32)
-            last_id = str(rows[-1][0])
     return out
 
 
@@ -3315,13 +3272,22 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         conn.commit()
         source_texts = SourceTexts()
         _reword_stored(conn, source_texts, cfg, stats)
-        # The bulk reads pass the role's 2-minute limit under load (#1921).
-        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+        def _end_read() -> None:
+            # Each statement already sees its own moment (read committed), so
+            # nothing needs one transaction. An open one holds up index builds
+            # and vacuum for as long as the grouping runs (#1921).
+            conn.commit()
+            # The bulk reads pass the role's 2-minute limit under load (#1921).
+            conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+
+        _end_read()
         nodes = _load_entities(conn)
         if not nodes:
             stats.update(frontier.usage)
             return stats
+        _end_read()
         edges = _load_edges(conn)
+        _end_read()
         # What a finding may cite, and the wider set a stored report may rest on.
         source_rows = conn.execute(
             f"SELECT s.id, s.map_eligible FROM cmap.source s WHERE {TRACKED_SOURCE_SQL}"
@@ -3330,7 +3296,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         tracked_sources = {str(row[0]) for row in source_rows}
         entity_ids = [node["id"] for node in nodes]
         cluster_edges = _clustering_edges(edges)
+        _end_read()
         entity_sources = _entity_sources(conn)
+        _end_read()
         names = {node["id"]: node["name"] for node in nodes}
         function_names = _function_names(conn)
         hash_index = _load_content_hash_index(conn)
@@ -3358,20 +3326,17 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         stats["clustering_reused"] = int(saved is not None)
         clusters: list[dict[str, Any]] = saved or []
         if saved is None:
-            vector_cache: dict[str, list[float] | None] = {}
+            vectors: dict[str, Any] | None = None
 
-            def _load_bucket_vectors(ids: list[str]) -> dict[str, list[float]]:
-                missing = [eid for eid in ids if eid not in vector_cache]
-                if missing:
-                    loaded = _entity_vectors(conn, missing)
-                    for eid in missing:
-                        vector_cache[eid] = loaded.get(eid)
-                return {
-                    eid: vec
-                    for eid in ids
-                    if (vec := vector_cache.get(eid)) is not None
-                }
+            def _load_bucket_vectors(ids: list[str]) -> dict[str, Any]:
+                nonlocal vectors
+                if vectors is None:
+                    _end_read()
+                    vectors = get_entity_vector_cache(cfg).load_all(conn)
+                    conn.commit()
+                return {eid: vectors[eid] for eid in ids if eid in vectors}
 
+            conn.commit()  # grouping is long and reads nothing but the vectors
             for bucket in buckets:
                 pause_job_thread()
                 bucket_ids = [member["id"] for member in bucket["nodes"]]
