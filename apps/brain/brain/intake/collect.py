@@ -288,6 +288,7 @@ def _fetch_mail(
         baseline, (threads, present, stats) = prefetched
     # Backstop (#768 C3): a stuck writer never holds the intake lock forever.
     conn.execute("SET idle_in_transaction_session_timeout = '5min'")
+    conn.limits_set = True  # the pool resets it when the connection goes back
     # Check the provider snapshot before the first write.
     lock_intake_source_changes(conn)
     if _mail_baseline(conn, mailbox) != baseline:
