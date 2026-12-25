@@ -245,7 +245,7 @@ def overview(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
         facts = RoutingFacts(conn)
         # A question can list 280,000 entities, and routing needs only those somebody
         # has spoken about. Asking the index for them never opens the lists (#1920).
-        spoken_about = dict(
+        spoken_about: dict[str, list[str]] = dict(
             conn.execute(
                 "SELECT q.id::text, array_agg(e.id::text) FROM unnest(%s::uuid[]) e(id) "
                 "JOIN cmap.open_question q ON q.entity_ids @> ARRAY[e.id] "
