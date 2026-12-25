@@ -1352,6 +1352,54 @@ def test_withdrawing_one_of_two_identical_conversations_keeps_the_other(
     ).fetchone() == (0,)
 
 
+@pytest.mark.parametrize("order", [("b", "c"), ("c", "b")])
+@pytest.mark.parametrize("case", ["denied", "erased"])
+def test_three_identical_conversations_keep_their_own_permission(
+    db: Any, storage: Any, case: str, order: tuple[str, str]
+) -> None:
+    """#2232: a denied or erased twin neither returns nor decides for the third."""
+    from brain.intake import ingest
+    from brain.intake.retract import retract_intake_item
+
+    items = {}
+    for key in ("a", "b", "c"):
+        items[key] = _mail_item(db, provider_id=key, thread_key=key, body="same plan")
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+            "VALUES ('email', %s, 'kept', 1)",
+            (key,),
+        )
+        ingest.ingest_thread(db, "email", key, "t", T0)
+    db.commit()
+    external = db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE thread_key = 'a'"
+    ).fetchone()[0]
+    assert retract_intake_item(db, "email", external)
+    db.commit()  # the erasure below gets a later time
+    if case == "erased":
+        mail_copies.remove_occurrence(
+            db, TENANT, BOX_A, "b", reason="mandatory_erasure", evidence={}
+        )
+    else:
+        db.execute(
+            "UPDATE cmap.mail_occurrence SET mailbox = 'gone@popcre.com' "
+            "WHERE intake_item_id = %s",
+            (items["b"],),
+        )
+        db.execute(
+            "INSERT INTO cmap.mailbox_freshness (tenant_id, mailbox, state) "
+            "VALUES (%s, 'gone@popcre.com', 'denied')",
+            (TENANT,),
+        )
+    for key in order:
+        ingest.ingest_thread(db, "email", key, "t", T0)
+    usable = db.execute(
+        "SELECT t.thread_key FROM cmap.intake_thread t JOIN cmap.source s ON s.id = t.source_id "
+        "WHERE s.retracted_at IS NULL AND s.visibility_scope <> 'quarantined'"
+    ).fetchall()
+    assert usable == ([("c",)] if case == "denied" else [])
+
+
 @pytest.mark.parametrize("held", ["denied", "quarantined", "admin_deleted"])
 def test_withdrawing_a_message_never_brings_back_a_held_thread(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, held: str
