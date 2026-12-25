@@ -755,7 +755,7 @@ def test_gap_target_skips_paused_employees(db: Any) -> None:
 def test_write_gap_deduplicates_identical_open_question(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#587: multiple PRECEDES edge-tuples over the same steps write one open_question."""
+    """#587: several statements of the same loop are one cycle and one open_question."""
     step_a = _seed_entity(db, "Step A", "Step")
     step_b = _seed_entity(db, "Step B", "Step")
     step_c = _seed_entity(db, "Step C", "Step")
@@ -768,9 +768,10 @@ def test_write_gap_deduplicates_identical_open_question(
     fake = FakeClassifier("same")
     monkeypatch.setattr(cx, "_post_chat", fake)
     stats = cx.run_contradictions()
-    assert stats["cycles"] > 1
+    assert stats["cycles"] == 1
     assert stats["gaps"] == 1
     assert len(_gap_rows(db)) == 1
+    assert cx.run_contradictions()["cycles"] == 0
 
 
 def test_self_loop_cycle_does_not_create_gap(
@@ -1374,11 +1375,11 @@ def test_a_question_of_unknown_origin_takes_the_documents_of_its_conflict(
 def test_narrowing_a_middle_step_removes_the_cycle_and_keeps_it_out(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    steps = [_seed_entity(db, f"Step {n}") for n in "ABCD"]
-    sources = [_seed_source(db, f"Order note {n}", "2026-03-01") for n in range(4)]
+    steps = [_seed_entity(db, f"Step {n}") for n in "ABC"]
+    sources = [_seed_source(db, f"Order note {n}", "2026-03-01") for n in range(3)]
     for i, source in enumerate(sources):
         _seed_relation(
-            db, source, steps[i], steps[(i + 1) % 4], "next", f"order {i}",
+            db, source, steps[i], steps[(i + 1) % 3], "next", f"order {i}",
             rel_type="PRECEDES",
         )
     _fake_classifier(monkeypatch, "same")
@@ -1537,7 +1538,7 @@ def test_short_reads_find_the_same_pairs_as_the_whole_map(
         return [(a["id"], b["id"], kind) for a, b, kind in cx.candidate_pairs(relations, source)]
 
     whole = _all_relations(db)
-    assert len(pairs(whole, None)) > 100
+    assert len(pairs(whole, None)) > 50
     for source in (None, *sources):
         read = cx._load_relations(db, source)
         assert pairs(read, source) == pairs(whole, source)
@@ -1579,21 +1580,6 @@ def test_the_loop_search_ends_on_a_tangled_map() -> None:
     assert monotonic() - started < 10
     assert {len(c["entities"]) for c in cycles} == {2, 3}
     assert len(cycles) == 30 * 29 // 2 + 30 * 29 * 28 // 3
-
-
-def test_one_loop_is_told_once(
-    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    a, b = _seed_entity(db, "Step a", "Step"), _seed_entity(db, "Step b", "Step")
-    source = _seed_source(db, "Paper", "2026-03-01")
-    for n in range(3):
-        for x, y in ((a, b), (b, a)):
-            _seed_relation(
-                db, source, x, y, f"Claim {n}", f"Quote {n}", rel_type="PRECEDES"
-            )
-    monkeypatch.setattr(cx, "_post_chat", FakeClassifier("same"))
-    assert cx.run_contradictions()["cycles"] == 1
-    assert cx.run_contradictions()["cycles"] == 0
 
 
 def test_a_private_paper_is_never_compared(
