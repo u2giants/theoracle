@@ -1355,7 +1355,7 @@ def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None
     }
     assert set(_shown(db, EMPLOYEE_ID, person)) == {"Known?", "Moved?"}
 
-    # An answered question that was reopened later, without a list (147).
+    # An answered question that was reopened later, without a list (148).
     for question, state in (("Reopened?", "open"), ("Answered?", "answered")):
         db.execute(
             "INSERT INTO cmap.open_question (question, why, entity_ids, state) "
@@ -1364,7 +1364,7 @@ def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None
         )
     db.commit()
     for _ in range(2):
-        run_sql(SQL_DIR / "147_reopened_question_sources.sql")
+        run_sql(SQL_DIR / "148_reopened_question_sources.sql")
     after = dict(
         db.execute("SELECT question, source_ids::text[] FROM cmap.open_question").fetchall()
     )
