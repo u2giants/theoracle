@@ -153,28 +153,23 @@ def hidden_title_texts(conn: Any, titles: set[str]) -> set[str]:
     return {str(r[0]) for r in rows}
 
 
-_IDS_PER_READ = 500
-
-
 def withheld_ids(
     conn: Any, sources: set[str], chunks: set[str]
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Source and chunk ids whose raw text nobody may read, with their system."""
     src = [s for s in sources if _is_uuid(s)]
     chk = [c for c in chunks if _is_uuid(c)]
-    rows: list[Any] = []
-    # Typed uuid arrays keep both lookups on their primary-key indexes. In groups:
-    # for thousands of ids at once Postgres reads every ClickUp item instead, which
-    # passed the 2-minute limit (#1920).
-    for at in range(0, max(len(src), len(chk)), _IDS_PER_READ):
-        rows += conn.execute(
-            f"{_KNOWN}SELECT s.id::text, NULL, s.origin FROM cmap.source s "
-            f"WHERE s.id = ANY(%s::uuid[]) AND {_WITHHELD} "
-            "UNION ALL SELECT c.source_id::text, c.id::text, s.origin FROM cmap.chunk c "
-            "JOIN cmap.source s ON s.id = c.source_id WHERE c.id = ANY(%s::uuid[]) "
-            f"AND {_WITHHELD}",
-            (src[at : at + _IDS_PER_READ], chk[at : at + _IDS_PER_READ]),
-        ).fetchall()
+    if not src and not chk:
+        return {}, {}
+    # Typed uuid arrays keep both lookups on their primary-key indexes.
+    rows = conn.execute(
+        f"{_KNOWN}SELECT s.id::text, NULL, s.origin FROM cmap.source s "
+        f"WHERE s.id = ANY(%s::uuid[]) AND {_WITHHELD} "
+        "UNION ALL SELECT c.source_id::text, c.id::text, s.origin FROM cmap.chunk c "
+        "JOIN cmap.source s ON s.id = c.source_id WHERE c.id = ANY(%s::uuid[]) "
+        f"AND {_WITHHELD}",
+        (src, chk),
+    ).fetchall()
     return {r[0]: r[2] for r in rows}, {r[1]: r[2] for r in rows if r[1]}
 
 
