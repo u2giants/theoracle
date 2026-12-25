@@ -38,7 +38,7 @@ from brain.scoring import (
     effective_stance,
     source_weight,
 )
-from brain.versions import recompute_relation_status
+from brain.versions import recompute_if_due, recompute_relation_status
 
 logger = logging.getLogger(__name__)
 
@@ -523,30 +523,36 @@ def _record_version(conn: psycopg.Connection, nodes: int, edges: int) -> int:
 # Supersession decisions still recompute at once (versions.decide_supersession);
 # throttle routine refreshes only when no replaced source has current rows.
 STATUS_RECOMPUTE_INTERVAL_SECONDS = 3 * 3600
-_last_status_recompute: float | None = None
+# #1920: each full recompute reads about 5 GB. Replaced files are re-read all
+# day, so the check below is nearly always true; without a minimum gap the job
+# after a release, and jobs that run back to back, each repeated it.
+STATUS_RECOMPUTE_MIN_GAP_SECONDS = 30 * 60
 
 
 def _maybe_recompute_relation_status(conn: Any) -> bool:
     """Run :func:`recompute_relation_status` unless it ran recently here."""
-    global _last_status_recompute
-    now = time.monotonic()
-    if (
-        _last_status_recompute is not None
-        and now - _last_status_recompute < STATUS_RECOMPUTE_INTERVAL_SECONDS
-    ):
+
+    def due(last: float | None) -> bool:
+        age = None if last is None else time.monotonic() - last
+        if age is None or age >= STATUS_RECOMPUTE_INTERVAL_SECONDS:
+            return True
+        if age < STATUS_RECOMPUTE_MIN_GAP_SECONDS:
+            return False
         # Re-extraction defaults to current even on a replaced source. Only
         # the full recompute can tell whether a live source shares the fact.
-        if conn.execute(
+        return conn.execute(
             "SELECT 1 FROM cmap.source_version v "
             "JOIN cmap.chunk c ON c.source_id = v.supersedes_source_id "
             "JOIN cmap.relation r ON r.chunk_id = c.id "
             "WHERE v.decided_at IS NOT NULL AND r.status = 'current' LIMIT 1"
-        ).fetchone() is None:
-            return False
-    with bulk_read(conn):
-        recompute_relation_status(conn)
-    _last_status_recompute = now
-    return True
+        ).fetchone() is not None
+
+    def run() -> None:
+        with bulk_read(conn):
+            recompute_relation_status(conn)
+        conn.commit()
+
+    return recompute_if_due(due, run)
 
 
 def run_project(settings: Settings | None = None) -> dict[str, int]:

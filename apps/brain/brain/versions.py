@@ -27,6 +27,9 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import time
+from collections.abc import Callable
 from typing import Any
 
 from brain.db import bulk_read
@@ -241,6 +244,29 @@ def _refresh_relation_fact(conn: Any) -> None:
         "DELETE FROM cmap.relation_fact_dirty d USING relation_fact_marks m "
         "WHERE d.id = m.id"
     )
+
+
+# Start-up and the first project job both want a full recompute, and each reads
+# about 5 GB (#1920). Whoever comes first does it; the other sees it was done.
+_recompute_lock = threading.Lock()
+_recomputed_at: float | None = None
+
+
+def recompute_if_due(
+    due: Callable[[float | None], bool], run: Callable[[], None]
+) -> bool:
+    """Run one recompute at a time in this process, if ``due`` still says so.
+
+    ``due`` gets the ``time.monotonic()`` of the last one that was committed, or
+    None. ``run`` must commit; if it raises, nothing is remembered.
+    """
+    global _recomputed_at
+    with _recompute_lock:
+        if not due(_recomputed_at):
+            return False
+        run()
+        _recomputed_at = time.monotonic()
+        return True
 
 
 def recompute_relation_status(conn: Any) -> dict[str, int]:
