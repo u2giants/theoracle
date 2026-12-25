@@ -1720,14 +1720,38 @@ def _bounded_rows(
     return []
 
 
-def _function_entity_ids(conn: Any, function_ids: list[str]) -> list[str]:
-    """Entities assigned to the routed functions at weight ≥ the floor."""
-    rows = conn.execute(
-        "SELECT DISTINCT entity_id::text FROM cmap.entity_function "
-        "WHERE function_id = ANY(%s::uuid[]) AND weight >= %s",
-        (function_ids, FUNCTION_WEIGHT_FLOOR),
-    ).fetchall()
-    return [str(row[0]) for row in rows]
+def _in_functions(graph: Any, entity_ids: list[str], function_ids: list[str]) -> set[str]:
+    """Which of ``entity_ids`` the routed functions' answer may reach.
+
+    Their own entities, plus one hand-off or sequence step across the boundary.
+    Only the ids asked about are looked up (#1920): a function holds about
+    90,000 entities, and sending them all to the graph took longer than the step.
+    """
+    if not entity_ids:
+        return set()
+    boundary = [
+        (str(entity_id), str(other_id))
+        for entity_id, other_id in graph.query(
+            "MATCH (x:Entity)-[r:HANDS_OFF_TO|PRECEDES]-(a:Entity) "
+            "WHERE x.id IN $ids RETURN x.id, a.id",
+            {"ids": entity_ids},
+            timeout=GRAPH_QUERY_TIMEOUT_MS,
+        ).result_set
+    ]
+    asked = sorted({*entity_ids, *(other_id for _, other_id in boundary)})
+    with get_pool().connection() as conn:
+        members = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT entity_id::text FROM cmap.entity_function "
+                "WHERE entity_id = ANY(%s::uuid[]) "
+                "AND function_id = ANY(%s::uuid[]) AND weight >= %s",
+                (asked, function_ids, FUNCTION_WEIGHT_FLOOR),
+            ).fetchall()
+        }
+    return {entity_id for entity_id in entity_ids if entity_id in members} | {
+        entity_id for entity_id, other_id in boundary if other_id in members
+    }
 
 
 def _name_lookup_ready(conn: Any) -> bool:
@@ -2359,31 +2383,19 @@ def _graph_context(
     entities: list[dict[str, Any]],
     settings: Settings,
     vector: list[float],
-    universe_ids: list[str] | None = None,
+    function_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Neighbourhood of the seeds, ranked by similarity × relation-kind weight.
 
     C4: the old depth-2-by-global-popularity expansion is gone. Candidates
     reachable in ≤ 2 hops are scored ``cosine(candidate, question) ×
     relation-kind weight`` (hand-off and sequence kinds weigh double — the C3
-    cluster weights) and the top nodes are kept. When ``universe_ids`` is set
-    (scoped mode) only that universe may enter: the routed functions'
-    entities plus the one-hop hand-off/sequence neighbours across the
-    boundary — never anything else.
+    cluster weights) and the top nodes are kept. When ``function_ids`` is set
+    (scoped mode) only the seeds and what ``_in_functions`` allows may enter —
+    never anything else.
     """
     ids = [entity["id"] for entity in entities]
     graph = connect_graph(settings)
-    allowed: set[str] | None = None
-    if universe_ids is not None:
-        allowed = set(universe_ids)
-        rows = graph.query(
-            "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
-            "AND type(r) IN ['HANDS_OFF_TO', 'PRECEDES'] RETURN DISTINCT x.id",
-            {"ids": universe_ids},
-            timeout=GRAPH_QUERY_TIMEOUT_MS,
-        ).result_set
-        allowed |= {str(row[0]) for row in rows}
-        allowed |= set(ids)
     kind_score: dict[str, float] = {entity_id: 1.0 for entity_id in ids}
     frontier = list(ids)
     seen: set[str] = set(ids)
@@ -2396,6 +2408,11 @@ def _graph_context(
             {"ids": frontier},
             timeout=GRAPH_QUERY_TIMEOUT_MS,
         ).result_set
+        allowed: set[str] | None = None
+        if function_ids is not None:
+            # The seeds are always in.
+            reached = sorted({str(row[1]) for row in rows} - set(ids))
+            allowed = set(ids) | _in_functions(graph, reached, function_ids)
         next_frontier: list[str] = []
         for _from_id, to_id, rel_type in rows:
             candidate = str(to_id)
@@ -4499,10 +4516,6 @@ def _local_answer(
     include_history = is_history_question(question)
     with _timed("embed"):
         vector = embed_texts([question], settings, usage)[0]
-    with _timed("universe"), get_pool().connection() as conn:
-        universe_ids = (
-            None if function_ids is None else _function_entity_ids(conn, function_ids)
-        )
     strategies: list[str] = []
     with _timed("entities"):
         # #768: the whole stage, pool wait included, has a hard cap.
@@ -4558,7 +4571,7 @@ def _local_answer(
         # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
         nodes, edges = _optional(
             "graph_context",
-            lambda: _graph_context(entities, settings, vector, universe_ids),
+            lambda: _graph_context(entities, settings, vector, function_ids),
             ([], []),
             strategies,
             time.monotonic(),

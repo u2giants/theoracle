@@ -1251,6 +1251,57 @@ def _seed_search_entity(db: Any, chunk_id: str, name: str, theta: float) -> str:
     return entity_id
 
 
+def test_graph_scope_is_checked_per_candidate(answer_env: None, db: Any) -> None:
+    """#1920: the graph step asks only about what it reached, and the same rule
+    holds: the function's own entities and one hand-off or sequence step out."""
+    functions = _seed_functions(db)
+    names = ("own", "after", "before", "applies", "two_steps", "other", "weak")
+    ids = {
+        name: str(
+            db.execute(
+                "INSERT INTO cmap.entity (entity_type, canonical_name) "
+                "VALUES ('Step', %s) RETURNING id::text",
+                (f"scope {name}",),
+            ).fetchone()[0]
+        )
+        for name in names
+    }
+    for name, key, weight in (
+        ("own", "licensing", 0.9),
+        ("other", "logistics", 0.9),
+        ("weak", "licensing", 0.1),
+    ):
+        db.execute(
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+            "VALUES (%s, %s, %s, 'auto')",
+            (ids[name], functions[key], weight),
+        )
+    db.commit()
+    graph = answer_mod.connect_graph(get_settings())
+    for from_name, kind, to_name in (
+        ("own", "PRECEDES", "after"),
+        ("before", "HANDS_OFF_TO", "own"),
+        ("own", "APPLIES_TO", "applies"),
+        ("after", "PRECEDES", "two_steps"),
+    ):
+        graph.query(
+            "MERGE (a:Entity {id: $a}) MERGE (b:Entity {id: $b}) "
+            f"CREATE (a)-[:{kind}]->(b)",
+            {"a": ids[from_name], "b": ids[to_name]},
+        )
+    try:
+        allowed = answer_mod._in_functions(
+            graph, list(ids.values()), [functions["licensing"]]
+        )
+        assert allowed == {ids["own"], ids["after"], ids["before"]}
+        assert answer_mod._in_functions(graph, [], [functions["licensing"]]) == set()
+    finally:
+        graph.query(
+            "MATCH (a:Entity) WHERE a.id IN $ids DETACH DELETE a",
+            {"ids": list(ids.values())},
+        )
+
+
 def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> None:
     functions = _seed_functions(db)
     outside_chunk = _seed_function_chunk(
