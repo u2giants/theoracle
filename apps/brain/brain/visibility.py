@@ -262,8 +262,10 @@ def _set_visibility(
     if was and was[0] == "workspace" and scope != "workspace":
         # Reports and entity descriptions are shared by everyone and blend many
         # sources, so narrowing one source clears them exactly as retraction does.
+        from brain.flow_words import forget_flow_words, replaced_copies
         from brain.intake.mail_copies import drop_reports_for_sources
 
+        forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
         forget_replacements(conn, [str(source_id)])
         drop_reports_for_sources(conn, [source_id])
         _clear_orphan_entities(conn, [source_id])
@@ -273,9 +275,6 @@ def _set_visibility(
 
 def _forget_shared_text(conn: Any, source_id: str) -> None:
     """Drop stored text everyone may read that was written from this source (#2148)."""
-    from brain.process_pass import forget_flow_words
-
-    forget_flow_words(conn, [source_id])
     # Readers check a step cycle's first and last document; this covers the rest.
     conn.execute(
         "DELETE FROM cmap.contradiction ct WHERE ct.kind = 'precedes_cycle' AND EXISTS ("

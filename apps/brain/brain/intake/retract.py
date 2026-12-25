@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import psycopg
@@ -166,6 +166,7 @@ def retract_or_delete_source_data(
     *,
     hard_delete: bool = False,
     replaced_by: Mapping[str, str] | None = None,
+    live_threads: Sequence[tuple[str, str]] = (),
 ) -> list[str]:
     """Suppress everything derived from ``source_ids`` inside the caller's transaction.
 
@@ -176,6 +177,9 @@ def retract_or_delete_source_data(
     another copy. Where everyone may read the new one, reports and descriptions
     keep their text and are marked to be rewritten. Every other withdrawal
     blanks them.
+
+    ``live_threads`` (origin, thread key) are the conversations that keep other
+    messages of these sources. A process step stays while one still says it.
     """
     ids = [str(s) for s in dict.fromkeys(source_ids) if s]
     if not ids:
@@ -241,6 +245,10 @@ def retract_or_delete_source_data(
         "WHERE id = ANY(%(ids)s::uuid[])",
         p,
     )
+    from brain.flow_words import follow_flow_sources, forget_flow_words, replaced_copies
+
+    gone = [i for i in ids if i not in kept]
+    gone += replaced_copies(conn, gone)
     _record_replacements(conn, ids, kept)
     # #1921: no report keeps text built from a retracted source, any origin.
     from brain.intake.mail_copies import drop_reports_for_sources, keep_replaced_reports
@@ -285,19 +293,8 @@ def retract_or_delete_source_data(
         "AND ch.source_id = ANY(%(ids)s::uuid[]))",
         p,
     )
-    flows = conn.execute(
-        "UPDATE cmap.process_flow SET sources = "
-        "ARRAY(SELECT x FROM unnest(sources) x WHERE x <> ALL(%(ids)s::uuid[])) "
-        "WHERE sources && %(ids)s::uuid[] RETURNING id",
-        p,
-    ).fetchall()
-    if flows:
-        # A flow backed only by forgotten sources is forgotten too (steps cascade).
-        conn.execute(
-            "DELETE FROM cmap.process_flow WHERE id = ANY(%s::uuid[]) "
-            "AND cardinality(sources) = 0",
-            ([r[0] for r in flows],),
-        )
+    follow_flow_sources(conn, kept)
+    forget_flow_words(conn, gone, live_threads)
     for regclass, sql in _LATER_INVALIDATIONS:
         if _exists(conn, regclass):
             conn.execute(sql, p)
@@ -391,7 +388,9 @@ def retract_intake_item(
             ).fetchall()
             if r[0] is not None
         )
-    retract_or_delete_source_data(conn, source_ids)
+    # Erased text must go at once, even where another message repeats it.
+    others = () if reason == "mandatory_erasure" else ((origin, thread_key),)
+    retract_or_delete_source_data(conn, source_ids, live_threads=others)
     live = conn.execute(
         "SELECT count(*) FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
         "AND retracted_at IS NULL",

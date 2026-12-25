@@ -767,7 +767,9 @@ def merge_split_email_conversations(
             }
             loser_sources = [sid for sid in loser_sources if sid not in shared]
         if loser_sources:
-            retract_or_delete_source_data(conn, loser_sources)
+            retract_or_delete_source_data(
+                conn, loser_sources, live_threads=[("email", winner)]
+            )
 
         deleted = conn.execute(
             "DELETE FROM cmap.intake_thread "

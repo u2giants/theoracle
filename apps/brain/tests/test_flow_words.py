@@ -4,10 +4,22 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from flow_seed import make_flow, mention, source
 
-from brain.process_pass import _still_shared, forget_flow_words
+from brain.flow_words import (
+    follow_rebuilt_conversations,
+    forget_flow_words,
+    still_shared,
+)
+from brain.intake.retract import retract_or_delete_source_data
 from brain.visibility import _set_visibility
+
+
+@pytest.fixture(autouse=True)
+def _no_messages(db: Any) -> None:
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
+    db.commit()
 
 
 def _steps(db: Any, flow_id: str) -> dict[int, tuple[Any, ...]]:
@@ -56,9 +68,9 @@ def _seed(db: Any) -> tuple[dict[str, Any], str]:
 
 def test_a_restricted_document_leaves_no_words_in_a_process(db: Any) -> None:
     flow, other = _seed(db)
-    assert _still_shared(db, flow["source"])
+    assert still_shared(db, flow["source"])
     _set_visibility(db, flow["source"], "restricted", [], "synthetic", False)
-    assert not _still_shared(db, flow["source"])
+    assert not still_shared(db, flow["source"])
     steps = _steps(db, flow["id"])
     # Step 1 had no other document; step 2 waits for the other one's words.
     assert steps == {2: (None, None, None, 1), 3: ("open words", None, None, 1)}
@@ -89,3 +101,107 @@ def test_a_process_of_closed_documents_only_goes(db: Any) -> None:
     flow, other = _seed(db)
     forget_flow_words(db, [flow["source"], other])
     assert db.execute("SELECT count(*) FROM cmap.process_flow").fetchone()[0] == 0
+
+
+QUOTE = "The synthetic team files the approved sheet."
+
+
+def _conversation(db: Any, key: str = "thread-a") -> dict[str, Any]:
+    """A process from one stored conversation of two messages."""
+    src = source(db, "Synthetic conversation", kind="transcript")
+    db.execute(
+        "UPDATE cmap.source SET origin = 'email', external_ref = %s WHERE id = %s", (key, src)
+    )
+    flow = make_flow(
+        db,
+        "Synthetic filing",
+        [{"name": QUOTE[:-1], "input": "private words"}],
+        trigger="private words",
+        source_id=src,
+    )
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict, source_id) "
+        "VALUES ('email', %s, 'Synthetic', 'kept', %s)",
+        (key, src),
+    )
+    _message(db, key, "m1", QUOTE)
+    _message(db, key, "m2", "Another synthetic message.")
+    db.commit()
+    return flow
+
+
+def _message(db: Any, key: str, external_id: str, body: str) -> None:
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, body_text, content_hash) "
+        "VALUES ('email', %s, %s, %s, %s)",
+        (external_id, key, body, external_id),
+    )
+
+
+def _withdraw(db: Any, external_id: str, reason: str = "last_copy") -> None:
+    from brain.intake.retract import retract_intake_item
+
+    db.execute(
+        "UPDATE cmap.intake_item SET withdrawal_reason = %s WHERE external_id = %s",
+        (reason, external_id),
+    )
+    assert retract_intake_item(db, "email", external_id)
+    db.commit()
+
+
+def test_a_step_stays_while_a_live_message_says_it(db: Any) -> None:
+    flow = _conversation(db)
+    _withdraw(db, "m2")
+    assert _steps(db, flow["id"])[1][0] == "private words"
+    assert follow_rebuilt_conversations() == 0  # not rebuilt yet
+    # The rebuilt conversation, read again.
+    new = source(db, "Synthetic conversation", kind="transcript")
+    db.execute(
+        "UPDATE cmap.source SET origin = 'email', external_ref = 'thread-a' WHERE id = %s", (new,)
+    )
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, %s, 5)",
+        (new, QUOTE),
+    )
+    db.execute("UPDATE cmap.intake_thread SET source_id = %s", (new,))
+    db.commit()
+    assert follow_rebuilt_conversations() == 1
+    assert follow_rebuilt_conversations() == 0
+    assert db.execute(
+        "SELECT c.source_id::text, s.input FROM cmap.flow_step s "
+        "JOIN cmap.mention m ON m.id = s.evidence_relation_ids[1] "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id WHERE s.flow_id = %s",
+        (flow["id"],),
+    ).fetchall() == [(new, "private words")]
+    # Its own message goes now, so the words go with it.
+    _withdraw(db, "m1")
+    assert _steps(db, flow["id"]) == {}
+
+
+def test_a_step_goes_with_the_message_that_said_it(db: Any) -> None:
+    flow = _conversation(db)
+    _withdraw(db, "m1")
+    assert _steps(db, flow["id"]) == {}
+
+
+def test_an_erasure_takes_the_whole_conversations_words(db: Any) -> None:
+    flow = _conversation(db)
+    _withdraw(db, "m2", "mandatory_erasure")
+    assert _steps(db, flow["id"]) == {}
+
+
+def test_a_replaced_document_keeps_its_words_until_the_copy_goes(db: Any) -> None:
+    flow, other = _seed(db)
+    new = source(db, "Synthetic newer copy")
+    retract_or_delete_source_data(db, [flow["source"]], replaced_by={flow["source"]: new})
+    assert _steps(db, flow["id"])[1][0] == "private words"
+    row = db.execute(
+        "SELECT trigger, sources::text[] FROM cmap.process_flow WHERE id = %s", (flow["id"],)
+    ).fetchone()
+    assert row == ("private words", [new, other])
+    retract_or_delete_source_data(db, [new])
+    assert set(_steps(db, flow["id"])) == {2, 3}
+    assert db.execute(
+        "SELECT trigger FROM cmap.process_flow WHERE id = %s", (flow["id"],)
+    ).fetchone() == (None,)

@@ -32,7 +32,6 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,6 +41,7 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.extract.normalize import normalize_name
+from brain.flow_words import follow_rebuilt_conversations, still_shared
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -211,7 +211,7 @@ class FlowStepDraft:
     observed_person_entity_ids: list[str] = field(default_factory=list)
 
 
-# What one source says of a step. ``_drop_words`` clears the same ones.
+# What one source says of a step. ``brain.flow_words`` clears the same ones.
 STEP_WORDS = (
     "input",
     "output",
@@ -911,136 +911,6 @@ def _function_for(conn: Any, process_entity_id: str, source_id: str) -> str | No
     return None
 
 
-def _still_shared(conn: Any, source_id: str) -> bool:
-    """Whether everyone may still read this source; locks it until the commit.
-
-    A flow is shown to everyone, so only such a source is written into one. The
-    lock makes a withdrawal wait, and then find what was written.
-    """
-    vis_sql, params = source_visible_sql("s")
-    return (
-        conn.execute(
-            f"SELECT 1 FROM cmap.source s WHERE s.id = %s AND {vis_sql} "
-            "FOR NO KEY UPDATE",
-            (source_id, *params),
-        ).fetchone()
-        is not None
-    )
-
-
-def forget_flow_words(conn: Any, source_ids: Sequence[str]) -> int:
-    """Take what these sources wrote out of every process flow (#2263).
-
-    For sources that are withdrawn or no longer open to everyone. A step's
-    words are those of the source behind its first evidence, and a flow's title,
-    trigger and outcome those of its first source (``_write_flow`` keeps both
-    true). Those words go. A step stays only while another source backs it,
-    and that source is read again to describe it. Returns the flows that lost
-    words; the caller commits.
-    """
-    ids = [str(s) for s in source_ids]
-    flows = conn.execute(
-        "WITH hit AS (SELECT id, sources[1] = ANY(%(ids)s::uuid[]) AS named "
-        "  FROM cmap.process_flow WHERE sources && %(ids)s::uuid[] FOR UPDATE) "
-        "UPDATE cmap.process_flow f SET sources = ARRAY("
-        "  SELECT u.x FROM unnest(f.sources) WITH ORDINALITY u(x, n) "
-        "  WHERE u.x <> ALL(%(ids)s::uuid[]) ORDER BY u.n) "
-        "FROM hit WHERE f.id = hit.id "
-        "RETURNING f.id::text, hit.named, f.sources[1]::text",
-        {"ids": ids},
-    ).fetchall()
-    if not flows:
-        return 0
-    # A flow backed only by forgotten sources is forgotten too (steps cascade).
-    conn.execute(
-        "DELETE FROM cmap.process_flow WHERE id = ANY(%s::uuid[])",
-        ([f[0] for f in flows if f[2] is None],),
-    )
-    kept = [f for f in flows if f[2] is not None]
-    changed, evidence = _drop_words(
-        conn, ids, [f[0] for f in kept], [f[0] for f in kept if f[1]]
-    )
-    # Read again: what now stands first, and these sources if they come back.
-    conn.execute(
-        "UPDATE cmap.source SET read_notes = read_notes - 'process_pass' "
-        "WHERE read_notes ? 'process_pass' AND (id = ANY(%(first)s::uuid[]) OR id IN ("
-        "  SELECT c.source_id FROM cmap.chunk c WHERE c.id IN ("
-        "    SELECT chunk_id FROM cmap.relation WHERE id = ANY(%(evidence)s::uuid[]) "
-        "    UNION SELECT chunk_id FROM cmap.mention WHERE id = ANY(%(evidence)s::uuid[]))))",
-        {"first": [*ids, *(f[2] for f in kept if f[1])], "evidence": evidence},
-    )
-    return changed
-
-
-def _drop_words(
-    conn: Any, source_ids: list[str], flow_ids: list[str], named: list[str]
-) -> tuple[int, list[str]]:
-    """Drop these sources' evidence from these flows, and the words behind it.
-
-    ``named`` flows also lose their title, trigger and outcome. The summarised
-    steps mix every step, so a flow that lost words is summarised again. Returns
-    the number of those flows and the evidence now first in the steps that lost
-    theirs.
-    """
-    pruned = conn.execute(
-        """
-        WITH gone AS MATERIALIZED (
-            SELECT r.id FROM cmap.chunk c JOIN cmap.relation r ON r.chunk_id = c.id
-            WHERE c.source_id = ANY(%s::uuid[])
-            UNION ALL
-            SELECT m.id FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
-            WHERE c.source_id = ANY(%s::uuid[])
-        ), step AS (
-            SELECT s.id AS step_id, bool_or(gone.id IS NOT NULL AND u.n = 1) AS own,
-                COALESCE(array_agg(u.evidence ORDER BY u.n)
-                         FILTER (WHERE gone.id IS NULL), '{}') AS rest
-            FROM cmap.flow_step s CROSS JOIN LATERAL
-                unnest(s.evidence_relation_ids) WITH ORDINALITY u(evidence, n)
-            LEFT JOIN gone ON gone.id = u.evidence
-            WHERE s.flow_id = ANY(%s::uuid[])
-            GROUP BY s.id HAVING bool_or(gone.id IS NOT NULL)
-        )
-        UPDATE cmap.flow_step s SET evidence_relation_ids = step.rest,
-            input = CASE WHEN step.own THEN NULL ELSE s.input END,
-            output = CASE WHEN step.own THEN NULL ELSE s.output END,
-            decision = CASE WHEN step.own THEN NULL ELSE s.decision END,
-            typical_duration = CASE WHEN step.own THEN NULL ELSE s.typical_duration END,
-            performer_entity_id = CASE WHEN step.own THEN NULL ELSE s.performer_entity_id END,
-            performer_role_entity_id =
-                CASE WHEN step.own THEN NULL ELSE s.performer_role_entity_id END,
-            system_entity_id = CASE WHEN step.own THEN NULL ELSE s.system_entity_id END
-        FROM step WHERE s.id = step.step_id
-        RETURNING s.flow_id::text, step.own, step.rest[1]::text
-        """,
-        (source_ids, source_ids, flow_ids),
-    ).fetchall()
-    conn.execute(
-        "DELETE FROM cmap.flow_step WHERE flow_id = ANY(%s::uuid[]) "
-        "AND evidence_relation_ids = '{}'",
-        (flow_ids,),
-    )
-    conn.execute(
-        "UPDATE cmap.flow_step s SET branch_of = NULL "
-        "WHERE s.flow_id = ANY(%s::uuid[]) AND s.branch_of IS NOT NULL AND NOT EXISTS ("
-        "SELECT 1 FROM cmap.flow_step b WHERE b.flow_id = s.flow_id AND b.ordinal = s.branch_of)",
-        (flow_ids,),
-    )
-    conn.execute(
-        "UPDATE cmap.process_flow f SET trigger = NULL, outcome = NULL, title = e.canonical_name "
-        "FROM cmap.entity e WHERE e.id = f.process_entity_id AND f.id = ANY(%s::uuid[])",
-        (named,),
-    )
-    changed = sorted({*named, *(row[0] for row in pruned if row[1])})
-    conn.execute(
-        "UPDATE cmap.process_flow SET version = version + 1, scope = NULL, "
-        "scope_reason = NULL, main_steps = NULL, main_trigger = NULL, main_outcome = NULL, "
-        "understood_hash = NULL, understood_version = NULL, understood_at = NULL "
-        "WHERE id = ANY(%s::uuid[])",
-        (changed,),
-    )
-    return len(changed), [row[2] for row in pruned if row[1] and row[2]]
-
-
 def _write_flow(
     conn: Any,
     process_entity_id: str,
@@ -1279,7 +1149,7 @@ def run_process_pass(
             payload, context.entity_by_key, context.evidence_by_key
         )
         with get_pool().connection() as conn:
-            if not _still_shared(conn, target):
+            if not still_shared(conn, target):
                 stats["skipped"] += 1  # withdrawn or closed during the model call
                 continue
             process_entity_id = _attribute_process(payload, context, conn)
@@ -1340,7 +1210,8 @@ def handle_process_pass(job: dict[str, Any]) -> None:
     """Job ``process_pass``: one source (``source_id``) or the whole sweep."""
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "") or None
-    stats = run_process_pass(source_id=source_id)
+    repointed = 0 if source_id else follow_rebuilt_conversations()
+    stats = {**run_process_pass(source_id=source_id), "steps_repointed": repointed}
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

@@ -59,14 +59,15 @@ REGISTER: dict[str, Rule] = {
     ),
     "process_flow": Rule(
         "on_withdrawal",
-        "Loses what a restricted document said, and its summarised steps. A withdrawn one "
-        "leaves the flow's sources, but its words stay until #2263 step 5 is finished.",
-        "brain.process_pass:forget_flow_words",
+        "Loses what the document said, and its summarised steps, unless a newer copy "
+        "took its place.",
+        "brain.flow_words:forget_flow_words",
     ),
     "flow_step": Rule(
         "on_withdrawal",
-        "A restricted document's words go. A withdrawn one's stay until #2263 step 5 is finished.",
-        "brain.process_pass:_drop_words",
+        "A step keeps only the words of a document that is still open, that a newer copy "
+        "replaced, or that a live message of the same conversation still says.",
+        "brain.flow_words:_drop_words",
     ),
     "proactive_run": Rule(
         "on_withdrawal", "A digest quotes its findings, so the run stops being shown.",
