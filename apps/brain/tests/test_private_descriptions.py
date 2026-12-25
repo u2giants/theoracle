@@ -136,7 +136,9 @@ def test_a_billing_refusal_keeps_the_place_and_fails_the_job(
     db: Any, items: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def refused(*_a: Any, **_k: Any) -> dict[str, Any]:
-        raise pd.PrivateCountError("HTTP 402: insufficient credits")
+        error = pd.PrivateCountError("refused")
+        error.http_status = 402  # type: ignore[attr-defined]
+        raise error
 
     monkeypatch.setattr(pd, "stage_chat", refused)
     job = db.execute(

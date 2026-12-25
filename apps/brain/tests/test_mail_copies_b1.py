@@ -1841,6 +1841,9 @@ def test_an_erasure_and_a_password_in_one_conversation(
         ]
         return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
 
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(passwords, "stage_chat", chat)
     erased = "the withheld launch plan for the northern region"
     own = f"the mailbox password\n{value}"
     _ingested(db, "b1", "b", erased)
@@ -1852,9 +1855,6 @@ def test_an_erasure_and_a_password_in_one_conversation(
         (Json({"uniqueBody": {"content": own}, "body": {"content": quoted}}),),
     )
     db.commit()
-    passwords._ask.cache_clear()
-    monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
-    monkeypatch.setattr(passwords, "stage_chat", chat)
     mail_copies.remove_occurrence(
         db, TENANT, BOX_A, "b1", reason="mandatory_erasure", evidence={}
     )
