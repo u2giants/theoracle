@@ -39,7 +39,7 @@ from brain.extract.order_history import (
     handle_order_history_sync,
     maybe_queue_order_history_sync,
 )
-from brain.extract.relations import handle_relations
+from brain.extract.relations import _is_billing_error, handle_relations
 from brain.extract.structured import (
     handle_structured_backfill,
     maybe_queue_structured_backfill,
@@ -60,7 +60,11 @@ from brain.interview.converse import handle_interview_reply
 from brain.interview.intake import close_stale_threads
 from brain.interview.tick import handle_interview_tick, maybe_queue_interview_tick
 from brain.learnings import handle_curate_learnings, maybe_queue_curate_learnings
-from brain.llm import background_pricing, is_non_retryable_exception
+from brain.llm import (
+    background_pricing,
+    is_non_retryable_exception,
+    probe_refusing_accounts,
+)
 from brain.meetings.sweep import handle_meeting_sweep, maybe_queue_meeting_sweep
 from brain.passage_index import keep_signatures_cached
 from brain.private_descriptions import handle_count_private_descriptions
@@ -460,6 +464,23 @@ def _requeue_pool_wait(job_id: Any, error: str) -> bool:
     return row is not None
 
 
+# A job a provider refused over billing did nothing wrong either: it goes back
+# with its tries intact. ``billing_recovered`` ends the wait early.
+BILLING_WAIT_SECONDS = 1500
+
+
+def _requeue_billing_wait(job_id: Any, error: str) -> None:
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.job SET state = 'queued', started_at = NULL, error = %s, "
+            "attempts = GREATEST(attempts - 1, 0), "
+            "run_after = now() + make_interval(secs => %s), "
+            "payload = payload || jsonb_build_object('billing_wait', true) WHERE id = %s",
+            (error, BILLING_WAIT_SECONDS, job_id),
+        )
+        conn.commit()
+
+
 def finish_job(job_id: Any, error: str | None, *, non_retryable: bool = False) -> str:
     """Mark a job done; on error retry it with backoff, then mark it failed.
 
@@ -584,7 +605,7 @@ def _finish_flat_claim(job_id: Any, progress: FlatProgress) -> str | None:
 
 def record_result(
     job_id: Any, error: str | None, progress: FlatProgress | AttachmentReadDeferred | None = None,
-    *, non_retryable: bool = False, pool_wait: bool = False,
+    *, non_retryable: bool = False, pool_wait: bool = False, billing_wait: bool = False,
 ) -> str | None:
     """Write the job's result, retrying a failed write (repair plan A7).
 
@@ -606,6 +627,9 @@ def record_result(
                 return "queued"
             if progress is not None:
                 return _finish_flat_claim(job_id, progress)
+            if billing_wait and error is not None:
+                _requeue_billing_wait(job_id, error)
+                return "queued"
             if pool_wait and error is not None:
                 if _requeue_pool_wait(job_id, error):
                     return "queued"
@@ -888,6 +912,10 @@ def _schedule_main_loop(stop: threading.Event) -> None:
         except Exception as exc:
             logger.warning("drain state check failed: %s", exc)
             continue
+        try:
+            probe_refusing_accounts(get_settings())
+        except Exception as exc:
+            logger.warning("billing probe failed: %s", exc)
         _run_main_schedules(stop)
 
 
@@ -1000,6 +1028,7 @@ def run_worker(
             error: str | None = None
             non_retryable = False
             pool_wait = False
+            billing_wait = False
             progress = None
             token = current_lane.set(lane)
             try:
@@ -1009,10 +1038,12 @@ def run_worker(
                 error = str(exc)
                 non_retryable = is_non_retryable_exception(exc)
                 pool_wait = isinstance(exc, PoolTimeout)
+                billing_wait = _is_billing_error(exc)
             finally:
                 current_lane.reset(token)
             state = record_result(
-                job["id"], error, progress, non_retryable=non_retryable, pool_wait=pool_wait
+                job["id"], error, progress, non_retryable=non_retryable,
+                pool_wait=pool_wait, billing_wait=billing_wait,
             )
             if error is not None:
                 after_job_failed(job, state)

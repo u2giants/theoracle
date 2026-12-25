@@ -205,6 +205,14 @@ Code: `apps/brain/brain/route_guard.py`, `stage_fallback_model`, `apps/brain/bra
 3. **Seat baseline after Dec 14–16 Straitly incident (#1751)**: `grade` and `contradictions` remain on `meta-direct/muse-ember-1.1` (where Ember beat Luna on both judges in the Dec 9 bake-off, whose [limits](../../evals/bakeoffs/muse-ember-1.1-2026-12.md) apply); `relations_messages`, `resolve`, `process`, `reports`, `recommend`, `intake_gate`, and `vision` are seated on `openai-direct/gpt-6-luna` in POP Admin, with `relations_messages` auto-guarded to Ember whenever Straitly refuses raw messages until cleared. This is the December 16 baseline; POP Admin holds the current seats.
 4. **Every AI call names its job (#2101, 2026-12-24)**: send chat requests through `stage_chat` (`apps/brain/brain/stage_chat.py`), which always passes the stage, so the backup chosen in POP Admin for that job is used. Both senders in `llm.py` require `stage`, and `test_every_ai_call_names_its_stage` fails if a new caller skips it. Grading (`eval/run.py`) is the one direct caller: it never switches model, because a different grader would change scores without the answers changing.
 
+### A billing refusal stops calls and costs no tries (2026-12-25)
+
+Code: `credit_calls_blocked`, `probe_refusing_accounts`, `_requeue_billing_wait`, `billing_recovered`
+
+- Once a provider refuses over billing, chat calls to it stop before they are sent, also when the stage has no backup left. After 5 minutes one call tests it: a real one, or a tiny one from the main scheduler. Any answer other than a billing refusal lets all calls through.
+- The job goes back to the queue for 25 minutes with its tries unchanged, for as long as the refusal lasts. The first success closes the billing guard and queues those jobs at once. Every other error still fails after three tries.
+- The embedding and decision-model senders on OpenRouter do not stop early; their jobs do keep their tries.
+
 ### Provider outcomes go through one worker and one connection (popcre/shared-db#8153, 2026-12-24)
 
 Code: `ProviderReporter`, `ObservationStore`, `flush_observations`

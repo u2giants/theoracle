@@ -19,7 +19,7 @@ _GUARD_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
 _CACHE_LOADED_AT = 0.0
 # A billing refusal covers the provider's whole account. Its guard row only
 # keeps the owner alert to one: the credit breaker picks the fallback and tries
-# the account again every 10 minutes (#1922).
+# the account again every 5 minutes (#1922).
 BILLING_REFUSAL = "billing_refusal"
 BILLING_REALERT_HOURS = 6
 _ROUTE_MARKERS = (
@@ -235,6 +235,12 @@ def billing_recovered(provider: str) -> None:
                 "AND created_at < now() - make_interval(secs => %s) RETURNING 1",
                 (BILLING_REFUSAL, key[1], CREDIT_BREAKER_SECONDS),
             ).fetchone()
+            if closed:
+                # Jobs that a refusal sent back need not wait out their delay.
+                conn.execute(
+                    "UPDATE cmap.job SET run_after = now(), payload = payload - 'billing_wait' "
+                    "WHERE state = 'queued' AND payload ? 'billing_wait'"
+                )
             conn.commit()
         if closed:
             with _LOCK:
@@ -254,7 +260,7 @@ def _billing_alert_text(guard: dict[str, Any], message: str, when: str) -> str:
     return "\n".join([
         f"{guard['provider']} is refusing Oracle's calls because of billing. {now}",
         f"Error: {_sanitize(message)}", f"Time: {when}.",
-        "Oracle tries the account again every 10 minutes and returns to it by itself once billing is fixed.",
+        "Oracle tries the account again every 5 minutes and returns to it by itself once billing is fixed.",
     ])
 
 
