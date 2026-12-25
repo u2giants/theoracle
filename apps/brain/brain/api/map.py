@@ -835,6 +835,35 @@ def get_source_chunks(
     }
 
 
+def _entity_search_sql(vis_sql: str) -> str:
+    """Entities whose name or alias contains a text; best 20 the user may see.
+
+    #1920: names are matched first, then visibility is checked entity by entity
+    in rank order. Asked the other way round, Postgres read every mention and
+    timed out. The two name branches repeat the predicates of the partial
+    indexes (sql/097, sql/098) so a one or two letter search can use them.
+    """
+    return (
+        "WITH hit AS MATERIALIZED ("
+        "  SELECT id FROM cmap.entity WHERE canonical_name <> '' "
+        "  AND octet_length(canonical_name) <= 2000 AND canonical_name ILIKE %s"
+        "  UNION SELECT id FROM cmap.entity "
+        "  WHERE octet_length(canonical_name) > 2000 AND canonical_name ILIKE %s"
+        "  UNION SELECT entity_id FROM cmap.entity_alias WHERE normalized_name ILIKE %s"
+        "), ranked AS ("
+        "  SELECT e.id, e.entity_type, e.canonical_name, e.source_count"
+        "  FROM hit JOIN cmap.entity e ON e.id = hit.id"
+        "  ORDER BY e.source_count DESC, e.canonical_name OFFSET 0"
+        ") "
+        "SELECT r.id, r.entity_type, r.canonical_name, r.source_count FROM ranked r "
+        # A scalar subquery is never turned into a join, so it stops at 20.
+        "WHERE (SELECT true FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+        f"  JOIN cmap.source s ON s.id = ch.source_id WHERE m.entity_id = r.id AND {vis_sql} "
+        "  LIMIT 1) "
+        "ORDER BY r.source_count DESC, r.canonical_name LIMIT 20"
+    )
+
+
 @router.get("/search")
 def search(
     user: Annotated[User, Depends(current_user)],
@@ -848,14 +877,7 @@ def search(
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
     with get_pool().connection() as conn:
         entities = conn.execute(
-            "SELECT e.id, e.entity_type, e.canonical_name, e.source_count "
-            "FROM cmap.entity e WHERE (e.canonical_name ILIKE %s OR EXISTS ("
-            "SELECT 1 FROM cmap.entity_alias a WHERE a.entity_id = e.id "
-            "AND a.normalized_name ILIKE %s)) AND EXISTS ("
-            "SELECT 1 FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-            f"JOIN cmap.source s ON s.id = ch.source_id WHERE m.entity_id = e.id AND {vis_sql}) "
-            "ORDER BY e.source_count DESC, e.canonical_name LIMIT 20",
-            [contains, contains, *vis_params],
+            _entity_search_sql(vis_sql), [contains, contains, contains, *vis_params]
         ).fetchall()
         sources = conn.execute(
             f"SELECT s.id, s.kind, s.title FROM cmap.source s "
