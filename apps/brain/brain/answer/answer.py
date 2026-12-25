@@ -2710,6 +2710,7 @@ def _lexical_arms(
     by_key: bool = False,
     by_text: list[float] | None = None,
     scoped: bool = False,
+    held: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
 
@@ -2725,7 +2726,8 @@ def _lexical_arms(
     compared, never walked to through the vector index. With ``by_text``
     (the question's vector), English words are looked for among the closest
     passage texts instead of by walking the vector index (#1920); ``scoped``
-    says ``where`` limits them to some functions.
+    says ``where`` limits them to some functions, and ``held`` is the closest
+    permitted texts if the passage search already built them.
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -2794,6 +2796,7 @@ def _lexical_arms(
                     where=where,
                     params=params,
                     scoped=scoped,
+                    held=held,
                     deadline=deadline,
                     strategies=strategies,
                 )
@@ -2848,6 +2851,7 @@ def _ids_by_text(
     where: str,
     params: list[Any],
     scoped: bool,
+    held: list[str] | None,
     deadline: float | None,
     strategies: list[str] | None,
 ) -> list[str]:
@@ -2870,6 +2874,7 @@ def _ids_by_text(
         where_params=params,
         scoped=scoped,
         limit=LEXICAL_CANDIDATE_POOL,
+        held=held,
     )
     found = _bounded_rows(
         conn,
@@ -3425,6 +3430,9 @@ def _select_chunks(
             and passage_index.ready(conn)
         )
         also_in: dict[str, list[dict[str, str]]] = {}
+        # #1920: a department's closest permitted texts take seconds to list.
+        # The passage search builds them once; the word search reuses them.
+        held: list[str] = []
         arm_rows: dict[str, list[Any]] = {}
 
         def run(name: str, sql: str, params: list[Any]) -> None:
@@ -3440,6 +3448,7 @@ def _select_chunks(
                     scoped=function_ids is not None,
                     floor=SIMILARITY_FLOOR,
                     limit=CHUNKS_UNRESTRICTED,
+                    held=held,
                 )
                 also_in.update(others)
             elif name == "passages_linked":
@@ -3468,6 +3477,7 @@ def _select_chunks(
                 strategies=strategies,
                 by_text=vector if by_text else None,
                 scoped=function_ids is not None,
+                held=held,
             )
 
         def by_title() -> None:
