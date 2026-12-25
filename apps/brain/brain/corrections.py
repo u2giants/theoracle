@@ -415,6 +415,15 @@ def apply_entity_edits(conn: Any, corrections: Corrections) -> int:
     return touched
 
 
+def invalidate_function_counts(conn: Any, entity_id: str) -> None:
+    """Make map cards use live counts until the next assignment roll-up."""
+    conn.execute(
+        "UPDATE cmap.function SET entity_counts = NULL WHERE id IN "
+        "(SELECT function_id FROM cmap.entity_function WHERE entity_id = %s)",
+        (entity_id,),
+    )
+
+
 def _apply_entity_edit(conn: Any, entity_id: str, payload: dict[str, Any]) -> bool:
     row = conn.execute(
         "SELECT canonical_name, entity_type FROM cmap.entity WHERE id = %s",
@@ -430,6 +439,7 @@ def _apply_entity_edit(conn: Any, entity_id: str, payload: dict[str, Any]) -> bo
             "UPDATE cmap.entity SET entity_type = %s, updated_at = now() WHERE id = %s",
             (new_type, entity_id),
         )
+        invalidate_function_counts(conn, entity_id)
         old_norm = normalize_name(name, etype)
         if old_norm:
             conn.execute(

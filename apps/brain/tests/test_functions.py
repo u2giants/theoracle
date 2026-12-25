@@ -511,6 +511,52 @@ def test_handoff_entity_in_two_functions(
     assert None not in stored.values()
 
 
+def test_map_counts_follow_admin_changes(
+    seeded: list[dict[str, Any]], db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    from brain.function_assign import _store_entity_counts
+
+    def recount() -> None:
+        _store_entity_counts(db)
+        db.commit()
+
+    def assign(entity: str, key: str) -> None:
+        response = client.put(
+            f"/entities/{entity}/functions",
+            json={"functions": [{"key": key, "weight": 1.0}]},
+            headers=admin_headers,
+        )
+        assert response.status_code == 200, response.text
+
+    def counts() -> dict[str, tuple[int, int]]:
+        cards = client.get("/map/functions", headers=admin_headers).json()["functions"]
+        return {c["key"]: (c["entity_count"], c["process_count"]) for c in cards}
+
+    source = _seed_entity(db)
+    dest = _seed_entity(db, "Approve sample")
+    assign(source, "sampling")
+    assign(dest, "licensing")
+    recount()
+    assign(source, "licensing")
+    cards = counts()
+    assert cards["sampling"] == (0, 0)
+    assert cards["licensing"] == (2, 0)
+
+    recount()
+    response = client.post(
+        f"/entities/{source}/merge", headers=admin_headers, json={"into": dest}
+    )
+    assert response.status_code == 200, response.text
+    assert counts()["licensing"] == (1, 0)
+
+    recount()
+    response = client.post(
+        f"/entities/{dest}/type", headers=admin_headers, json={"entity_type": "Process"}
+    )
+    assert response.status_code == 200, response.text
+    assert counts()["licensing"] == (1, 1)
+
+
 def test_admin_assignment_survives_rerun(
     db: Any,
     monkeypatch: pytest.MonkeyPatch,
