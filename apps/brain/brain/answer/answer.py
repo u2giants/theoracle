@@ -926,44 +926,21 @@ def _state_offered_numbers(
     return stated
 
 
-def _verify_support(
-    result: dict[str, Any], settings: Settings, usage: dict[str, int]
-) -> dict[str, Any]:
-    """Keep verified sentences and move unresolved topics to unknowns."""
-    with _timed("verify_support"):
-        return _verify_support_inner(result, settings, usage)
+def _check_and_rewrite(
+    planned: list[tuple[int, str, list[str]]],
+    copied: set[int],
+    calc_ok: set[int],
+    withheld: Texts,
+    shown: Texts,
+    settings: Settings,
+) -> tuple[
+    dict[int, str | None], dict[int, str], int, list[int], list[tuple[int, str, list[str]]]
+]:
+    """Check each sentence, rewrite the ones that fail and check the rewrites.
 
-
-def _verify_support_inner(
-    result: dict[str, Any], settings: Settings, usage: dict[str, int]
-) -> dict[str, Any]:
-    """The support check behind ``_verify_support``."""
-    answer_md = str(result.get("answer_md") or "")
-    citations = [
-        item for item in (result.get("citations") or []) if isinstance(item, dict)
-    ]
-    slices = _support_slices(answer_md)
-    withheld, shown = _read_texts(result, citations)
-    copied = {
-        index
-        for index, (sentence, _separator) in enumerate(slices)
-        if _copied(sentence, withheld, shown)
-    }
-    calc_ok, calc_failed = _check_calculations(slices, usage)
-    verified_at = datetime.now(UTC).isoformat()
-    planned: list[tuple[int, str, list[str]]] = []
-    for index, (sentence, _separator) in enumerate(slices):
-        if not _has_factual_content(sentence) or index in calc_failed:
-            continue
-        found = [int(value) for value in _MARKER.findall(sentence)]
-        quotes = [
-            str(citations[value - 1]["quote"])
-            for value in found
-            if 1 <= value <= len(citations) and citations[value - 1].get("quote")
-        ]
-        if not quotes:
-            continue
-        planned.append((index, sentence, quotes))
+    Returns the first verdicts, the adopted rewrites, the tokens used, the
+    sentences sent to rewrite and the rewrites sent to a second check.
+    """
     quotes_by_index = {index: quotes for index, _sentence, quotes in planned}
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
 
@@ -1005,7 +982,6 @@ def _verify_support_inner(
 
     verdicts: dict[int, str | None] = {}
     tokens = 0
-    rewrite_calls = 0
     if planned:
         # Above the cap the checks are staged by time, which a follow-up in the
         # same worker would stretch; that path keeps its waves.
@@ -1040,7 +1016,6 @@ def _verify_support_inner(
         )
         rewrites.update(more)
         tokens += more_tokens
-        rewrite_calls = len(failed)
         rechecks = [
             (index, rewrites[index], quotes_by_index[index])
             for index in failed
@@ -1059,6 +1034,51 @@ def _verify_support_inner(
             for index, rewritten, _quotes in rechecks:
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = rewritten
+    return verdicts, adopted, tokens, failed, rechecks
+
+
+def _verify_support(
+    result: dict[str, Any], settings: Settings, usage: dict[str, int]
+) -> dict[str, Any]:
+    """Keep verified sentences and move unresolved topics to unknowns."""
+    with _timed("verify_support"):
+        return _verify_support_inner(result, settings, usage)
+
+
+def _verify_support_inner(
+    result: dict[str, Any], settings: Settings, usage: dict[str, int]
+) -> dict[str, Any]:
+    """The support check behind ``_verify_support``."""
+    answer_md = str(result.get("answer_md") or "")
+    citations = [
+        item for item in (result.get("citations") or []) if isinstance(item, dict)
+    ]
+    slices = _support_slices(answer_md)
+    withheld, shown = _read_texts(result, citations)
+    copied = {
+        index
+        for index, (sentence, _separator) in enumerate(slices)
+        if _copied(sentence, withheld, shown)
+    }
+    calc_ok, calc_failed = _check_calculations(slices, usage)
+    verified_at = datetime.now(UTC).isoformat()
+    planned: list[tuple[int, str, list[str]]] = []
+    for index, (sentence, _separator) in enumerate(slices):
+        if not _has_factual_content(sentence) or index in calc_failed:
+            continue
+        found = [int(value) for value in _MARKER.findall(sentence)]
+        quotes = [
+            str(citations[value - 1]["quote"])
+            for value in found
+            if 1 <= value <= len(citations) and citations[value - 1].get("quote")
+        ]
+        if not quotes:
+            continue
+        planned.append((index, sentence, quotes))
+    sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
+    verdicts, adopted, tokens, failed, rechecks = _check_and_rewrite(
+        planned, copied, calc_ok, withheld, shown, settings
+    )
     pieces: list[str] = []
     dropped = 0
     kept_calc_ids: list[str] = []
@@ -1133,7 +1153,7 @@ def _verify_support_inner(
     usage["support_calls"] = (
         usage.get("support_calls", 0) + len(planned) + len(rechecks)
     )
-    usage["rewrite_calls"] = usage.get("rewrite_calls", 0) + rewrite_calls
+    usage["rewrite_calls"] = usage.get("rewrite_calls", 0) + len(failed)
     usage["support_tokens"] = usage.get("support_tokens", 0) + tokens
     return result
 
