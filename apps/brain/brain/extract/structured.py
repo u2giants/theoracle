@@ -535,7 +535,12 @@ def handle_structured_backfill(job: dict[str, Any]) -> None:
 
 
 def maybe_queue_structured_backfill() -> bool:
-    """Queue one ``structured_backfill`` while unmapped ClickUp headers remain."""
+    """Queue one ``structured_backfill`` unless one is waiting, running or just failed.
+
+    The job itself looks for unmapped ClickUp headers. Looking here first read
+    every ClickUp header (11 s on a quiet database, #1920), timed out under
+    load, and so the job was never queued.
+    """
     from brain.db import get_pool  # noqa: PLC0415
 
     with get_pool().connection() as conn:
@@ -547,8 +552,7 @@ def maybe_queue_structured_backfill() -> bool:
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'structured_backfill' "
             "AND (state IN ('queued', 'running') OR (state = 'failed' "
             "AND COALESCE(finished_at, created_at) > now() - interval '30 minutes'))) "
-            f"AND EXISTS (SELECT 1 {_PENDING_HEADERS_SQL}) RETURNING id",
-            {"h": clickup_header_prompt_hash(), "ev": EVENTS_VERSION},
+            "RETURNING id"
         ).fetchone()
         conn.commit()
     return row is not None

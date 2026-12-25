@@ -2231,7 +2231,12 @@ def run_resolve(settings: Settings | None = None) -> dict[str, int]:
         raise
     stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
     vec_cache = get_entity_vector_cache(cfg)
-    stats["described"] = _describe(None, frontier, vec_cache=vec_cache)
+    try:
+        stats["described"] = _describe(None, frontier, vec_cache=vec_cache)
+    except FrontierCapReached:
+        # The names are linked and what was described is saved. Failing here also
+        # stopped the steps below and the next batch (#1920); the next run goes on.
+        stats["descriptions_left"] = 1
     with get_pool().connection() as conn:
         # The write phase never interleaves with drop_orphaned (#604 Step 4).
         try_entity_write_lock(conn, wait_seconds=float("inf"))

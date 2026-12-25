@@ -122,6 +122,7 @@ def test_ingest_rejects_a_retracted_hash_without_item_retraction(
         ("kept", None),
         ("old-source", "full", True, "read", NOW),
         (False,),
+        (False,),
     ]
     monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
     monkeypatch.setattr(ingest, "_items", lambda *_: [row("withdrawn source", 0)])

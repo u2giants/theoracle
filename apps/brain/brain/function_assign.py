@@ -806,6 +806,30 @@ def _classify_and_write(
     return written
 
 
+def entity_counts(conn: Any) -> dict[str, dict[str, int]]:
+    """Names per function, with its processes and people. Reads two whole tables."""
+    return {
+        str(row[0]): {"entities": row[1], "processes": row[2], "people": row[3]}
+        for row in conn.execute(
+            "SELECT ef.function_id::text, count(*), "
+            "count(*) FILTER (WHERE e.entity_type = 'Process'), "
+            "count(*) FILTER (WHERE e.entity_type IN ('Person', 'Role')) "
+            "FROM cmap.entity_function ef JOIN cmap.entity e ON e.id = ef.entity_id "
+            "GROUP BY 1"
+        ).fetchall()
+    }
+
+
+def _store_entity_counts(conn: Any) -> None:
+    """Keep the counts for the map page, which would take ten seconds (#1920)."""
+    counts = entity_counts(conn)
+    for (function_id,) in conn.execute("SELECT id::text FROM cmap.function").fetchall():
+        conn.execute(
+            "UPDATE cmap.function SET entity_counts = %s WHERE id = %s",
+            (Json(counts.get(function_id, {})), function_id),
+        )
+
+
 def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
     """Classify pending chunks, roll up source/entity rows, backfill eval."""
     cfg = settings if settings is not None else get_settings()
@@ -842,10 +866,15 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
             entities = 0
             eval_filled = 0
             insert_job(conn, "function_assign", {"refresh_communities": True})
+            if conn.execute(
+                "SELECT 1 FROM cmap.function WHERE active AND entity_counts IS NULL LIMIT 1"
+            ).fetchone():
+                _store_entity_counts(conn)
         else:
             sources = _aggregate_sources(conn, known)
             conn.commit()
             entities = _aggregate_entities(conn)
+            _store_entity_counts(conn)
             conn.commit()
             eval_filled = backfill_eval_functions(conn)
             conn.commit()
