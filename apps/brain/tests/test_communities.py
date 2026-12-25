@@ -30,6 +30,7 @@ from brain.extract.relations import handle_relations
 from brain.graph import communities as communities_mod
 from brain.graph.communities import edge_rank, run_communities
 from brain.graph.project import run_project
+from brain.intake.retract import retract_or_delete_source_data
 from brain.llm import background_pricing, is_background
 from brain.resolve import index as index_mod
 from brain.resolve import resolve as resolve_mod
@@ -193,6 +194,92 @@ def test_community_bulk_reads_are_single_sequential_passes(db: Any) -> None:
     assert len(index.rels_by_entity[vendor]) == 1
     assert index.rels_by_entity[vendor] == index.rels_by_entity[buyer]
     assert db.execute("SHOW enable_nestloop").fetchone()[0] == before
+
+
+@pytest.mark.parametrize("withdrawals", [1, 2])
+@pytest.mark.parametrize("level", [1, 2])
+def test_a_parent_report_rejected_by_a_withdrawal_is_tried_once_more(
+    monkeypatch: pytest.MonkeyPatch, db: Any, level: int, withdrawals: int
+) -> None:
+    """#1921: a source withdrawn during the call must not cost the whole report."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    _seed_second_cluster(db)
+    others = [_entity_id(db, name) for name in ("Acme Factory", "Big Box", "Line 7")]
+    for entity_id in [*entities.values(), *others]:
+        _assign_function(db, entity_id, licensing)
+    run_project()
+    _fake(monkeypatch)
+    ask = communities_mod._ask_with_retry
+    scope = {1: communities_mod.SCOPE_L1, 2: communities_mod.SCOPE_L2}[level]
+    gone: list[str] = []
+
+    def withdrawing(*args: Any) -> Any:
+        report = ask(*args)
+        if args[1] != scope:
+            return report
+        call = len(gone) + 1
+        if call > withdrawals:
+            gone.append("")
+        else:
+            # One source of a topic that still has its text.
+            source = db.execute(
+                "SELECT source_ids[1]::text FROM cmap.community "
+                "WHERE level = 0 AND report_md IS NOT NULL ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            retract_or_delete_source_data(db, [source])
+            db.commit()
+            gone.append(source)
+        return {**report, "summary": f"parent call {call}"}
+
+    monkeypatch.setattr(communities_mod, "_ask_with_retry", withdrawing)
+
+    run_communities()
+
+    assert len(gone) == 2  # never a third try
+    rows = db.execute(
+        "SELECT report_md, source_ids::text[] FROM cmap.community "
+        "WHERE level = %s AND report_md IS NOT NULL",
+        (level,),
+    ).fetchall()
+    published = [md for md, _sources in rows if "parent call" in md]
+    if withdrawals == 1:
+        assert [("parent call 2" in md) for md in published] == [True]
+    else:
+        assert published == []
+    for _md, sources in rows:
+        assert not set(gone) & set(sources)
+
+
+def test_a_department_left_on_an_older_version_is_moved_to_the_new_one(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """A stand-in written while the new version had no rows kept the old number."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    for entity_id in entities.values():
+        _assign_function(db, entity_id, licensing)
+    run_project()
+    _fake(monkeypatch)
+    ask = communities_mod._ask_with_retry
+
+    def behind(*args: Any) -> Any:
+        if args[1] == communities_mod.SCOPE_L2:
+            db.execute(
+                "UPDATE cmap.community SET graph_version = graph_version - 1 "
+                "WHERE level = 1"
+            )
+            db.commit()
+        return ask(*args)
+
+    monkeypatch.setattr(communities_mod, "_ask_with_retry", behind)
+
+    run_communities()
+
+    assert db.execute(
+        "SELECT graph_version = (SELECT max(graph_version) FROM cmap.community) "
+        "FROM cmap.community WHERE level = 1"
+    ).fetchall() == [(True,)]
 
 
 def _community_of(db: Any, entity_name: str) -> str:
