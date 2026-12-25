@@ -575,7 +575,16 @@ def test_eval_endpoints(
             "(graph_version, prompt_hashes, results, mean_score, models) "
             "VALUES (1, '{}', %s, %s, %s)",
             (
-                json.dumps([{"question": "Who signs off licensing?", "score": score}]),
+                json.dumps(
+                    [
+                        {
+                            "question": "Who signs off licensing?",
+                            "score": score,
+                            "answer_md": "Synthetic answer text.",
+                            "cited_sources": ["Synthetic guide"],
+                        }
+                    ]
+                ),
                 score,
                 json.dumps({"answer": "test/a", "grade": "test/b"}),
             ),
@@ -583,6 +592,9 @@ def test_eval_endpoints(
         db.commit()
     runs = client.get("/eval/runs", headers=user_headers).json()
     assert [run["mean_score"] for run in runs["runs"]] == [0.75, 0.5]
+    # #2263: nothing could withdraw a stored answer, so employees do not get it.
+    assert {r["answer_md"] for run in runs["runs"] for r in run["results"]} == {""}
+    assert runs["runs"][0]["results"][0]["cited_sources"] == ["Synthetic guide"]
     assert runs["runs"][0]["mean_delta"] == 0.25
     assert runs["runs"][0]["diff"][0]["previous"] == 0.5
     assert runs["runs"][0]["models"] == {"answer": "test/a", "grade": "test/b"}

@@ -1510,6 +1510,17 @@ def _function_entity_ids(conn: Any, function_ids: list[str]) -> list[str]:
     return [str(row[0]) for row in rows]
 
 
+def _name_lookup_ready(conn: Any) -> bool:
+    """True once both name lookup indexes are built (they build after start-up)."""
+    row = conn.execute(
+        "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "WHERE i.indrelid = 'cmap.entity'::regclass AND i.indisvalid "
+        "AND c.relname = ANY(%s)",
+        (list(lexical.NAME_LOOKUP_INDEXES),),
+    ).fetchone()
+    return row is not None and int(row[0]) == len(lexical.NAME_LOOKUP_INDEXES)
+
+
 def _select_entities(
     question: str,
     vector: list[float],
@@ -1648,16 +1659,17 @@ def _select_entities(
             # names are still matched across the whole table.
             # A rename keeps the old vector and may leave no correction alias
             # if resolution already saved the old name. Include exact names too.
+            named_sql = lexical.named_in_question_sql(question, _name_lookup_ready(conn))
             candidate_sql = [
                 "SELECT unnest(%s::uuid[]) AS id",
                 "SELECT id FROM cmap.entity WHERE embedding IS NULL",
                 "SELECT entity_id FROM cmap.entity_alias WHERE source = %s",
-                *lexical.NAMED_IN_QUESTION_SQL,
+                *named_sql,
             ]
             candidate_params: list[Any] = [
                 pool_ids,
                 _RENAME_ALIAS_SOURCE,
-                *[question] * len(lexical.NAMED_IN_QUESTION_SQL),
+                *[question] * len(named_sql),
             ]
             for query_sql, query_params in lexical.simple_queries(question):
                 candidate_sql.append(

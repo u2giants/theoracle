@@ -34,11 +34,12 @@ def list_meetings(
     user: Annotated[User, Depends(require_admin)],
     limit: Annotated[int, Query(ge=1, le=2000)] = 500,
 ) -> list[dict[str, Any]]:
-    """Newest first. Never returns transcript text."""
+    """Newest first. Never returns transcript text, nor a summary of private talk."""
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT id::text, title, call_kind, meeting_at, ended_at, organizer_name, "
-            "participants, summary, summary_error, state, error "
+            "participants, CASE WHEN state = 'ingested' THEN summary END, summary_error, "
+            "state, error "
             "FROM cmap.transcript_candidate ORDER BY meeting_at DESC NULLS LAST LIMIT %s",
             (limit,),
         ).fetchall()

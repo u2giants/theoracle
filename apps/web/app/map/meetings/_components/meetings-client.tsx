@@ -70,6 +70,10 @@ export function MeetingsClient() {
               <p className="text-red-700">Transcript could not be downloaded.</p>
             ) : row.state === 'skipped' ? (
               <p className="text-muted-foreground">{row.error ?? 'Left out of Oracle.'}</p>
+            ) : row.state === 'new' ? (
+              <p className="italic text-muted-foreground">
+                Waiting for the private-talk check.
+              </p>
             ) : row.summary ? (
               <p>{row.summary}</p>
             ) : (
