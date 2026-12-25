@@ -80,6 +80,26 @@ def test_files_within_the_agreed_days_are_shown_and_not_called_late() -> None:
     assert verdict.spans["files_sent"] == {"actual": 4, "allowed": 4}
 
 
+def test_a_long_files_wait_with_no_order_blames_nobody() -> None:
+    limit = d(3) + timedelta(days=ls.FILES_UNEXPLAINED_DAYS)
+
+    def verdict(files: date, ordered: date | None = None) -> ls.Verdict:
+        item = sample(files + timedelta(days=5), ordered=ordered)
+        return ls.judge(item, read(files), DAYS)
+
+    assert verdict(limit).step == "files_sent"  # up to the limit it is our own delay
+    past = limit + timedelta(days=1)
+    assert verdict(past).step == "cause_not_known"
+    assert verdict(past).spans[ls.UNEXPLAINED_WAIT] == {"actual": 31, "allowed": 4}
+    assert "files_sent" not in verdict(past).spans  # so it is in no pattern about our files
+    assert verdict(past, past + timedelta(days=1)).step == "cause_not_known"  # not there yet
+    # With the order in hand the delay is ours, however long it was.
+    assert verdict(past, d(2)).step == "files_sent"
+    # A longer known delay after the files went out is still named.
+    slow = sample(past + timedelta(days=60))
+    assert ls.judge(slow, read(past), DAYS).step == "factory"
+
+
 def test_on_time_is_not_late() -> None:
     assert ls.judge(sample(d(10)), read(d(4)), DAYS).step == "on_time"
 
@@ -88,8 +108,8 @@ def test_waiting_for_an_order_is_not_lateness() -> None:
     waited = sample(d(8, 5), ordered=d(1, 5))
     assert ls.judge(waited, read(d(2, 5)), DAYS).step == "waiting_for_order"
     # An order placed after our files excuses nothing.
-    after = sample(d(8, 5), ordered=d(6, 5))
-    assert ls.judge(after, read(d(2, 5)), DAYS).step == "files_sent"
+    after = sample(d(8, 4), ordered=d(6, 4))
+    assert ls.judge(after, read(d(1, 4)), DAYS).step == "files_sent"
     # Without a files date nothing shows that the order held us up.
     assert ls.judge(waited, read(None), DAYS).step == "cause_not_known"
 
@@ -343,11 +363,21 @@ def test_record_gap_counts_what_the_missing_date_hid(db: Any) -> None:
         item = sample(d(24), item_id=n, approved=d(3) + timedelta(days=n), **over)
         ls._save(db, item, reading, ls.judge(item, reading, DAYS), "h")
 
-    assert ls.load_record_gap(db, d(1, 6)) == {"late": 0, "not_recorded": 0, "cause_hidden": 0}
+    assert ls.load_record_gap(db, d(1, 6)) == {
+        "late": 0, "not_recorded": 0, "cause_hidden": 0, "waited_no_order": 0,
+    }
     add(1, read(None))  # no date anywhere
     add(2, read(d(6)))  # only mail had it
     add(3, read(None), files_sent=d(7))  # DesignFlow had it
-    assert ls.load_record_gap(db, d(1, 6)) == {"late": 3, "not_recorded": 2, "cause_hidden": 1}
+    assert ls.load_record_gap(db, d(1, 6)) == {
+        "late": 3, "not_recorded": 2, "cause_hidden": 1, "waited_no_order": 0,
+    }
+    long = sample(d(20, 5), item_id=4)
+    reading = read(d(15, 5))  # a long wait for our files and no order
+    ls._save(db, long, reading, ls.judge(long, reading, DAYS), "h")
+    assert ls.load_record_gap(db, d(1, 6)) == {
+        "late": 4, "not_recorded": 3, "cause_hidden": 1, "waited_no_order": 1,
+    }
 
 
 def test_daily_review_reaches_the_admin_feed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -362,7 +392,7 @@ def test_daily_review_reaches_the_admin_feed(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(proactive, "get_pool", lambda: pool)
     monkeypatch.setattr(proactive, "get_settings", MagicMock())
     monkeypatch.setattr(proactive, "feed", lambda conn, limit: [])
-    conn.execute.return_value.fetchone.return_value = (5, 0, 0)
+    conn.execute.return_value.fetchone.return_value = (5, 0, 0, 2)
     conn.execute.return_value.fetchall.side_effect = [
         [("factory", 5, d(25))],
         [("MARVEL", d(n), d(24), "Plain Canvas", "Acme", "factory", "factory_busy",
@@ -373,3 +403,6 @@ def test_daily_review_reaches_the_admin_feed(monkeypatch: pytest.MonkeyPatch) ->
     assert "5 late batches" in report["summary_md"]
     assert "5 of 5 batches" in report["summary_md"]
     assert "Plan 12 days" in report["summary_md"]
+    line, = [x for x in report["summary_md"].splitlines() if "no order found" in x]
+    assert "more than 30 days after approval, no order found by then (2 batches)" in line
+    assert "our assumption" in line
