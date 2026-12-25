@@ -345,8 +345,10 @@ def test_doctor_remediate_and_offboarding_handover(on, db, monkeypatch) -> None:
     _enable(db, "offboarding_handover_check")
     assert pro.run_job("offboarding_handover_check")["status"] == "done"
     q = db.execute(
-        "SELECT question FROM cmap.open_question WHERE why LIKE 'offboarding%'"
+        "SELECT question, source_ids::text[] FROM cmap.open_question "
+        "WHERE why LIKE 'offboarding%'"
     ).fetchone()
+    assert set(q[1]) == {flow_source, sid}
     assert q and "Leaver Beta" in q[0] and "Ocean freight for resets" in q[0]
     assert set(
         db.execute(

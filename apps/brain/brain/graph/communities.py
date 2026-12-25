@@ -66,6 +66,7 @@ from brain.contradictions import (
     MAX_DISAGREEMENTS,
     disagreement_lines,
     gap_target,
+    question_shown_sql,
 )
 from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
@@ -2572,6 +2573,7 @@ def _store_open_questions(
     conn: psycopg.Connection,
     report: dict[str, Any],
     entity_ids: list[str],
+    source_ids: list[str],
     frontier: _Frontier,
     settings: Settings,
     seen: set[str],
@@ -2586,6 +2588,7 @@ def _store_open_questions(
     return _store_open_questions_chunk(
         conn,
         [(report, entity_ids)],
+        [source_ids],
         frontier,
         settings,
         seen,
@@ -2596,6 +2599,7 @@ def _store_open_questions(
 def _store_open_questions_chunk(
     conn: psycopg.Connection,
     entries: list[tuple[dict[str, Any], list[str]]],
+    sources: list[list[str]],
     frontier: _Frontier,
     settings: Settings,
     seen: set[str],
@@ -2607,8 +2611,10 @@ def _store_open_questions_chunk(
         conn, entries, frontier, settings, seen, departments=departments
     )
     return sum(
-        _insert_open_questions(conn, report, entity_ids, questions)
-        for (report, entity_ids), questions in zip(entries, chosen, strict=True)
+        _insert_open_questions(conn, report, entity_ids, source_ids, questions)
+        for (report, entity_ids), source_ids, questions in zip(
+            entries, sources, chosen, strict=True
+        )
     )
 
 
@@ -2694,18 +2700,44 @@ def _prepare_open_questions(
     ]
 
 
+def _shown_quote_sources(
+    cluster: dict[str, Any], quotes_by_entity: dict[str, list[tuple[Any, ...]]]
+) -> set[str]:
+    """The documents quoted in a topic's prompt, picked as ``_context_l0_lines`` does."""
+    rows = [q for eid in cluster["member_ids"] for q in quotes_by_entity.get(eid, ())]
+    return {item["source_id"] for item in _pick_quotes_from_rows(rows)}
+
+
+def _question_sources(
+    report: dict[str, Any], shown: Iterable[str], valid_sources: set[str]
+) -> list[str]:
+    """The documents a report's questions can come from (#2342).
+
+    Those its findings name and those its prompt showed: quotes for a topic,
+    the findings of the reports below for a department or the company. Not every
+    document of every member, thousands of them, or any withdrawal would hide
+    the question. The report itself follows those, and writing it again
+    replaces its questions.
+    """
+    return sorted((_cited(report.get("findings")) | set(shown)) & valid_sources)
+
+
 def _insert_open_questions(
     conn: psycopg.Connection,
     report: dict[str, Any],
     entity_ids: list[str],
+    source_ids: list[str],
     questions: list[tuple[str, dict[str, Any]]],
 ) -> int:
-    """Write one report's prepared questions; the caller commits."""
+    """Write one report's prepared questions; the caller commits.
+
+    ``source_ids`` (``_question_sources``) decide who is shown a question.
+    """
     for question, verdict in questions:
         conn.execute(
             "INSERT INTO cmap.open_question "
-            "(question, why, entity_ids, state, priority, suggested_person, department) "
-            "VALUES (%s, %s, %s, 'open', %s, %s, %s)",
+            "(question, why, entity_ids, state, priority, suggested_person, department, "
+            "source_ids) VALUES (%s, %s, %s, 'open', %s, %s, %s, %s::uuid[])",
             (
                 question,
                 report["title"],
@@ -2713,6 +2745,7 @@ def _insert_open_questions(
                 verdict["importance"],
                 verdict["person"] or None,
                 verdict["department"],
+                source_ids,
             ),
         )
     return len(questions)
@@ -2734,11 +2767,13 @@ def _refresh_open_questions(
     vetted again: answered or unimportant ones go, and each area keeps at most
     ``MAX_QUESTIONS_PER_AREA``. Contradiction gaps are independent of report
     areas and are vetted once an eligible evidence contributor is available.
-    A question the check could not judge stays as it is.
+    A question the check could not judge stays as it is, and so does a hidden
+    one of a kept area: its words are not sent to the model (#2342).
     """
+    shown_sql, _ = question_shown_sql("q")
     rows = conn.execute(
-        "SELECT id::text, question, entity_ids, starts_with(why, %s), skipped_by "
-        "FROM cmap.open_question "
+        "SELECT id::text, question, entity_ids, starts_with(why, %s), skipped_by, "
+        f"{shown_sql} FROM cmap.open_question q "
         "WHERE state = 'open' AND target_employee_id IS NULL AND created_at < %s "
         "ORDER BY created_at, id",
         (GAP_WHY_PREFIX, run_started),
@@ -2746,9 +2781,11 @@ def _refresh_open_questions(
     retire: list[str] = []
     areas: dict[tuple[frozenset[str], bool], list[tuple[str, str, list[str]]]] = {}
     gap_targets: dict[str, tuple[str | None, str | None, str]] = {}
-    for qid, question, ids, is_gap, skipped_by in rows:
+    for qid, question, ids, is_gap, skipped_by, shown in rows:
         entity_ids = [str(item) for item in (ids or [])]
         key = frozenset(entity_ids)
+        if not shown and (is_gap or key in kept_sets):
+            continue
         if is_gap:
             department, person, target = gap_target(conn, entity_ids, [])
             if target is None or target in {str(item) for item in skipped_by}:
@@ -3733,7 +3770,13 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                     }
                 )
                 open_questions = _insert_open_questions(
-                    conn, report, cluster["member_ids"], questions
+                    conn,
+                    report,
+                    cluster["member_ids"],
+                    _question_sources(
+                        report, _shown_quote_sources(cluster, quotes_by_entity), valid_sources
+                    ),
+                    questions,
                 )
                 # One commit per report and its questions: a withdrawn source or
                 # a restart costs only what is not yet committed (#1921).
@@ -3933,6 +3976,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 conn,
                 report,
                 member_ids,
+                _question_sources(
+                    report, (sid for c in available for sid in c["source_ids"]), valid_sources
+                ),
                 frontier,
                 cfg,
                 seen_questions,
@@ -4109,6 +4155,11 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                     conn,
                     company,
                     entity_ids,
+                    _question_sources(
+                        company,
+                        (sid for c in company_inputs for sid in c["source_ids"]),
+                        valid_sources,
+                    ),
                     frontier,
                     cfg,
                     seen_questions,

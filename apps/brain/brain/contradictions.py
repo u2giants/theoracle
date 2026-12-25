@@ -465,15 +465,16 @@ def gap_target(
 def question_shown_sql(
     alias: str, employee_id: str | None = None
 ) -> tuple[str, list[Any]]:
-    """True while this employee may still read both documents a question quotes (#2139).
+    """True while this employee may read every document a question came from (#2139).
 
-    A question from a disagreement whose documents are unknown is not shown;
-    questions from anything else are unaffected.
+    An empty list means they are not known, and hides the question from everyone
+    (#2342); so does no list on a question from a disagreement. No list on any
+    other question means it was not written from documents.
     """
     shown, params = written_from_visible_sql(alias, employee_id)
     return (
-        f"({alias}.source_ids IS NOT NULL "
-        f"OR NOT starts_with(COALESCE({alias}.why, ''), '{GAP_WHY_PREFIX}')) AND {shown}",
+        f"(cardinality({alias}.source_ids) > 0 OR {alias}.source_ids IS NULL "
+        f"AND NOT starts_with(COALESCE({alias}.why, ''), '{GAP_WHY_PREFIX}')) AND {shown}",
         params,
     )
 
@@ -498,8 +499,8 @@ def _write_gap(
         # A waiting question of unknown origin takes this conflict's reason with its
         # documents: the old reason may come from others.
         "UPDATE cmap.open_question SET "
-        "why = CASE WHEN source_ids IS NULL THEN %s ELSE why END, "
-        "source_ids = COALESCE(source_ids, %s::uuid[]) "
+        "why = CASE WHEN cardinality(source_ids) > 0 THEN why ELSE %s END, "
+        "source_ids = COALESCE(NULLIF(source_ids, '{}'), %s::uuid[]) "
         "WHERE state IN ('open', 'asked') "
         "AND lower(btrim(question)) = lower(btrim(%s)) RETURNING 1",
         (f"{GAP_WHY_PREFIX}{summary}", source_ids, question),
