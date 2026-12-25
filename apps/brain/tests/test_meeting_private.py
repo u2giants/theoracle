@@ -112,7 +112,8 @@ def test_only_a_checked_call_is_read(db: Any, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(private, "_asker", lambda _cfg: ask)
     monkeypatch.setattr(private.storage_mod, "get_storage", Storage)
     assert private.read_pending(get_settings()) == {"read": 1, "left_out": 2, "read_failed": 1}
-    assert private.read_pending(get_settings()) == {"read": 0, "left_out": 0, "read_failed": 0}
+    # Only the call that could not be judged is tried again, and it stays unread.
+    assert private.read_pending(get_settings()) == {"read": 0, "left_out": 0, "read_failed": 1}
 
     rows = {
         r[0]: r[1:]
