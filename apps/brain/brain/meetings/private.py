@@ -174,7 +174,8 @@ def _read(
             "WHERE new.id = %s AND old.id = %s",
             (source_id, old_id),
         )
-        retract_or_delete_source_data(conn, [old_id], replaced_by={old_id: source_id})
+        # No replaced_by: descriptions and reports written from the private talk go now.
+        retract_or_delete_source_data(conn, [old_id])
     insert_job(conn, "read_source", {"source_id": source_id})
     return True
 

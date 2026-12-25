@@ -160,7 +160,7 @@ def test_only_a_checked_call_is_read(db: Any, monkeypatch: pytest.MonkeyPatch) -
 def test_a_call_added_by_hand_is_hidden_then_checked_like_the_others(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from flow_seed import source
+    from flow_seed import entity, mention, source
 
     db.execute("DELETE FROM cmap.transcript_candidate")
     old = {ref: source(db, ref, "transcript", "2026-11-24") for ref in ("kept", "private")}
@@ -177,6 +177,9 @@ def test_a_call_added_by_hand_is_hidden_then_checked_like_the_others(
             "VALUES (%s, 'graph', %s, %s, 'ingested', %s, 'Bob has a bad knee.', now())",
             (ref, text, text, old[ref]),
         )
+    knee = entity(db, "send the art", "process")
+    mention(db, old["kept"], knee, "send the art", "process", "My knee hurts.")
+    db.execute("UPDATE cmap.entity SET description = 'Bob has a bad knee.' WHERE id = %s", (knee,))
     setup = Path(private.__file__).parents[1] / "sql" / "145_calls_before_the_private_check.sql"
     db.execute(setup.read_text(encoding="utf-8"))
     db.commit()
@@ -192,6 +195,10 @@ def test_a_call_added_by_hand_is_hidden_then_checked_like_the_others(
     monkeypatch.setattr(private, "_asker", lambda _cfg: _ask)
     monkeypatch.setattr(private.storage_mod, "get_storage", Storage)
     assert private.read_pending(get_settings()) == {"read": 1, "left_out": 1, "read_failed": 0}
+    # What was written from the private talk goes at once, not at the next rewrite.
+    assert db.execute("SELECT description FROM cmap.entity WHERE id = %s", (knee,)).fetchone() == (
+        None,
+    )
     # Both unfiltered copies are withdrawn, not deleted.
     assert db.execute(
         "SELECT count(*) FROM cmap.source WHERE id = ANY(%s::uuid[]) AND retracted_at IS NOT NULL",
