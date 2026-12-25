@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from brain.db import get_pool, insert_job
 from brain.intake import ingest, private_reports
 from brain.intake.private_talk import PrivateTalkError
 from brain.intake.retract import retract_or_delete_source_data
@@ -330,3 +331,62 @@ def test_a_text_written_while_the_model_answers_is_not_put_back(
     monkeypatch.setattr(private_reports, "stage_chat", slow)
     _run(db)
     assert _shown(db, report)[0] is None and _waiting(db) == 1
+
+
+def _closed_by_hand(db: Any, key: str, text: str) -> tuple[str, str]:
+    """A report on a conversation that was then closed without its reports blanked."""
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    source = _current(db, key)
+    report = _report(db, source, text, 0)
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false, "
+        "quarantine_reason = 'private_paper' WHERE id = %s",
+        (source,),
+    )
+    db.commit()
+    return report, source
+
+
+def _ask_closed_job(db: Any, write: bool) -> dict[str, Any]:
+    with get_pool().connection() as conn:
+        job = insert_job(conn, private_reports.KIND, {"closed": True, "write": write})
+        conn.commit()
+    private_reports.handle_check_held_reports(
+        {"id": job, "payload": {"closed": True, "write": write}}
+    )
+    db.commit()
+    return db.execute(
+        "SELECT payload->'closed_found' FROM cmap.job WHERE id = %s", (job,)
+    ).fetchone()[0]
+
+
+def test_already_closed_sources_are_counted_before_anything_changes(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, _source = _closed_by_hand(db, key, ORDINARY)
+    found = _ask_closed_job(db, write=False)
+    assert found == {"reports": 1, "sources": 1, "conversations": 1, "pieces": 1}
+    assert _shown(db, report)[0] == ORDINARY and _waiting(db) == 0 and judge == []
+
+
+@pytest.mark.parametrize("text,kept", [(ORDINARY, True), (RETOLD, False)])
+def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str],  # noqa: F811
+    text: str, kept: bool,
+) -> None:
+    key, _ = chat
+    report, source = _closed_by_hand(db, key, text)
+    _ask_closed_job(db, write=True)
+    shown, cleared = db.execute(
+        "SELECT report_md, cleared_ids::text[] FROM cmap.community WHERE id = %s", (report,)
+    ).fetchone()
+    assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
+    assert _waiting(db) == 0
+    if not kept:
+        assert shown is None
+        return
+    # It keeps the closed source in its list, and is not asked about it twice.
+    assert (shown, cleared) == (text, [source]) and _shown(db, report)[1] == [source]
+    assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == 1

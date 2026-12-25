@@ -30,6 +30,7 @@ from brain import ai_cost
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings
 from brain.db import get_pool, insert_job
+from brain.intake import private_talk
 from brain.intake.private_talk import (
     MONTHLY_USD,
     SEAT,
@@ -40,6 +41,7 @@ from brain.llm import is_billing_refusal, message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import split_sentences
+from brain.visibility import PRIVATE_PAPER
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +61,7 @@ STORED_USD = 130.0  # in all, for the conversations that were already stored
 EST_USD = 0.005  # one question, when the provider names no price
 
 
-def hold(conn: Any, replaced: Mapping[str, str]) -> None:
+def hold(conn: Any, replaced: Mapping[str, str], *, stored: bool | None = None) -> None:
     """Take off view every report resting on an old version in ``replaced``.
 
     Runs inside the withdrawal's transaction, before its other reports are
@@ -88,8 +90,8 @@ def hold(conn: Any, replaced: Mapping[str, str]) -> None:
         "ARRAY(SELECT x FROM unnest(c.source_ids) x WHERE NOT EXISTS (SELECT 1 "
         "FROM cmap.source s WHERE s.id = x AND s.visibility_scope = 'workspace' "
         "AND (s.retracted_at IS NULL OR x = ANY(%(old)s::uuid[])))), %(pairs)s::jsonb, "
-        "EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'cut_private_messages' "
-        "AND state = 'running') "
+        "COALESCE(%(stored)s, EXISTS (SELECT 1 FROM cmap.job "
+        "WHERE kind = 'cut_private_messages' AND state = 'running')) "
         "FROM cmap.community c WHERE c.report_md IS NOT NULL AND c.content_hash IS NOT NULL "
         "AND c.source_ids IS NOT NULL AND (c.source_ids && %(old)s::uuid[] "
         "OR c.rewrite_sources && %(old)s::uuid[]) "
@@ -102,7 +104,7 @@ def hold(conn: Any, replaced: Mapping[str, str]) -> None:
         "replaced = h.replaced || EXCLUDED.replaced, stored = EXCLUDED.stored, "
         "held_at = now() "
         "RETURNING 1",
-        {"old": old, "pairs": pairs},
+        {"old": old, "pairs": pairs, "stored": stored},
     ).fetchall()
     # The report's questions wait with it: citing a withdrawn version hides them.
     conn.execute(
@@ -133,19 +135,27 @@ def _final(replaced: Mapping[str, str]) -> dict[str, str]:
     return final
 
 
-def _said(conn: Any, source_id: str) -> tuple[str | None, list[tuple[str, str]]]:
-    """One stored version of a conversation: its title, and every sentence said."""
+def _turns(conn: Any, source_id: str) -> tuple[str | None, list[dict[str, Any]]]:
+    """One stored version of a conversation: its title and its messages."""
     title, path = conn.execute(
         "SELECT title, storage_path FROM cmap.source WHERE id = %s", (source_id,)
     ).fetchone()
     data = json.loads(storage_mod.get_storage().download(path))
-    turns = data["turns"] if isinstance(data, dict) else data
-    return title, [
+    return title, data["turns"] if isinstance(data, dict) else data
+
+
+def _sentences(turns: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    return [
         (str(turn.get("speaker")), sentence.strip())
         for turn in turns
         for line in (turn.get("text") or "").split("\n")
         for sentence in split_sentences(line)
     ]
+
+
+def _said(conn: Any, source_id: str) -> tuple[str | None, list[tuple[str, str]]]:
+    title, turns = _turns(conn, source_id)
+    return title, _sentences(turns)
 
 
 def removed_lines(conn: Any, old_ids: list[str], new_id: str) -> list[str]:
@@ -165,6 +175,66 @@ def removed_lines(conn: Any, old_ids: list[str], new_id: str) -> list[str]:
             if (speaker, sentence) not in kept:
                 gone[f"{speaker}: {sentence}"] = None
     return list(gone)
+
+
+# Written reports resting on a source closed as private and never asked about it.
+_CLOSED_SQL = (
+    "SELECT c.id::text, s.id::text, s.kind, length(c.report_md) FROM cmap.community c "
+    "CROSS JOIN LATERAL unnest(c.source_ids) x JOIN cmap.source s ON s.id = x "
+    "WHERE c.report_md IS NOT NULL AND c.content_hash IS NOT NULL "
+    "AND s.retracted_at IS NULL AND s.visibility_scope <> 'workspace' "
+    "AND s.quarantine_reason = %s AND NOT s.id = ANY(COALESCE(c.cleared_ids, '{}'))"
+)
+
+
+def ask_closed(conn: Any, write: bool) -> dict[str, int]:
+    """Count the reports resting on sources already closed; with ``write``, hold them.
+
+    For conversations and files closed without the reports being blanked. Each
+    report then waits for the same check as after a cut. The caller commits.
+    """
+    rows = conn.execute(_CLOSED_SQL, (PRIVATE_PAPER,)).fetchall()
+    reports = {report: chars for report, _, _, chars in rows}
+    sources = {source: kind for _, source, kind, _ in rows}
+    found = {
+        "reports": len(reports),
+        "sources": len(sources),
+        "conversations": sum(kind == "transcript" for kind in sources.values()),
+        "pieces": sum(chars // PIECE_CHARS + 1 for chars in reports.values()),
+    }
+    if write and sources:
+        hold(conn, {source: source for source in sources}, stored=True)
+    return found
+
+
+def _private_lines(conn: Any, source_id: str) -> list[str]:
+    """What is private in a source that is closed and has no cut version.
+
+    For a conversation, the lines the filter would cut; for a file, all of it.
+    Raises when that cannot be told.
+    """
+    kind, origin = conn.execute(
+        "SELECT kind, origin FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()
+    if kind == "transcript" and origin in private_talk.ORIGINS:
+        title, turns = _turns(conn, source_id)
+        whole = private_talk.with_title(turns, title)
+        result = private_talk.drop_private(conn, whole, origin)
+        if result is None:
+            raise private_talk.PrivateTalkError("this month's money is spent")
+        kept = set(_sentences(result.turns))
+        return [f"{who}: {said}" for who, said in _sentences(whole) if (who, said) not in kept]
+    text = conn.execute(
+        "SELECT string_agg(text, chr(10) ORDER BY ordinal) FROM cmap.chunk WHERE source_id = %s",
+        (source_id,),
+    ).fetchone()[0]
+    if not text:
+        raise private_talk.PrivateTalkError("the closed file has no text to ask about")
+    return [
+        f"File: {sentence.strip()}"
+        for line in text.split("\n")
+        for sentence in split_sentences(line)
+    ]
 
 
 def _plain(text: str) -> str:
@@ -295,7 +365,9 @@ def _text(conn: Any, community_id: str) -> str:
     )
 
 
-def _put_back(conn: Any, community_id: str, replaced: Mapping[str, str]) -> bool:
+def _put_back(
+    conn: Any, community_id: str, replaced: Mapping[str, str], asked_closed: set[str]
+) -> bool:
     """Show the held text again, citing the cut versions; False if it may not be.
 
     Not when a source was withdrawn or closed for another reason meanwhile.
@@ -325,7 +397,7 @@ def _put_back(conn: Any, community_id: str, replaced: Mapping[str, str]) -> bool
         "UPDATE cmap.community c SET title = h.title, report_md = h.report_md, "
         "findings = h.findings, content_hash = h.content_hash, incomplete = h.incomplete, "
         "rewrite_sources = h.rewrite_sources, source_ids = h.source_ids, "
-        "entity_ids = h.entity_ids, "
+        "entity_ids = h.entity_ids, cleared_ids = %s::uuid[], "
         # A department has one row for ever, so it rejoins the current map.
         # A topic or company row may have been replaced meanwhile: it stays.
         "graph_version = CASE WHEN c.level = 1 THEN GREATEST(c.graph_version, "
@@ -333,7 +405,7 @@ def _put_back(conn: Any, community_id: str, replaced: Mapping[str, str]) -> bool
         "FROM cmap.held_report h WHERE h.community_id = c.id AND c.id = %s "
         # Blank or a stand-in: a build that wrote the row since keeps its text.
         "AND c.content_hash IS NULL RETURNING h.entity_ids, h.title",
-        (community_id,),
+        (sorted(asked_closed & lineage) or None, community_id),
     ).fetchone()
     if restored is None:
         return False
@@ -369,12 +441,26 @@ def _check(cfg: Settings, community_id: str) -> str:
     rests_on = set(source_ids) | set(rewrite or [])
     # Each cut conversation the report used, by its last version.
     targets = {new for old, new in final.items() if old in rests_on}
+    closed: set[str] = set()
     try:
         lines: dict[str, None] = {}
         with get_pool().connection() as conn:
+            closed = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+                    "AND visibility_scope <> 'workspace'",
+                    (sorted(targets),),
+                ).fetchall()
+            }
             for target in sorted(targets):
-                old_ids = sorted(old for old, new in final.items() if new == target)
-                lines.update(dict.fromkeys(removed_lines(conn, old_ids, target)))
+                old_ids = sorted(
+                    old for old, new in final.items() if new == target and old != target
+                )
+                if old_ids:
+                    lines.update(dict.fromkeys(removed_lines(conn, old_ids, target)))
+                if target in closed:
+                    lines.update(dict.fromkeys(_private_lines(conn, target)))
             report = _text(conn, community_id)
         # No connection is held while the model answers: the job pool is shared.
         clean = bool(targets) and _clean(cfg, report, list(lines), stored)
@@ -391,19 +477,39 @@ def _check(cfg: Settings, community_id: str) -> str:
         # Cut again, or another text held, while we asked: the next run asks anew.
         if held[:3] != (replaced, content_hash, text_hash):
             return "again"
-        put_back = clean and _put_back(conn, community_id, replaced)
+        put_back = clean and _put_back(conn, community_id, replaced, closed)
         conn.execute("DELETE FROM cmap.held_report WHERE community_id = %s", (community_id,))
     return "kept" if put_back else "blank"
 
 
 def handle_check_held_reports(job: dict[str, Any]) -> None:
-    """Ask every waiting report about all the lines removed from what it read."""
+    """Ask every waiting report about all the lines removed from what it read.
+
+    With payload ``closed``, first count the reports resting on sources already
+    closed; with ``write`` too, hold them and ask.
+    """
     cfg = get_settings()
+    payload = job.get("payload") or {}
+    if payload.get("closed"):
+        write = bool(payload.get("write"))
+        with get_pool().connection() as conn:
+            found = ask_closed(conn, write)
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
+                (Json({"closed_found": found}), job["id"]),
+            )
+            conn.commit()
+        logger.info("%s: closed %s", KIND, found)
+        if not write:
+            return
     with get_pool().connection() as conn:
         waiting = [
             r[0]
             for r in conn.execute(
-                "SELECT community_id::text FROM cmap.held_report ORDER BY held_at, community_id"
+                "SELECT community_id::text FROM cmap.held_report h ORDER BY "
+                "EXISTS (SELECT 1 FROM unnest(h.closed) x WHERE "
+                "strpos(COALESCE(h.findings::text, ''), x::text) > 0) DESC, "
+                "held_at, community_id"
             ).fetchall()
         ]
     with ThreadPoolExecutor(THREADS) as pool:

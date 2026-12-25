@@ -18,3 +18,7 @@ CREATE TABLE IF NOT EXISTS cmap.held_report (
   held_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE cmap.held_report ENABLE ROW LEVEL SECURITY;
+
+-- Sources closed to the company that this text was asked about and does not
+-- carry. They stay in source_ids, so it is still known what the text rests on.
+ALTER TABLE cmap.community ADD COLUMN IF NOT EXISTS cleared_ids uuid[];
