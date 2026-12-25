@@ -366,6 +366,25 @@ def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
     return [dict(zip(cols, r, strict=True)) for r in rows]
 
 
+def _without_erased_quotes(
+    conn: Any, origin: str, key: str, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """A quote may repeat an erased email (#2408): keep only each reply's own text.
+
+    Returns copies. The stored messages keep their history.
+    """
+    erased = origin == "email" and conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM cmap.intake_item WHERE origin = 'email' "
+        "AND thread_key = %s AND withdrawal_reason = 'mandatory_erasure')",
+        (key,),
+    ).fetchone()[0]
+    if not erased:
+        return rows
+    return [
+        {**r, "raw": {k: v for k, v in (r["raw"] or {}).items() if k != "body"}} for r in rows
+    ]
+
+
 def _strip_stored(conn: Any, rows: list[dict[str, Any]]) -> None:
     """Take passwords out of messages stored before collection did it.
 
@@ -497,7 +516,7 @@ def ingest_thread(
         return "empty", 0
     if messages:
         _strip_stored(conn, rows)
-    turns = _turns(rows, origin, now)
+    turns = _turns(_without_erased_quotes(conn, origin, key, rows), origin, now)
     rendered = json.dumps(turns, ensure_ascii=False, indent=0)
     data = rendered.encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()

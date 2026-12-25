@@ -120,6 +120,7 @@ def test_ingest_rejects_a_retracted_hash_without_item_retraction(
     conn = Mock()
     conn.execute.return_value.fetchone.side_effect = [
         ("kept", None),
+        (False,),  # no erased email in the conversation
         ("old-source", "full", True, "read", NOW),
         (False,),
         (False,),
@@ -139,6 +140,7 @@ def test_ingest_reassembles_without_deleting_the_retracted_version(
     conn = Mock()
     conn.execute.return_value.fetchone.side_effect = [
         ("kept", "latest-source"),
+        (False,),  # no erased email in the conversation
         ("earlier-source", "full", True, "read", NOW),
         (True,),
         None,
@@ -880,7 +882,7 @@ def test_never_ingested_kept_threads_come_first(db: Any) -> None:
 
 def test_forwarded_history_counts_toward_spend(monkeypatch: pytest.MonkeyPatch) -> None:
     conn = Mock()
-    conn.execute.return_value.fetchone.side_effect = [("kept", None), None]
+    conn.execute.return_value.fetchone.side_effect = [("kept", None), (False,), None]
     raw = {"body": {"content": "FYI\nFrom: Buyer\nSent: Monday\n" + "approved " * 900}}
     monkeypatch.setattr(ingest, "_items", lambda *_: [row("FYI", 0, raw=raw)])
     monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
