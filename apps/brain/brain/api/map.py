@@ -26,6 +26,7 @@ from brain.contradictions import (
 )
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.flow_understanding import load_main_flows
+from brain.function_assign import entity_counts
 from brain.gaps import load_coverage
 from brain.graph.communities import _split_report_md
 from brain.graph.project import _load_edges
@@ -226,58 +227,27 @@ def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
     }
 
 
-def _function_counts(conn: Any) -> dict[str, dict[str, int]]:
+def _function_counts(
+    conn: Any, issues: dict[str, list[dict[str, str]]]
+) -> dict[str, dict[str, int]]:
     """Per function: assigned entities (split into processes and people),
-    assigned sources, open conflicts (D3) and open gaps (D3's ``department``
-    column carries the function name). Conflicts count only when both documents
-    are open to every employee (#2081)."""
-    vis_a_sql, vis_a_params = source_visible_sql("sa")
-    vis_b_sql, vis_b_params = source_visible_sql("sb")
-    shown_sql, shown_params = question_shown_sql("q")
+    assigned sources, open conflicts (D3) and open gaps, both from ``issues``."""
     counts: dict[str, dict[str, int]] = {}
-    for row in conn.execute(
-        "SELECT ef.function_id::text, count(*), "
-        "count(*) FILTER (WHERE e.entity_type = 'Process'), "
-        "count(*) FILTER (WHERE e.entity_type = ANY(%s)) "
-        "FROM cmap.entity_function ef JOIN cmap.entity e ON e.id = ef.entity_id "
-        "GROUP BY 1",
-        (list(FUNCTION_PEOPLE_TYPES),),
+    for function_id, stored in conn.execute(
+        "SELECT id::text, entity_counts FROM cmap.function WHERE active"
     ).fetchall():
-        counts[str(row[0])] = {
-            "entities": int(row[1]),
-            "processes": int(row[2]),
-            "people": int(row[3]),
-        }
+        if stored is None:  # no roll-up has finished yet
+            counts = entity_counts(conn)
+            break
+        counts[function_id] = stored
     for row in conn.execute(
         "SELECT function_id::text, count(*) FROM cmap.source_function GROUP BY 1"
     ).fetchall():
         counts.setdefault(str(row[0]), {})["sources"] = int(row[1])
-    for row in conn.execute(
-        "SELECT f.id::text, count(*) FROM cmap.open_question q "
-        "JOIN cmap.function f ON f.name = q.department "
-        f"WHERE q.state IN ('open', 'asked') AND {shown_sql} GROUP BY 1",
-        shown_params,
-    ).fetchall():
-        counts.setdefault(str(row[0]), {})["gaps"] = int(row[1])
-    for row in conn.execute(
-        "SELECT pick.function_id::text, count(*) FROM cmap.contradiction ct "
-        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
-        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
-        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
-        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
-        f"JOIN cmap.source sa ON sa.id = ca.source_id AND {vis_a_sql} "
-        f"JOIN cmap.source sb ON sb.id = cb.source_id AND {vis_b_sql} "
-        "JOIN LATERAL ("
-        "  SELECT ef.function_id FROM cmap.relation r "
-        "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-        "  JOIN cmap.entity_function ef ON ef.entity_id = m.entity_id "
-        "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
-        "  GROUP BY ef.function_id ORDER BY sum(ef.weight) DESC LIMIT 1"
-        ") pick ON TRUE "
-        "WHERE ct.status = 'open' AND ct.kind = ANY(%s) GROUP BY 1",
-        [*vis_a_params, *vis_b_params, list(CONFLICT_KINDS)],
-    ).fetchall():
-        counts.setdefault(str(row[0]), {})["contradictions"] = int(row[1])
+    for function_id, lines in issues.items():
+        card = counts.setdefault(function_id, {})
+        card["contradictions"] = sum(line["kind"] == "contradiction" for line in lines)
+        card["gaps"] = sum(line["kind"] == "gap" for line in lines)
     return counts
 
 
@@ -348,8 +318,8 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
             "WHERE f.active ORDER BY f.sort, f.name",
             (version if version is not None else -1,),
         ).fetchall()
-        counts = _function_counts(conn)
         issues = _function_issues(conn)
+        counts = _function_counts(conn, issues)
         scores = {c["function_id"]: c["score"] for c in load_coverage(conn)}
     cards: list[dict[str, Any]] = []
     for function_id, key, name, description, report_id, report_md in rows:
