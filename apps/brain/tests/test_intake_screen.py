@@ -360,7 +360,10 @@ def test_unreadable_file_blanks_nothing(db: Any, data: bytes) -> None:
 @pytest.mark.parametrize(
     ("code", "body", "status"),
     [
-        (404, {}, 404),
+        (404, {}, None),
+        (404, None, None),
+        (404, {"statusCode": "404", "message": "Route GET:/x not found"}, None),
+        (404, {"message": "Object not found"}, 404),
         (400, {"statusCode": "404", "message": "Object not found"}, 404),
         (400, {"statusCode": "404", "message": "Bucket not found"}, None),
         (400, {"statusCode": "400", "message": "bad"}, 400),
