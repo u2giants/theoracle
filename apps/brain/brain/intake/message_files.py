@@ -1267,17 +1267,28 @@ def capture_message(  # noqa: C901 - over the limit before the check existed
         if not note_gap(whole, GAP_FETCH) or counts["retry"]:
             return counts
     new_named = False
-    unread = origin == "email" and any(ref.gap is None for ref in refs or [])
-    held, mail_text = _mail_gate(conn, item_id, message_ref, raw) if unread else (set(), None)
-    mail_gap = None
-    if unread and mail_text is None:
-        mail_gap = GAP_UNJUDGED
-    elif unread and mail_text != email_files.READ:
-        mail_gap = f"{GAP_NOT_RELEVANT}:{mail_text}"[:80]
+    held: set[str] = set()
+    answers: dict[str, str] = {}
+    if origin == "email" and refs:
+        held, text = _mail_context(conn, item_id, message_ref, raw)
+        # Check before storing anything so an outage cannot interrupt a partial capture.
+        for ref in refs:
+            if ref.gap is not None:
+                continue
+            verdict = email_files.judge_file(text, ref.name if len(refs) > 1 else None)
+            if verdict is None:
+                if ref.file_ref not in held:
+                    note_gap(ref, GAP_UNJUDGED)
+                raise email_files.JudgeUnavailableError("email attachment check")
+            answers[ref.file_ref] = verdict[1]
     for ref in refs or []:
         gap = ref.gap
-        if gap is None and ref.file_ref not in held:
-            gap = mail_gap
+        mail_text = answers.get(ref.file_ref)
+        if origin == "email" and gap is None and mail_text != email_files.READ:
+            if ref.file_ref in held:
+                counts["skipped"] += 1
+                continue  # preserve the stored copy without fetching it again
+            gap = f"{GAP_NOT_RELEVANT}:{mail_text}"[:80]
         name, data = "", b""
         if gap is None:
             try:
@@ -1317,9 +1328,6 @@ def capture_message(  # noqa: C901 - over the limit before the check existed
         counts["ready"] += 1
         counts["passages"] += out["passages"]
         new_named |= out["new"] and ref.surface in ("attachment", "reference", "link")
-    if mail_gap == GAP_UNJUDGED and counts["retry"]:
-        # Stop the sweep: an outage then costs one email one attempt, not all of them.
-        raise email_files.JudgeUnavailableError("email attachment check")
     thread = _lock_message(conn, origin, message_ref)
     if thread is None:
         conn.commit()
@@ -1360,10 +1368,10 @@ def capture_message(  # noqa: C901 - over the limit before the check existed
     return counts
 
 
-def _mail_gate(
+def _mail_context(
     conn: Any, item_id: str, message_ref: str, raw: dict[str, Any] | None
-) -> tuple[set[str], str | None]:
-    """Files already read from this email, and the check's answer about its text."""
+) -> tuple[set[str], str]:
+    """Stored files and the sender's text for individual file checks."""
     held = {
         r[0]
         for r in conn.execute(
@@ -1376,8 +1384,7 @@ def _mail_gate(
         "SELECT body_text FROM cmap.intake_item WHERE id = %s::uuid", (item_id,)
     ).fetchone()
     conn.commit()  # no open transaction while the model answers
-    verdict = email_files.judge(email_files.email_text(body[0] if body else None, raw))
-    return held, verdict[1] if verdict else None
+    return held, email_files.email_text(body[0] if body else None, raw)
 
 
 def _judge_link(
