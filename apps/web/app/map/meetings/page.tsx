@@ -1,4 +1,5 @@
 import { requireAdmin } from '@/lib/auth-guard';
+import { CommitmentsClient } from './_components/commitments-client';
 import { MeetingsClient } from './_components/meetings-client';
 
 export const dynamic = 'force-dynamic';
@@ -15,6 +16,7 @@ export default async function MapMeetingsPage() {
           too much private talk is left out, and nobody can open a transcript.
         </p>
       </div>
+      <CommitmentsClient />
       <MeetingsClient />
     </main>
   );

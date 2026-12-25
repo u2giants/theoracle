@@ -834,6 +834,23 @@ def seed_flow(db: Any, function_id: str) -> dict[str, Any]:
     return {"flow_id": flow["id"]}
 
 
+def seed_meetings(db: Any) -> None:
+    """One call Oracle left out, and two to-dos from another one."""
+    db.execute("TRUNCATE cmap.transcript_candidate, cmap.commitment")
+    db.execute(
+        "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, title, raw_text, "
+        "summary, state, error, meeting_at) VALUES ('e2e', 'graph', 'Teams call', 'x', "
+        "'A private summary.', 'skipped', 'Left out: too much private talk', '2026-12-01')"
+    )
+    db.execute(
+        "INSERT INTO cmap.commitment (source_id, owner_name, what, due_on, quote, said_on) "
+        "SELECT s.id, v.* FROM (SELECT id FROM cmap.source ORDER BY created_at LIMIT 1) s, "
+        "(VALUES ('Ann', 'Send the spring line sheet', DATE '2026-12-04', 'q', DATE '2026-12-01'),"
+        " ('', 'Check the case pack', NULL, 'q', DATE '2026-12-01')) v"
+    )
+    db.commit()
+
+
 def main() -> None:
     """Seed the database in ``DATABASE_URL`` (never the shared test DB)."""
     import psycopg
@@ -864,6 +881,7 @@ def main() -> None:
         ids.update(seed_flow(db, ids["licensing_function_id"]))
         ids.update(seed_restricted_source(db))
         ids.update(seed_translations(db, ids))
+        seed_meetings(db)
     print(json.dumps(ids))
 
 
