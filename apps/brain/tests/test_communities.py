@@ -22,6 +22,7 @@ from test_flat import PDF_FIXTURE, TRANSCRIPT_FIXTURE, _seed_fixture, _seed_text
 from test_project import _entity, _mention, _relation, _seed_approval_map
 from test_resolve import _fake as _fake_resolve
 
+from brain import db as db_mod
 from brain.config import get_settings
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
@@ -2255,3 +2256,34 @@ def test_two_loads_at_once_read_each_vector_once(
     for thread in threads:
         thread.join()
     assert len(read) == len(set(read)) == 2
+
+
+def test_a_report_build_reads_with_the_long_limit(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: a lookup by id passed the role's 2 minutes under load and ended the build."""
+    _fake(monkeypatch)
+    _seed_approval_map(db)
+    db.commit()
+    run_project()
+    limits: list[str] = []
+    real = communities_mod._area_people_bulk
+
+    def spy(conn: Any, entity_ids: list[str]) -> Any:
+        limits.append(conn.execute("SHOW statement_timeout").fetchone()[0])
+        return real(conn, entity_ids)
+
+    monkeypatch.setattr(communities_mod, "_area_people_bulk", spy)
+    run_communities()
+    assert limits and set(limits) == {"20min"}
+
+
+def test_the_pool_takes_the_long_limit_back(db: Any) -> None:
+    with db_mod.get_pool().connection() as conn:
+        usual = conn.execute("SHOW statement_timeout").fetchone()[0]
+        conn.execute("SET statement_timeout = '20min'")
+        conn.commit()
+        conn.limits_set = True
+        db_mod._restore_session(conn)
+        assert conn.execute("SHOW statement_timeout").fetchone()[0] == usual
+

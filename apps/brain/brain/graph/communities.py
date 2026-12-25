@@ -3332,33 +3332,32 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             conn.commit()
             return True
 
+        # For the whole build: under load even a lookup by id passed the role's
+        # 2 minutes and ended it (#1921). The pool resets it on return.
+        conn.execute(f"SET statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
+        conn.commit()
+        conn.limits_set = True
         run_started = conn.execute("SELECT now()").fetchone()[0]
         graph_version = int(
             conn.execute(
                 "SELECT COALESCE(MAX(version), 0) FROM cmap.graph_version"
             ).fetchone()[0]
         )
-        conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
         _repair_reports(conn)
         conn.commit()
         source_texts = SourceTexts()
         _reword_stored(conn, source_texts, cfg, stats)
-        def _end_read() -> None:
-            # Each statement already sees its own moment (read committed), so
-            # nothing needs one transaction. An open one holds up index builds
-            # and vacuum for as long as the grouping runs (#1921).
-            conn.commit()
-            # The bulk reads pass the role's 2-minute limit under load (#1921).
-            conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
-
-        _end_read()
+        # Each statement already sees its own moment (read committed), so the
+        # build ends its transaction between the large reads: an open one holds
+        # up index builds and vacuum for as long as the grouping runs (#1921).
+        conn.commit()
         nodes = _load_entities(conn)
         if not nodes:
             stats.update(frontier.usage)
             return stats
-        _end_read()
+        conn.commit()
         edges = _load_edges(conn)
-        _end_read()
+        conn.commit()
         # What a finding may cite, and the wider set a stored report may rest on.
         source_rows = conn.execute(
             f"SELECT s.id, s.map_eligible FROM cmap.source s WHERE {TRACKED_SOURCE_SQL}"
@@ -3367,9 +3366,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         tracked_sources = {str(row[0]) for row in source_rows}
         entity_ids = [node["id"] for node in nodes]
         cluster_edges = _clustering_edges(edges)
-        _end_read()
+        conn.commit()
         entity_sources = _entity_sources(conn)
-        _end_read()
+        conn.commit()
         names = {node["id"]: node["name"] for node in nodes}
         function_names = _function_names(conn)
         hash_index = _load_content_hash_index(conn)
@@ -3439,7 +3438,6 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         if saved is None:
             _save_clusters(conn, graph_version, clusters)
             conn.commit()
-            conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
         disagreements_by_entity = _load_disagreements_by_entity(conn)
         hash_index.disagreements = disagreements_by_entity
         for cluster in clusters:
