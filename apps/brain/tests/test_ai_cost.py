@@ -154,6 +154,16 @@ def test_the_job_name_is_not_part_of_the_request_sent() -> None:
     assert llm_batch._request_hash("gpt-6-luna", one) == llm_batch._request_hash("gpt-6-luna", two)
 
 
+def test_a_batch_read_twice_is_counted_once(db: Any) -> None:
+    items = [llm_batch.BatchItem("a", "p json", stage="relations_messages")]
+    rows = [{"custom_id": "a", "response": {"body": {"usage": {"input_tokens": 10}}}}]
+    llm_batch._remember_batch("batch_1", "gpt-6-luna", items)
+    llm_batch._forget_batch("batch_1", "gpt-6-luna", items, rows)
+    llm_batch._forget_batch("batch_1", "gpt-6-luna", items, rows)
+    ((key, total),) = ai_cost._totals.items()
+    assert (key.stage, total.calls) == ("relations_messages", 1)
+
+
 def test_failed_save_is_kept_and_saved_once_later(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     _record(_reply())
 

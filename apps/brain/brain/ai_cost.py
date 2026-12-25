@@ -17,6 +17,7 @@ import math
 import re
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, fields
 from datetime import date, datetime
 from typing import Any
@@ -144,7 +145,7 @@ def record(*, stage: str, model: str, provider: str, data: Any, batch: bool = Fa
         logger.warning("AI cost not recorded", exc_info=True)
 
 
-def record_batch_rows(rows: list[dict[str, Any]], *, model: str, stage: str) -> None:
+def record_batch_rows(rows: Iterable[Any], *, model: str, stage: str) -> None:
     """Count the answered lines of one finished OpenAI batch file. Never raises."""
     for row in rows:
         response = row.get("response") if isinstance(row, dict) else None

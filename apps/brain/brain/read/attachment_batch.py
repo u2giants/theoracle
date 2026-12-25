@@ -281,10 +281,10 @@ class AttachmentBatch:
                     unsuccessful.append(key)
             # Commit page results before deleting files, so retries never repay for these pages.
             active = self._save({"results": results})
-            if active:
-                ai_cost.record_batch_rows(
-                    rows, model=attachment_model(self.settings), stage="vision"
-                )
+            # Saved once: a lost claim raised above, so a second reader never gets here.
+            ai_cost.record_batch_rows(
+                rows, model=attachment_model(self.settings), stage="vision"
+            )
             for file_id in (pending["file"], *files):
                 if file_id:
                     try:

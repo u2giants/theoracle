@@ -674,22 +674,33 @@ def _remember_batch(batch_id: str, model: str, items: Sequence[BatchItem]) -> No
         logger.warning("could not record OpenAI batch %s for resume", batch_id)
 
 
-def _forget_batch(batch_id: str, model: str, items: Sequence[BatchItem]) -> int:
-    """Drop this call's rows for ``batch_id``; return rows other callers still hold."""
+def _forget_batch(
+    batch_id: str,
+    model: str,
+    items: Sequence[BatchItem],
+    answers: Sequence[dict[str, Any]] = (),
+) -> int:
+    """Drop this call's rows for ``batch_id``; return rows other callers still hold.
+
+    A batch can be read again by a retry or a second worker. Only the caller that
+    removes the rows counts the cost of ``answers``, so it is counted once.
+    """
     try:
         from brain.db import get_pool  # noqa: PLC0415
 
         with get_pool().connection() as conn:
-            conn.execute(
+            settled = conn.execute(
                 "DELETE FROM cmap.openai_batch_item "
                 "WHERE batch_id = %s AND request_hash = ANY(%s)",
                 (batch_id, [_request_hash(model, item) for item in items]),
-            )
+            ).rowcount
             row = conn.execute(
                 "SELECT count(*) FROM cmap.openai_batch_item WHERE batch_id = %s",
                 (batch_id,),
             ).fetchone()
             conn.commit()
+        if settled:
+            ai_cost.record_batch_rows(answers, model=model, stage=items[0].stage)
         return int(row[0]) if row else 0
     except Exception:  # noqa: BLE001
         logger.warning("could not clear OpenAI batch %s resume rows", batch_id)
@@ -1054,6 +1065,7 @@ def _submit_and_wait_one(  # noqa: C901 - over the limit before the check existe
     batch_id: str | None = None
     expected_set = set(expected_ids)
     uncollected = False
+    output_rows: list[dict[str, Any]] = []
     try:
         if resume is not None:
             batch_data = resume
@@ -1314,7 +1326,6 @@ def _submit_and_wait_one(  # noqa: C901 - over the limit before the check existe
             output_rows = [r for r in output_rows if r.get("custom_id") in expected_set]
             error_rows = [r for r in error_rows if r.get("custom_id") in expected_set]
 
-        ai_cost.record_batch_rows(output_rows, model=model, stage=items[0].stage)
         if not salvaged_incomplete:
             return reconcile_batch_results(
                 expected_ids, output_rows, error_rows, parse=parse
@@ -1364,7 +1375,7 @@ def _submit_and_wait_one(  # noqa: C901 - over the limit before the check existe
         # Keep the files while another caller still waits on this batch, or when
         # the download failed: the retry collects these paid answers (#1066).
         if uncollected or (
-            batch_id is not None and _forget_batch(batch_id, model, items) > 0
+            batch_id is not None and _forget_batch(batch_id, model, items, output_rows) > 0
         ):
             input_file_id = output_file_id = error_file_id = None
         for fid in (input_file_id, output_file_id, error_file_id):
