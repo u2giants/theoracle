@@ -4,6 +4,9 @@ Marking a recommendation as done schedules checks after 30, 60 and 90 days.
 Each check compares equal periods before and after that day. It counts only
 sources of the linked weak point, by the day they are about, never by the day
 Oracle read them. Too little evidence gives "unknown", never a guess.
+
+When a stored number is linked (#520 J3), it decides instead: whole months
+before against whole months after, leaving out the month of the change itself.
 """
 
 from __future__ import annotations
@@ -14,11 +17,13 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.db import LIVE_SOURCE_SQL, get_pool
+from brain.metrics import load_metrics, month_name, monthly, plain
 from brain.visibility import written_from_visible_sql
 
 CHECK_DAYS = (30, 60, 90)
 MIN_EVIDENCE = 4  # sources in both periods together
 CLEAR_CHANGE = 0.3  # share by which the count must move to mean anything
+CLEAR_NUMBER_CHANGE = 0.05  # the same for a stored number, which is not a sample
 
 
 def card_shown_sql(alias: str, employee_id: str | None = None) -> tuple[str, list[Any]]:
@@ -115,20 +120,80 @@ def _evidence(
     return "same", said, counts
 
 
+def _span(months: list[tuple[str, float]]) -> str:
+    first, last = month_name(months[0][0]), month_name(months[-1][0])
+    return first if first == last else f"{first} to {last}"
+
+
+def _number(
+    metric: dict[str, Any], implemented_at: datetime, days: int
+) -> tuple[str, str, dict[str, Any]]:
+    """Verdict, sentence and values from the linked number."""
+    changed = implemented_at.strftime("%Y-%m")
+    count = max(days // 30, 1)
+    months = monthly(metric)
+    before = [m for m in months if m[0] < changed][-count:]
+    after = [m for m in months if m[0] > changed][:count]
+    if not before or not after:
+        side = "after" if before else "before"
+        return "unknown", f"{metric['name']} has no whole month {side} the change yet.", {}
+    old, new = (sum(v for _p, v in side) / len(side) for side in (before, after))
+    said = (
+        f"{metric['name']} averaged {plain(old)} {metric['unit']} in {_span(before)} and "
+        f"{plain(new)} in {_span(after)}, according to {metric['source_system']}."
+    )
+    values = {
+        "number": {
+            "metric": metric["key"], "unit": metric["unit"],
+            "before": round(old, 2), "after": round(new, 2),
+            "months_before": [p for p, _v in before], "months_after": [p for p, _v in after],
+        }
+    }
+    if metric["better"] is None:
+        return "unknown", said, values
+    if abs(new - old) <= abs(old) * CLEAR_NUMBER_CHANGE:
+        return "same", said, values
+    return "better" if (new < old) == (metric["better"] == "lower") else "worse", said, values
+
+
+def recent_results(conn: Any, hours: int = 24) -> list[dict[str, Any]]:
+    """Checks finished lately, for the daily summary, which everyone shares."""
+    shown_sql, _ = card_shown_sql("r")
+    rows = conn.execute(
+        "SELECT r.id::text, r.problem, c.after_days, c.verdict, c.summary, r.source_ids::text[] "
+        "FROM cmap.recommendation_check c JOIN cmap.recommendation r ON r.id = c.recommendation_id "
+        f"WHERE {shown_sql} AND c.checked_at > now() - make_interval(hours => %s) ORDER BY c.checked_at, c.after_days",
+        (hours,),
+    ).fetchall()
+    return [
+        {
+            "type": "recommendation_result", "id": r[0], "verdict": r[3],
+            "text": f"{r[1]} After {r[2]} days: {r[3]}. {r[4]}", "source_ids": r[5],
+        }
+        for r in rows
+    ]
+
+
 def run_due_checks(now: datetime | None = None) -> dict[str, int]:
     """Run every check that is due and write the result on the recommendation."""
     now = now or datetime.now(UTC)
     with get_pool().connection() as conn:
         due = conn.execute(
             "SELECT c.id::text, c.after_days, r.id::text, r.status, r.insight_id::text, "
-            "r.implemented_at FROM cmap.recommendation_check c "
+            "r.implemented_at, r.metric_id::text FROM cmap.recommendation_check c "
             "JOIN cmap.recommendation r ON r.id = c.recommendation_id "
             "WHERE c.checked_at IS NULL AND c.due_at <= %s AND r.implemented_at IS NOT NULL "
             "ORDER BY c.due_at, c.after_days",
             (now,),
         ).fetchall()
-        for check_id, days, rec_id, status, insight_id, implemented_at in due:
+        metrics = {m["id"]: m for m in load_metrics(conn)} if due else {}
+        for check_id, days, rec_id, status, insight_id, implemented_at, metric_id in due:
             verdict, summary, measured = _evidence(conn, insight_id, implemented_at, days)
+            if metric_id in metrics:
+                told, number_said, values = _number(metrics[metric_id], implemented_at, days)
+                verdict = told if values else verdict
+                summary = f"{number_said} {summary}" if measured else number_said
+                measured = {**values, **measured}
             conn.execute(
                 "UPDATE cmap.recommendation_check SET checked_at = %s, verdict = %s, "
                 "summary = %s, measured = %s WHERE id = %s",

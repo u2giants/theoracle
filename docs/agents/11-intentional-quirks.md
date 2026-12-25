@@ -346,7 +346,7 @@ Code: `apps/brain/brain/ai_cost.py`, `log_openrouter_call`, `ai_cost_daily`, `li
 
 ## A recommendation can disappear by itself (#2263, 2026-12-25)
 
-Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `134_recommendation_known_sources.sql`
+Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `135_recommendation_known_sources.sql`
 
 - A card is shown only while the reader may read every document its finding came from. Its status never changes, so it comes back when the documents can be read again. An administrator gets no exception.
 - An empty `source_ids` on `cmap.recommendation` means "not known", and the card is hidden from everyone. This is so for cards written before December 25, 2026. Do not fill the list from the documents a card cites: other documents may have shaped its words.

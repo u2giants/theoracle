@@ -2262,3 +2262,69 @@ def test_followup_uses_server_history(
     other = _ask(client, admin_headers, "Why them?", conversation_id=first["conversation_id"])
     assert other["conversation_id"] != first["conversation_id"]
     assert seen[2] == []
+
+
+# ------------------------------------------------------------- #520 J2
+
+
+def _stored_metric(db: Any, *values: tuple[str, float]) -> None:
+    from brain.metrics import MetricSpec, save_metric
+
+    metric_id = save_metric(
+        db,
+        MetricSpec(
+            key="approval_days", name="Licensor approval time", unit="days",
+            definition="Median days from submission to approval.",
+            source_system="DesignFlow PLM", better="lower",
+        ),
+    )
+    for period, value in values:
+        db.execute(
+            "INSERT INTO cmap.metric_value (metric_id, period, value) VALUES (%s, %s, %s)",
+            (metric_id, period, value),
+        )
+    db.commit()
+
+
+def test_number_only_from_metric_store(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stored number is stated with month and system, exactly, or not at all."""
+    from brain.answer.numbers import stored_number_items
+
+    _stored_metric(db, ("2026-10-01", 12.5), ("2026-11-01", 1014))
+    calc_mod.reset()
+    lines, _none = stored_number_items("How long does licensor approval take?")
+    found = {
+        c.population: c for c in calc_mod.registered().values()
+    }
+    november = found["Nov 2026 according to DesignFlow PLM"]
+    claim = lines[0].split(": ", 1)[1]
+    assert claim.startswith("Licensor approval time was 1,014 days in Nov 2026")
+    assert "Median days from submission" in lines[-1]
+
+    def check(sentence: str) -> dict[str, Any]:
+        return _verify_calc_sentence(monkeypatch, sentence, [november])
+
+    accepted = check(claim)
+    assert "1,014 days in Nov 2026 according to DesignFlow PLM" in accepted["answer_md"]
+    assert accepted["calculations"][0]["display_value"] == "1,014.0 days"
+    marker = f"[calc:{november.id}]"
+    for changed in (
+        f"Licensor approval time was 14 days in Nov 2026 according to DesignFlow PLM {marker}.",
+        f"Licensor approval time was 1,014 days in Oct 2026 according to DesignFlow PLM {marker}.",
+        f"Licensor approval time was 1,014 days {marker}.",
+    ):
+        assert "days" not in check(changed)["answer_md"], changed
+    # The number was corrected after the answer was drafted.
+    db.execute("UPDATE cmap.metric_value SET value = 9 WHERE value = 1014")
+    db.commit()
+    assert "1,014" not in check(claim)["answer_md"]
+
+
+def test_stored_numbers_are_offered_only_when_asked_about(db: Any) -> None:
+    from brain.answer.numbers import stored_number_items
+
+    _stored_metric(db, ("2026-11-01", 14))
+    calc_mod.reset()
+    assert stored_number_items("Who gives approval for a mug?") == ([], [])
+    assert stored_number_items("How many people work in the warehouse?") == ([], [])
+    assert len(stored_number_items("Is licensor approval getting better?")[0]) == 2

@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from brain.api.deps import User, current_user, require_admin
 from brain.api.map import _source_titles
 from brain.db import get_pool
+from brain.metrics import describe, load_metrics, monthly, recent_change
 from brain.recommend.follow_up import card_shown_sql, record_status
 from brain.visibility import written_from_visible_sql
 
@@ -52,10 +53,27 @@ def _cited(items: list[dict[str, Any]]) -> set[str]:
 EFFORT_SHARE = {"low": 1.0, "med": 0.6, "high": 0.3}
 
 
+def _worsening(metric: dict[str, Any] | None) -> float:
+    """Share by which the linked number got worse lately, 0 to 1."""
+    if metric is None:
+        return 0.0
+    change = recent_change(metric)
+    if change is None or metric["better"] is None or not change[1]:
+        return 0.0
+    moved = (change[0] - change[1]) / abs(change[1])
+    return min(max(moved if metric["better"] == "lower" else -moved, 0.0), 1.0)
+
+
 def _worth(
-    insight_score: float | None, breadth: int, sources: int, options: list[dict[str, Any]]
+    insight_score: float | None,
+    breadth: int,
+    sources: int,
+    options: list[dict[str, Any]],
+    metric: dict[str, Any] | None = None,
 ) -> float:
     """Weak point score x departments touched x ease of the easiest change.
+
+    A linked number that is getting worse raises it, at most twofold (#520 J2).
 
     A card without a weak point is scored the way a weak point seen in one place
     is (``Insight.score``).
@@ -66,7 +84,8 @@ def _worth(
         for o in options
         if not o.get("includes_no_change")
     ]
-    return score * max(breadth, 1) * max(shares, default=EFFORT_SHARE["med"])
+    ease = max(shares, default=EFFORT_SHARE["med"])
+    return score * max(breadth, 1) * ease * (1 + _worsening(metric))
 
 
 def _follow_up(conn: Any) -> tuple[dict[str, list[Any]], dict[str, list[Any]]]:
@@ -109,7 +128,8 @@ def list_recommendations(
             "SELECT r.id::text, r.community_id::text, c.title, r.problem, r.explanations, "
             "r.options, r.experiment, r.status, r.created_at, r.source_ids::text[], "
             "r.owner, r.target_date, r.decision_note, r.decided_at, "
-            "i.id::text, i.title, i.score, cardinality(i.function_ids), i.evidence->'flows' "
+            "i.id::text, i.title, i.score, cardinality(i.function_ids), i.evidence->'flows', "
+            "r.metric_id::text "
             "FROM cmap.recommendation r LEFT JOIN cmap.community c ON c.id = r.community_id "
             f"LEFT JOIN cmap.insight i ON i.id = r.insight_id AND {insight_sql} "
             f"WHERE r.status <> 'rejected' AND {card_sql} "
@@ -119,6 +139,7 @@ def list_recommendations(
             [*insight_params, *card_params, *kept_params],
         ).fetchall()
         history, checks = _follow_up(conn)
+        metrics = {m["id"]: m for m in load_metrics(conn) if monthly(m)}
         parsed = [
             (row, _json(row[4]) or [], _json(row[5]) or [], _json(row[6]) or {})
             for row in rows
@@ -129,6 +150,7 @@ def list_recommendations(
         titles = _source_titles(conn, all_ids, employee_id=user.employee_id)
     cards: list[dict[str, Any]] = []
     for row, explanations, options, experiment in parsed:
+        metric = metrics.get(row[19])
         cited = [*explanations, *options, experiment]
         sources = sorted((_cited(cited) | set(row[9])) & titles.keys())
         for item in cited:
@@ -160,7 +182,10 @@ def list_recommendations(
                 ),
                 "history": history.get(row[0], []),
                 "checks": checks.get(row[0], []),
-                "worth": round(_worth(row[16], row[17] or 0, len(sources), options), 1),
+                "size": describe(metric) if metric else None,
+                "worth": round(
+                    _worth(row[16], row[17] or 0, len(sources), options, metric), 1
+                ),
                 "source_count": len(sources),
                 "sources": [
                     {"id": source_id, "title": titles[source_id]}

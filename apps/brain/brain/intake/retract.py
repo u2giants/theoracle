@@ -15,14 +15,33 @@ the thread's source and queues a clean re-assembly of the surviving siblings.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from typing import Any
 
 import psycopg
 from psycopg.types.json import Json
+from psycopg_pool import PoolTimeout
 
 from brain.extract.events import PRUNE_COVERAGE_SQL
+
+logger = logging.getLogger(__name__)
+
+# A source mentioning more described entities than this has them cleared ahead
+# of its withdrawal. At the slowest measured 0.75 s a row, this many fit.
+PRECLEAR_OVER = 100
+PRECLEAR_SLICE = 100
+CHUNK_SLICE = 500
+ORPHAN_JOB_SLICE = 500
+
+# True once this transaction holds the intake lock or has cleared descriptions.
+_WITHDRAWING_SQL = (
+    "SELECT NULLIF(current_setting('cmap.orphan_ms', true), '') IS NOT NULL OR EXISTS ("
+    "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() "
+    "AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) "
+    "= hashtext('cmap.intake_source_changes')::bigint)"
+)
 
 # Later-phase tables (047-053, #520 J1). Guarded with to_regclass so this
 # helper works before those migrations exist; each is invalidated when present.
@@ -151,6 +170,7 @@ def retract_or_delete_source_data(
     ids = [str(s) for s in dict.fromkeys(source_ids) if s]
     if not ids:
         return []
+    preclear_descriptions(conn, ids)
     # Share one cleanup budget across all sources and nested file quarantines
     # in this transaction. A timeout must abort the withdrawal too: after a
     # hard delete the mentions needed to retry cleanup no longer exist.
@@ -229,11 +249,13 @@ def retract_or_delete_source_data(
 
         prune_direct_actor_evidence(conn, ids)
     # Retrieval: chunks of a retracted source leave every vector query at once.
-    conn.execute(
-        "UPDATE cmap.chunk SET embedding = NULL "
-        "WHERE source_id = ANY(%(ids)s::uuid[]) AND embedding IS NOT NULL",
-        p,
-    )
+    # In slices: one statement for a very large source passes the 2-minute limit.
+    while conn.execute(
+        "UPDATE cmap.chunk SET embedding = NULL WHERE id IN (SELECT id FROM cmap.chunk "
+        "WHERE source_id = ANY(%(ids)s::uuid[]) AND embedding IS NOT NULL LIMIT %(slice)s)",
+        {**p, "slice": CHUNK_SLICE},
+    ).rowcount:
+        pass
     conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{budget}ms",))
     started = time.monotonic()
     _clear_orphan_entities(conn, ids)
@@ -402,6 +424,7 @@ def queue_thread_reassembly(conn: Any, origin: str, thread_key: str) -> bool:
 
 def quarantine_or_revoke_source(conn: Any, source_id: str, reason: str) -> list[str]:
     """Quarantine a source and retract all derived evidence without touching siblings."""
+    preclear_descriptions(conn, [source_id])  # before the source row is locked
     conn.execute(
         "UPDATE cmap.source SET visibility_scope = 'quarantined', "
         "quarantine_reason = %s, allowed_employee_ids = '{}'::uuid[], "
@@ -447,6 +470,55 @@ SHARED_SOURCE_SQL = (
 )
 
 
+def preclear_descriptions(conn: Any, ids: list[str]) -> None:
+    """Clear a large source's descriptions before its withdrawal takes any lock.
+
+    Call it before the withdrawal writes anything. It commits each slice on a
+    connection of its own, so a stopped run goes on where it stopped; a cleared
+    description is safe by itself, since resolve rewrites it, and the withdrawal
+    clears again whatever was written back. It does nothing for a small source,
+    or in a transaction already holding the intake lock or a cleanup, which the
+    second connection could wait on for ever.
+    """
+    if not ids or conn.execute(_WITHDRAWING_SQL).fetchone()[0]:
+        return
+    entities = [
+        r[0]
+        for r in conn.execute(
+            "SELECT DISTINCT e.id::text FROM cmap.chunk c "
+            "JOIN cmap.mention m ON m.chunk_id = c.id "
+            "JOIN cmap.entity e ON e.id = m.entity_id "
+            "WHERE c.source_id = ANY(%s::uuid[]) "
+            "AND (e.description IS NOT NULL OR e.described_at_count > 0) ORDER BY 1",
+            (ids,),
+        ).fetchall()
+    ]
+    if len(entities) <= PRECLEAR_OVER:
+        return
+    from brain.db import get_pool  # noqa: PLC0415
+
+    try:
+        with get_pool().connection() as side:
+            for start in range(0, len(entities), PRECLEAR_SLICE):
+                part = entities[start : start + PRECLEAR_SLICE]
+                side.execute("SET LOCAL lock_timeout = '5s'")
+                side.execute(
+                    "UPDATE cmap.entity SET description = NULL, described_at_count = 0 "
+                    "WHERE id = ANY(%s::uuid[]) "
+                    "AND (description IS NOT NULL OR described_at_count > 0)",
+                    (part,),
+                )
+                side.execute(
+                    "DELETE FROM cmap.translation "
+                    "WHERE kind = 'entity' AND ref_id = ANY(%s::uuid[])",
+                    (part,),
+                )
+                side.commit()
+    except (psycopg.errors.LockNotAvailable, PoolTimeout):
+        # The withdrawal itself still clears everything, within its own limit.
+        logger.warning("description pre-clearing stopped early", exc_info=True)
+
+
 def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
     """Every entity a retracted source mentions loses its description.
 
@@ -477,11 +549,12 @@ def _clear_orphan_entities(conn: Any, ids: list[str]) -> None:
         """,
         {"ids": ids},
     ).fetchall()
-    if rows:
-        # The ids, not the sources: a hard delete takes the mentions with it.
+    # The ids, not the sources: a hard delete takes the mentions with it. In
+    # slices, so that no one job outgrows its statement limit.
+    for start in range(0, len(rows), ORPHAN_JOB_SLICE):
         conn.execute(
             "INSERT INTO cmap.job (kind, payload) VALUES ('entity_orphans', %s)",
-            (Json({"entity_ids": [r[0] for r in rows]}),),
+            (Json({"entity_ids": [r[0] for r in rows[start : start + ORPHAN_JOB_SLICE]]}),),
         )
 
 

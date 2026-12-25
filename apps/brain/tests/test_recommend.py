@@ -61,6 +61,7 @@ class FakeRecommend:
         insight: int | None = None,
     ):
         self.insight = insight
+        self.metric: int | None = None
         self.option_text = option_text
         self.problem = problem
         self.duplicate_of = duplicate_of
@@ -78,6 +79,7 @@ class FakeRecommend:
             "problem": self.problem or f"Problem: {finding}",
             "duplicate_of": self.duplicate_of,
             "insight": self.insight,
+            "metric": self.metric,
             "explanations": [
                 {
                     "hypothesis": "Only one person can sign off, so work queues behind her.",
@@ -730,6 +732,119 @@ def test_followup_check_scheduled_and_recorded(
     assert card()["checks"] == []
 
 
+def test_recommendation_sized_when_metric_exists(
+    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any, user_headers: Any
+) -> None:
+    from test_answer import _stored_metric
+
+    from brain.api.recommend import _worth
+
+    _seed(db, monkeypatch)
+    fake = FakeRecommend(problem="Artwork waits on one approver")
+    fake.metric = 1
+    monkeypatch.setattr(resolve_mod, "_post_chat", fake)
+    run_recommend()
+
+    def card() -> dict[str, Any]:
+        return client.get("/recommendations", headers=user_headers).json()["recommendations"][0]
+
+    unsized = card()
+    assert unsized["size"] is None  # nothing is measured yet, so no number is offered
+    _stored_metric(db, ("2026-09-01", 10), ("2026-10-01", 12), ("2026-11-01", 22))
+    # The next pass meets the same finding and links the stored card.
+    run_recommend()
+    assert "1. Licensor approval time (days): Median days" in fake.prompts[-1]
+    sized = card()
+    assert sized["id"] == unsized["id"]
+    assert sized["size"] == (
+        "Licensor approval time was 22 days in Nov 2026 according to DesignFlow PLM. "
+        "The months just before averaged 11."
+    )
+    assert sized["worth"] == pytest.approx(2 * unsized["worth"])
+    better = {
+        "better": "lower",
+        "values": [{"period": f"2026-1{n}", "value": v, "dims": {}} for n, v in ((0, 9), (1, 3))],
+    }
+    assert _worth(40, 1, 1, [{"effort": "low"}], better) == 40
+
+
+def test_before_after_recorded(
+    db: Any, client: Any, user_headers: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from test_answer import _stored_metric
+
+    from brain.config import get_settings as settings_now
+    from brain.proactive import Budget, daily_stream_anomalies
+    from brain.recommend.follow_up import record_status, run_due_checks
+
+    # The month of the change, September, belongs to neither side.
+    _stored_metric(
+        db, ("2026-06-01", 30), ("2026-07-01", 20), ("2026-08-01", 22), ("2026-09-01", 99),
+        ("2026-10-01", 12), ("2026-11-01", 10),
+    )
+    metric_id = db.execute("SELECT id::text FROM cmap.metric_def").fetchone()[0]
+    source = db.execute(
+        "INSERT INTO cmap.source (kind, title, sha256, storage_path, bytes, map_eligible) "
+        "VALUES ('pdf', 'Approval note', 'approval-note', 'x', 1, true) RETURNING id::text"
+    ).fetchone()[0]
+    rec_id = rec_mod._store(
+        db,
+        None,
+        {"problem": "Approval waits.", "explanations": [], "options": [], "experiment": {}},
+        [source],
+    )
+    rec_mod._link(db, rec_id, None, [source], metric_id)
+    record_status(db, rec_id, "implemented")
+    changed = datetime(2026, 9, 10, tzinfo=UTC)
+    db.execute("UPDATE cmap.recommendation SET implemented_at = %s", (changed,))
+    db.execute(
+        "UPDATE cmap.recommendation_check SET due_at = %s + make_interval(days => after_days)",
+        (changed,),
+    )
+    db.commit()
+    assert run_due_checks(datetime(2026, 12, 24, tzinfo=UTC)) == {"checks": 3}
+    (card,) = client.get("/recommendations", headers=user_headers).json()["recommendations"]
+    assert [c["verdict"] for c in card["checks"]] == ["better"] * 3
+    assert card["checks"][0]["summary"] == (
+        "Licensor approval time averaged 22 days in Aug 2026 and 12 in Oct 2026, "
+        "according to DesignFlow PLM."
+    )
+    assert "24 days in Jun 2026 to Aug 2026 and 11 in Oct 2026 to Nov 2026" in (
+        card["checks"][2]["summary"]
+    )
+    assert card["status"] == "measured"
+    # The daily summary carries the result, with no model call needed.
+    db.execute("UPDATE cmap.recommendation_check SET checked_at = now()")
+    db.commit()
+    findings = daily_stream_anomalies(db, Budget(0.0), settings_now())["findings"]
+    results = [f for f in findings if f["type"] == "recommendation_result"]
+    assert len(results) == 3 and "Approval waits. After 30 days: better." in results[0]["text"]
+    # The summary is shared, so it forgets a card with a withdrawn source (#2263).
+    day = daily_stream_anomalies(db, Budget(0.0), settings_now())
+    assert source in day["source_ids"]
+    _set(db, source, "retracted_at = now()")
+    day = daily_stream_anomalies(db, Budget(0.0), settings_now())
+    assert not [f for f in day["findings"] if f["type"] == "recommendation_result"]
+
+
+def test_number_without_a_month_after_falls_back_to_the_evidence() -> None:
+    from datetime import UTC, datetime
+
+    from brain.recommend.follow_up import _number
+
+    metric = {
+        "key": "k", "name": "Approval time", "unit": "days", "better": "higher",
+        "source_system": "X",
+        "values": [{"period": p, "value": v, "dims": {}} for p, v in (("2026-08", 10), ("2026-10", 5))],
+    }
+    assert _number(metric, datetime(2026, 11, 2, tzinfo=UTC), 30)[2] == {}
+    assert _number(metric, datetime(2026, 9, 2, tzinfo=UTC), 30)[0] == "worse"
+    metric["better"] = None
+    assert _number(metric, datetime(2026, 9, 2, tzinfo=UTC), 30)[0] == "unknown"
+
+
 # ------------------------------- #2263: text from withdrawn or restricted sources
 
 
@@ -845,7 +960,7 @@ def test_recommendation_without_known_sources_is_hidden(
         "insight_id = %s WHERE id = %s",
         (insight, old),
     )
-    script = Path(rec_mod.__file__).parents[1] / "sql/134_recommendation_known_sources.sql"
+    script = Path(rec_mod.__file__).parents[1] / "sql/135_recommendation_known_sources.sql"
     for _ in range(2):
         db.execute(script.read_text(encoding="utf-8"))
     db.commit()

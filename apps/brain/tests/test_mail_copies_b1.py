@@ -1400,6 +1400,70 @@ def test_three_identical_conversations_keep_their_own_permission(
     assert usable == ([("c",)] if case == "denied" else [])
 
 
+@pytest.mark.parametrize("case", ["rebuilt_first", "withdrawn_first", "copy_returns"])
+def test_erasure_reaches_identical_conversations_in_any_order(
+    db: Any, storage: Any, case: str
+) -> None:
+    """#2330: erased text neither stays in a rebuilt twin nor returns with its mail."""
+    from brain.intake import ingest
+
+    def usable() -> list[str]:
+        return [
+            r[0]
+            for r in db.execute(
+                "SELECT t.thread_key FROM cmap.intake_thread t "
+                "JOIN cmap.source s ON s.id = t.source_id WHERE s.retracted_at IS NULL "
+                "AND s.visibility_scope <> 'quarantined' ORDER BY 1"
+            ).fetchall()
+        ]
+
+    def add(key: str, body: str) -> None:
+        _mail_item(db, provider_id=key, thread_key=key, body=body)
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
+            "VALUES ('email', %s, 'kept', 1)",
+            (key,),
+        )
+        ingest.ingest_thread(db, "email", key, "t", T0)
+
+    for key in ("a", "b", "c"):
+        add(key, "same plan")
+    add("other", "another plan")
+    db.commit()
+
+    def drop(key: str, reason: str) -> None:
+        mail_copies.remove_occurrence(db, TENANT, BOX_A, key, reason=reason, evidence={})
+        db.commit()  # each withdrawal gets its own time
+
+    drop("a", "folder_removal")
+    if case != "copy_returns":
+        for key in ("b", "c"):
+            assert ingest.ingest_thread(db, "email", key, "t", T0)[0] == "versioned"
+        db.commit()
+        assert usable() == ["b", "c", "other"]
+    if case == "withdrawn_first":  # already withdrawn when the erasure comes
+        drop("b", "folder_removal")
+        assert usable() == ["c", "other"]
+    twin = db.execute(
+        "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = 'c'"
+    ).fetchone()[0]
+    report = _community(db, "twin", [twin])
+    drop("b", "mandatory_erasure")
+    assert usable() == ["other"]
+    if case != "copy_returns":  # there the twin was never rebuilt
+        assert db.execute(
+            "SELECT report_md FROM cmap.community WHERE id = %s", (report,)
+        ).fetchone() == (None,)
+    # The first conversation's own copy is found again.
+    _mail_item(db, provider_id="a", thread_key="a", body="same plan")
+    assert db.execute(
+        "SELECT retracted_at IS NULL FROM cmap.intake_item WHERE thread_key = 'a'"
+    ).fetchone() == (True,)
+    for key in ("a", "b", "c", "other"):
+        ingest.ingest_thread(db, "email", key, "t", T0)
+    assert usable() == ["other"]
+
+
 @pytest.mark.parametrize("held", ["denied", "quarantined", "admin_deleted"])
 def test_withdrawing_a_message_never_brings_back_a_held_thread(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, held: str

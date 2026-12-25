@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 from brain.intake.retract import (
     _clear_orphan_entities,
     _queue_project,
+    preclear_descriptions,
     retract_or_delete_source_data,
 )
 
@@ -210,6 +211,11 @@ def _set_visibility(
     map_eligible: bool,
 ) -> None:
     """Store one source's audience and forget shared text it may no longer feed."""
+    if scope != "workspace" and conn.execute(
+        "SELECT 1 FROM cmap.source WHERE id = %s::uuid AND visibility_scope = 'workspace'",
+        (source_id,),
+    ).fetchone():
+        preclear_descriptions(conn, [source_id])  # before the source row is locked
     was = conn.execute(
         "SELECT visibility_scope FROM cmap.source WHERE id = %s::uuid FOR UPDATE",
         (source_id,),

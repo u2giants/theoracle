@@ -94,12 +94,13 @@ def test_one_embedding_failure_does_not_abort_the_run(monkeypatch):
     monkeypatch.setattr(recommend, "_Frontier", lambda *_: frontier)
     monkeypatch.setattr(recommend, "_candidates", lambda _conn: findings)
     monkeypatch.setattr(recommend, "_titles", lambda *_: {"s": "Source"})
+    monkeypatch.setattr(recommend, "_already_decided", lambda *_: False)
     monkeypatch.setattr(recommend, "_quotes", lambda *_: [])
     monkeypatch.setattr(recommend, "_context", lambda *_: "context")
     monkeypatch.setattr(recommend, "framing_block", lambda _text: "")
     monkeypatch.setattr(recommend, "embed_texts", embed)
     monkeypatch.setattr(
-        recommend, "_store", lambda _conn, _id, rec: stored.append(rec["problem"])
+        recommend, "_store", lambda _conn, _id, rec, _sources: stored.append(rec["problem"])
     )
 
     stats = recommend.run_recommend(SimpleNamespace())
