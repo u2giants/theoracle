@@ -175,7 +175,7 @@ def test_a_message_given_back_is_checked_however_old_it_is(
         "withdrawal_evidence = '{\"held_copy_released\": \"2026-12-25\"}' WHERE thread_key = %s",
         (key,),
     )
-    _since(db, "now()")
+    _since(db, "now")
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
     assert PRIVATE.encode() not in saved[0] and b"ships Friday" in saved[0]
 
