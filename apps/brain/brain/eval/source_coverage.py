@@ -78,7 +78,7 @@ def _error_key(exc: Exception) -> str:
     return type(exc).__name__
 
 
-def count_sources(
+def count_sources(  # noqa: C901 - over the limit before the check existed
     client: httpx.Client,
     people: list[str],
     since: datetime,

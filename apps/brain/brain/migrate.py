@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import psycopg
@@ -54,10 +55,25 @@ def migrate() -> None:
     idempotent and log counts. Optional concurrent indexes are left to
     ``build_concurrent_indexes``.
     """
+    timings: list[tuple[str, float]] = []
     for path in sorted(SQL_DIR.glob("*.sql")):
         if is_concurrent_index(path):
             continue  # built after start-up by build_concurrent_indexes
+        started = time.monotonic()
         run_sql(path)
+        seconds = time.monotonic() - started
+        timings.append((path.name, seconds))
+        logger.info("migrate file: %s %.2fs", path.name, seconds)
+    slowest = ", ".join(
+        f"{name} {seconds:.2f}s"
+        for name, seconds in sorted(timings, key=lambda t: t[1], reverse=True)[:5]
+    )
+    logger.info(
+        "migrate files: %d applied in %.1fs; slowest: %s",
+        len(timings),
+        sum(seconds for _, seconds in timings),
+        slowest,
+    )
     with get_pool().connection() as conn:
         counts = migrate_review_flags(conn)
         conn.commit()

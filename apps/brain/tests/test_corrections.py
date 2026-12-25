@@ -463,19 +463,23 @@ def complain(db: Any, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         "SELECT chunk_id::text FROM cmap.mention WHERE id = %s", (clerk,)
     ).fetchone()[0]
     db.commit()
-    citation = {"source_id": src, "chunk_id": chunk, "quote": "Clerk owns the log"}
+    citation = {"source_id": src, "chunk_id": chunk, "quote": "The Clerk  owns the log."}
     monkeypatch.setattr(
         api_answer, "answer_question",
         lambda *_a, **_k: {"answer_md": "The clerk [1].", "citations": [dict(citation)],
                            "answered": True},
     )
 
-    def _complain(headers: dict[str, str], kind: str = "wrong", note: str = "Ann does") -> Any:
+    def _complain(
+        headers: dict[str, str], kind: str = "wrong", note: str = "Ann does",
+        quote: str = citation["quote"],
+    ) -> Any:
         turn = client.post(
             "/answer", json={"question": "Who owns the log?"}, headers=headers
         ).json()["turn_id"]
         response = client.post(
-            f"/answer/turns/{turn}/feedback", json={"kind": kind, "note": note}, headers=headers
+            f"/answer/turns/{turn}/feedback", headers=headers,
+            json={"kind": kind, "note": note, **({"chunk_id": chunk, "quote": quote} if quote else {})},
         )
         return turn, response
 
@@ -485,13 +489,12 @@ def complain(db: Any, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 def _disputes(db: Any, chunk: str) -> tuple[bool, list[str]]:
     from brain import gaps
-    from brain.feedback import disputed_chunks
+    from brain.feedback import disputed_statements
 
     db.rollback()
     gaps.refresh_gaps()
-    found = [g["question"] for g in gaps.load_gaps(db, asked=True) if g["kind"] == "disputed_answer"]
-    assert not any(g["kind"] == "disputed_answer" for g in gaps.load_gaps(db))
-    return disputed_chunks(db, [chunk]) == {chunk}, found
+    found = [g["question"] for g in gaps.load_gaps(db) if g["kind"] == "contradiction"]
+    return disputed_statements(db, [chunk]) == {chunk: ["Clerk owns the log"]}, found
 
 
 def test_feedback_creates_review_item(
@@ -502,7 +505,9 @@ def test_feedback_creates_review_item(
     assert response.status_code == 200
     (note,) = client.get("/corrections/notes", headers=admin_headers).json()["notes"]
     assert note["id"] == response.json()["note_id"]
-    assert note["what_is_wrong"] == "This is out of date: the answer to “Who owns the log?”"
+    assert note["what_is_wrong"] == (
+        "This is out of date: the answer to “Who owns the log?” (it says: “The Clerk  owns the log.”)"
+    )
     assert note["correction_text"] == "It moved to Ann in May."
     kinds = [r[0] for r in db.execute("SELECT kind FROM cmap.job").fetchall()]
     assert "triage_correction_note" in kinds
@@ -526,37 +531,66 @@ def test_owner_feedback_creates_contradiction(
     db: Any, client: Any, complain: Any, user_headers: dict[str, str],
     admin_headers: dict[str, str],
 ) -> None:
+    from brain import contradictions
     from brain.answer import answer as answer_mod
+    from brain.api import mcp_capabilities
 
-    db.execute("UPDATE public.employees SET role = 'Clerk' WHERE name = 'Test Employee'")
+    # The directory knows the job title; the employee's own role field is blank.
+    db.execute(
+        "INSERT INTO cmap.employee_flags (employee_id, job_title) "
+        "SELECT id, 'Clerk' FROM public.employees WHERE name = 'Test Employee' "
+        "ON CONFLICT (employee_id) DO UPDATE SET job_title = 'Clerk'"
+    )
     db.commit()
+    said = "Employees say this is no longer right: “Clerk owns the log”"
     try:
+        # Pointing at nothing, or at another statement, discredits nothing.
+        complain(user_headers, quote="")
+        complain(user_headers, quote="The log is kept for a year")
+        assert _disputes(db, complain.chunk) == (False, [])
         _, response = complain(user_headers)
-        assert _disputes(db, complain.chunk) == (True, ["What is right today: Who owns the log?"])
-        passage = {"id": complain.chunk, "text": "Clerk owns the log"}
-        answer_mod._mark_disputed([passage])
-        assert "[DISPUTED" in answer_mod._passage_text(passage)
+        assert _disputes(db, complain.chunk) == (True, [f"Which is right today? {said}"])
+        page = client.get("/contradictions", headers=user_headers).json()["contradictions"]
+        assert [(c["status"], c["summary"]) for c in page] == [("open", said)]
+        assert contradictions.disagreement_lines(db) == [f"{said} (Approval guide)"]
+        listed = mcp_capabilities.list_open_contradictions({})["contradictions"]
+        assert [len(c["provenance"]) for c in listed] == [1]
+        passage = {"id": complain.chunk, "text": "Clerk owns the log. It is kept for a year."}
+        quotes = [
+            {"chunk_id": complain.chunk, "quote": quote}
+            for quote in ("Clerk owns the log", "It is kept for a year")
+        ]
+        answer_mod._mark_disputed([passage], quotes)
+        assert "right; say so when you use it: “Clerk owns the log”]" in (
+            answer_mod._passage_text(passage)
+        )
+        assert ["note" in quote for quote in quotes] == [True, False]
         # Reviewed: the dispute is over by itself.
         note = response.json()["note_id"]
         client.post(f"/corrections/notes/{note}/dismiss", headers=admin_headers)
         assert _disputes(db, complain.chunk) == (False, [])
+        page = client.get("/contradictions", headers=user_headers).json()["contradictions"]
+        assert [c["status"] for c in page] == ["resolved"]
     finally:
         db.rollback()
-        db.execute("UPDATE public.employees SET role = NULL WHERE name = 'Test Employee'")
+        db.execute("DELETE FROM cmap.employee_flags WHERE job_title = 'Clerk'")
         db.commit()
 
 
 def test_feedback_needs_three_independent_or_owner(
     db: Any, complain: Any, user_headers: dict[str, str]
 ) -> None:
+    from brain.feedback import sync_disputes
+
     for _ in range(3):
         complain(user_headers)
     assert _disputes(db, complain.chunk) == (False, [])  # one person, three times
     for n in range(2):
         db.execute(
             "INSERT INTO cmap.answer_feedback (turn_id, employee_id, kind, question, note_id, "
-            "chunk_ids) SELECT gen_random_uuid(), gen_random_uuid(), 'wrong', question, note_id, "
-            "chunk_ids FROM cmap.answer_feedback ORDER BY created_at LIMIT 1"
+            "relation_ids) SELECT gen_random_uuid(), gen_random_uuid(), 'wrong', question, "
+            "note_id, relation_ids FROM cmap.answer_feedback ORDER BY created_at LIMIT 1"
         )
+        sync_disputes(db)
         db.commit()
         assert _disputes(db, complain.chunk)[0] is (n == 1)

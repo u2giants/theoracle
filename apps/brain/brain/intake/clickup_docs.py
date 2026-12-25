@@ -271,7 +271,7 @@ def _active_employees_by_email(conn: Any) -> dict[str, str]:
     return {str(email): str(eid) for email, eid in rows if email and eid}
 
 
-def resolve_workspace_acl(
+def resolve_workspace_acl(  # noqa: C901 - over the limit before the check existed
     client: httpx.Client,
     conn: Any,
     workspace_id: str,

@@ -559,7 +559,7 @@ def _load_gate_candidates(
     return out
 
 
-def gate_pending_threads(
+def gate_pending_threads(  # noqa: C901 - over the limit before the check existed
     conn: Any,
     settings: Settings,
     *,
