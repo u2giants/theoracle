@@ -1466,6 +1466,37 @@ def test_rag_only_chunk_remains_searchable_by_answer(
     assert "VDC83DYMM14 retail routine shipment confirmed for Ross." in hits[0]["text"]
 
 
+def test_text_of_a_waiting_name_is_found_by_word_and_by_meaning(
+    answer_env: None, db: Any
+) -> None:
+    """#768: a rare name from email stays unlinked; its passage must not hide."""
+    ids = _seed_functions(db)
+    chunk_id = _seed_function_chunk(
+        db, ids["licensing"], "Use VSV4ADYWP02 on 0.18mm paper.", "waiting-name"
+    )
+    db.execute(
+        "UPDATE cmap.source SET origin = 'email' "
+        "WHERE id = (SELECT source_id FROM cmap.chunk WHERE id = %s)",
+        (chunk_id,),
+    )
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+        "normalized_name, quote, waits_since) "
+        "VALUES (%s, 'Product', 'VSV4ADYWP02', 'vsv4adywp02', 'VSV4ADYWP02', now())",
+        (chunk_id,),
+    )
+    db.commit()
+
+    def found(theta: float, question: str | None) -> list[str]:
+        hits = answer_mod._select_chunks(_direction(theta), [], question=question)
+        return [hit["id"] for hit in hits]
+
+    assert found(0.0, None) == [chunk_id]  # by meaning alone
+    far = math.pi / 2  # nothing in common with the passage's vector
+    assert found(far, None) == []
+    assert found(far, "What is VSV4ADYWP02?") == [chunk_id]  # by word alone
+
+
 @pytest.fixture()
 def report_functions(db: Any) -> dict[str, str]:
     functions = _seed_functions(db)
