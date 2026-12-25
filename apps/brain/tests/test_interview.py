@@ -922,6 +922,119 @@ def test_skip_reopens_for_someone_else(
     assert len(sent) == 2
 
 
+def test_ignored_question_rerouted(
+    db: Any, enabled: None, sent: list[tuple[str, str]]
+) -> None:
+    """#520 F3: somebody who stayed silent is not asked the same thing again."""
+    from brain.interview.conversation import sweep_conversations
+
+    person = _person(db, EMPLOYEE_NAME)
+    qid = _question(db, "Who approves samples?", [person])
+    _connect()
+    run_interview_tick()
+    assert len(sent) == 1
+    db.execute(
+        "UPDATE cmap.interview_conversation SET last_activity_at = now() - interval '30 days'"
+    )
+    db.commit()
+    assert sweep_conversations()["closed_idle"] == 1
+    assert _states(db)[qid] == "open"
+    _new_day(db)
+    assert run_interview_tick()["unrouted"] == 1
+    assert len(sent) == 1
+    # An admin may still pick that person by hand once the question is released.
+    db.execute(
+        "UPDATE cmap.open_question SET target_employee_id = %s, skipped_by = '{}' WHERE id = %s",
+        (EMPLOYEE_ID, qid),
+    )
+    db.commit()
+    assert run_interview_tick()["asked"] == 1
+
+
+def test_three_people_asked_leaves_it_to_an_admin(
+    db: Any, enabled: None, sent: list[tuple[str, str]]
+) -> None:
+    person = _person(db, EMPLOYEE_NAME)
+    qid = _question(db, "Who approves samples?", [person])
+    _connect()
+    db.execute(
+        "UPDATE cmap.open_question SET skipped_by = ARRAY[gen_random_uuid(), "
+        "gen_random_uuid(), gen_random_uuid()] WHERE id = %s",
+        (qid,),
+    )
+    db.commit()
+    assert run_interview_tick()["unrouted"] == 1
+    assert sent == []
+    db.execute(
+        "UPDATE cmap.open_question SET target_employee_id = %s WHERE id = %s", (EMPLOYEE_ID, qid)
+    )
+    db.commit()
+    assert run_interview_tick()["asked"] == 1
+
+
+def test_misfiled_answer_moves_to_the_question_it_quotes(
+    db: Any, storage: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from brain.interview import refile
+
+    def answered(question: str, sent: str) -> tuple[str, str]:
+        """An answer filed under a question asked long after the quoted message."""
+        qid = _question(db, question, [])
+        source = db.execute(
+            "INSERT INTO cmap.source (kind, title, sha256, storage_path, bytes, effective_date, "
+            "date_origin) VALUES ('transcript', 'Interview answer', %s, %s, 1, "
+            "'2026-11-12', 'interview_answer') RETURNING id::text",
+            (qid, qid),
+        ).fetchone()[0]
+        db.execute(
+            "UPDATE cmap.open_question SET state = 'answered', target_employee_id = %s, "
+            "asked_at = '2026-11-12 17:00+00', answered_at = '2026-11-13 15:00+00', "
+            "answer_source_id = %s, answer = '<quoted messageId=\"' || "
+            "(extract(epoch FROM %s::timestamptz) * 1000)::bigint || "
+            "'\"/> Yes, the item library.' WHERE id = %s",
+            (EMPLOYEE_ID, source, sent, qid),
+        )
+        return qid, source
+
+    wrong, source = answered("Who checks the mailbox?", "2026-11-10 23:48:41.2+00")
+    _unknown, unknown_source = answered("Who files the samples?", "2026-11-04 15:52:41+00")
+    batch = {}
+    for question, at in (
+        ("What format are the files?", "39.2"),
+        ("Is there a design library?", "40.9"),
+        ("Who archives them?", "41.4"),
+    ):
+        batch[question] = _question(db, question, [])
+        db.execute(
+            "UPDATE cmap.open_question SET state = 'dismissed', target_employee_id = %s, "
+            "asked_at = %s WHERE id = %s",
+            (EMPLOYEE_ID, f"2026-11-10 23:48:{at}+00", batch[question]),
+        )
+    db.commit()
+    before = _states(db)
+    refile.main([])
+    assert _states(db) == before
+    assert "would refile" in capsys.readouterr().out
+    refile.main(["--apply"])
+    assert "no question matches" in capsys.readouterr().out
+    right = batch["Is there a design library?"]
+    assert _states(db) == {**before, wrong: "open", right: "answered"}
+    answer, new_source = db.execute(
+        "SELECT answer, answer_source_id::text FROM cmap.open_question WHERE id = %s", (right,)
+    ).fetchone()
+    assert answer == "Yes, the item library."
+    withdrawn = dict(
+        db.execute("SELECT id::text, retracted_at IS NOT NULL FROM cmap.source").fetchall()
+    )
+    assert withdrawn == {source: True, unknown_source: False, new_source: False}
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE payload->>'source_id' = %s", (new_source,)
+    ).fetchone()[0]
+    db.commit()
+    refile.main(["--apply"])
+    assert "refiled" not in capsys.readouterr().out
+
+
 def test_disabled_sends_nothing(
     db: Any, sent: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -62,6 +62,8 @@ TICK_INTERVAL_SECONDS = 3600
 EASTERN = ZoneInfo("America/New_York")
 QUIET_START_HOUR = 20
 QUIET_END_HOUR = 8
+# People tried before a question waits for an admin to pick somebody (#520 F3).
+MAX_PEOPLE_ASKED = 3
 
 
 def in_quiet_hours(now: datetime | None = None) -> bool:
@@ -246,6 +248,8 @@ def select_target(
         target = reachable.get(str(manual))
         if target is not None and target.employee_id not in skipped:
             return target
+        return None
+    if len(skipped) >= MAX_PEOPLE_ASKED:
         return None
     if question.get("department") is not None:
         department = str(question.get("department") or "").strip()
