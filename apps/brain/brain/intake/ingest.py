@@ -86,9 +86,10 @@ INTAKE_SWEEP_SECONDS = 3600
 GENERAL_RUN_SECONDS = 1200.0
 # Sorting comes before that clock, so a general run also sorts fewer threads.
 GENERAL_RUN_GATE_THREADS = 500
+# A date in the future holds a conversation: no walk takes it or changes that date.
 _MARK_INGESTED = (
     "UPDATE cmap.intake_thread SET ingested_at = now() "
-    "WHERE origin = %s AND thread_key = %s"
+    "WHERE origin = %s AND thread_key = %s AND ingested_at <= now()"
 )
 _recent_cost_logs: deque[dict[str, str | float]] = deque(maxlen=100)
 _cost_logs_lock = Lock()
@@ -344,7 +345,7 @@ def _threads(
 ) -> list[tuple]:
     sql = (
         "SELECT origin, thread_key, title, tier FROM cmap.intake_thread "
-        "WHERE verdict = 'kept' "
+        "WHERE verdict = 'kept' AND ingested_at <= now() "
         + ("AND origin = %(o)s " if origin else "")
         + ("AND starts_with(thread_key, %(prefix)s) " if prefix is not None else "")
         + (
@@ -363,6 +364,17 @@ def _threads(
     return conn.execute(
         sql, {"o": origin, "n": limit, "prefix": prefix, "since": since}
     ).fetchall()
+
+
+def _held(conn: Any, origin: str, key: str) -> bool:
+    """Whether the conversation was put on hold after the walk made its list."""
+    return bool(
+        conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.intake_thread "
+            "WHERE origin = %s AND thread_key = %s AND ingested_at > clock_timestamp())",
+            (origin, key),
+        ).fetchone()[0]
+    )
 
 
 def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
@@ -905,6 +917,9 @@ def run(
             if max_seconds is not None and time.monotonic() - walk_started >= max_seconds:
                 counts["stopped_at_time"] = True
                 break
+            if _held(conn, th_origin, key):
+                counts["held"] = counts.get("held", 0) + 1
+                continue
             per_passage = estimated_usd_per_thread_passage(settings, tier)
             try:
                 outcome, passages = ingest_thread(

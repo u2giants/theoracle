@@ -626,3 +626,45 @@ def test_one_waiting_chat_does_not_hold_up_the_others(
         db.rollback()
         db.execute("DELETE FROM cmap.intake_thread WHERE starts_with(thread_key, %s)", (prefix,))
         db.commit()
+
+
+def test_a_walk_leaves_a_held_chat_alone_even_when_held_after_it_started(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = f"synthetic-{uuid4()}"
+    hold = "UPDATE cmap.intake_thread SET ingested_at = '2999-01-01' WHERE thread_key = %s"
+    for n, name in enumerate(("first", "during", "later", "before")):
+        db.execute(
+            "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict, ingested_at) "
+            "VALUES ('teams_chat', %s, 't', 'kept', '2000-01-01'::timestamptz + %s * interval '1 day')",
+            (f"{prefix}-{name}", n),
+        )
+    db.execute(hold, (f"{prefix}-before",))
+    db.commit()
+    seen: list[str] = []
+
+    def one(_conn: Any, _origin: str, key: str, *_a: Any, **_k: Any) -> tuple[str, int]:
+        seen.append(key.removeprefix(f"{prefix}-"))
+        if seen == ["first"]:  # someone holds two while the walk is at work
+            db.execute(hold, (f"{prefix}-during",))
+            db.execute(hold, (f"{prefix}-first",))
+            db.commit()
+        return "unchanged", 0
+
+    monkeypatch.setattr(ingest, "ingest_thread", one)
+    try:
+        counts = ingest.run(
+            ingest.get_settings(), "teams_chat", thread_prefix=prefix, run_gate=False
+        )
+        assert seen == ["first", "later"]
+        assert (counts["held"], counts["unchanged"]) == (1, 2)
+        held = db.execute(
+            "SELECT count(*) FROM cmap.intake_thread WHERE starts_with(thread_key, %s) "
+            "AND ingested_at = '2999-01-01'",
+            (prefix,),
+        ).fetchone()[0]
+        assert held == 3  # the walk kept the date of all three
+    finally:
+        db.rollback()
+        db.execute("DELETE FROM cmap.intake_thread WHERE starts_with(thread_key, %s)", (prefix,))
+        db.commit()
