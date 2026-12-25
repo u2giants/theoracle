@@ -13,7 +13,7 @@ REF_ID = "00000000-0000-4000-8000-0000000000c1"
 
 def test_migrate_twice() -> None:
     run_migrate()
-    run_migrate()
+    run_migrate(replay_all=True)
 
 
 def test_write_and_read_roundtrip(db: Any) -> None:

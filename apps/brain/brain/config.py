@@ -137,6 +137,8 @@ class Settings(BaseSettings):
     # max_connections 120) so jobs' direct connections and the web
     # Employees page no longer hit EMAXCONNSESSION beside this pool.
     brain_db_pool_size: int = 13
+    # Run every setup file at start-up, not only new or changed ones (#2104).
+    brain_migrate_replay_all: bool = False
     # Connections only questions and the health check use (#1920).
     brain_db_question_pool_size: int = Field(default=10, ge=1, le=16)
     # Connections only the other API requests use (#1920). The three pools come

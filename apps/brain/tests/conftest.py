@@ -164,6 +164,14 @@ def approve_all_questions(db: Any) -> None:
     db.commit()
 
 
+def reseed() -> None:
+    """Put the 13 starting departments back after the per-test clean-up."""
+    from brain.db import run_sql
+    from brain.migrate import SQL_DIR
+
+    run_sql(SQL_DIR / "022_functions.sql")
+
+
 @pytest.fixture()
 def storage(monkeypatch: pytest.MonkeyPatch) -> FakeStorage:
     """Swap Supabase Storage for an in-memory fake."""
