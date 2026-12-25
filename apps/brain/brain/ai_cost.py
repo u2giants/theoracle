@@ -304,7 +304,7 @@ def muse_openrouter_today() -> float:
                 "AND provider = 'openrouter' AND model LIKE 'meta/muse-%%'",
                 (),
             ).fetchone()
-        dollars = float(row[0])
+        dollars = float(row[0]) if row else 0.0
         _spent = (now + _SPENT_CACHE_SECONDS, dollars)
     except Exception as exc:  # noqa: BLE001
         logger.warning("today's Muse spending not read: %s", type(exc).__name__)
