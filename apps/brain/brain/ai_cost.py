@@ -114,6 +114,12 @@ def _provider_figure(usage: dict[str, Any], provider: str) -> float | None:
     return float(cost)
 
 
+def reply_cost(data: Any, provider: str = "openrouter") -> float:
+    """Dollars the provider reported for one reply; 0 when it reported none."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    return (_provider_figure(usage, provider) or 0.0) if isinstance(usage, dict) else 0.0
+
+
 def record(*, stage: str, model: str, provider: str, data: Any, batch: bool = False) -> None:
     """Count one answered call. ``data`` is the reply body. Never raises."""
     try:
