@@ -74,7 +74,7 @@ def reread_task(
     conn.commit()
     removed = sum(
         retract_intake_item(conn, "clickup", ext)
-        for ext in clickup.gone_replies(conn, items)
+        for ext in clickup.gone_comments(conn, task_id, items, counts)
     )
     conn.commit()
     return sum("parent_comment_id" in it["raw"] for it in items), removed

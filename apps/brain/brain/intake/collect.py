@@ -159,11 +159,12 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
     ) as c:
         clickup_docs.refresh_spaces(conn, c)
         conn.commit()  # hold no lock across the task requests
+        counts = clickup.Counts()
         for task, items in clickup.collect(
-            c, _people(person), since, skip_unmatched=True
+            c, _people(person), since, counts, skip_unmatched=True
         ):
             clickup.store_task(conn, task, items)
-            out.deleted += clickup.gone_replies(conn, items)
+            out.deleted += clickup.gone_comments(conn, str(task["id"]), items, counts)
             out.seen.add(str(task["id"]))
             out.threads_written += 1
     return out
@@ -1160,7 +1161,9 @@ def run_clickup_workspace(
             for task, items in clickup.collect_workspace(c, known, counts):
                 clickup.store_task(conn, task, items)
                 conn.commit()
-                for ext in clickup.gone_replies(conn, items):
+                for ext in clickup.gone_comments(
+                    conn, str(task["id"]), items, counts
+                ):
                     retract_intake_item(conn, "clickup", ext)
                 conn.commit()
                 written += 1
