@@ -282,6 +282,52 @@ def test_a_released_conversation_is_usable_again(db: Any, boxes: dict[str, Any])
     ).fetchone() == (True,)
 
 
+@pytest.mark.parametrize("mode", ["held_copy_release", "withdrawn_copy_release"])
+def test_only_the_named_emails_are_released(db: Any, boxes: dict[str, Any], mode: str) -> None:
+    named, other = _held(db, "named", ["a"]), _held(db, "other", ["a"])
+    wrong = _held(db, "wrong", ["words"])
+    if mode == "withdrawn_copy_release":
+        db.execute(
+            "UPDATE cmap.intake_item SET retracted_at = now(), "
+            "withdrawal_reason = 'unknown_legacy'"
+        )
+        db.execute("UPDATE cmap.intake_thread SET verdict = 'pending'")
+        db.commit()
+    _run(mode=mode, act=True, ids=[])
+    assert _still_held(db) == {named, other, wrong}
+    _run(mode=mode, act=True, ids=[named, wrong])
+    assert _saved(db, mode)["released"] == [named]
+    assert list(_saved(db, mode)["held"]) == [wrong]
+    assert _still_held(db) == {other, wrong}
+
+
+@pytest.mark.parametrize(
+    ("scope", "reason", "retracted", "held"),
+    [
+        ("workspace", None, False, False),
+        ("workspace", None, True, False),
+        ("restricted", "private_paper", False, True),
+        ("restricted", "private_paper", True, True),
+        ("quarantined", "no_usable_mail_copy", False, True),
+        ("restricted", None, False, True),
+    ],
+)
+def test_a_closed_conversation_keeps_its_email_closed(
+    db: Any, boxes: dict[str, Any], scope: str, reason: str | None, retracted: bool, held: bool
+) -> None:
+    item = _held(db, "x", ["a"])
+    db.execute(
+        "WITH s AS (INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, origin, "
+        "external_ref, visibility_scope, quarantine_reason, retracted_at) VALUES ('transcript', "
+        "'t', 'p', 'p', 1, 'email', 'x', %s, %s, CASE WHEN %s THEN now() END) RETURNING id) "
+        "UPDATE cmap.intake_thread SET source_id = s.id FROM s",
+        (scope, reason, retracted),
+    )
+    db.commit()
+    _run()
+    assert _saved(db)["held"] == ({item: ["conversation_closed"]} if held else {})
+
+
 def test_a_copy_that_arrives_during_the_check_stops_the_release(
     db: Any, boxes: dict[str, Any]
 ) -> None:
