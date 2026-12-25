@@ -305,6 +305,7 @@ Code: `apps/brain/brain/api/deps.py`, `require_service`, `apps/web/lib/brain-pro
 Code: `apps/brain/brain/intake/message_files.py`, `file_audience`, `sender_access_not_proven`
 
 - Oracle's Graph app can open every company file, so opening one proves nothing about the person who shared it. `file_audience` in `apps/brain/brain/intake/message_files.py` asks Graph first: a live company-wide link or all-staff grant, or the sender named on the item or owning its drive. Otherwise nothing is read and the gap is `sender_access_not_proven`.
+- **Do not narrow this to company-wide files.** Albert decided it on 2026-12-24 (Q65, business rule OPS-13, `docs/owner-rulings.md`): Oracle may use a Teams file in answers to anyone, and nobody reads its text or sees its name. So a file only its sender may open is still read; `mail_privacy.py` does the hiding. A file its owner opened to the whole company counts even when the message holds the plain file address, because attached files carry that address and not the sharing link. The automatic change #2255 (for #2147) refused both and was closed for that reason.
 - Access through a group counts as unproven, because the permission list does not say who is in the group. A refused file is a recorded gap, not a fault.
 - The item is checked, judged and downloaded by the ids of one metadata reply. Do not resolve the pasted address again in between.
 
