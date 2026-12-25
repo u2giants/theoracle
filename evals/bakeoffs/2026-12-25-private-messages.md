@@ -12,7 +12,7 @@ Tracking issue: [#520](https://github.com/u2giants/theoracle/issues/520). Owner 
 ## Decision
 
 1. **Ship the rule in `brain/prompts/private_messages.md`.** Paying a person back for work costs is not pay.
-2. **Use the flat seat with its backup.** GLM-5.3 Flash did as well as Muse Ember, so a refused call goes to it. The rule for calls (`meeting_private.md`) differs and still has no backup.
+2. **Use the private-talk seat with Muse Ember 1.1 only, no backup.** GLM-5.3 Flash did as well on email, but on Teams chats it cut business wrongly in 5 of about 140, over the limit of 1 in 50. A refused call waits. The rule for calls (`meeting_private.md`) differs.
 
 ## Results
 
@@ -39,13 +39,25 @@ In the random set, Muse Ember marked a login code (right, both times) and one re
 
 The right cuts were a login code, an account activation link and a person's own phone number. One wrong cut took a subject line that names salaries; the message itself stayed.
 
+**Teams chats and ClickUp, the shipped rule on stored passages (one run each):**
+
+| Set | Muse Ember 1.1 | GLM-5.3 Flash |
+|---|---:|---:|
+| 150 Teams passages, cut | 10 | 13 |
+| of those, wrong after reading each | 2 | 5 |
+| 150 ClickUp passages, cut | 0 | 0 |
+
+Muse Ember left one chat about family holidays that GLM cut. The number of private Teams chats is not known, so the share it finds is not measured. The ClickUp set had no private talk, so it shows only that business stays.
+
 ## Method and limits
 
 - **Truth:** read by hand. The 63 passages were found by a word search and by an earlier version of the judge, so talk that neither finds is not measured.
 - **Questions:** 40 lines each, with 6 lines of context on both sides. Production uses the same size.
 - **Routes:** OpenRouter, only hosts that keep no data. Production calls Meta directly first.
-- **Teams chats and ClickUp** were not tested again with this wording. The change to the rule touches pay only.
+- **Teams chats and ClickUp** were judged as single passages, not as whole conversations.
 
 ## Evidence archive
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages.zip`: 11 files, SHA-256 starts `bee5d78f4a36b6c5`.
+
+`Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages-teams.zip`: 3 files, SHA-256 starts `8ff613ab67717fbd`.

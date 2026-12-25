@@ -43,6 +43,9 @@ ORIGINS = {
     "teams_chat": "a Teams chat",
     "clickup": "a ClickUp task with its comments",
 }
+SEAT = "private_talk"
+# Only this one passed the test on email and Teams; with any other model the text waits.
+TESTED_MODELS = frozenset({"muse-ember-1.1"})
 LINES_PER_QUESTION = 40
 CONTEXT_LINES = 6
 THREADS = 16
@@ -151,7 +154,7 @@ def _ask(cfg: Settings, question: Question) -> tuple[Marks, float]:
     for max_tokens in (6000, 12000):
         # No ``parse``: its error would quote the reply.
         body = stage_chat(
-            "flat",
+            SEAT,
             [{"role": "user", "content": question.prompt}],
             cfg,
             max_tokens=max_tokens,
@@ -160,8 +163,9 @@ def _ask(cfg: Settings, question: Question) -> tuple[Marks, float]:
             timeout=120.0,
             error_cls=PrivateTalkError,
             label="private messages",
+            tested_models=TESTED_MODELS,
         )
-        cost = ai_cost.reply_cost(body, str(body.get("model") or stage_model(cfg, "flat") or ""))
+        cost = ai_cost.reply_cost(body, str(body.get("model") or stage_model(cfg, SEAT) or ""))
         usd += EST_USD if cost is None else cost
         try:
             return _marks(message_content(body), question), usd
@@ -243,8 +247,8 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
     is not kept, so the stretch is asked about again next time.
     """
     cfg = get_settings()
-    if not stage_model(cfg, "flat"):
-        raise PrivateTalkError("no model is set for stage flat")
+    if not stage_model(cfg, SEAT):
+        raise PrivateTalkError(f"no model is set for stage {SEAT}")
     asked = questions(turns, origin)
     answers = kept_answers(conn, asked)
     missing = [q for q in asked if q.sha not in answers]
@@ -402,8 +406,8 @@ def handle_check_private_messages(job: dict[str, Any]) -> None:
 
     cfg = get_settings()
     payload = job.get("payload") or {}
-    if not stage_model(cfg, "flat"):
-        raise PrivateTalkError("no model is set for stage flat")
+    if not stage_model(cfg, SEAT):
+        raise PrivateTalkError(f"no model is set for stage {SEAT}")
     if not payload.get("max_usd"):
         raise ValueError("max_usd is required")
     now = datetime.now(UTC)
