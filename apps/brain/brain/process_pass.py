@@ -1281,9 +1281,12 @@ def run_process_pass(
                     target,
                     {
                         "prompt_hash": prompt_hash,
-                        "status": "skipped",
+                        # "unnamed": it shows how work is done, but no known process
+                        # fits. Kept out of answers and found again by this status;
+                        # its words stay out, as nothing clears them here (#520).
+                        "status": "unnamed" if about_work else "skipped",
                         "reason": "no_process_entity" if about_work else "not_a_way_of_working",
-                        "steps": 0,
+                        "steps": len(steps) if about_work else 0,
                         "drop_reasons": drops,
                     },
                 )

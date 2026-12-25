@@ -990,7 +990,7 @@ def test_what_says_nothing_about_how_work_is_done_leaves_the_flows(
         steps = [item for item in entities if item["type"] == "Step"]
         return {
             "about": "way_of_working", "title": "Order entry", "trigger": "", "outcome": "",
-            "process_key": _pick(entities, "Order entry")["key"],
+            "process_key": next(i["key"] for i in entities if i["type"] == "Process"),
             "steps": [_grounded_step(s, evidence, n) for n, s in enumerate(steps, start=1)],
         }
 
@@ -1023,6 +1023,16 @@ def test_what_says_nothing_about_how_work_is_done_leaves_the_flows(
     )
     db.commit()
     assert marks == {first["source_id"]: None, status: "not_a_way_of_working"}
+
+    # Work that fits no known process is kept apart, not lost, and is in no flow.
+    unnamed = _seed_flow_source(db, "unnamed", "Glue lids", ["Heat glue", "Press lid"])["source_id"]
+    monkeypatch.setattr(process_pass_mod, "_attribute_process", lambda *_: None)
+    handle_process_pass({"payload": {"source_id": unnamed}})
+    mark = db.execute(
+        "SELECT read_notes->'process_pass' FROM cmap.source WHERE id = %s", (unnamed,)
+    ).fetchone()[0]
+    assert (mark["status"], mark["steps"]) == ("unnamed", 2)
+    assert flow() == (set(names), {first["source_id"]})
 
 
 def test_a_flow_without_its_own_process_goes_to_the_closest_name(db: Any) -> None:
