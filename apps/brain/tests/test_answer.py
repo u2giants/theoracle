@@ -2419,6 +2419,69 @@ def test_the_slowest_month_has_a_sentence_of_its_own(
     assert not any("Longest" in line for line in stored_number_items("slowest approval?")[0])
 
 
+def test_a_number_in_other_words_is_given_as_stored(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live, the slowest month was named without its exact sentence, and nothing was left."""
+    question = "Which month was the slowest for licensor approval?"
+    _stored_metric(db, ("2026-09-01", 9), ("2026-10-01", 12.5), ("2026-11-01", 11))
+    asked: list[str] = []
+    draft = pick = ""
+
+    def core(text: str, *_: Any, **__: Any) -> dict[str, Any]:
+        lines, _none = answer_mod.stored_number_items(text)
+        exact = lines[3].split(": ", 1)[1]
+        marker = exact.rsplit(" ", 1)[1].removesuffix(".")
+        said = draft.format(exact=exact, bare=exact.replace(f" {marker}", ""), marker=marker)
+        if draft == "{exact} ":
+            db.execute("UPDATE cmap.metric_value SET value = 20 WHERE value = 11")
+            db.commit()
+        said, cited = answer_mod._finalize_local(said, [], [], [])
+        return answer_mod._verify_support(
+            {"answer_md": said, "citations": cited, "unknowns": ["Why it was slow."]},
+            *__["_rest"],
+        )
+
+    def flat(prompt: str, _settings: Any, field: str) -> tuple[str | None, int]:
+        assert field == "numbers" and question in prompt
+        asked.append(prompt)
+        return pick, 1
+
+    monkeypatch.setattr(
+        answer_mod, "_answer_core", lambda text, _m, _t, cfg, usage, _l, **_k: core(
+            text, _rest=(cfg, usage)
+        )
+    )
+    monkeypatch.setattr(answer_mod, "_flat_ask", flat)
+
+    def ask(said: str, picked: str | None) -> dict[str, Any]:
+        nonlocal draft, pick
+        draft, pick = said, picked  # type: ignore[assignment]
+        asked.clear()
+        return answer_mod.answer_question(question)
+
+    # An answer that passes costs no second call.
+    assert ask("{exact}", "4")["answered"] and not asked
+    for said in (
+        "The slowest month was Oct 2026, at 12.5 days {marker}.",
+        "The slowest month was Oct 2026: {exact}",
+        "{bare}",
+        "Oct 2026 was the slowest month, according to the verified calculation.",
+    ):
+        result = ask(said, "4")
+        assert len(asked) == 1, said
+        assert result["answered"], said
+        assert result["answer_md"].startswith(
+            "Longest Licensor approval time was 12.5 days in Oct 2026, "
+        )
+        assert not any("Could not verify" in item for item in result["unknowns"])
+        assert result["supported_share"] == 1
+    for picked in ("none", "99", None):
+        assert ask("It was Oct 2026.", picked)["answer_md"] == answer_mod.NOT_VERIFIED
+    # The store changed after the numbers were offered: still nothing is stated.
+    assert not ask("{exact} ", "4")["answered"] and len(asked) == 1
+
+
 def test_stored_numbers_are_offered_only_when_asked_about(db: Any) -> None:
     from brain.answer.numbers import stored_number_items
 

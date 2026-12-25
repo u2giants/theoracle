@@ -14,7 +14,7 @@ from functools import partial
 from typing import Any
 
 from brain.answer import lexical
-from brain.answer.calc import Calculation, Input, register
+from brain.answer.calc import Calculation, Input, register, registered
 from brain.db import get_pool
 from brain.metrics import load_metrics, month_name, monthly, plain
 
@@ -61,6 +61,21 @@ def _still(metric_id: str, claim: tuple[str, str, str, float]) -> bool:
         return any(m["id"] == metric_id and claim in _claims(m) for m in load_metrics(conn))
 
 
+def _sentence(number: Calculation, marker: str) -> str:
+    """The only wording in which a stored number may be stated."""
+    value = plain(float(number.inputs[0].value or 0))
+    return f"{number.label} was {value} {number.unit} in {number.population} {marker}."
+
+
+def offered_sentences() -> list[str]:
+    """Every stored number this answer may state, each as its own sentence."""
+    return [
+        _sentence(number, f"[calc:{key}]")
+        for key, number in registered().items()
+        if number.kind == "metric"
+    ]
+
+
 def stored_number_items(question: str) -> tuple[list[str], list[None]]:
     """One checked line per month, the longest and shortest, then what the number means."""
     if not lexical.question_terms(question):
@@ -73,17 +88,13 @@ def stored_number_items(question: str) -> tuple[list[str], list[None]]:
         for claim in claims:
             label, months, period, value = claim
             scope = f"{months} according to {metric['source_system']}"
-            marker = register(
-                Calculation(
-                    "metric", metric["unit"], scope, [Input(f"{metric['key']}:{period}", value, ())],
-                    label=label,
-                    inputs_current=partial(_still, metric["id"], claim),
-                )
+            number = Calculation(
+                "metric", metric["unit"], scope, [Input(f"{metric['key']}:{period}", value, ())],
+                label=label,
+                inputs_current=partial(_still, metric["id"], claim),
             )
-            lines.append(
-                f"VERIFIED CALCULATION {marker}: {label} was {plain(value)} "
-                f"{metric['unit']} in {scope} {marker}."
-            )
+            marker = register(number)
+            lines.append(f"VERIFIED CALCULATION {marker}: {_sentence(number, marker)}")
         if claims:
             lines.append(f"What \"{metric['name']}\" counts: {metric['definition']}")
     return lines, [None] * len(lines)
