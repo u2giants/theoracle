@@ -47,6 +47,7 @@ type Health = {
   } | null;
   connectors?: Connector[];
   backlog?: { stage: string; queued: number; running: number; oldest_queued_minutes: number | null }[];
+  steps_without_success?: { stage: string; last_success_at: string | null }[];
   names_waiting?: number | null;
   spend_today: {
     day: string;
@@ -419,6 +420,22 @@ export function HealthPanel() {
                     ))}
                   </ul>
                 )}
+              </div>
+            )}
+
+            {health.steps_without_success && health.steps_without_success.length > 0 && (
+              <div data-testid="health-steps-without-success">
+                <h4 className="text-sm font-medium text-red-700">
+                  Steps with no success in the last day
+                </h4>
+                <ul className="text-sm">
+                  {health.steps_without_success.map((s) => (
+                    <li key={s.stage}>
+                      {s.stage}: last success{' '}
+                      {s.last_success_at ? formatNy(s.last_success_at) : 'never'}
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
 

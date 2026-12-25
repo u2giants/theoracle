@@ -52,6 +52,11 @@ logger = logging.getLogger(__name__)
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "process_pass.md"
 
 MAX_TOKENS = 8000
+# One run's documents; the job's payload may set another ``limit``. The rest waits
+# for the next run, so a backlog never becomes one very long or costly job.
+MAX_SOURCES_PER_RUN = 100
+# So many failed calls in a row: the provider refuses, it is not the document.
+MAX_FAILURES_IN_A_ROW = 3
 # Drop reasons counted per source in ``read_notes['process_pass']`` (plan E2,
 # following the plan E1 read_notes drop-reason pattern).
 DROP_REASONS: tuple[str, ...] = (
@@ -1114,16 +1119,20 @@ def _pending_source_ids(
         "WHERE (s.read_notes->'process_pass'->>'prompt_hash' IS DISTINCT FROM %s) "
         "AND (EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
         f"      AND ({PASSAGE_KIND_SQL} = 'process' OR c.locator->>'visual' = 'true'))) "
-        f"{filter_sql} ORDER BY s.created_at",
+        # One that failed last time goes last, so it never blocks the others.
+        f"{filter_sql} ORDER BY "
+        "s.read_notes->'process_pass'->>'status' IS NOT DISTINCT FROM 'failed', s.created_at",
         params,
     ).fetchall()
     return [str(row[0]) for row in rows]
 
 
 def run_process_pass(
-    settings: Settings | None = None, source_id: str | None = None
+    settings: Settings | None = None,
+    source_id: str | None = None,
+    limit: int = MAX_SOURCES_PER_RUN,
 ) -> dict[str, int]:
-    """Run the whole-document pass over every pending flow-bearing source."""
+    """Run the whole-document pass over at most ``limit`` pending flow-bearing sources."""
     cfg = settings if settings is not None else get_settings()
     if stage_model(cfg, "process") is None:
         raise ProcessPassError("no model on the process seat (BRAIN_FRONTIER_MODEL)")
@@ -1135,11 +1144,16 @@ def run_process_pass(
         "dropped": 0,
         "conflicts": 0,
         "skipped": 0,
+        "failed": 0,
+        "left": 0,
     }
     with get_pool().connection() as conn:
         targets = _pending_source_ids(conn, prompt_hash, source_id)
         conn.commit()
-    for target in targets:
+    stats["left"] = max(len(targets) - limit, 0)
+    in_a_row = 0
+    error: ProcessPassError | None = None
+    for target in targets[:limit]:
         # Load, then release the connection before the model call: holding it
         # idle in transaction across the call starved the shared pool (#768).
         with get_pool().connection() as conn:
@@ -1147,7 +1161,19 @@ def run_process_pass(
             conn.commit()
         if not context.flow_bearing:
             continue
-        payload = _call_model(context, cfg)
+        try:
+            payload = _call_model(context, cfg)
+        except ProcessPassError as exc:
+            in_a_row, error = in_a_row + 1, exc
+            if source_id or in_a_row == MAX_FAILURES_IN_A_ROW:
+                raise
+            logger.warning("process_pass source=%s failed: %s", target, exc)
+            stats["failed"] += 1
+            with get_pool().connection() as conn:
+                _record_process_notes(conn, target, {"status": "failed"})
+                conn.commit()
+            continue
+        in_a_row = 0
         steps, drops = validate_steps(
             payload, context.entity_by_key, context.evidence_by_key
         )
@@ -1206,6 +1232,8 @@ def run_process_pass(
                 conflicts,
                 drops,
             )
+    if error is not None and not stats["sources"] + stats["skipped"]:
+        raise error  # nothing worked: a failed job, not a success
     return stats
 
 
@@ -1214,7 +1242,8 @@ def handle_process_pass(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "") or None
     repointed = 0 if source_id else follow_rebuilt_conversations()
-    stats = {**run_process_pass(source_id=source_id), "steps_repointed": repointed}
+    limit = int(payload.get("limit") or MAX_SOURCES_PER_RUN)
+    stats = {**run_process_pass(source_id=source_id, limit=limit), "steps_repointed": repointed}
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

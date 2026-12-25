@@ -811,3 +811,63 @@ def test_merge_conflict_skips_mention_only_and_missing_relation(
         ],
     )
     assert written == 0
+
+
+def test_one_bad_document_does_not_stop_the_process_pass(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#520: a run reads at most ``limit`` documents and goes on after a bad one."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
+    get_settings.cache_clear()
+    for n in range(4):
+        _seed_flow_source(db, f"turn-{n}", f"Process {n}", [f"First {n}", f"Second {n}"])
+        db.execute(
+            "UPDATE cmap.source SET created_at = now() - make_interval(hours => %s) "
+            "WHERE title = %s",
+            (10 - n, f"flows turn-{n}"),
+        )
+    db.commit()
+    bad = {"0"}
+
+    def builder(entities: list[dict], evidence: list[dict], prompt: str) -> dict[str, Any]:
+        del prompt
+        process = next(item for item in entities if str(item["name"]).startswith("Process"))
+        n = str(process["name"]).split()[-1]
+        if n in bad:
+            raise process_pass_mod.ProcessPassError("unreadable reply")
+        return {
+            "title": process["name"], "trigger": "", "outcome": "",
+            "process_key": process["key"],
+            "steps": [_grounded_step(_pick(entities, f"First {n}"), evidence, 1)],
+        }
+
+    def status() -> dict[str, str | None]:
+        rows = db.execute(
+            "SELECT title, read_notes->'process_pass'->>'status' FROM cmap.source ORDER BY title"
+        ).fetchall()
+        db.commit()
+        return {str(title)[-1]: state for title, state in rows}
+
+    fake = fake_process_pass(monkeypatch, builder)
+    stats = process_pass_mod.run_process_pass(limit=2)
+    assert (stats["sources"], stats["failed"], stats["left"]) == (1, 1, 2)
+    assert status() == {"0": "failed", "1": "done", "2": None, "3": None}
+    # The bad one goes last.
+    stats = process_pass_mod.run_process_pass(limit=2)
+    assert (stats["sources"], stats["failed"], stats["left"]) == (2, 0, 1)
+    assert status() == {"0": "failed", "1": "done", "2": "done", "3": "done"}
+    # When nothing works, the job fails: it does not count as a success.
+    with pytest.raises(process_pass_mod.ProcessPassError):
+        process_pass_mod.run_process_pass()
+    bad.clear()
+    assert process_pass_mod.run_process_pass()["sources"] == 1
+    assert set(status().values()) == {"done"}
+
+    # A provider that refuses every call is not asked for each document.
+    db.execute("UPDATE cmap.source SET read_notes = '{}'")
+    db.commit()
+    bad.update("0123")
+    asked = len(fake.prompts)
+    with pytest.raises(process_pass_mod.ProcessPassError):
+        process_pass_mod.run_process_pass()
+    assert len(fake.prompts) - asked == process_pass_mod.MAX_FAILURES_IN_A_ROW

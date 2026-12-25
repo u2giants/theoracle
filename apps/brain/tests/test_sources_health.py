@@ -216,3 +216,22 @@ def test_health_reports_backlog_by_stage(
     row = body["backlog"][0]
     assert (row["stage"], row["queued"], row["running"]) == ("read_source", 2, 1)
     assert 89 <= row["oldest_queued_minutes"] <= 91
+
+
+def test_health_names_steps_without_a_success_in_a_day(
+    client: TestClient, admin_headers: dict[str, str], db: Any
+) -> None:
+    """#520: a step that quietly stopped is visible, also when nothing failed."""
+    for kind, hours in (
+        ("resolve", 1), ("project", 1), ("function_assign", 1), ("process_pass", 30),
+        ("contradictions", 1), ("communities", 1),
+    ):
+        db.execute(
+            "INSERT INTO cmap.job (kind, state, finished_at) "
+            "VALUES (%s, 'done', now() - make_interval(hours => %s))",
+            (kind, hours),
+        )
+    db.commit()
+    late = client.get("/sources/health", headers=admin_headers).json()["steps_without_success"]
+    assert [row["stage"] for row in late] == ["process_pass", "recommend"]
+    assert late[0]["last_success_at"] and late[1]["last_success_at"] is None
