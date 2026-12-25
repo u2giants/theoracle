@@ -77,6 +77,8 @@ from brain.graph.project import (
     bulk_read,
 )
 from brain.lang import detect_language, looks_english
+from brain.mail_privacy import withheld_ids
+from brain.own_words import SourceTexts, Texts, folded, reword
 from brain.questions import pause_job_thread
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
@@ -1909,6 +1911,179 @@ def _report_md(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _cited(findings: Any) -> set[str]:
+    """The sources a report's findings name."""
+    return {
+        str(source_id)
+        for finding in findings or []
+        if isinstance(finding, dict)
+        for source_id in finding.get("source_ids") or []
+    }
+
+
+def _in_own_words(
+    conn: psycopg.Connection,
+    reports: Sequence[tuple[dict[str, Any], Iterable[tuple[str, str]]]],
+    sources: SourceTexts,
+    valid_sources: set[str],
+    settings: Settings,
+    stats: dict[str, Any],
+) -> None:
+    """#2343: reword what new reports copy from withheld sources.
+
+    Each report comes with the ``(quote, source id)`` pairs its prompt showed.
+    It is compared with those quotes and with every source it cites.
+    """
+    quotes = [list(shown) for _report, shown in reports]
+    hidden, _ = withheld_ids(conn, {sid for row in quotes for _quote, sid in row}, set())
+    slots: list[tuple[Any, Any]] = []
+    items: list[tuple[str, Texts, Texts]] = []
+    for (report, _shown), row in zip(reports, quotes, strict=True):
+        cited = _cited(report["findings"]) & valid_sources
+        sources.load(conn, cited)
+        withheld, shown = sources.of(cited)
+        withheld += tuple(folded(q) for q, sid in row if sid in hidden)
+        shown += tuple(folded(q) for q, sid in row if sid not in hidden)
+        places = [(report, key) for key in ("title", "title_en", "summary", "summary_en")]
+        places += [(finding, "text") for finding in report["findings"]]
+        places += [
+            (report["open_questions"], i) for i in range(len(report["open_questions"]))
+        ]
+        for holder, key in places:
+            text = holder.get(key) if isinstance(holder, dict) else holder[key]
+            slots.append((holder, key))
+            items.append((str(text or ""), withheld, shown))
+    changed = reword(items, settings)
+    _count_texts(stats, items, changed)
+    for index, (text, _cut) in changed.items():
+        holder, key = slots[index]
+        holder[key] = text
+    for report, _shown in reports if changed else ():
+        report["title"] = report["title"] or "Untitled area"
+        report["findings"] = [f for f in report["findings"] if f.get("text") != ""]
+        report["open_questions"] = [q for q in report["open_questions"] if q]
+
+
+def _count_texts(
+    stats: dict[str, Any],
+    items: Sequence[tuple[str, Texts, Texts]],
+    changed: Mapping[int, tuple[str, bool]],
+) -> None:
+    """Texts compared with a withheld source, reworded, and cut for want of a rewording."""
+    cut = sum(was_cut for _text, was_cut in changed.values())
+    stats["texts_checked"] += sum(1 for text, withheld, _ in items if text and withheld)
+    stats["texts_reworded"] += len(changed) - cut
+    stats["texts_left_out"] += cut
+
+
+def _reword_stored(
+    conn: psycopg.Connection,
+    sources: SourceTexts,
+    settings: Settings,
+    stats: dict[str, Any],
+) -> None:
+    """#2343: reword what stored reports copy from withheld sources.
+
+    Runs before a build reads them, so no reused report keeps a copy. A report
+    the model could not reword loses those sentences and is marked incomplete,
+    which has this build write it again.
+    """
+    rows = conn.execute(
+        "SELECT id::text, title, report_md, findings FROM cmap.community "
+        "WHERE report_md IS NOT NULL AND findings IS NOT NULL"
+    ).fetchall()
+    translated: dict[str, list[tuple[str, str, str]]] = {}
+    for ref_id, field, lang, text in conn.execute(
+        "SELECT ref_id::text, field, lang, text FROM cmap.translation "
+        "WHERE kind = 'community' AND ref_id = ANY(%s)",
+        ([row[0] for row in rows],),
+    ).fetchall():
+        translated.setdefault(ref_id, []).append((field, lang, text))
+    sources.load(conn, {sid for row in rows for sid in _cited(row[3])})
+    conn.commit()  # nothing is held open across the model calls
+
+    slots: list[tuple[int, str]] = []
+    items: list[tuple[str, Texts, Texts]] = []
+    for position, (row_id, title, report_md, findings) in enumerate(rows):
+        withheld, shown = sources.of(_cited(findings))
+        if not withheld:
+            continue
+        texts = [str(title or ""), *_split_report_md(report_md)]
+        texts += [str(f.get("text") or "") for f in findings]
+        texts += _report_tail(report_md)[0]
+        texts += [text for _field, _lang, text in translated.get(row_id, [])]
+        # By paragraph: a report put together from others can be long.
+        for part in dict.fromkeys(p for text in texts for p in text.split("\n\n")):
+            slots.append((position, part))
+            items.append((part, withheld, shown))
+    new_texts: dict[int, dict[str, tuple[str, bool]]] = {}
+    changed = reword(items, settings)
+    _count_texts(stats, items, changed)
+    for index, change in changed.items():
+        position, part = slots[index]
+        new_texts.setdefault(position, {})[part] = change
+
+    for position, changes in new_texts.items():
+        row_id, title, report_md, findings = rows[position]
+
+        def fixed(text: str, changes: dict[str, tuple[str, bool]] = changes) -> str:
+            parts = (changes.get(p, (p, False))[0] for p in text.split("\n\n"))
+            return "\n\n".join(part for part in parts if part)
+
+        questions, handoffs = _report_tail(report_md)
+        heading, summary = _split_report_md(report_md)
+        kept = [{**f, "text": fixed(str(f.get("text") or ""))} for f in findings]
+        kept = [finding for finding in kept if finding["text"]]
+        body = _report_md(
+            {
+                "title": fixed(heading) or "Untitled area",
+                "summary": fixed(summary),
+                "findings": kept,
+                "open_questions": [q for q in map(fixed, questions) if q],
+                "handoffs": handoffs,
+            }
+        )
+        # Unless a withdrawal or another build replaced the text meanwhile.
+        written = conn.execute(
+            "UPDATE cmap.community SET title = %s, report_md = %s, findings = %s, "
+            "incomplete = incomplete OR %s WHERE id = %s AND report_md = %s RETURNING id",
+            (
+                fixed(str(title or "")) or "Untitled area",
+                body,
+                json.dumps(kept, ensure_ascii=False),
+                any(cut for _text, cut in changes.values()),
+                row_id,
+                report_md,
+            ),
+        ).fetchone()
+        if written is None:
+            continue
+        for field, lang, text in translated.get(row_id, []):
+            if fixed(text) != text:
+                conn.execute(
+                    "UPDATE cmap.translation SET text = %s WHERE kind = 'community' "
+                    "AND ref_id = %s AND field = %s AND lang = %s AND text = %s",
+                    (fixed(text) or "—", row_id, field, lang, text),
+                )
+    conn.commit()
+    logger.info(
+        "communities: stored texts checked for copies: %d, reworded %d, left out %d",
+        stats["texts_checked"],
+        stats["texts_reworded"],
+        stats["texts_left_out"],
+    )
+
+
+def _report_tail(report_md: str) -> tuple[list[str], list[str]]:
+    """The open questions and hand-off lines ``_report_md`` rendered."""
+    body, _, handoffs = report_md.partition("\n## Hand-offs in / out\n")
+    _, _, questions = body.partition("\n## Open questions\n")
+    return (
+        [line[2:] for line in questions.splitlines() if line.startswith("- ")],
+        handoffs.splitlines(),
+    )
+
+
 def _filter_findings(
     report: dict[str, Any], valid_sources: set[str]
 ) -> tuple[list[dict[str, Any]], int]:
@@ -3054,6 +3229,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         "reports_reused": 0,
         "reports_failed": 0,
         "findings_dropped": 0,
+        "texts_checked": 0,
+        "texts_reworded": 0,
+        "texts_left_out": 0,
         "open_questions": 0,
         "open_questions_retired": 0,
         "cluster_ids_reused": 0,
@@ -3101,6 +3279,8 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
         conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
         _repair_reports(conn)
         conn.commit()
+        source_texts = SourceTexts()
+        _reword_stored(conn, source_texts, cfg, stats)
         # The bulk reads pass the role's 2-minute limit under load (#1921).
         conn.execute(f"SET LOCAL statement_timeout = '{EDGE_LOAD_TIMEOUT}'")
         nodes = _load_entities(conn)
@@ -3482,6 +3662,25 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 frontier,
                 [(SCOPE_L0, "", context) for context in chunk_contexts],
             )
+            _in_own_words(
+                conn,
+                [
+                    (
+                        report,
+                        (
+                            (quote[0], quote[2])
+                            for eid in cluster["member_ids"]
+                            for quote in quotes_by_entity.get(eid, ())
+                        ),
+                    )
+                    for cluster, report in zip(chunk, asked, strict=True)
+                    if report is not None
+                ],
+                source_texts,
+                valid_sources,
+                cfg,
+                stats,
+            )
             prepared = iter(
                 _prepare_open_questions(
                     conn,
@@ -3696,6 +3895,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
                 continue
             partial_function |= not complete
             _resolve_source_aliases(report, l1_aliases)
+            _in_own_words(
+                conn, [(report, ())], source_texts, valid_sources, cfg, stats
+            )
             report["handoffs"] = function_handoffs
             if not hold_inputs(l1_source_ids):
                 compose_fallbacks(conn)
@@ -3865,6 +4067,9 @@ def run_communities(settings: Settings | None = None) -> dict[str, Any]:  # noqa
             if company is None:
                 raise RuntimeError("company community report failed after retries")
             _resolve_source_aliases(company, l2_aliases)
+            _in_own_words(
+                conn, [(company, ())], source_texts, valid_sources, cfg, stats
+            )
             company["handoffs"] = matrix_lines
             def company_fallback(row_id: str | None) -> str | None:
                 compose_fallbacks(conn, company_id=row_id)

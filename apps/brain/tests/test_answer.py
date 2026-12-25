@@ -1904,6 +1904,24 @@ def test_calculation_left_out_when_titles_cannot_be_read(
     assert "RuntimeError" in caplog.text and "private detail" not in caplog.text
 
 
+def test_sentence_leaves_the_answer_with_its_calculation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2331: a result whose sources cannot be shown is not stated as supported."""
+    stored = _delay_calc()
+
+    def refused(*_args: Any) -> Any:
+        raise RuntimeError("private detail")
+
+    monkeypatch.setattr(_TitlePool, "execute", refused)
+    out = _verify_calc_sentence(
+        monkeypatch,
+        f"The median is 6.0 hours across 5 licensing tasks [calc:{stored.id}].",
+        [stored],
+    )
+    assert "6.0" not in out["answer_md"] and calc_mod.CALC_TAG not in out["answer_md"]
+    assert out["calculations"] == [] and out["answered"] is False
+    assert out["unknowns"] == ["Could not verify a calculation."]
+
+
 def test_ranked_first_action_tie_and_undated_next_check() -> None:
     tied = calc_mod.Calculation(
         "first_action", "actions", "synthetic roll-up",

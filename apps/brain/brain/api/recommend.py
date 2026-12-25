@@ -1,7 +1,8 @@
 """Recommendation endpoints (plan step 13).
 
 ``GET /recommendations`` lists the cards for every logged-in employee, the most
-worthwhile first (#520 I3); rejected and merged cards are hidden.
+worthwhile first (#520 I3); rejected and merged cards are hidden, and so is
+every card written from a source this employee may not read (#2263).
 ``POST /recommendations/{id}/status`` (admin) records the decision with an
 owner, a date and a note. Marking one done schedules Oracle's own checks.
 """
@@ -19,9 +20,9 @@ from pydantic import BaseModel, Field
 from brain.api.deps import User, current_user, require_admin
 from brain.api.map import _source_titles
 from brain.db import get_pool
-from brain.insights import insight_shown_sql
 from brain.metrics import describe, load_metrics, monthly, recent_change
-from brain.recommend.follow_up import record_status
+from brain.recommend.follow_up import card_shown_sql, record_status
+from brain.visibility import written_from_visible_sql
 
 router = APIRouter()
 
@@ -119,7 +120,9 @@ def list_recommendations(
     user: Annotated[User, Depends(current_user)],
 ) -> dict[str, Any]:
     """Every open recommendation, the most worthwhile first."""
-    shown_sql, shown_params = insight_shown_sql("i", user.employee_id)
+    insight_sql, insight_params = written_from_visible_sql("i", user.employee_id)
+    card_sql, card_params = card_shown_sql("r", user.employee_id)
+    kept_sql, kept_params = card_shown_sql("kept", user.employee_id)
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT r.id::text, r.community_id::text, c.title, r.problem, r.explanations, "
@@ -128,9 +131,12 @@ def list_recommendations(
             "i.id::text, i.title, i.score, cardinality(i.function_ids), i.evidence->'flows', "
             "r.metric_id::text "
             "FROM cmap.recommendation r LEFT JOIN cmap.community c ON c.id = r.community_id "
-            f"LEFT JOIN cmap.insight i ON i.id = r.insight_id AND {shown_sql} "
-            "WHERE r.status <> 'rejected' AND r.merged_into IS NULL",
-            shown_params,
+            f"LEFT JOIN cmap.insight i ON i.id = r.insight_id AND {insight_sql} "
+            f"WHERE r.status <> 'rejected' AND {card_sql} "
+            # A merged card stands in while the one that covers it is hidden.
+            "AND NOT EXISTS (SELECT 1 FROM cmap.recommendation kept "
+            f"WHERE kept.id = r.merged_into AND {kept_sql})",
+            [*insight_params, *card_params, *kept_params],
         ).fetchall()
         history, checks = _follow_up(conn)
         metrics = {m["id"]: m for m in load_metrics(conn) if monthly(m)}
