@@ -49,6 +49,17 @@ The right cuts were a login code, an account activation link and a person's own 
 
 Muse Ember left one chat about family holidays that GLM cut. The number of private Teams chats is not known, so the share it finds is not measured. The ClickUp set had no private talk, so it shows only that business stays.
 
+**Commission, outside job changes and company taxes (Muse Ember 1.1 only, one run each):** two live counts read by hand showed that a sales rep's commission stayed, and that a customer's staff change and a company tax return were cut. The rule now names all three.
+
+| Set | Rule before | Rule now |
+|---|---:|---:|
+| 53 pay conversations, marked | 48 | 50 |
+| 18 private emails, cut | 18 | 18 |
+| 4 emails chosen as business, cut | not rerun | 0 |
+| 95 random emails, cut | not rerun | 3 |
+
+The 3 pay conversations still missed state a commission to a rep's company. Earlier wordings of the same change marked 51 to 53 of the 53. One customer team's staff change is still cut. The 3 random emails lost 38 of 76,362 words; they were not read again.
+
 ## Method and limits
 
 - **Truth:** read by hand. The 63 passages were found by a word search and by an earlier version of the judge, so talk that neither finds is not measured.
