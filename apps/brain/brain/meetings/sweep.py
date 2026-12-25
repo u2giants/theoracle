@@ -2,7 +2,8 @@
 
 Lists each enabled user, asks Graph for the transcripts of meetings and ad-hoc
 calls that user organized, stores each new transcript once (keyed by its Graph
-id) and adds a one-paragraph summary via the configured ``flat`` seat. Nothing
+id), adds a one-paragraph summary via the configured ``flat`` seat and keeps a
+copy with the fluff removed (``clean.py``). Nothing
 here ingests a transcript into the Company Map (Albert, 2026-11-24: list and
 summarize only).
 """
@@ -24,6 +25,7 @@ from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
 from brain.llm import message_content
+from brain.meetings.clean import clean_pending
 from brain.read.transcript import TranscriptError, parse_turns
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -261,6 +263,7 @@ def run_sweep(settings: Settings | None = None) -> dict[str, int]:
                     conn.commit()
                 counts["new"] += 1
     counts.update(summarize_pending(cfg))
+    counts.update(clean_pending(cfg))
     if missing:
         raise RuntimeError(
             f"meeting transcripts not collected: Oracle's Microsoft app lacks {', '.join(missing)}"

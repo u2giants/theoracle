@@ -16,7 +16,19 @@ one-paragraph summary, so the Ingest and Skip artifacts of plan step 3.1 are not
 | 2. The list shows it with a summary | ✅ | The new row has a summary. The page itself was opened on the live site earlier the same day: 26 transcripts, newest first |
 | 3. Ingest | ➖ not needed | Owner scope, 2026-11-24 |
 | 4. Skip | ➖ not needed | Owner scope, 2026-11-24 |
-| 5. A Recall.ai recording is listed, not ingested | 🟨 not yet seen live | Live since 3:26 PM EST; no meeting has been recorded since. Covered by `test_recall_transcript_is_listed_not_ingested` |
+| 5. A Recall.ai recording is listed, not ingested | ➖ closed (owner, Q113, 2026-12-24) | See "Recorder" below. The brain side is covered by `test_recall_transcript_is_listed_not_ingested` |
+
+## Recorder
+
+Read from Recall.ai's own records, 2026-12-24 (its `bot` list, workspace key, read-only): the recorder has joined 7
+meetings ever, the last on 2026-06-23. No recording has ever reached Oracle through this route.
+
+A new recording may not arrive either. `apps/web/lib/recall-cmap.ts` acts on `transcript.done` or `bot.done`, but
+`createRecallLiveBot` subscribes each recorder to `transcript.data` only, and
+[Recall's guide](https://docs.recall.ai/docs/bot-real-time-transcription) has `transcript.done` set up as a webhook in its
+dashboard. `docs/deployment.md` says none is expected there. Not checked: what the dashboard holds today.
+
+Teams meetings that Microsoft transcribes do not need the recorder; the hourly collection lists them.
 
 ## Permissions
 

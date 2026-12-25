@@ -9,6 +9,18 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-24 ~10:33 PM EST — meeting recorder unused; remove the fluff from meetings (Q113, #593)
+
+Asked whether he still wants Oracle's own meeting recorder. A was: stop waiting for it, and it stays as it is, unused. His exact words:
+
+"Q113: A. but we need to find a way to use a cheap model or decision model to remove the fluff."
+
+Applied:
+
+- Nothing waits for a recording from the Recall.ai recorder. It is not removed.
+- Meeting transcripts get their fluff removed by a cheap model or a decision model, chosen by a logged comparison.
+- He did not say here that cleaned meetings go into the Map. His 2026-11-24 scope, a list with a summary, stands until he does.
+
 ## 2026-12-24 ~6:05 PM EST — late samples: find the step that failed (Q79, #2197)
 
 Asked whether Oracle should count a one-time allowance on one order or item, such as accepting one late sample, as an exception. The choices were A (count allowances, kept apart from exceptions to a company rule) and B (count only breaks of a standing rule). He picked neither. His exact words:
