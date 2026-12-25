@@ -121,6 +121,7 @@ def boxes(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, privacy_checks: list[str]
 ) -> dict[str, Any]:
     """What each mailbox answers; ``asked`` lists the requests."""
+    monkeypatch.setattr(get_settings(), "brain_intake_collect_enabled", True)
     db.execute(
         "TRUNCATE cmap.mail_occurrence, cmap.mailbox_freshness, "
         "cmap.intake_item, cmap.intake_thread"
@@ -687,11 +688,13 @@ def test_undo_takes_a_restored_email_out_of_search_answers_and_pages(
     _run(mode="restore_undo")
     assert _saved(db, "restore_undo")["would_undo"] == [item]
     assert seen() == (True, True, True)
+    db.execute("DELETE FROM cmap.job WHERE kind = 'intake_ingest'")
+    db.commit()
     _run(mode="restore_undo", act=True)
     assert _saved(db, "restore_undo")["undone"] == [item]
     assert seen() == (False, False, False)
     waiting = "SELECT DISTINCT lane FROM cmap.job WHERE kind = 'intake_ingest'"
-    assert db.execute(waiting).fetchall() == [("intake_backfill",)]
+    assert db.execute(waiting).fetchall() == ([("intake_backfill",)] if sibling else [])
     db.commit()
     assert not _usable_thread(db, "u")
     assert _still_held(db) == {item}
@@ -709,6 +712,17 @@ def test_undo_takes_a_restored_email_out_of_search_answers_and_pages(
     for again in ("held_copy_release", "withdrawn_copy_release"):
         _run(mode=again, act=True, ids=_all(db))
         assert _saved(db, again)["released"] == []
+
+
+def test_rebuild_waits_in_the_main_line_when_collection_is_off(
+    db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "brain_intake_collect_enabled", False)
+    _held(db, "x", ["a"])
+    _run(act=True, ids=_all(db))
+    lanes = db.execute("SELECT lane FROM cmap.job WHERE kind = 'intake_ingest'").fetchall()
+    db.commit()
+    assert lanes == [("main",)]
 
 
 def test_undo_by_id_works_after_the_stamp_is_gone(db: Any, boxes: dict[str, Any]) -> None:
