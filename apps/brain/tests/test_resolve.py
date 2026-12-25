@@ -1436,6 +1436,33 @@ def test_known_names_are_linked_when_the_model_refuses(
     assert _entity_of(db, known) == smith
 
 
+def test_an_unfinished_walk_goes_on_before_the_batch(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On 2026-12-25 restarts kept landing in the batch, so the walk stood still."""
+    source = _seed_text(db, "Audit note.", "walk-first")
+    smith = _admin_entity(db, "Person", "Jessica Smith", _unit("jessica"))
+    _alias(db, smith, "Person", normalize_name("Jessica Smith", "Person"))
+    known = _mention(db, source, "Person", "Jessica Smith", None)
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    seen: list[str] = []
+
+    def restarted(*_args: Any, **_kwargs: Any) -> int:
+        seen.append(_entity_of(db, known))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(resolve_mod, "_resolve_batch", restarted)
+    # No walk is open: the batch comes first.
+    with pytest.raises(KeyboardInterrupt):
+        run_resolve()
+    # A walk is open, and only the database knows it after a restart.
+    resolve_mod._save_known_after((0, ""))
+    resolve_mod._known_after.clear()
+    with pytest.raises(KeyboardInterrupt):
+        run_resolve()
+    assert seen == ["None", smith]
+
+
 @pytest.fixture()
 def rare_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """As on the live database, where start-up has built the two indexes."""
