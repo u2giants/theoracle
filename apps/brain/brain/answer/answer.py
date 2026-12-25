@@ -555,7 +555,12 @@ def _ask_once(prompt: str, settings: Settings, usage: dict[str, int]) -> dict[st
 # ------------------------------------------------------- flat support checks
 
 
-def _post_flat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
+def _post_flat(
+    messages: list[dict[str, Any]],
+    settings: Settings,
+    *,
+    reasoning: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """POST one flat-seat JSON request (H1's sentence checks and rewrites)."""
     model = stage_model(settings, "flat")
     if model is None:
@@ -569,6 +574,7 @@ def _post_flat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, 
         temperature=0,
         max_tokens=SUPPORT_MAX_TOKENS,
         response_format={"type": "json_object"},
+        reasoning=reasoning,
         timeout=min(60.0, _time_left()),
         before_send=_check_deadline,
         error_cls=AnswerError,
@@ -598,14 +604,28 @@ def _flat_json_field(content: str, field: str) -> str | None:
     return None
 
 
-def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, int]:
+def _support_reasoning(settings: Settings) -> dict[str, Any]:
+    """How hard the model thinks about one sentence (#1920).
+
+    A backup left at its own default spent the whole reply limit thinking and
+    returned nothing. Each route translates or drops the field (``llm``).
+    """
+    effort = (settings.brain_support_reasoning_effort or "").strip()
+    return {"reasoning": {"effort": effort, "exclude": True}} if effort else {}
+
+
+def _flat_ask(
+    prompt: str, settings: Settings, field: str, **options: Any
+) -> tuple[str | None, int]:
     """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure."""
     total = 0
     for _attempt in range(SUPPORT_ATTEMPTS):
         if _time_left() <= 0:
             break
         try:
-            body = _post_flat([{"role": "user", "content": prompt}], settings)
+            body = _post_flat(
+                [{"role": "user", "content": prompt}], settings, **options
+            )
         except (AnswerError, httpx.HTTPError) as exc:
             logger.warning("flat support call failed: %s", exc)
             continue
@@ -642,7 +662,9 @@ def _support_verdict(
     prompt = _render_support(
         SUPPORT_CHECK_PROMPT_PATH.read_text(encoding="utf-8"), sentence, quotes
     )
-    raw, tokens = _flat_ask(prompt, settings, "support")
+    raw, tokens = _flat_ask(
+        prompt, settings, "support", **_support_reasoning(settings)
+    )
     verdict = (raw or "").strip().casefold()
     if verdict in SUPPORT_VERDICTS:
         return verdict, tokens
@@ -656,7 +678,7 @@ def _rewrite_sentence(
     prompt = _render_support(
         SUPPORT_REWRITE_PROMPT_PATH.read_text(encoding="utf-8"), sentence, quotes
     )
-    return _flat_ask(prompt, settings, "sentence")
+    return _flat_ask(prompt, settings, "sentence", **_support_reasoning(settings))
 
 
 _LIST_MARKER = r"[ \t]*(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|(?=\r?$))"

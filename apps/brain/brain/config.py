@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     # Flat extraction model. When set it extracts mentions/entities; OpenRouter
     # Decisions handles fast passage classification when BRAIN_DECISION_MODEL is set.
     brain_flat_model: str | None = None
+    # #1920: thinking effort of the answer's sentence check and rewrite; "" sends none.
+    brain_support_reasoning_effort: str = "low"
     # Contradiction classifier (repair D3). Falls back to the frontier model.
     brain_contradictions_model: str | None = None
     # Message-source relations model (plan_pm_message_intake.md step 2.3, #607).

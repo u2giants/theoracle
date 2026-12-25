@@ -117,7 +117,9 @@ class FakeSupport:
             return ""
         return prompt.split(marker, 1)[1].split("\n\n", 1)[0].strip()
 
-    def __call__(self, messages: list[dict[str, Any]], settings: Any) -> dict[str, Any]:
+    def __call__(
+        self, messages: list[dict[str, Any]], settings: Any, **_: Any
+    ) -> dict[str, Any]:
         del settings
         prompt = str(messages[-1]["content"])
         sentence = self._sentence(prompt)
@@ -266,7 +268,9 @@ class FakeAnswer:
         ]
         return {"points": points}
 
-    def __call__(self, messages: list[dict[str, Any]], settings: Any) -> dict[str, Any]:
+    def __call__(
+        self, messages: list[dict[str, Any]], settings: Any, **_: Any
+    ) -> dict[str, Any]:
         del settings
         prompt = str(messages[-1]["content"])
         if "FUNCTION CLASSIFICATION" in prompt:

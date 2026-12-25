@@ -69,7 +69,9 @@ class EvalAnswers:
         ]
         self.questions: list[str] = []
 
-    def __call__(self, messages: list[dict[str, Any]], settings: Any) -> dict[str, Any]:
+    def __call__(
+        self, messages: list[dict[str, Any]], settings: Any, **_: Any
+    ) -> dict[str, Any]:
         del settings
         prompt = str(messages[-1]["content"])
         if "FUNCTION CLASSIFICATION" in prompt:
@@ -102,7 +104,9 @@ class KeywordGrader:
         ]
         self.prompts: list[str] = []
 
-    def __call__(self, messages: list[dict[str, Any]], settings: Any) -> dict[str, Any]:
+    def __call__(
+        self, messages: list[dict[str, Any]], settings: Any, **_: Any
+    ) -> dict[str, Any]:
         del settings
         prompt = str(messages[-1]["content"])
         self.prompts.append(prompt)
