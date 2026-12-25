@@ -54,7 +54,9 @@ EFFORT_SHARE = {"low": 1.0, "med": 0.6, "high": 0.3}
 
 def _worsening(metric: dict[str, Any] | None) -> float:
     """Share by which the linked number got worse lately, 0 to 1."""
-    change = recent_change(metric) if metric else None
+    if metric is None:
+        return 0.0
+    change = recent_change(metric)
     if change is None or metric["better"] is None or not change[1]:
         return 0.0
     moved = (change[0] - change[1]) / abs(change[1])
