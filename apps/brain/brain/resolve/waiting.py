@@ -15,16 +15,39 @@ question still finds the text. It is linked once its name is known:
 
 from __future__ import annotations
 
+from typing import Any
+
 from brain.db import get_pool
 
 # Conditions on ``cmap.mention m``; one of them holds for every unlinked mention.
 MENTION_DUE = "m.entity_id IS NULL AND m.waits_since IS NULL"
 MENTION_WAITS = "m.entity_id IS NULL AND m.waits_since IS NOT NULL"
 
+# Condition on ``cmap.source s``. Names in a source that is withdrawn, quarantined
+# or closed to everyone (a private paper) are not linked and do not count as seen:
+# an entity is shown to all staff. The mention stays, so it is due again once the
+# source is open.
+SOURCE_OPEN = (
+    "s.retracted_at IS NULL AND (s.visibility_scope = 'workspace' OR "
+    "(s.visibility_scope = 'restricted' AND cardinality(s.allowed_employee_ids) > 0))"
+)
+
 RARE_BELOW = 3
 # A customer mentioned once still matters.
 NEVER_WAIT_TYPES = ("Person", "Customer", "Vendor", "Licensor")
 _INDEXES = ("mention_due_chunk_idx", "mention_waiting_name_idx")
+
+
+def names_are_due(conn: Any, source_id: str | None = None) -> bool:
+    """Whether any mention (of one source) can still be linked."""
+    only, params = (" AND s.id = %s::uuid", (source_id,)) if source_id else ("", ())
+    row = conn.execute(
+        "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        f"WHERE {MENTION_DUE} AND {SOURCE_OPEN}{only} LIMIT 1",
+        params,
+    ).fetchone()
+    return row is not None
 
 
 def rare_names_may_wait() -> bool:
@@ -61,7 +84,7 @@ def set_rare_aside(mentions: list[tuple[str, str, str]]) -> set[str]:
                 "    JOIN cmap.chunk c ON c.id = m.chunk_id "
                 "    JOIN cmap.source s ON s.id = c.source_id "
                 "    WHERE m.entity_type = q.entity_type "
-                "    AND m.normalized_name = q.name LIMIT %s) x"
+                f"    AND m.normalized_name = q.name AND {SOURCE_OPEN} LIMIT %s) x"
                 ") seen WHERE seen.n < %s AND NOT COALESCE(seen.elsewhere, false)",
                 ([t for t, _ in names], [n for _, n in names], RARE_BELOW, RARE_BELOW),
             ).fetchall()

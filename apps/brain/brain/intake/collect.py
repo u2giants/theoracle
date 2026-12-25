@@ -2094,26 +2094,31 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
         logger.info("intake_collect: %s", report)
         return
     if payload.get("mode") in (
-        "held_copy_release", "withdrawn_copy_release", "missing_copy_lookup"
+        "held_copy_release", "withdrawn_copy_release", "restore_undo",
+        "missing_copy_lookup", "private_mark_count",
     ):
-        # #2271: nothing queues these by itself. The last two only count unless told to act.
+        # #2271: nothing queues these by itself, and they only count unless told to act.
         from brain.graph_ms import GraphAuth
         from brain.intake import held_copies
 
-        kw = {"after": payload.get("after"), "skip": payload.get("skip") or []}
+        mode = payload["mode"]
+        act = payload.get("act") is True
+        kw: dict[str, Any] = {"after": payload.get("after")}
         if payload.get("limit"):
             kw["limit"] = int(payload["limit"])
+        skip = payload.get("skip") or []
+        pool = get_pool(get_settings())
         with httpx.Client(auth=GraphAuth(), timeout=30) as client:
-            pool = get_pool(get_settings())
-            if payload["mode"] == "held_copy_release":
-                report = held_copies.release_held_copies(pool, client, **kw)
-            elif payload["mode"] == "withdrawn_copy_release":
-                report = held_copies.release_held_copies(
-                    pool, client, withdrawn=True, act=payload.get("act") is True, **kw
-                )
+            if mode == "restore_undo":
+                report = held_copies.undo_release(pool, act=act, ids=payload.get("ids"), **kw)
+            elif mode == "missing_copy_lookup":
+                report = held_copies.find_missing_copies(pool, client, skip=skip, **kw)
+            elif mode == "private_mark_count":
+                report = held_copies.count_marked_mail(pool, client)
             else:
-                report = held_copies.find_missing_copies(
-                    pool, client, act=payload.get("act") is True, **kw
+                report = held_copies.release_held_copies(
+                    pool, client, withdrawn=mode == "withdrawn_copy_release",
+                    act=act, skip=skip, **kw,
                 )
         logger.info("intake_collect: %s", report)
         return
