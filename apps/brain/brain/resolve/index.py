@@ -364,12 +364,19 @@ class EntityVectorCache:
             kept = [(e, t, v, vec) for e, (t, v, vec) in self._by_id.items() if vec is not None]
         logger.info("entity vectors: %d kept of %d saved", len(kept), rows)
         if rows > 2 * len(kept) or files.part_count() > MAX_PARTS:
-            files.rewrite(kept)
+            with _VECTOR_CACHE_LOCK:
+                if self.files is files:  # a re-embed may have retired this load
+                    files.rewrite(kept)
 
-    def _save(self, entries: list[tuple[str, str, Any, np.ndarray]]) -> None:
-        files = self.files
-        if files is not None:
-            files.save(entries)
+    def _save(
+        self, entries: list[tuple[str, str, Any, np.ndarray]], *, update: bool = False
+    ) -> None:
+        with _VECTOR_CACHE_LOCK:
+            files = self.files
+            if files is not None and not files.save(entries) and update:
+                # An older part can have the same description count. A restart
+                # cannot distinguish it from the update we failed to save.
+                files.clear()
 
     def sync(
         self, conn: psycopg.Connection, live_entities: dict[str, tuple[str, Any]]
@@ -464,7 +471,7 @@ class EntityVectorCache:
             len(to_fetch),
             len(live_entities),
             time.monotonic() - started,
-            self.files.part_count() if self.files is not None else 0,
+            files.part_count() if (files := self.files) is not None else 0,
         )
 
     def add_vectors(
@@ -475,7 +482,7 @@ class EntityVectorCache:
             for eid, etype, version, vec in added:
                 self._by_id[eid] = (etype, version, vec)
                 self._type_dirty.add(etype)
-        self._save(added)
+        self._save(added, update=True)
 
     def load_all(self, settings: Settings | None = None) -> dict[str, np.ndarray]:
         """Every stored name vector by entity id, as held here (float16) (#1921).
@@ -566,9 +573,9 @@ def drop_entity_vector_caches() -> None:
         for cache in _VECTOR_CACHES.values():
             cache.files = None  # a run still using it must not save old vectors
         _VECTOR_CACHES.clear()
-    files = _vector_files(get_settings())
-    if files is not None:
-        files.clear()
+        files = _vector_files(get_settings())
+        if files is not None:
+            files.clear()
 
 
 def get_entity_vector_cache(settings: Settings | None = None) -> EntityVectorCache:
