@@ -1,9 +1,11 @@
-"""Check the email and chat files already stored for private papers (#2047).
+"""Check the email, chat and ClickUp files already stored for private papers (#2047).
 
 Run inside the brain container:
 
     python -m brain.intake.check_stored_files --limit 1000            counts only
     python -m brain.intake.check_stored_files --limit 1000 --write    keeps the answers
+
+``--origin clickup`` takes the files of one place only.
 
 ``--write`` marks a file ``passed`` or ``unreadable`` and closes a private one the
 reversible way (``visibility.close_private_paper``). It takes files not checked
@@ -40,9 +42,10 @@ def _check(source_id: str, write: bool) -> str:
     return checked
 
 
-def run(limit: int, *, write: bool = False) -> Counter[str]:
+def run(limit: int, *, write: bool = False, origin: str | None = None) -> Counter[str]:
+    origins = [origin] if origin else list(papers.CHECKED_ORIGINS)
     with get_pool().connection() as conn:
-        rows = conn.execute(PENDING_SQL, (list(papers.CHECKED_ORIGINS), limit)).fetchall()
+        rows = conn.execute(PENDING_SQL, (origins, limit)).fetchall()
     with ThreadPoolExecutor(THREADS) as pool:
         return Counter(pool.map(lambda row: _check(row[0], write), rows))
 
@@ -50,9 +53,10 @@ def run(limit: int, *, write: bool = False) -> Counter[str]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, required=True)
+    parser.add_argument("--origin", choices=papers.CHECKED_ORIGINS)
     parser.add_argument("--write", action="store_true")
     args = parser.parse_args()
-    for name, count in run(args.limit, write=args.write).most_common():
+    for name, count in run(args.limit, write=args.write, origin=args.origin).most_common():
         print(f"{count:6} {name}")
 
 

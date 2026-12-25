@@ -1110,14 +1110,17 @@ def withdraw_message_files(
 def withhold_private_paper(conn: Any, source_id: str, kind: str) -> None:
     """One person's private paper, seen when the file was read (``private_papers``).
 
-    A new file is removed and only the gap stays. A file read before the check
-    existed is closed to everyone instead, so a wrong answer can be undone.
+    A new email or Teams file is removed and only the gap stays. A ClickUp file,
+    or one read before the check existed, is closed to everyone instead: a wrong
+    answer can be undone, and ClickUp is not asked for the same file again.
     """
     from brain.intake.private_papers import VERSION  # noqa: PLC0415
     from brain.visibility import close_private_paper  # noqa: PLC0415
 
     if not conn.execute(
-        "SELECT EXISTS (SELECT 1 FROM cmap.chunk WHERE source_id = %s::uuid)", (source_id,)
+        "SELECT EXISTS (SELECT 1 FROM cmap.chunk WHERE source_id = s.id) OR s.origin = 'clickup' "
+        "FROM cmap.source s WHERE s.id = %s::uuid",
+        (source_id,),
     ).fetchone()[0]:
         withhold_secret_file(conn, source_id, gap=f"{GAP_PRIVATE}:{kind}")
         return

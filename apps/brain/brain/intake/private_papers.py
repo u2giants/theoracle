@@ -1,4 +1,4 @@
-"""Refuse an email or Teams file that is one person's private paper (#2047).
+"""Refuse an email, Teams or ClickUp file that is one person's private paper (#2047).
 
 The email's text cannot tell: "attached are your estimates" reads like a
 business forecast and carried a personal tax paper. So the file's own content is
@@ -23,18 +23,21 @@ BUSINESS = "business"
 NOTHING_PERSONAL = "nothing_personal"
 KEEP = (BUSINESS, NOTHING_PERSONAL)
 IDENTITY = "person_identity"
-CHECKED_ORIGINS = ("email", "teams_chat")
+CHECKED_ORIGINS = ("email", "teams_chat", "clickup")
 PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
-VERSION = "1"  # stored with each verdict; raise it when the question changes
+VERSION = "2"  # stored with each verdict; raise it when the question changes
 BY_HAND = "hand"  # the version of a verdict a person gave; it always wins
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
 
+# A carton label read as text, such as "W0000001:00000000001": it looks like a login.
+BARCODE = re.compile(r"\s*[A-Z]\d{7}:\d{11}\s*")
 SSN = re.compile(
-    r"(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
+    # Not a phone or fax typed one digit short, as in "P - 646-55-0100".
+    r"(?<!\bP - )(?<!\bF - )(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
     r"|(?<![\w*-])(?:X{3}-X{2}|\*{3}-\*{2})-\d{4}(?![\d-])"
     r"|(?:\bssn\b|social\s+security\s+(?:number|no\b|#))[^\n\d]{0,40}"
     r"\d{3}[- ]?\d{2}[- ]?\d{4}(?!\d)",
@@ -59,7 +62,9 @@ QUESTION = (
 )
 CRITERIA: dict[str, str] = {
     BUSINESS: (
-        "A paper about the company, its products, customers, suppliers or partners: an "
+        "A paper about the company, its products, customers, suppliers or partners: a "
+        "presentation or selection sheet of designs or products, even when every page "
+        "repeats a salesperson's name, email and phone; an "
         "order, invoice, packing list, contract, forecast, sales, royalty or audit "
         "report, scorecard, price list, guide, policy, artwork, test report, a company's "
         "tax form or bank details, a payment or wire the company makes to a supplier, an "
@@ -115,7 +120,9 @@ CRITERIA: dict[str, str] = {
     ),
     "unsure": (
         "The text shows some person's details, amounts or accounts, and it does not make "
-        "clear whether it is that person's private paper."
+        "clear whether it is that person's private paper. A name with only a work email, "
+        "phone or fax beside it, as on the pages of a design or product presentation, is "
+        "not such a detail."
     ),
 }
 
@@ -157,6 +164,8 @@ def verdict(texts: list[str]) -> str:
         return IDENTITY
     if not any(re.search(r"\w", t) for t in texts):
         return UNREADABLE
+    if all(BARCODE.fullmatch(t) for t in texts):
+        return PASSED
     from brain.config import get_settings  # noqa: PLC0415
     from brain.decisions import post_decision  # noqa: PLC0415
 

@@ -28,6 +28,7 @@ from brain.intake.message_files import (
     withhold_secret_file,
 )
 from brain.intake.private_papers import (
+    CHECKED_ORIGINS,
     KEPT,
     PrivatePaperError,
     check_new_text,
@@ -291,6 +292,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
     notes = start_read_notes()
     # Mail and Teams files are withheld for a credential, wherever it is found.
     is_message_file = origin in ("email", "teams_chat") and is_attachment
+    is_checked_file = origin in CHECKED_ORIGINS and is_attachment
     try:
         slot = (
             _clickup_attachment_slots
@@ -325,13 +327,13 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 # nothing reaches chunks or models.
                 raise PictureSecretError("the file shows a credential")
             checked = None
-            if is_message_file and chunks:
+            if is_checked_file and chunks:
                 checked = check_new_text(source_id, [c.text for c in chunks])
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)
             _record_read_notes(source_id, notes)
             pairs = _store_chunks(source_id, chunks)
-            if is_message_file:
+            if is_checked_file:
                 record_check(source_id, checked)
             with pool.connection() as conn:
                 resolve_and_store(
