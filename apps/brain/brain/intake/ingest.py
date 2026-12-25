@@ -65,6 +65,7 @@ from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
 from brain.seats import message_relations_chosen, stage_model
 from brain.visibility import (
+    PRIVATE_PAPER,
     _set_visibility,
     enforce_map_eligibility,
     normalize_visibility,
@@ -85,9 +86,10 @@ INTAKE_SWEEP_SECONDS = 3600
 GENERAL_RUN_SECONDS = 1200.0
 # Sorting comes before that clock, so a general run also sorts fewer threads.
 GENERAL_RUN_GATE_THREADS = 500
+# A date in the future holds a conversation: no walk takes it or changes that date.
 _MARK_INGESTED = (
     "UPDATE cmap.intake_thread SET ingested_at = now() "
-    "WHERE origin = %s AND thread_key = %s"
+    "WHERE origin = %s AND thread_key = %s AND ingested_at <= now()"
 )
 _recent_cost_logs: deque[dict[str, str | float]] = deque(maxlen=100)
 _cost_logs_lock = Lock()
@@ -343,7 +345,7 @@ def _threads(
 ) -> list[tuple]:
     sql = (
         "SELECT origin, thread_key, title, tier FROM cmap.intake_thread "
-        "WHERE verdict = 'kept' "
+        "WHERE verdict = 'kept' AND ingested_at <= now() "
         + ("AND origin = %(o)s " if origin else "")
         + ("AND starts_with(thread_key, %(prefix)s) " if prefix is not None else "")
         + (
@@ -362,6 +364,17 @@ def _threads(
     return conn.execute(
         sql, {"o": origin, "n": limit, "prefix": prefix, "since": since}
     ).fetchall()
+
+
+def _held(conn: Any, origin: str, key: str) -> bool:
+    """Whether the conversation was put on hold after the walk made its list."""
+    return bool(
+        conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.intake_thread "
+            "WHERE origin = %s AND thread_key = %s AND ingested_at > clock_timestamp())",
+            (origin, key),
+        ).fetchone()[0]
+    )
 
 
 def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
@@ -465,7 +478,7 @@ def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
     ids = [i for i in thread_source_ids(conn, origin, key) if i != keep]
     live = conn.execute(
         "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) AND retracted_at IS NULL "
-        "AND NOT private_checked",
+        "AND NOT private_cut",
         (ids,),
     ).fetchall()
     if live:
@@ -481,7 +494,7 @@ def _must_check(conn: Any, origin: str, key: str) -> bool:
     return origin in PRIVATE_TALK_ORIGINS and bool(
         conn.execute(
             "SELECT EXISTS (SELECT 1 FROM cmap.source WHERE id = ANY(%s::uuid[]) "
-            "AND (private_checked OR quarantine_reason = 'private_paper')) "
+            "AND (private_cut OR quarantine_reason = 'private_paper')) "
             "OR EXISTS (SELECT 1 FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
             "AND retracted_at IS NULL AND withdrawal_evidence ? 'held_copy_released')",
             (thread_source_ids(conn, origin, key), origin, key),
@@ -511,19 +524,40 @@ def _ask_ahead(
 
 
 def _settle_versions(conn: Any, origin: str, key: str, source_id: str, cut_lines: int) -> None:
-    """Record that this version was checked, and withdraw the ones that were not."""
+    """Record that this version was cut, and withdraw the ones that were not.
+
+    One with nothing to cut is not recorded: a later wording of the rule may find
+    something in it, and then it is withdrawn too.
+    """
+    if not cut_lines:
+        return
     conn.execute(
-        "UPDATE cmap.source SET private_checked = true WHERE id = %s AND NOT private_checked",
+        "UPDATE cmap.source SET private_cut = true WHERE id = %s AND NOT private_cut",
         (source_id,),
     )
-    if cut_lines:
-        _withdraw_uncut(conn, origin, key, source_id)
+    _withdraw_uncut(conn, origin, key, source_id)
+
+
+def _stays_closed(conn: Any, source_id: Any, cut_lines: int) -> bool:
+    """Whether a conversation closed as private stays closed in its next version.
+
+    It opens only when the check cut something the closed version still held.
+    """
+    row = conn.execute(
+        "SELECT private_cut FROM cmap.source WHERE id = %s "
+        "AND quarantine_reason = %s AND retracted_at IS NULL",
+        (source_id, PRIVATE_PAPER),
+    ).fetchone()
+    return row is not None and (row[0] or not cut_lines)
 
 
 def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
     if tier == "transactional_routine":
         return "rag_only", False
     return "full", True
+
+
+Audience = tuple[str, list[str] | None, str | None]  # scope, who, reason
 
 
 def email_visibility(
@@ -588,6 +622,29 @@ def _hidden_by_shared_text(
     ).fetchone()[0]
 
 
+def _next_audience(
+    conn: Any, origin: str, key: str, old_source: Any, closed: bool, given: Audience
+) -> Audience:
+    """Who may use the conversation's next version, from what the caller gave."""
+    if closed:
+        return "restricted", [], PRIVATE_PAPER
+    if origin == "email":
+        return email_visibility(conn, key, *given)
+    if origin == "clickup" and given[0] == "workspace" and old_source:
+        # The hourly run does not know a task's permission, so an audience that
+        # was already narrowed stays as it is. One closed as private opens cut.
+        held = conn.execute(
+            "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason "
+            "FROM cmap.source WHERE id = %s AND (visibility_scope = 'restricted' "
+            "OR (visibility_scope = 'quarantined' AND retracted_at IS NULL)) "
+            "AND (quarantine_reason IS DISTINCT FROM %s OR retracted_at IS NOT NULL)",
+            (old_source, PRIVATE_PAPER),
+        ).fetchone()
+        if held is not None:
+            return held[0], held[1], held[2]
+    return given
+
+
 def ingest_thread(
     conn: Any,
     origin: str,
@@ -647,21 +704,11 @@ def ingest_thread(
         ).encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, raw_map_eligible = _source_routing_for_tier(tier)
-    if origin == "email":
-        visibility_scope, allowed_employee_ids, quarantine_reason = email_visibility(
-            conn, key, visibility_scope, allowed_employee_ids, quarantine_reason
-        )
-    elif origin == "clickup" and visibility_scope == "workspace" and old_source:
-        # The hourly run does not know a task's permission, so an audience that
-        # was already narrowed stays as it is.
-        held = conn.execute(
-            "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason "
-            "FROM cmap.source WHERE id = %s AND (visibility_scope = 'restricted' "
-            "OR (visibility_scope = 'quarantined' AND retracted_at IS NULL))",
-            (old_source,),
-        ).fetchone()
-        if held is not None:
-            visibility_scope, allowed_employee_ids, quarantine_reason = held
+    closed = check_private and _stays_closed(conn, old_source, cut_lines)
+    visibility_scope, allowed_employee_ids, quarantine_reason = _next_audience(
+        conn, origin, key, old_source, closed,
+        (visibility_scope, allowed_employee_ids, quarantine_reason),
+    )
     scope, allowed, qreason = normalize_visibility(
         visibility_scope, allowed_employee_ids, quarantine_reason
     )
@@ -704,7 +751,10 @@ def ingest_thread(
             indent=0,
         ).encode("utf-8")
         sha = hashlib.sha256(data).hexdigest()
-    if existing is not None and origin == "clickup":
+    if existing is not None and closed:
+        if existing[0] != str(old_source):
+            _set_visibility(conn, existing[0], scope, allowed, qreason, map_eligible)
+    elif existing is not None and origin == "clickup":
         # Earlier wording may return to a version stored under another audience.
         own = conn.execute(
             "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason "
@@ -867,6 +917,9 @@ def run(
             if max_seconds is not None and time.monotonic() - walk_started >= max_seconds:
                 counts["stopped_at_time"] = True
                 break
+            if _held(conn, th_origin, key):
+                counts["held"] = counts.get("held", 0) + 1
+                continue
             per_passage = estimated_usd_per_thread_passage(settings, tier)
             try:
                 outcome, passages = ingest_thread(

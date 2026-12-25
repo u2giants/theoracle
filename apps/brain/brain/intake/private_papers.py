@@ -460,10 +460,25 @@ def settle(source_id: str, checked: str) -> None:
 
 
 def closed_as_private(source_id: str) -> bool:
-    """Whether to leave a file alone; one read before the check existed is checked now."""
+    """Whether to leave a source alone; a file read before the check existed is checked now.
+
+    Any source that is not open to everyone is left alone: the Map is shared. Its
+    passages are read, so it does not stay "extracting", which would queue it every hour.
+    """
     from brain.db import get_pool  # noqa: PLC0415
 
     with get_pool().connection() as conn:
+        scope = conn.execute(
+            "SELECT visibility_scope FROM cmap.source WHERE id = %s::uuid", (source_id,)
+        ).fetchone()
+        if scope is not None and scope[0] != "workspace":
+            conn.execute(
+                "UPDATE cmap.source SET read_state = 'read' WHERE id = %s::uuid "
+                "AND read_state = 'extracting'",
+                (source_id,),
+            )
+            conn.commit()
+            return True
         row = conn.execute(
             "SELECT file_check, quarantine_reason FROM cmap.source WHERE id = %s::uuid "
             "AND origin = ANY(%s) AND provider_item_type = 'attachment'",
