@@ -570,19 +570,27 @@ def _attribute_process(
     title = normalize_name(_text(payload.get("title")) or context.title, PROCESS_TYPE)
     if not title:
         return None
-    # Every resolved mention's name is an alias. Reading the mentions of all 8,700
-    # processes took minutes for one document (#520).
-    row = conn.execute(
-        "SELECT entity_id::text FROM cmap.entity_alias "
-        "WHERE entity_type = %(type)s AND (normalized_name = %(title)s::text "
-        "OR (strpos(normalized_name, ' ') > 0 AND "
-        "  strpos(' ' || %(title)s::text || ' ', ' ' || normalized_name || ' ') > 0) "
-        "OR (strpos(%(title)s::text, ' ') > 0 AND "
-        "  strpos(' ' || normalized_name || ' ', ' ' || %(title)s::text || ' ') > 0)) "
-        "ORDER BY abs(length(normalized_name) - length(%(title)s::text)), entity_id LIMIT 1",
-        {"type": PROCESS_TYPE, "title": title},
-    ).fetchone()
-    return row[0] if row else None
+    # A rename can leave only the old name in aliases. Read both in one
+    # query, using the current entity type even when an alias predates a correction.
+    rows = conn.execute(
+        "SELECT id::text, canonical_name, NULL FROM cmap.entity WHERE entity_type = %s "
+        "UNION ALL "
+        "SELECT e.id::text, NULL, a.normalized_name FROM cmap.entity_alias a "
+        "JOIN cmap.entity e ON e.id = a.entity_id WHERE e.entity_type = %s",
+        (PROCESS_TYPE, PROCESS_TYPE),
+    ).fetchall()
+    best: tuple[int, bool, str] | None = None
+    for entity_id, canonical, alias in rows:
+        name = alias if alias is not None else normalize_name(canonical, PROCESS_TYPE)
+        if (
+            name == title
+            or (" " in name and f" {name} " in f" {title} ")
+            or (" " in title and f" {title} " in f" {name} ")
+        ):
+            rank = (abs(len(name) - len(title)), alias is not None, entity_id)
+            if best is None or rank < best:
+                best = rank
+    return best[2] if best else None
 
 
 @dataclass

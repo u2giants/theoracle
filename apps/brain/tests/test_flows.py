@@ -991,3 +991,15 @@ def test_a_flow_without_its_own_process_goes_to_the_closest_name(db: Any) -> Non
     for title in ("Introduction to edge home", "Urgent approval", "Resample approval"):
         assert process(title) is None, title
     db.commit()
+
+    renamed = ids["sample approval by the buyer"]
+    db.execute(
+        "UPDATE cmap.entity SET canonical_name = 'The Sample Approvals Guide' WHERE id = %s",
+        (renamed,),
+    )
+    assert process("Sample approval guide") == renamed
+    assert process("Sample approval by the buyer") == renamed
+
+    db.execute("UPDATE cmap.entity SET entity_type = 'Role' WHERE id = %s", (renamed,))
+    assert process("Sample approval by the buyer") == ids["sample approval"]
+    assert process("Sample approval guide") == ids["sample approval"]
