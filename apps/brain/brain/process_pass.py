@@ -556,8 +556,8 @@ def _attribute_process(
 
     1. a cited ``process_key`` that resolves to a Process entity;
     2. the source's single Process entity;
-    3. a normalised-title match against the corpus's Process entities
-       (canonical name, alias or mention surface; containment either way).
+    3. the Process entity with the name closest to the title, where one of the
+       two holds the other.
     """
     key = _text(payload.get("process_key"))
     info = context.entity_by_key.get(key)
@@ -569,34 +569,16 @@ def _attribute_process(
     title = normalize_name(_text(payload.get("title")) or context.title, PROCESS_TYPE)
     if not title:
         return None
-    rows = conn.execute(
-        "SELECT DISTINCT e.id::text, e.canonical_name FROM cmap.entity e "
-        "WHERE e.entity_type = %s",
-        (PROCESS_TYPE,),
-    ).fetchall()
-    for entity_id, name in rows:
-        names = [str(name)]
-        names.extend(
-            alias
-            for (alias,) in conn.execute(
-                "SELECT normalized_name FROM cmap.entity_alias WHERE entity_id = %s",
-                (entity_id,),
-            ).fetchall()
-        )
-        names.extend(
-            surface
-            for (surface,) in conn.execute(
-                "SELECT surface_name FROM cmap.mention WHERE entity_id = %s",
-                (entity_id,),
-            ).fetchall()
-        )
-        for candidate in names:
-            normalized = normalize_name(str(candidate), PROCESS_TYPE)
-            if normalized and (
-                title == normalized or title in normalized or normalized in title
-            ):
-                return entity_id
-    return None
+    # Every resolved mention's name is an alias. Reading the mentions of all 8,700
+    # processes took minutes for one document (#520).
+    row = conn.execute(
+        "SELECT entity_id::text FROM cmap.entity_alias "
+        "WHERE entity_type = %(type)s AND normalized_name <> '' "
+        "AND (strpos(%(title)s::text, normalized_name) > 0 OR strpos(normalized_name, %(title)s::text) > 0) "
+        "ORDER BY abs(length(normalized_name) - length(%(title)s::text)), entity_id LIMIT 1",
+        {"type": PROCESS_TYPE, "title": title},
+    ).fetchone()
+    return row[0] if row else None
 
 
 @dataclass
