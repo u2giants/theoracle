@@ -22,7 +22,7 @@ from psycopg.types.json import Json
 
 from brain.answer.answer import answer_question
 from brain.config import Settings, get_settings, openrouter_api_key
-from brain.db import get_pool
+from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import embed_and_store
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
@@ -216,8 +216,9 @@ def _counts(source_id: str) -> dict[str, Any]:
             (source_id,),
         ).fetchall()
         kinds = conn.execute(
-            "SELECT passage_kind, count(*) FROM cmap.chunk "
-            "WHERE source_id = %s GROUP BY passage_kind ORDER BY count(*) DESC",
+            f"SELECT kind, count(*) FROM (SELECT {PASSAGE_KIND_SQL} AS kind "
+            "FROM cmap.chunk c WHERE source_id = %s) labelled "
+            "GROUP BY kind ORDER BY count(*) DESC",
             (source_id,),
         ).fetchall()
     return {

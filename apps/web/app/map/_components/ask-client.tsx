@@ -356,7 +356,7 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
         <AnswerFeedback
           key={answer.turn_id}
           turnId={answer.turn_id}
-          statements={answer.citations.filter((c) => c.chunk_id && c.quote)}
+          citations={answer.citations}
         />
       )}
       {isAdmin && answer.trace_id && <RetrievalTrace traceId={answer.trace_id} />}

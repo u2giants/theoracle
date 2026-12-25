@@ -61,7 +61,9 @@ def test_listing_is_admin_only_and_has_no_text(
 ) -> None:
     db.execute(
         "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict) "
-        "VALUES ('email', 'api-k1', 'synthetic', 'kept') ON CONFLICT DO NOTHING"
+        "VALUES ('clickup', 'api-k1', 'synthetic', 'kept'), "
+        "('email', 'api-k2', 'hidden subject', 'kept'), "
+        "('teams_chat', 'api-k3', 'hidden chat name', 'kept') ON CONFLICT DO NOTHING"
     )
     db.commit()
     assert client.get("/intake/threads").status_code == 401
@@ -70,6 +72,7 @@ def test_listing_is_admin_only_and_has_no_text(
     assert r.status_code == 200
     rows = [x for x in r.json() if x["title"] == "synthetic"]
     assert rows and "body_text" not in rows[0] and "thread_key" not in rows[0]
+    assert "hidden" not in r.text
     assert (
         client.get("/intake/threads?verdict=bad", headers=admin_headers).status_code
         == 422

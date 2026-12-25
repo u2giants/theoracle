@@ -520,6 +520,28 @@ def test_invoke_tool_every_capability_returns_provenance(
     assert [p["source_id"] for p in report["provenance"]] == [ids["live"]]
 
 
+def test_teams_file_never_leaves_in_either_copy(
+    client: Any, synthetic: dict[str, Any], db: Any
+) -> None:
+    """Both the structured reply and its text copy are screened (#2080)."""
+    ids, headers = synthetic["ids"], synthetic["headers"]
+    db.execute("UPDATE cmap.source SET origin = 'teams_chat' WHERE id = %s", (ids["live"],))
+    db.commit()
+    screened = 0
+    for name, args in _cases(ids).items():
+        result = invoke(client, headers, name, args)["result"]
+        for copy in (json.dumps(result["structuredContent"]), result["content"][0]["text"]):
+            assert "Synthetic source a" not in copy, name
+        hidden = [
+            p
+            for p in json.loads(result["content"][0]["text"])["provenance"]
+            if p["source_id"] == ids["live"]
+        ]
+        assert all("quote" not in p and p["raw_withheld"] for p in hidden), name
+        screened += len(hidden)
+    assert screened
+
+
 def test_quote_fields_are_wrapped_as_untrusted_data(
     client: Any, synthetic: dict[str, Any]
 ) -> None:

@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { LoadState } from './bits';
-import { brainGet, brainPost, brainPut } from './brain';
+import { brainDelete, brainGet, brainPost, brainPut } from './brain';
 import {
   approverName,
   questionRouting,
@@ -256,24 +256,16 @@ function QuestionEditForm({
     event.preventDefault();
     setMessage(null);
     try {
-      const response = await fetch(`/api/brain/eval/questions/${encodeURIComponent(item.id)}`, {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          question,
-          expected_points: lines(points),
-          expected_source_titles: lines(titles),
-          abstention: item.abstention,
-          recommendation: item.recommendation,
-          function: commaList(functions),
-          function_id: functionId || null,
-          division: division.trim(),
-        }),
+      await brainPut(`eval/questions/${encodeURIComponent(item.id)}`, {
+        question,
+        expected_points: lines(points),
+        expected_source_titles: lines(titles),
+        abstention: item.abstention,
+        recommendation: item.recommendation,
+        function: commaList(functions),
+        function_id: functionId || null,
+        division: division.trim(),
       });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail ?? `edit failed (${response.status})`);
-      }
       onSaved();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : 'edit failed');
@@ -861,10 +853,7 @@ export function EvalClient({ isAdmin }: { isAdmin: boolean }) {
 
   async function remove(id: string) {
     try {
-      const response = await fetch(`/api/brain/eval/questions/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-      });
-      if (!response.ok) throw new Error(`delete failed (${response.status})`);
+      await brainDelete(`eval/questions/${encodeURIComponent(id)}`);
       load();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : 'delete failed');

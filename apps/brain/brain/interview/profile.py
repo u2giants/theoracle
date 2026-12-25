@@ -27,8 +27,9 @@ from brain.config import get_settings
 from brain.db import get_pool
 from brain.decisions import decisions_available, post_decision
 from brain.interview.strings import strings
-from brain.llm import has_provider_key, message_content, post_chat_with_rescue
+from brain.llm import has_provider_key, message_content
 from brain.seats import grade_api_model, stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -134,14 +135,13 @@ def is_profile_answer(text: str) -> bool:
         "{{message}}", text
     )
     try:
-        body = post_chat_with_rescue(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 20,
-                "temperature": 0,
-            },
-            settings=settings,
+        body = stage_chat(
+            "grade",
+            [{"role": "user", "content": prompt}],
+            settings,
+            model=model,
+            max_tokens=20,
+            temperature=0,
             timeout=MODEL_TIMEOUT_SECONDS,
             error_cls=RuntimeError,
             label="profile check",
@@ -159,17 +159,16 @@ def _split(text: str) -> tuple[str | None, str | None]:
     if not has_provider_key(model, settings):
         return None, None
     try:
-        body = post_chat_with_rescue(
-            {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": _SPLIT_PROMPT},
-                    {"role": "user", "content": text},
-                ],
-                "max_tokens": 200,
-                "temperature": 0,
-            },
-            settings=settings,
+        body = stage_chat(
+            "interview_helper",
+            [
+                {"role": "system", "content": _SPLIT_PROMPT},
+                {"role": "user", "content": text},
+            ],
+            settings,
+            model=model,
+            max_tokens=200,
+            temperature=0,
             timeout=MODEL_TIMEOUT_SECONDS,
             error_cls=RuntimeError,
             label="teams profile",

@@ -32,8 +32,9 @@ from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.flow_understanding import load_main_flows
 from brain.graph.version import current_graph_version
-from brain.llm import message_content, parse_json_reply, post_chat_json_body
+from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -466,19 +467,17 @@ def refresh_insights() -> dict[str, int]:
 
 
 def _post_chat(messages: list[dict[str, Any]], settings: Settings) -> dict[str, Any]:
-    return post_chat_json_body(
-        {
-            "model": stage_model(settings, "process"),
-            "messages": messages,
-            "temperature": 0,
-            "max_tokens": 6000,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    return stage_chat(
+        "process",
+        messages,
+        settings,
+        model=stage_model(settings, "process"),
+        temperature=0,
+        max_tokens=6000,
+        response_format={"type": "json_object"},
         timeout=180.0,
         error_cls=InsightError,
         label="company patterns",
-        stage="process",
         parse=_parse,
     )
 

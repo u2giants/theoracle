@@ -1667,6 +1667,7 @@ def test_clickup_answer_requires_matching_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Employee /answer cites permitted ClickUp source accurately; withholds restricted/mismatched sources."""
+    from brain import llm
     from brain.answer import answer as ans_mod
     from brain.embed import vector_literal
 
@@ -1746,7 +1747,7 @@ def test_clickup_answer_requires_matching_source(
         )
         return {"choices": [{"message": {"content": payload}}], "usage": {"total_tokens": 50}}
 
-    monkeypatch.setattr(ans_mod, "post_chat_with_rescue", fake_chat)
+    monkeypatch.setattr(llm, "post_chat_with_rescue", fake_chat)
     monkeypatch.setattr(
         ans_mod, "_run_checks",
         lambda planned, _: ({index: "supported" for index, *_ in planned}, 0),

@@ -4,14 +4,15 @@ A complaint becomes a correction note, so it lands in the one queue where an
 admin already approves corrections; approving it turns it into a source and
 the map learns from it like from any other.
 
-A complaint may point at one cited statement; an answer that cites only one
+A complaint may point at one citation of the answer; an answer with only one
 needs no pointing. The facts read from that statement count as disputed when
 three people said so, or one person whose own work it is. A complaint that
 points at nothing is only reviewed, so it never discredits what was right.
 
 A disputed fact is still used, but every answer is told it is disputed. It
 stands on the contradictions page as a row with the same fact on both sides,
-which is also what raises the gap. That ends when the note is reviewed.
+which is also what raises the gap. That ends when the note is reviewed. People
+see the fact in Oracle's words, never the quote: it may come from a mail.
 """
 
 from __future__ import annotations
@@ -50,16 +51,29 @@ def same_statement(a: str, b: str) -> bool:
     return bool(a and b) and (a in b or b in a)
 
 
-def _facts(conn: Any, chunk_id: str, quote: str) -> list[str]:
-    """The facts read from this statement of the passage."""
+# The fact in Oracle's own words.
+_FACT = (
+    "(SELECT COALESCE(NULLIF(btrim(r.description), ''), a.surface_name || ' ' || "
+    "lower(replace(r.rel_type, '_', ' ')) || ' ' || b.surface_name) "
+    "FROM cmap.mention a, cmap.mention b "
+    "WHERE a.id = r.from_mention_id AND b.id = r.to_mention_id)"
+)
+
+
+def cited_facts(conn: Any, citations: list[dict[str, Any]]) -> list[list[str]]:
+    """For each citation, in order, the facts read from the statement it quotes."""
+    chunk_ids = [str(c["chunk_id"]) for c in citations if c.get("chunk_id")]
+    facts = conn.execute(
+        "SELECT id::text, chunk_id::text, quote FROM cmap.relation "
+        "WHERE chunk_id = ANY(%s::uuid[]) AND retracted_at IS NULL ORDER BY id",
+        (chunk_ids,),
+    ).fetchall() if chunk_ids else []
     return [
-        r[0]
-        for r in conn.execute(
-            "SELECT id::text, quote FROM cmap.relation "
-            "WHERE chunk_id = %s::uuid AND retracted_at IS NULL ORDER BY id",
-            (chunk_id,),
-        ).fetchall()
-        if same_statement(r[1], quote)
+        [
+            fact_id for fact_id, chunk_id, quote in facts
+            if chunk_id == str(c.get("chunk_id")) and same_statement(quote, c.get("quote") or "")
+        ]
+        for c in citations
     ]
 
 
@@ -84,35 +98,41 @@ def _own(conn: Any, relation_ids: list[str], names: list[tuple[str, str]]) -> li
 
 def record_feedback(
     conn: Any, turn_id: str, employee_id: str, kind: str, note: str,
-    statement: tuple[str, str] | None = None,
+    citation: int | None = None,
 ) -> str | None:
     """File one complaint about the caller's own answer; ``None`` when not theirs.
 
-    ``statement`` is the (passage, quote) of the answer that it is about.
+    ``citation`` is the number, from 1, of the citation it is about.
     """
     turn = conn.execute(
-        "SELECT t.question, t.chunk_ids::text[], t.function_ids::text[] "
+        "SELECT t.question, t.cited_facts, t.function_ids::text[] "
         "FROM cmap.conversation_turn t JOIN cmap.conversation c ON c.id = t.conversation_id "
         "WHERE t.id = %s AND c.employee_id = %s",
         (turn_id, employee_id),
     ).fetchone()
     if turn is None:
         return None
-    question, chunk_ids, function_ids = turn
+    question, cited, function_ids = turn
     name, role, job_title = conn.execute(
         "SELECT COALESCE(e.name, ''), COALESCE(e.role::text, ''), COALESCE(f.job_title, '') "
         "FROM public.employees e LEFT JOIN cmap.employee_flags f ON f.employee_id = e.id "
         "WHERE e.id = %s",
         (employee_id,),
     ).fetchone()
-    facts = _facts(conn, *statement) if statement and statement[0] in chunk_ids else []
+    if citation is None and len(cited) == 1:
+        citation = 1
+    facts = cited[citation - 1] if citation and citation <= len(cited) else []
     # Changing one's mind before anybody looked replaces the first complaint.
     conn.execute(
         "DELETE FROM cmap.correction_note n USING cmap.answer_feedback f WHERE n.id = f.note_id "
         "AND f.turn_id = %s AND f.employee_id = %s AND n.status = 'open'",
         (turn_id, employee_id),
     )
-    about = f" (it says: “{statement[1]}”)" if facts and statement else ""
+    said = conn.execute(
+        f"SELECT {_FACT} FROM cmap.relation r WHERE r.id = ANY(%s::uuid[]) ORDER BY r.id LIMIT 1",
+        (facts,),
+    ).fetchone()
+    about = f" (about: {said[0]})" if said else ""
     note_id = conn.execute(
         "INSERT INTO cmap.correction_note (employee_id, employee_name, function_id, page_ref, "
         "what_is_wrong, correction_text) VALUES (%s, %s, "
@@ -145,7 +165,7 @@ def sync_disputes(conn: Any) -> None:
     conn.execute(
         "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
         "SELECT r.id, r.id, 'true_contradiction', "
-        "'Employees say this is no longer right: “' || r.quote || '”' "
+        f"'Employees say this is no longer right: ' || {_FACT} "
         f"FROM cmap.relation r WHERE r.id IN ({_DISPUTED}) AND NOT EXISTS "
         "(SELECT 1 FROM cmap.contradiction c WHERE c.relation_a = r.id "
         " AND c.relation_b = r.id AND c.status = 'open')"

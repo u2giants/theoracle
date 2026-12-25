@@ -2,7 +2,8 @@
 -- ordinary correction note, reviewed where every correction is; this table
 -- ties it to the facts it says are wrong. Idempotent.
 ALTER TABLE cmap.conversation_turn
-  ADD COLUMN IF NOT EXISTS chunk_ids uuid[] NOT NULL DEFAULT '{}';
+  -- One list of cmap.relation ids per citation, in the order shown.
+  ADD COLUMN IF NOT EXISTS cited_facts jsonb NOT NULL DEFAULT '[]';
 
 CREATE TABLE IF NOT EXISTS cmap.answer_feedback (
   -- One per person and answer: saying it again replaces the first.

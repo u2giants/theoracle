@@ -449,7 +449,6 @@ def stage_model(settings: Settings, stage: str) -> str | None:
 # evals/bakeoffs/company-map-model-stage-results.md.
 _STAGE_RUNNER_UPS: dict[str, dict[str, str]] = {
     "relations_messages": {"gpt-6-luna": "meta-direct/muse-ember-1.1", "muse-ember-1.1": "openai-direct/gpt-6-luna"},
-    "relations": {"muse-spark-1.3-contributor": "z-ai/glm-5.3", "glm-5.3": "meta-direct/muse-spark-1.3-contributor"},
     "vision": {"gpt-6-luna": "anthropic-direct/claude-haiku-5-5", "claude-haiku-5-5": "meta-direct/muse-ember-1.1"},
     "flat": {"muse-ember-1.1": "z-ai/glm-5.3-flash", "glm-5.3-flash": "meta-direct/muse-ember-1.1"},
 }
@@ -470,7 +469,6 @@ _GENERIC_RUNNER_UPS = {
     "gpt-6-luna": "meta-direct/muse-ember-1.1",
     "muse-ember-1.1": "openai-direct/gpt-6-luna",
     "claude-haiku-5-5": "meta-direct/muse-ember-1.1",
-    "muse-spark-1.3-contributor": "z-ai/glm-5.3",
     "glm-5.3-flash": "meta-direct/muse-ember-1.1",
 }
 

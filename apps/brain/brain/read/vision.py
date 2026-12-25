@@ -25,12 +25,12 @@ from brain.llm import (
     OPENROUTER_BASE_URL,
     is_non_retryable_exception,
     mark_non_retryable,
-    post_chat_with_rescue,
     resolve_provider,
 )
 from brain.read.attachment_batch import active_batch
 from brain.read.picture_secrets import PictureScreenError, check_picture
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "read_visual.md"
 
@@ -114,13 +114,22 @@ def _post_chat(
 def _send_vision(
     payload: dict[str, Any], settings: Settings, *, stage: str = "vision"
 ) -> dict[str, Any]:
-    return post_chat_with_rescue(
-        payload,
-        settings=settings,
+    rest = dict(payload)
+    model = rest.pop("model", None)
+    messages = rest.pop("messages")
+    temperature = rest.pop("temperature", None)
+    max_tokens = rest.pop("max_tokens", None)
+    return stage_chat(
+        stage,
+        messages,
+        settings,
+        model=model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        extra=rest,
         timeout=120.0,
         error_cls=VisionError,
         label="vision",
-        stage=stage,
         task_scopes=("vision_tagging", "structured_vision_tagging"),
     )
 

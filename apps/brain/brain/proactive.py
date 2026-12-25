@@ -29,8 +29,8 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.constitution import sanitize
 from brain.db import get_pool
-from brain.llm import message_content, parse_json_reply, post_chat_with_rescue
-from brain.seats import stage_model
+from brain.llm import message_content, parse_json_reply
+from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -244,9 +244,6 @@ def _plain_summary(findings: list[dict[str, Any]]) -> str:
 
 def summarize(findings: list[dict[str, Any]], settings: Settings) -> str:
     """One short summary call on the reports seat; every text field sanitized."""
-    model = stage_model(settings, SUMMARY_SEAT)
-    if model is None:
-        raise ProactiveError("no reports seat configured")
     clean = [
         {k: (sanitize(v, 300) if isinstance(v, str) else v) for k, v in f.items()}
         for f in findings[:60]
@@ -254,18 +251,17 @@ def summarize(findings: list[dict[str, Any]], settings: Settings) -> str:
     prompt = PROMPT_PATH.read_text(encoding="utf-8").replace(
         "{{findings_json}}", json.dumps(clean, ensure_ascii=False, default=str)
     )
-    body = post_chat_with_rescue(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0,
-            "max_tokens": 600,
-            "response_format": {"type": "json_object"},
-        },
-        settings=settings,
+    body = stage_chat(
+        SUMMARY_SEAT,
+        [{"role": "user", "content": prompt}],
+        settings,
+        temperature=0,
+        max_tokens=600,
+        response_format={"type": "json_object"},
         timeout=120.0,
         error_cls=ProactiveError,
         label="proactive summary",
+        missing_model="no reports seat configured",
     )
     try:
         parsed = parse_json_reply(message_content(body))

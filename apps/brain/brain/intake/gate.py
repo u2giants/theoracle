@@ -45,7 +45,6 @@ from brain.llm import (
     has_credit_fallback,
     is_credit_exhausted,
     message_content,
-    post_chat_json_body,
 )
 from brain.llm_batch import (
     FLEX_UNSUPPORTED_ERROR,
@@ -59,6 +58,7 @@ from brain.llm_batch import (
 )
 from brain.read.chunk import count_tokens
 from brain.seats import stage_model
+from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
@@ -430,23 +430,20 @@ def _gate_sync_one(
     *,
     before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
-        "max_tokens": GATE_MAX_OUTPUT_TOKENS,
-        "response_format": {"type": "json_object"},
-        "reasoning": {"effort": "low", "exclude": True},
-    }
-    body = post_chat_json_body(
-        payload,
-        settings=settings,
+    body = stage_chat(
+        "intake_gate",
+        [{"role": "user", "content": prompt}],
+        settings,
+        model=model,
+        temperature=0,
+        max_tokens=GATE_MAX_OUTPUT_TOKENS,
+        response_format={"type": "json_object"},
+        reasoning={"effort": "low", "exclude": True},
         timeout=90.0,
         error_cls=IntakeGateError,
         label="intake gate",
         parse=parse_gate_response,
         before_send=before_send,
-        stage="intake_gate",
     )
     return cid, parse_gate_response(message_content(body))
 

@@ -467,8 +467,8 @@ def test_gap_addresses_the_function_most_relevant_role(
         (project, function_id),
     )
     db.execute(
-        "INSERT INTO cmap.employee_flags (employee_id, department, job_title) "
-        "VALUES (%s, 'Licensing', 'Licensing Manager')",
+        "INSERT INTO cmap.employee_flags (employee_id, department, job_title, interviews_paused) "
+        "VALUES (%s, 'Licensing', 'Licensing Manager', false)",
         (employee_id,),
     )
     if has_contributor:
