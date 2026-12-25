@@ -20,7 +20,7 @@ from psycopg.types.json import Json
 from brain import ai_cost
 from brain.config import Settings, get_settings
 from brain.db import get_pool, insert_job
-from brain.llm import message_content, parse_json_reply
+from brain.llm import is_billing_refusal, message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 
@@ -53,6 +53,14 @@ Item = tuple[str, str]
 
 class PrivateCountError(RuntimeError):
     """A group of descriptions could not be judged."""
+
+
+class PrivateCountRefusedError(PrivateCountError):
+    """The provider refused over billing; ``state`` is where the next try goes on."""
+
+    def __init__(self, state: dict[str, Any], cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.state = state
 
 
 def _marks(reply: str) -> list[tuple[int, str]]:
@@ -124,6 +132,8 @@ def count_private(cfg: Settings, state: dict[str, Any]) -> dict[str, Any]:
         try:
             found, usd = judge(cfg, group)
         except Exception as exc:  # one bad group must not stop the rest
+            if is_billing_refusal(exc):  # but these items must be asked again
+                raise
             logger.warning("%s: %d items not judged: %s", KIND, len(group), type(exc).__name__)
             return len(group), None, 0.0
         return len(group), found, usd
@@ -139,13 +149,17 @@ def count_private(cfg: Settings, state: dict[str, Any]) -> dict[str, Any]:
             if not rows:
                 return {**report, "stopped": "done"}
             items = [(row[0], " ".join(f"{row[1]}: {row[2]}".split())) for row in rows]
-            for size, found, usd in threads.map(one, _groups(items)):
-                report["usd"] = round(report["usd"] + usd, 6)
-                if found is None:
-                    report["failed"] += size
-                else:
-                    report["judged"] += size
-                    report["marked"].update(found)
+            before = {**report, "marked": dict(report["marked"])}
+            try:
+                for size, found, usd in threads.map(one, _groups(items)):
+                    report["usd"] = round(report["usd"] + usd, 6)
+                    if found is None:
+                        report["failed"] += size
+                    else:
+                        report["judged"] += size
+                        report["marked"].update(found)
+            except Exception as exc:
+                raise PrivateCountRefusedError({**before, "usd": report["usd"]}, exc) from exc
             report["after"] = rows[-1][0]
             if report["failed"] > MAX_FAILED_SHARE * (report["judged"] + report["failed"]):
                 return {**report, "stopped": "failures"}
@@ -156,7 +170,16 @@ def handle_count_private_descriptions(job: dict[str, Any]) -> None:
     cfg = get_settings()
     if not stage_model(cfg, "flat"):
         raise PrivateCountError("no model is set for stage flat")
-    report = count_private(cfg, job.get("payload") or {})
+    try:
+        report = count_private(cfg, job.get("payload") or {})
+    except PrivateCountRefusedError as exc:
+        with get_pool(cfg).connection() as conn:
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
+                (Json(exc.state), job["id"]),
+            )
+            conn.commit()
+        raise
     report["kinds"] = dict(Counter(report["marked"].values()))
     with get_pool(cfg).connection() as conn:
         if report["stopped"] == "time":
