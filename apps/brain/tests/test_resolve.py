@@ -1485,6 +1485,7 @@ def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
         with pytest.raises(KeyboardInterrupt):
             handle_resolve({"payload": {}, "attempts": attempts})
     assert steps == ["walk", "batch", "walk", "walk"]
+    resolve_mod._save_known_after(None)  # no open walk for the tests after this
 
 
 @pytest.fixture()
@@ -1682,6 +1683,8 @@ def test_descriptions_wait_while_known_names_are_linked(
     fake = _fake(monkeypatch)
     fake_embeddings(monkeypatch)
     monkeypatch.setattr(resolve_mod, "_known_after", [(3, "")])
+    # The walk stays unfinished, as one over many sources does.
+    monkeypatch.setattr(resolve_mod, "_link_known_names", lambda *_args: None)
     source = _seed_text(db, "artwork log three times", "describe-later")
     for index in range(3):
         _mention(db, source, "System", "artwork log", _unit("x"), quote=f"q {index}")
