@@ -215,7 +215,7 @@ def count_repairs() -> dict[str, Any]:
         }
         moves, stats = first_name_moves(conn, same, time.monotonic() + MAX_SECONDS)
         ids = {m["held_by"] for m in moves} | {person for m in moves for person in m["to"]}
-        names = dict(
+        names: dict[str, str] = dict(
             conn.execute(
                 "SELECT id::text, canonical_name FROM cmap.entity WHERE id = ANY(%s::uuid[])",
                 (sorted(ids),),
