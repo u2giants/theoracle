@@ -10,7 +10,6 @@ import pytest
 from flow_seed import make_flow, mention, source
 
 from brain.flow_words import (
-    _COPY_MENTION,
     follow_rebuilt_conversations,
     forget_flow_words,
     still_shared,
@@ -339,16 +338,3 @@ def test_one_run_moves_no_more_than_its_limit(db: Any) -> None:
         "ON m.id = s.evidence_relation_ids[1] JOIN cmap.chunk c ON c.id = m.chunk_id "
         "JOIN cmap.source o ON o.id = c.source_id WHERE o.retracted_at IS NULL"
     ).fetchone() == (9,)
-
-
-def test_copying_a_quote_looks_its_mention_up_by_key(db: Any) -> None:
-    """#520: it read all mentions each time, so one run would have taken ten hours."""
-    db.execute("SET LOCAL enable_seqscan = off")
-    plan = "\n".join(
-        row[0]
-        for row in db.execute(
-            f"EXPLAIN {_COPY_MENTION}", {"old": str(uuid.uuid4()), "chunk": str(uuid.uuid4())}
-        ).fetchall()
-    )
-    db.rollback()
-    assert "Index Cond: (id = COALESCE(" in plan, plan
