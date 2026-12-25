@@ -461,8 +461,13 @@ def test_cap_hit_then_rerun_describes_remaining(
         _mention(db, source, "Process", "sample room", _unit("y"), quote=f"b {index}")
     monkeypatch.setenv("BRAIN_MAX_FRONTIER_CALLS_PER_JOB", "1")
     get_settings.cache_clear()
-    with pytest.raises(resolve_mod.FrontierCapReached):
-        run_resolve()
+    monkeypatch.setattr(resolve_mod, "RESOLVE_BATCH_MENTIONS", 6)
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+    # The names are linked, so the job is done: the next batch and the map follow.
+    handle_resolve({"payload": {}})
+    queued = db.execute("SELECT kind FROM cmap.job WHERE state = 'queued'").fetchall()
+    assert {"resolve", "project"} <= {row[0] for row in queued}
     described = db.execute(
         "SELECT count(*) FROM cmap.entity WHERE described_at_count = mention_count"
     ).fetchone()[0]
