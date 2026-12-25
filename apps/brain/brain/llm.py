@@ -692,6 +692,23 @@ def _known_provider(value: Any) -> str | None:
 _CALL_STAGE: ContextVar[str | None] = ContextVar("call_stage", default=None)
 
 
+def _empty_reply_facts(data: Any) -> dict[str, Any]:
+    """Why a reply may be empty (#2324): how it stopped and what its tokens went on."""
+
+    def _dict(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    choices = _dict(data).get("choices")
+    usage = _dict(_dict(data).get("usage"))
+    return {
+        "finish_reason": _dict(choices[0] if isinstance(choices, list) and choices else None).get(
+            "finish_reason"
+        ),
+        "completion_tokens": usage.get("completion_tokens"),
+        "reasoning_tokens": _dict(usage.get("completion_tokens_details")).get("reasoning_tokens"),
+    }
+
+
 def log_openrouter_call(
     *,
     model: str,
@@ -752,6 +769,8 @@ def log_openrouter_call(
             record["request_id"] = request_id
         if error_code and error_code.strip():
             record["error_code"] = error_code.strip()
+        if error_class == "empty":
+            record.update(_empty_reply_facts(data))
         if base_url == OPENROUTER_BASE_URL:
             record["provider.ignore"] = provider_ignore_tags(provider_options)
             record["provider.order"] = provider_ignore_tags(provider_options, "order")
@@ -1084,6 +1103,13 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                         )
                         break
                 raise
+            if getattr(exc, "empty_reply", False) and last_for_rate_limits:
+                # Both replies were empty: another model may read it (#2324).
+                fb = _resolve_second_best()
+                if fb is None:
+                    raise
+                fallback_target = (fb, "empty reply twice", provider_name(base_url))
+                break
             refused = is_billing_refusal(exc)
             if refused:
                 trip_credit_breaker(base_url)
@@ -1675,10 +1701,12 @@ def _post_chat_to(  # noqa: C901 - over the limit before the check existed
             body = gate_payload_for_provider(rescue, base_url)
             if native_effort:
                 body["reasoning_effort"] = native_effort
-    raise error_cls(
+    empty = error_cls(
         f"{label} response has no message content (provider {provider}, "
         f"model {model!r})"
     )
+    empty.empty_reply = True  # type: ignore[attr-defined]
+    raise empty
 
 
 def post_chat_json_body(
