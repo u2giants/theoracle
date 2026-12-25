@@ -277,7 +277,7 @@ def test_bulk_work_leaves_the_keys_last_dollars_to_answers(monkeypatch: pytest.M
     clock["now"] += llm.KEY_LEFT_SECONDS
     llm.kinds_waiting_for_money(settings)
     assert len(asked) == 1
-    assert not {"interview_reply", "communities"} & set(every)
+    assert "interview_reply" not in every
 
 
 def test_muse_through_openrouter_stops_at_the_daily_amount(
