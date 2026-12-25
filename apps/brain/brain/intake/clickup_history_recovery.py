@@ -1,4 +1,4 @@
-"""Read-only cohort audit and uncertainty-preserving history recovery (#768 Step 8).
+"""Uncertainty-preserving history recovery (#768 Step 8).
 
 Strict evidentiary boundaries:
 - Observed events come only from ClickUp ``activity``, ``history``, or ``webhook``.

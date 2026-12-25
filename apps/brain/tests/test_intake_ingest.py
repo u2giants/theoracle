@@ -44,7 +44,7 @@ def test_rendered_thread_round_trips_parse_turns() -> None:
         ),
         row("Ok 10:30 works", 1, who="Lee: Ops"),
     ]
-    turns = parse_turns(json.dumps(ingest._turns(rows, "teams_chat", NOW)))
+    turns = parse_turns(json.dumps(ingest._turns(rows, "teams_chat", NOW), ensure_ascii=False))
     assert [t.speaker for t in turns] == [
         "Dr. Pat Q. Example-Long Name The Third Jr",
         "Lee: Ops",
@@ -58,7 +58,7 @@ def test_short_messages_packed_into_full_passages() -> None:
         row(f"short note number {i} about the order", i % 50, who="AB"[i % 2])
         for i in range(400)
     ]
-    rendered = json.dumps(ingest._turns(rows, "teams_chat", NOW))
+    rendered = json.dumps(ingest._turns(rows, "teams_chat", NOW), ensure_ascii=False)
     chunks = read_message_thread(rendered)
     tokens = sum(c.token_count for c in chunks)
     assert len(chunks) <= tokens // 400 + 2
