@@ -581,3 +581,63 @@ def test_unknown_provider_falls_back_to_header_then_error_metadata(monkeypatch):
             error_class="http_5xx", base_url=llm.OPENROUTER_BASE_URL,
         )
     assert seen == ["Relace", "Wafer"]
+
+
+@pytest.mark.parametrize("loaded", [False, True], ids=["first load", "hourly refresh"])
+def test_many_workers_share_one_settings_read(monkeypatch, loaded):
+    """popcre/shared-db#8153: 13 workers read at once after a restart; the login allows 5."""
+    rule = {"model_id": "anthropic/test", "provider_slug": "example/fp4"}
+    payload = {"assignments": [], "provider_rules": [rule]}
+    reads, reading, release = [], threading.Event(), threading.Event()
+
+    def read(_url):
+        reads.append(1)
+        if len(reads) > loaded:
+            reading.set()
+            release.wait(10)
+        return payload
+
+    monkeypatch.setattr(seats, "read_runtime_config", read)
+    settings = Settings(shared_ai_database_url="shared-db-test")
+    if loaded:
+        assert seats.shared_provider_rules(settings) == [rule]
+        monkeypatch.setattr(seats, "_shared_next_attempt_at", 0)
+    results = []
+    workers = [
+        threading.Thread(target=lambda: results.append(seats.shared_provider_rules(settings)))
+        for _ in range(20)
+    ]
+    for worker in workers:
+        worker.start()
+    assert reading.wait(5)
+    if loaded:
+        # Everyone but the reader finishes on the last copy, without waiting.
+        deadline = time.monotonic() + 5
+        while len(results) < 19 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(results) == 19
+    release.set()
+    for worker in workers:
+        worker.join(5)
+    assert results == [[rule]] * 20
+    assert len(reads) == 1 + loaded
+
+
+def test_failed_first_settings_read_is_not_repeated_by_every_worker(monkeypatch):
+    reads = []
+
+    def unavailable(_url):
+        reads.append(1)
+        time.sleep(0.05)
+        raise ConnectionError("shared project unavailable")
+
+    monkeypatch.setattr(seats, "read_runtime_config", unavailable)
+    settings = Settings(shared_ai_database_url="shared-db-test")
+    workers = [
+        threading.Thread(target=seats.shared_provider_rules, args=(settings,)) for _ in range(20)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(5)
+    assert len(reads) == 1

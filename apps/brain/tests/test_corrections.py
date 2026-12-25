@@ -23,7 +23,6 @@ from brain.answer.answer import answer_question
 from brain.config import get_settings
 from brain.corrections import (
     entity_key,
-    migrate_review_flags,
     record_correction,
     relation_key,
 )
@@ -354,55 +353,6 @@ def test_resolve_writes_content_keyed_correction(
     ).fetchone()
     db.commit()
     assert row == ("reject", True)
-
-
-def test_review_flag_migration_backfills_and_is_idempotent(db: Any) -> None:
-    """Existing flags that name a concrete target become reject corrections;
-    pure notes are skipped and counted; running again changes nothing."""
-    with db.cursor() as cur:
-        cur.execute(
-            "INSERT INTO cmap.entity (entity_type, canonical_name) "
-            "VALUES ('Person', 'Jessica Vale') RETURNING id"
-        )
-        entity_id = str(cur.fetchone()[0])
-        cur.execute(
-            "INSERT INTO cmap.community (level, title, entity_ids, graph_version) "
-            "VALUES (1, 'Misgrouped', %s::uuid[], 1) RETURNING id",
-            ([entity_id],),
-        )
-        community_id = str(cur.fetchone()[0])
-        cur.execute(
-            "INSERT INTO cmap.review_flag (item_type, item_id, note, created_by, resolved_at) "
-            "VALUES ('entity', %s, 'Wrong person', %s, now()), "
-            "('community', %s, 'Misgrouped area', %s, now()), "
-            "('relation', '00000000-0000-4000-8000-000000000099:"
-            "00000000-0000-4000-8000-000000000098:PERFORMS', 'Gone target', %s, now())",
-            (
-                entity_id,
-                "00000000-0000-4000-8000-0000000000a2",
-                community_id,
-                "00000000-0000-4000-8000-0000000000a2",
-                "00000000-0000-4000-8000-0000000000a2",
-            ),
-        )
-    db.commit()
-
-    counts = migrate_review_flags(db)
-    assert counts == {"migrated": 1, "skipped_note": 1, "skipped_target_gone": 1}
-    rows = db.execute(
-        "SELECT target_kind, target_key, action FROM cmap.correction"
-    ).fetchall()
-    assert [(str(a), str(b), str(c)) for a, b, c in rows] == [
-        ("entity", entity_key("Jessica Vale", "Person"), "reject")
-    ]
-    actions = {
-        item for (item,) in db.execute("SELECT action FROM cmap.review_flag").fetchall()
-    }
-    assert actions == {"reject", None}
-
-    again = migrate_review_flags(db)
-    assert again == {"migrated": 0, "skipped_note": 1, "skipped_target_gone": 1}
-    assert db.execute("SELECT count(*) FROM cmap.correction").fetchone()[0] == 1
 
 
 def test_rejected_entity_never_reaches_answers(

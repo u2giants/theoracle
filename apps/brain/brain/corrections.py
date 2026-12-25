@@ -467,55 +467,7 @@ def _name_list(value: Any) -> list[str]:
     return [str(item).strip() for item in value if str(item).strip()]
 
 
-# --------------------------------------------------------------- migration
-
-
-def migrate_review_flags(conn: Any) -> dict[str, int]:
-    """Copy the pre-G1 review flags into ``cmap.correction`` (idempotent).
-
-    A flag marked an item as wrong, so a flag naming a concrete, still-present
-    target becomes a ``reject`` correction (reason = the note, ``by`` = the
-    flagger, ``at`` = when it was flagged) and gains that action on its row.
-    Pure notes — community flags, which have no correction target kind, and
-    flags whose entity rows are gone so no content key can be built — are
-    skipped and counted. Only rows without an action are processed, so running
-    again after a restart or a resolve does nothing.
-    """
-    counts = {"migrated": 0, "skipped_note": 0, "skipped_target_gone": 0}
-    rows = conn.execute(
-        "SELECT id, item_type, item_id, note, created_by, created_at "
-        "FROM cmap.review_flag WHERE action IS NULL"
-    ).fetchall()
-    for flag_id, item_type, item_id, note, created_by, created_at in rows:
-        target = flag_target(conn, str(item_type), str(item_id))
-        if target is None:
-            if str(item_type) == "community":
-                counts["skipped_note"] += 1
-            else:
-                counts["skipped_target_gone"] += 1
-            continue
-        target_kind, target_key = target
-        conn.execute(
-            "INSERT INTO cmap.correction "
-            "(target_kind, target_key, action, payload, reason, by, at) "
-            "VALUES (%s, %s, 'reject', '{}'::jsonb, %s, %s, %s)",
-            (
-                target_kind,
-                target_key,
-                str(note) if note is not None else None,
-                str(created_by) if created_by is not None else None,
-                created_at,
-            ),
-        )
-        conn.execute(
-            "UPDATE cmap.review_flag SET action = 'reject' WHERE id = %s",
-            (str(flag_id),),
-        )
-        counts["migrated"] += 1
-    conn.commit()
-    if rows:
-        logger.info("review_flag→correction migration: %s", counts)
-    return counts
+# ------------------------------------------------------------------- flags
 
 
 def flag_target(conn: Any, item_type: str, item_id: str) -> tuple[str, str] | None:

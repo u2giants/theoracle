@@ -14,14 +14,13 @@ import json
 from typing import Any
 
 import pytest
-from conftest import fake_embeddings, fake_relations, fake_scaledown
+from conftest import fake_embeddings, fake_relations, fake_scaledown, reseed
 
 from brain import function_assign as fa_mod
 from brain.config import get_settings
 from brain.extract import decisions as decisions_mod
 from brain.extract import relations as relations_mod
 from brain.extract.relations import _enqueue_resolve
-from brain.migrate import migrate
 from brain.resolve import resolve as resolve_mod
 from brain.worker import claim_next_job, record_result, run_handler
 
@@ -200,7 +199,7 @@ def test_burst_of_sources_runs_the_chain_once(
 ) -> None:
     """Done-when: several sources ingested close together produce one resolve
     and one communities run, and the Map updates within the stated bound."""
-    migrate()  # the C1 function vocabulary the assignment job classifies against
+    reseed()  # the C1 function vocabulary the assignment job classifies against
     fake_scaledown(monkeypatch, "transcript.json")
     rel = fake_relations(monkeypatch)
     rel.override = _response()
