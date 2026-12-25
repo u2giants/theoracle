@@ -303,9 +303,26 @@ def test_other_sources_never_ask(db: Any, monkeypatch: pytest.MonkeyPatch) -> No
     assert seen == []
 
 
-def test_reports_of_figures_are_refused_under_their_own_reason():
-    """Refused until Q111 is answered; the reason is the list to judge again (#2047)."""
-    for word in ("forecast", "scorecard", "performance"):
-        assert word in email_files.CRITERIA[email_files.REPORT]
-        assert word not in email_files.CRITERIA[email_files.READ]
-    assert email_files.REPORT != email_files.READ
+@pytest.mark.parametrize(
+    "report",
+    [
+        "forecast",
+        "sales sheet",
+        "retailer scorecard",
+        "performance report",
+        "royalty report",
+        "audit report",
+    ],
+)
+def test_business_reports_may_be_read(report: str) -> None:
+    """Owner ruling Q111: "Read them all." No other answer may claim one (#2047)."""
+    assert report in email_files.CRITERIA[email_files.READ]
+    for reason, text in email_files.CRITERIA.items():
+        assert reason == email_files.READ or report not in text
+
+
+@pytest.mark.parametrize("other", ["brand deck", "test report", "packing list"])
+def test_other_files_still_need_a_sign(other: str) -> None:
+    """Q111 covers business reports only; Q66 still decides the rest."""
+    assert other in email_files.CRITERIA["routine_item"]
+    assert other not in email_files.CRITERIA[email_files.READ]

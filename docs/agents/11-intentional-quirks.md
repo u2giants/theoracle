@@ -318,6 +318,10 @@ business rules. `brain/intake/email_files.py` asks the cheap decision model once
 download. The file name is not evidence, and an empty text is a no. Pasted pictures and linked files
 on an email follow the same answer. Teams and ClickUp files do not.
 
+Owner ruling Q111 (same day): business reports attached to emails are read, all of them: forecasts and
+budgets, sales sheets, retailer scorecards, performance, royalty and audit reports. Do not tighten the
+wording so that they fail. Test reports, expense reports, price quotes and other files still follow Q66.
+
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.

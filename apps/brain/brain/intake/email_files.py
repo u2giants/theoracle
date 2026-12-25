@@ -5,6 +5,10 @@ body/text of the email indicates that the attachment contains something that wil
 help The Brain understand something about the company's operations or business
 process."
 
+Owner ruling Q111 (2026-12-24), on forecasts, scorecards and performance reports
+attached to emails: "Read them all." A report of the company's figures therefore
+passes; every other file still needs the sign Q66 asks for.
+
 It covers every file on an email: attachments, linked files and pasted pictures.
 The cheap Decisions seat judges the text before any bytes are fetched, and
 ``may_read`` stands before every later step that reads a stored file. File names
@@ -26,7 +30,6 @@ logger = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 4000
 READ = "explains_operations"
-REPORT = "report_of_figures"
 NO_TEXT = "no_text"
 VERDICT = "email_text"  # key on cmap.source_parent_link.locator: one answer per email
 SKIPPED = "skipped:email_text"  # cmap.source.read_error of a stored file left unread
@@ -62,26 +65,23 @@ CRITERIA: dict[str, str] = {
         "its partners work: a procedure, guide, instructions, checklist, policy, rules, "
         "requirements, standards, contract or program terms, a template or layout "
         "others must follow, examples of how work is done, a process or system "
-        "explanation, standard lead times or a yearly calendar everyone works to, or an "
-        "account of a problem, its cause or a decision. Examples: 'see the attached "
+        "explanation, a schedule or lead times, a plan, "
+        "or an account of a problem, its cause or a decision. A business report also "
+        "counts, even when the text only names it or asks for its figures: a forecast or "
+        "budget, a sales sheet or order history, a retailer scorecard, a performance "
+        "report, a royalty report or an audit report. Examples: 'see the attached "
         "booking guide, pages 4 and 6'; 'attached are the retailer's new carton marking "
-        "requirements'; 'please use the attached template from now on'."
+        "requirements'; 'please use the attached template from now on'; "
+        "'the updated forecast is attached'; 'here is this week's on-time scorecard'."
     ),
     "routine_item": (
         "The attachment is one ordinary business document, picture or design for one "
-        "order, shipment, payment, product or sample, or a catalog, brand deck or sales deck, "
-        "and the text does not say it "
+        "order, shipment, payment, product or sample, or a catalog, brand deck or sales "
+        "deck of products, or a price quote, test report, expense report or automatic "
+        "computer security report, and the text does not say it "
         "explains how anything works. Examples: 'attached is the packing list'; 'please "
-        "see the revised invoice'; 'here is our current deck'; 'here are the sample photos'; "
-        "'please approve the attached artwork'; 'new PO attached, please confirm the delivery date'."
-    ),
-    # Refused until the owner answers Q111; its own name keeps the list to judge again.
-    REPORT: (
-        "The attachment is a report of figures: a forecast, budget, sales, order "
-        "history, royalty, scorecard, performance or audit report, or a sheet of such "
-        "figures to fill in or update, and the text does not say it explains how "
-        "anything works. Examples: 'the updated forecast is attached'; 'here is this "
-        "week's performance report'."
+        "see the revised invoice'; 'here is our current deck'; 'here are the sample photos'; 'please approve the "
+        "attached artwork'; 'new PO attached, please confirm the delivery date'."
     ),
     "no_indication": (
         "The text does not say what the attachment is or what it is for. Examples: "
@@ -215,7 +215,6 @@ __all__ = [
     "NOT_REFUSED_SQL",
     "QUESTION",
     "READ",
-    "REPORT",
     "SKIPPED",
     "VERDICT",
     "JudgeUnavailableError",
