@@ -15,6 +15,7 @@ from brain.intake.passwords import (
     PASSWORD_REMOVED,
     PasswordCheckError,
     clean_passages,
+    older_copy,
     strip_passwords,
 )
 from tests.test_intake_graph_chats import PERSON_A, SINCE, human, make_client
@@ -52,7 +53,7 @@ def _rows(*texts: str) -> list[dict[str, Any]]:
 
 def test_a_value_sent_alone_goes_and_the_rest_stays(asked: list[str]) -> None:
     rows = _rows("What is the password for the NAS?", PW, "Thanks, PO 4471 ships", f"({PW})")
-    assert strip_passwords(rows) == (1, False)
+    assert strip_passwords(rows)[:2] == (1, False)
     assert [r["body_text"] for r in rows] == [
         "What is the password for the NAS?",
         PASSWORD_REMOVED,
@@ -74,13 +75,13 @@ def test_a_value_sent_alone_goes_and_the_rest_stays(asked: list[str]) -> None:
 )
 def test_the_word_check_sends_it(asked: list[str], texts: tuple[str, ...]) -> None:
     rows = _rows(*texts)
-    assert strip_passwords(rows) == (1, False)
+    assert strip_passwords(rows)[:2] == (1, False)
     assert PW not in repr(rows) and CODE not in repr(rows)
 
 
 def test_ordinary_messages_cost_nothing(asked: list[str]) -> None:
     rows = _rows("Item code ABC48-1234 is $4.50/set", "PO#4471, ETA 11/14", "448210 units shipped to the other warehouse yesterday")
-    assert strip_passwords(rows) == (0, False)
+    assert strip_passwords(rows)[:2] == (0, False)
     assert asked == []
 
 
@@ -116,7 +117,7 @@ def test_no_answer_raises_and_an_unusable_one_loses_the_suspects(
         passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "no"}}]}
     )
     rows = _rows("password", PW, "thanks", "PO 4471 ships 11/14")
-    assert strip_passwords(rows) == (1, True)
+    assert strip_passwords(rows)[:2] == (1, True)
     assert [r["body_text"] for r in rows] == [
         "password", PASSWORD_REMOVED, "thanks", "PO 4471 ships 11/14",
     ]
@@ -312,12 +313,12 @@ def test_a_mark_on_the_wrong_line_still_counts_and_an_invented_one_does_not(
 ) -> None:
     _answers(monkeypatch, {"line": 0, "value": PW})
     rows = _rows("password", PW)
-    assert strip_passwords(rows) == (1, False)
+    assert strip_passwords(rows)[:2] == (1, False)
     assert rows[1]["body_text"] == PASSWORD_REMOVED
     passwords._ask.cache_clear()
     _answers(monkeypatch, {"line": 0, "value": "not in the text"})
     rows = _rows("password", PW)
-    assert strip_passwords(rows) == (1, True)
+    assert strip_passwords(rows)[:2] == (1, True)
     assert rows[1]["body_text"] == PASSWORD_REMOVED
 
 
@@ -352,3 +353,26 @@ def test_a_clickup_source_is_read_without_the_password(
     )
     assert PW not in texts
     assert f"DB_PASSWORD={PASSWORD_REMOVED}" in texts and "DB_NAME=postgres" in texts
+
+
+def test_an_answer_is_kept_as_a_place_and_not_asked_twice(db: Any, asked: list[str]) -> None:
+    texts = (f"password for {uuid4()}", PW, "the wifi password", "sunflower")
+    first, second = _rows(*texts), _rows(*texts)
+    assert strip_passwords(first, db)[:2] == (2, False)
+    passwords._ask.cache_clear()
+    assert strip_passwords(second, db)[:2] == (2, False)
+    assert first == second and len(asked) == 1
+    kept = db.execute("SELECT marks FROM cmap.private_check WHERE rule = 'password'").fetchall()
+    assert ([[1, 0, len(PW)], [3, 0, len("sunflower")]],) in kept
+    assert PW not in str(kept) and "sunflower" not in str(kept)
+    db.rollback()
+
+
+def test_an_older_copy_loses_the_same_secrets(asked: list[str]) -> None:
+    rows = _rows("What is the password?", PW, "and for the wifi password", "sunflower")
+    clean = older_copy(strip_passwords(rows))
+    copy = {"text": f"Kim: {PW}\nKim: sunflower\nKim: Ship the sunflower", "n": [1, PW]}
+    assert clean(copy) == {
+        "text": f"Kim: {PASSWORD_REMOVED}\nKim: {PASSWORD_REMOVED}\nKim: Ship the sunflower",
+        "n": [1, PASSWORD_REMOVED],
+    }

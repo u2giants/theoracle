@@ -38,7 +38,14 @@ from brain.config import Settings, get_settings, intake_spend_cap, openai_api_ke
 from brain.db import get_pool, insert_job
 from brain.intake.clean import _SECRET, thread_evidence
 from brain.intake.gate import gate_pending_threads, without_erased_quotes
-from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
+from brain.intake.passwords import (
+    PASSWORD_REMOVED,
+    Removed,
+    older_copy,
+    strip_passwords,
+)
+from brain.intake.private_talk import KIND as PRIVATE_CHECK_KIND
+from brain.intake.private_talk import ORIGINS as PRIVATE_TALK_ORIGINS
 from brain.intake.private_talk import applies, drop_private, split_title, with_title
 from brain.intake.retract import (
     lock_intake_source_changes,
@@ -47,6 +54,7 @@ from brain.intake.retract import (
 )
 from brain.intake.screen import REMOVED_MARKER, contains_secret, safe_title
 from brain.intake.spend import RunBudget
+from brain.llm import is_billing_refusal
 from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
 from brain.seats import message_relations_chosen, stage_model
@@ -371,7 +379,42 @@ def _items(conn: Any, origin: str, key: str) -> list[dict[str, Any]]:
     return [dict(zip(cols, r, strict=True)) for r in rows]
 
 
-def _strip_stored(conn: Any, rows: list[dict[str, Any]]) -> None:
+def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
+    """Take the same secrets out of the versions already made of this conversation."""
+    clean = older_copy(removed)
+    ids = thread_source_ids(conn, origin, key)
+    for cid, text in conn.execute(
+        "SELECT id, text FROM cmap.chunk WHERE source_id = ANY(%s::uuid[])", (ids,)
+    ).fetchall():
+        if clean(text) != text:
+            conn.execute("UPDATE cmap.chunk SET text = %s WHERE id = %s", (clean(text), cid))
+    for eid, payload in conn.execute(
+        "SELECT e.id, e.payload FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
+        "WHERE c.source_id = ANY(%s::uuid[])",
+        (ids,),
+    ).fetchall():
+        if clean(payload) != payload:
+            conn.execute(
+                "UPDATE cmap.extraction SET payload = %s WHERE id = %s", (Json(clean(payload)), eid)
+            )
+    store = storage_mod.get_storage()
+    for (path,) in conn.execute(
+        "SELECT storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+        "AND storage_path LIKE 'cmap/%%/thread.json'",
+        (ids,),
+    ).fetchall():
+        try:
+            stored = json.loads(store.download(path))
+        except storage_mod.StorageError as exc:
+            if exc.status == 404:
+                continue
+            raise
+        if clean(stored) != stored:
+            data = json.dumps(clean(stored), ensure_ascii=False, indent=0).encode("utf-8")
+            store.upload(path, data, "application/json")
+
+
+def _strip_stored(conn: Any, origin: str, key: str, rows: list[dict[str, Any]]) -> None:
     """Take passwords out of messages stored before collection did it.
 
     The stored message changes too: the model may answer differently next time,
@@ -380,9 +423,10 @@ def _strip_stored(conn: Any, rows: list[dict[str, Any]]) -> None:
     cut, so one can be fetched again from Teams or Outlook.
     """
     before = [(r["body_text"], r["raw"]) for r in rows]
-    removed = strip_passwords(rows)
+    removed = strip_passwords(rows, conn)
     if not removed.values or removed.guessed:
         return
+    _clean_versions(conn, origin, key, removed)
     for r, old in zip(rows, before, strict=True):
         if (r["body_text"], r["raw"]) != old:
             conn.execute(
@@ -420,8 +464,19 @@ def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
         retract_or_delete_source_data(conn, [row[0] for row in live])
 
 
+def _must_check(conn: Any, origin: str, key: str) -> bool:
+    """Whether an earlier version was cut or closed as private, so no new one goes in unchecked."""
+    return origin in PRIVATE_TALK_ORIGINS and bool(
+        conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+            "AND (private_checked OR quarantine_reason = 'private_paper'))",
+            (thread_source_ids(conn, origin, key),),
+        ).fetchone()[0]
+    )
+
+
 def _ask_ahead(
-    conn: Any, origin: str, key: str, title: str | None, now: datetime
+    conn: Any, origin: str, key: str, title: str | None, now: datetime, force: bool
 ) -> bool | None:
     """Ask what both checks need before the lock is taken; the answers are kept.
 
@@ -430,8 +485,12 @@ def _ask_ahead(
     """
     rows = _items(conn, origin, key)
     if origin in ("email", "teams_chat"):
-        strip_passwords(rows)
-    if not applies(conn, origin, [r["collected_at"] for r in rows]):
+        strip_passwords(rows, conn)
+    if not (
+        force
+        or applies(conn, origin, [r["collected_at"] for r in rows])
+        or _must_check(conn, origin, key)
+    ):
         return False
     turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
     return None if drop_private(conn, with_title(turns, title), origin) is None else True
@@ -527,15 +586,17 @@ def ingest_thread(
     visibility_scope: str = "workspace",
     allowed_employee_ids: list[str] | None = None,
     quarantine_reason: str | None = None,
+    force_private_check: bool = False,
 ) -> tuple[str, int]:
     """Store one thread as a source. Returns (outcome, estimated passages).
 
-    outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted' or 'capped'.
+    outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted', 'capped', or
+    'waiting' when this month's money for the private-talk check is gone.
     """
     messages = origin in ("email", "teams_chat")
-    check_private = _ask_ahead(conn, origin, key, title, now)
+    check_private = _ask_ahead(conn, origin, key, title, now, force_private_check)
     if check_private is None:
-        return "capped", 0
+        return "waiting", 0
     lock_intake_source_changes(conn)
     thread = conn.execute(
         "SELECT verdict, source_id FROM cmap.intake_thread "
@@ -549,13 +610,13 @@ def ingest_thread(
     if not any(r["drop_reason"] is None for r in rows):
         return "empty", 0
     if messages:
-        _strip_stored(conn, rows)
+        _strip_stored(conn, origin, key, rows)
     turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
     cut_lines = 0
     if check_private:
         private = drop_private(conn, with_title(turns, title), origin)
         if private is None:
-            return "capped", 0
+            return "waiting", 0
         cut_lines = private.lines
         title, turns = split_title(private.turns)
         if not turns:
@@ -803,12 +864,18 @@ def run(
                         counts["estimated_usd"] + p * rate <= cap
                     ),
                 )
-            except Exception:
+            except Exception as exc:
                 # One thread that always fails must not be first in every run.
                 conn.rollback()
-                conn.execute(_MARK_INGESTED, (th_origin, key))
-                conn.commit()
+                if not is_billing_refusal(exc):  # that is not the thread's fault
+                    conn.execute(_MARK_INGESTED, (th_origin, key))
+                    conn.commit()
                 raise
+            if outcome == "waiting":
+                # Only this one waits, for next month's money; the rest go on.
+                conn.commit()
+                counts[outcome] = counts.get(outcome, 0) + 1
+                continue
             if outcome == "capped":
                 counts["stopped_at_cap"] = True
                 break
@@ -830,6 +897,78 @@ def run(
             counts[outcome] = counts.get(outcome, 0) + 1
     counts["estimated_usd"] = round(counts["estimated_usd"], 4)
     return counts
+
+
+def reread_price(
+    settings: Settings, turns: list[dict[str, Any]], tier: str | None
+) -> tuple[int, float]:
+    """The passages a new version of this conversation has, and what reading them costs."""
+    passages = estimate_passages(sum(count_tokens(turn["text"] or "") for turn in turns))
+    return passages, passages * estimated_usd_per_thread_passage(settings, tier)
+
+
+CUT_KIND = "cut_private_messages"
+CUT_PER_JOB = 300  # each new version sets off linking, map and report work
+
+
+def handle_cut_private_messages(job: dict[str, Any]) -> None:
+    """Cut the private lines a finished ``check_private_messages`` job found.
+
+    Payload: ``{"from_job": <its id>}``. Each run takes the next ``CUT_PER_JOB``
+    conversations and queues the run after it.
+    """
+    payload = job.get("payload") or {}
+    start = int(payload.get("start") or 0)
+    now = datetime.now(UTC)
+    counts: dict[str, int] = {}
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT payload->'report'->'cut_threads' FROM cmap.job WHERE id = %s AND kind = %s "
+            "AND state = 'done'",
+            (payload["from_job"], PRIVATE_CHECK_KIND),
+        ).fetchone()
+        if row is None or row[0] is None:
+            raise ValueError("from_job is not a finished check_private_messages job")
+        for thread_id in row[0][start : start + CUT_PER_JOB]:
+            outcome = _cut_one(conn, thread_id, now)
+            counts[outcome] = counts.get(outcome, 0) + 1
+        end = min(start + CUT_PER_JOB, len(row[0]))
+        if end < len(row[0]):
+            insert_job(conn, CUT_KIND, {"from_job": payload["from_job"], "start": end})
+        conn.execute(
+            "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
+            (Json({"report": {**counts, "end": end, "of": len(row[0])}}), job["id"]),
+        )
+        conn.commit()
+    logger.info("%s: %s", CUT_KIND, counts)
+
+
+def _cut_one(conn: Any, thread_id: str, now: datetime) -> str:
+    thread = conn.execute(
+        "SELECT origin, thread_key, title, tier FROM cmap.intake_thread "
+        "WHERE id = %s AND verdict = 'kept'",
+        (thread_id,),
+    ).fetchone()
+    if thread is None:
+        return "gone"
+    origin, key, title, tier = thread
+    try:
+        outcome, _ = ingest_thread(
+            conn, origin, key, title, now, tier=tier, force_private_check=True
+        )
+    except Exception as exc:  # one bad conversation must not stop the rest
+        conn.rollback()
+        if is_billing_refusal(exc):  # done ones are unchanged when the job runs again
+            raise
+        logger.warning("%s: thread %s failed: %s", CUT_KIND, thread_id, type(exc).__name__)
+        return "failed"
+    if outcome in ("created", "versioned"):
+        source_id = conn.execute(
+            "SELECT source_id::text FROM cmap.intake_thread WHERE id = %s", (thread_id,)
+        ).fetchone()[0]
+        insert_job(conn, "read_source", {"source_id": source_id})
+    conn.commit()
+    return outcome
 
 
 def _parse_positive_int(raw: Any, field_name: str) -> int | None:

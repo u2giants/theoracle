@@ -252,14 +252,148 @@ def test_the_stored_job_counts_and_changes_no_source(
     def render(conn: Any, origin: str, thread: str) -> list[dict[str, Any]]:
         return ingest.stored_turns(conn, origin, thread, T0)
 
-    report = private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render)
+    def price(turns: list[dict[str, Any]], tier: str | None) -> tuple[int, float]:
+        return ingest.reread_price(cfg, turns, tier)
+
+    report = private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render, price)
+    assert report["counts"]["reread_passages"] == 1 and report["reread_usd"] >= 0
     assert report["stopped"] == "limit" and report["usd"] == 0.001
     assert report["kinds"] == {"health": 1} and len(report["cut_threads"]) == 1
     assert report["counts"]["cut_conversations"] == 1 and report["counts"]["left_out"] == 0
     assert len(saved) == 1
     # A second count is free, and the money limit stops before any reading.
-    assert private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render)["usd"] == 0
-    assert private_talk.check_stored(cfg, {"max_usd": 0}, render)["stopped"] == "money"
+    assert private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render, price)["usd"] == 0
+    assert private_talk.check_stored(cfg, {"max_usd": 0}, render, price)["stopped"] == "money"
+    none = {"max_usd": 1, "threads": [str(uuid4())]}
+    assert private_talk.check_stored(cfg, none, render, price)["stopped"] == "done"
     db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
     db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
     db.commit()
+
+
+def _more(db: Any, key: str, text: str) -> None:
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, raw, "
+        "content_hash) VALUES ('teams_chat', %s, %s, %s, %s, '{}', 'h')",
+        (f"{key}-{uuid4()}", key, T0, text),
+    )
+
+
+@pytest.fixture()
+def closed(db: Any, asked: list[str], chat: tuple[str, list[bytes]]) -> str:
+    """A stored chat somebody closed by hand, with a message collected since."""
+    key, _ = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = '{}', "
+        "quarantine_reason = 'private_paper' WHERE external_ref = %s",
+        (key,),
+    )
+    _more(db, key, "It shipped")
+    return key
+
+
+def _open_versions(db: Any, key: str) -> int:
+    return db.execute(
+        "SELECT count(*) FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL "
+        "AND visibility_scope = 'workspace'",
+        (key,),
+    ).fetchone()[0]
+
+
+def test_a_closed_chat_opens_only_with_checked_text(
+    db: Any, asked: list[str], closed: str, chat: tuple[str, list[bytes]]
+) -> None:
+    assert ingest.ingest_thread(db, "teams_chat", closed, "t", T0)[0] == "versioned"
+    assert asked and PRIVATE.encode() not in chat[1][-1]
+    assert _open_versions(db, closed) == 1
+    db.rollback()
+
+
+@pytest.mark.parametrize("why", ["HTTP 402: insufficient credits", "no route"])
+def test_a_closed_chat_stays_closed_without_an_answer(
+    db: Any, closed: str, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    def down(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise PrivateTalkError(why)
+
+    monkeypatch.setattr(private_talk, "stage_chat", down)
+    with pytest.raises(PrivateTalkError, match=why):
+        ingest.ingest_thread(db, "teams_chat", closed, "t", T0)
+    assert _open_versions(db, closed) == 0
+    db.rollback()
+
+
+def test_a_closed_chat_stays_closed_when_the_money_is_gone(
+    db: Any, asked: list[str], closed: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 0.0)
+    monkeypatch.setattr(private_talk, "_stopped_at", None)
+    assert private_talk.money_stop() is None
+    assert ingest.ingest_thread(db, "teams_chat", closed, "t", T0) == ("waiting", 0)
+    assert _open_versions(db, closed) == 0
+    assert private_talk.money_stop()
+    db.rollback()
+
+
+def test_once_the_answers_are_kept_no_money_is_needed(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, _ = chat
+    _since(db, "-infinity")
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "created"
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 0.0)
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "unchanged"
+    db.rollback()
+
+
+def test_a_page_keeps_its_business_passages(db: Any, asked: list[str]) -> None:
+    page = [PRIVATE, f"{PRIVATE} PO 4471 ships.", "Steps: open the file"]
+    assert private_talk.business_of_page(db, page) == {1: "PO 4471 ships.", 2: "Steps: open the file"}
+    db.rollback()
+
+
+def test_the_stored_run_cuts_what_the_check_found(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, saved = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    thread = str(
+        db.execute("SELECT id FROM cmap.intake_thread WHERE thread_key = %s", (key,)).fetchone()[0]
+    )
+    insert = "INSERT INTO cmap.job (kind, payload, state) VALUES (%s, %s, %s) RETURNING id"
+    checked, job = (
+        db.execute(insert, (kind, json.dumps(payload), state)).fetchone()[0]
+        for kind, payload, state in (
+            (private_talk.KIND, {}, "running"),
+            (ingest.CUT_KIND, {}, "running"),
+        )
+    )
+    db.commit()
+    try:
+        private_talk.handle_check_private_messages(
+            {"id": checked, "payload": {"max_usd": 1, "threads": [thread]}}
+        )
+        work = {"id": job, "payload": {"from_job": str(checked)}}
+        with pytest.raises(ValueError):
+            ingest.handle_cut_private_messages(work)  # the check has not finished
+        db.execute("UPDATE cmap.job SET state = 'done' WHERE id = %s", (checked,))
+        db.commit()
+        ingest.handle_cut_private_messages(work)
+        assert PRIVATE.encode() not in saved[-1] and len(saved) == 2
+        report = db.execute("SELECT payload->'report' FROM cmap.job WHERE id = %s", (job,))
+        assert report.fetchone()[0] == {"versioned": 1, "end": 1, "of": 1}
+        assert _open_versions(db, key) == 1
+    finally:
+        db.rollback()
+        db.execute("DELETE FROM cmap.job WHERE id = ANY(%s)", ([checked, job],))
+        db.execute(
+            "DELETE FROM cmap.job WHERE kind = 'read_source' AND payload->>'source_id' IN "
+            "(SELECT id::text FROM cmap.source WHERE external_ref = %s)",
+            (key,),
+        )
+        db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
+        db.commit()

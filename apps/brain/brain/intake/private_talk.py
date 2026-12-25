@@ -8,7 +8,8 @@ question, so nothing is paid twice and an unchanged conversation keeps its
 version. The rule was tested on real mail: evals/bakeoffs/2026-12-25-private-messages.md.
 
 Job ``check_private_messages`` asks about the stored conversations, newest first.
-It fills the kept answers and changes no source. Nothing queues it by itself.
+It fills the kept answers and changes no source. Nothing queues it by itself, nor
+the job that then cuts what it found (``cut_private_messages`` in ``ingest``).
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from psycopg.types.json import Json
 from brain import ai_cost
 from brain.config import Settings, get_settings
 from brain.db import get_pool, insert_job
-from brain.llm import message_content, parse_json_reply
+from brain.llm import is_billing_refusal, message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import split_sentences
@@ -67,6 +68,14 @@ class PrivateTalkError(RuntimeError):
 
 class UnusableReplyError(PrivateTalkError):
     """The model answered, but not with line numbers."""
+
+
+class RefusedError(PrivateTalkError):
+    """The provider refused over billing; ``state`` is where the next try goes on."""
+
+    def __init__(self, state: dict[str, Any], cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.state = state
 
 
 class Question(NamedTuple):
@@ -216,6 +225,17 @@ def applies(conn: Any, origin: str, collected: list[datetime]) -> bool:
     return row is None or bool(row[0])
 
 
+_stopped_at: datetime | None = None  # when this process last found the month's money gone
+
+
+def money_stop() -> str | None:
+    """For /health: conversations with a new question wait until next month."""
+    now = datetime.now(UTC)
+    if _stopped_at is None or (_stopped_at.year, _stopped_at.month) != (now.year, now.month):
+        return None
+    return f"this month's ${MONTHLY_USD:.0f} is spent; new conversations wait"
+
+
 def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
     """The conversation without its private talk; None when this month's money is gone.
 
@@ -232,9 +252,11 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
         return cut(turns, asked, answers)
     spent = conn.execute(
         "SELECT COALESCE(sum(usd), 0) FROM cmap.private_check "
-        "WHERE NOT stored AND checked_at >= date_trunc('month', now())"
+        "WHERE NOT stored AND rule = 'private' AND checked_at >= date_trunc('month', now())"
     ).fetchone()[0]
+    global _stopped_at
     if spent >= MONTHLY_USD:
+        _stopped_at = datetime.now(UTC)
         logger.error("private-talk check: this month's $%.0f is spent; intake waits", MONTHLY_USD)
         return None
 
@@ -257,15 +279,25 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
     return cut(turns, asked, answers)
 
 
+def business_of_page(conn: Any, texts: list[str]) -> dict[int, str] | None:
+    """What stays of a ClickUp page's passages, by passage; None when the money is gone."""
+    turns = [{"speaker": "Page", "text": t, "timestamp": "", "n": n} for n, t in enumerate(texts)]
+    result = drop_private(conn, turns, "clickup")
+    return None if result is None else {turn["n"]: turn["text"] for turn in result.turns}
+
+
 _STORED_SQL = (
-    "SELECT id::text, origin, thread_key, COALESCE(ended_at, started_at, updated_at), title "
+    "SELECT id::text, origin, thread_key, COALESCE(ended_at, started_at, updated_at), title, tier "
     "FROM cmap.intake_thread WHERE verdict = 'kept' AND source_id IS NOT NULL "
+    "AND (%(only)s::uuid[] IS NULL OR id = ANY(%(only)s::uuid[])) "
     "AND (%(at)s::timestamptz IS NULL OR "
     "(COALESCE(ended_at, started_at, updated_at), id) < (%(at)s::timestamptz, %(id)s::uuid)) "
     "ORDER BY COALESCE(ended_at, started_at, updated_at) DESC, id DESC LIMIT %(n)s"
 )
-_COUNTS = "conversations failed cut_conversations left_out lines cut_lines words cut_words"
+_COUNTS = "conversations failed cut_conversations left_out lines cut_lines words cut_words reread_passages"
 
+# Takes the turns left and the tier; returns the passages to read again and their dollars.
+Price = Callable[[list[Turn], str | None], tuple[int, float]]
 # Takes a connection, the origin and the thread key; returns the turns Oracle would read.
 Render = Callable[[Any, str, str], list[Turn]]
 
@@ -274,7 +306,9 @@ def _words(turns: list[Turn]) -> int:
     return sum(len((turn["text"] or "").split()) for turn in turns)
 
 
-def check_stored(cfg: Settings, state: dict[str, Any], render: Render) -> dict[str, Any]:
+def check_stored(
+    cfg: Settings, state: dict[str, Any], render: Render, price: Price
+) -> dict[str, Any]:
     """Ask about stored conversations until time, money, the limit or the list runs out."""
     started = time.monotonic()
     counts = dict.fromkeys(_COUNTS.split(), 0) | (state.get("counts") or {})
@@ -283,9 +317,12 @@ def check_stored(cfg: Settings, state: dict[str, Any], render: Render) -> dict[s
         "after": state.get("after"),
         "max_usd": float(state["max_usd"]),
         "limit": state.get("limit"),
+        "threads": state.get("threads"),
         "usd": state.get("usd") or 0.0,
+        "reread_usd": state.get("reread_usd") or 0.0,
         "cut_threads": list(state.get("cut_threads") or []),
     }
+    refused: list[BaseException] = []
 
     def finish(why: str) -> dict[str, Any]:
         return {**report, "counts": counts, "kinds": dict(kinds), "stopped": why}
@@ -294,6 +331,8 @@ def check_stored(cfg: Settings, state: dict[str, Any], render: Render) -> dict[s
         try:
             return _ask(cfg, question)
         except Exception as exc:  # one bad question must not stop the rest
+            if is_billing_refusal(exc):
+                refused.append(exc)
             logger.warning("%s: a question was not answered: %s", KIND, type(exc).__name__)
             return None
 
@@ -309,8 +348,9 @@ def check_stored(cfg: Settings, state: dict[str, Any], render: Render) -> dict[s
                 if size <= 0:
                     return finish("limit")
             at, last = report["after"] or (None, None)
+            asking = {"at": at, "id": last, "n": size, "only": report["threads"]}
             with get_pool(cfg).connection() as conn:
-                threads = conn.execute(_STORED_SQL, {"at": at, "id": last, "n": size}).fetchall()
+                threads = conn.execute(_STORED_SQL, asking).fetchall()
                 if not threads:
                     return finish("done")
                 read = [(t, with_title(render(conn, t[1], t[2]), t[4])) for t in threads]
@@ -326,6 +366,8 @@ def check_stored(cfg: Settings, state: dict[str, Any], render: Render) -> dict[s
                         report["usd"] = round(report["usd"] + reply[1], 6)
                         _keep(conn, question.sha, *reply, stored=True)
                 conn.commit()
+            if refused:  # this page is asked again; what was answered is kept
+                raise RefusedError(finish("refused"), refused[0]) from refused[0]
             for thread, turns in read:
                 found = asked[thread[0]]
                 if any(q.sha not in answers for q in found):
@@ -341,6 +383,10 @@ def check_stored(cfg: Settings, state: dict[str, Any], render: Render) -> dict[s
                     counts["cut_lines"] += result.lines
                     counts["cut_words"] += _words(turns) - _words(result.turns)
                     report["cut_threads"].append(thread[0])
+                    if result.turns:
+                        passages, usd = price(result.turns, thread[5])
+                        counts["reread_passages"] += passages
+                        report["reread_usd"] = round(report["reread_usd"] + usd, 4)
                     kinds.update(kind for q in found for kind in answers[q.sha].values())
             report["after"] = [threads[-1][3].isoformat(), threads[-1][0]]
             if counts["failed"] > MAX_FAILED_SHARE * (counts["conversations"] + counts["failed"]):
@@ -348,8 +394,11 @@ def check_stored(cfg: Settings, state: dict[str, Any], render: Render) -> dict[s
 
 
 def handle_check_private_messages(job: dict[str, Any]) -> None:
-    """One run. Start it with ``{"max_usd": 5, "limit": 1000}``; no limit reads them all."""
-    from brain.intake.ingest import stored_turns  # noqa: PLC0415  (it imports this module)
+    """One run. Start it with ``{"max_usd": 5, "limit": 1000}``; no limit reads them all.
+
+    ``threads`` holds intake thread ids, for a run over just those.
+    """
+    from brain.intake.ingest import reread_price, stored_turns  # noqa: PLC0415  (it imports this module)
 
     cfg = get_settings()
     payload = job.get("payload") or {}
@@ -358,7 +407,21 @@ def handle_check_private_messages(job: dict[str, Any]) -> None:
     if not payload.get("max_usd"):
         raise ValueError("max_usd is required")
     now = datetime.now(UTC)
-    report = check_stored(cfg, payload, lambda conn, o, key: stored_turns(conn, o, key, now))
+    try:
+        report = check_stored(
+            cfg,
+            payload,
+            lambda conn, o, key: stored_turns(conn, o, key, now),
+            lambda turns, tier: reread_price(cfg, turns, tier),
+        )
+    except RefusedError as exc:
+        with get_pool(cfg).connection() as conn:
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
+                (Json(exc.state), job["id"]),
+            )
+            conn.commit()
+        raise
     with get_pool(cfg).connection() as conn:
         if report["stopped"] == "time":
             insert_job(conn, KIND, {k: v for k, v in report.items() if k != "stopped"})
