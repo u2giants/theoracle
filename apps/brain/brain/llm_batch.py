@@ -1005,7 +1005,7 @@ def submit_and_wait_batch(
     return {item.custom_id: results[item.custom_id] for item in items}
 
 
-def _submit_and_wait_one(
+def _submit_and_wait_one(  # noqa: C901 - over the limit before the check existed
     model: str,
     items: Sequence[BatchItem],
     *,

@@ -9,6 +9,18 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-24 ~5:07 PM EST — five answers: Teams files, email attachments, one-to-one questions, transcripts, leftovers
+
+Albert answered five questions in one message. His exact words are quoted.
+
+- **Teams files and chat messages (#2080): "Q65: A".** Choice A as he saw it: "Like email. Oracle may use Teams files and Teams chat messages in answers to anyone, but nobody can read their text or see the file names." Meetings and transcripts were not part of the question.
+- **Email attachments (#2047): "Q66: oracle can only read email attachments if the body/text of the email indicates that the attachment contains something that will help The Brain understand something about the company's operations or business process."** The question was about $90 to $160 for the last 30 days of missed attachments; he set this condition instead. It applies to new and old mail. Reading further back than 30 days is not decided.
+- **One-to-one questions (#518): "Q61: ORacle (not the other repos) may ask people questions directly in a one-on-one chat."** This frees Oracle's interview bot from the 2026-12-22 group-chat rule. It does not switch the bot on: the 2026-12-13 ruling (staff are asked only after the accuracy work is complete) still holds, as the question told him.
+- **Teams meeting transcripts: "Q60: A".** Choice A: "Yes, give both back." An AI session restores the two Microsoft permissions that disappeared on December 14, leaves the file and mail permissions as they are, and checks that a new meeting appears on the list.
+- **Old leftovers (#2016): "Q68: A".** Remove the two "Debounce proof" test transcripts, the old Oracle 2 code branch, the unused `oracle-graph` web address and the Trigger.dev setting, saving what is needed to put each back.
+
+These record what he decided, not what is built; the named issues show progress. Business rules: [OPS-10, OPS-13 and OPS-14](https://github.com/popcre/shared-db/blob/main/docs/business-rules/company-operations-and-systems-of-record.md).
+
 ## 2026-12-24 ~1:40 PM EST — private ClickUp space: usable company-wide, never shown (#2053)
 
 Asked whether Brain answers to every employee may use tasks from the private ClickUp space, Albert chose B. His exact words: "Q51: B". Choice B as he saw it: "Company-wide, like email. Answers may use the tasks and their files, but nobody gets access to the private space itself."

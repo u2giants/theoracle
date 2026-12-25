@@ -764,7 +764,7 @@ def _clickup_tombstones(conn: Any, seen: set[str], report: dict[str, Any]) -> No
         report["retracted"] += retracted
 
 
-def run_collect(
+def run_collect(  # noqa: C901 - over the limit before the check existed
     settings: Settings,
     mode: str = "delta",
     employee_id: str | None = None,
@@ -1210,7 +1210,7 @@ def run_clickup_paths(settings: Settings) -> dict[str, Any]:
     }
 
 
-def run_clickup_content(
+def run_clickup_content(  # noqa: C901 - over the limit before the check existed
     settings: Settings,
     *,
     workspace_id: str | None = None,
@@ -2080,6 +2080,17 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
                 limit=int(payload.get("limit") or FILES_PER_RUN),
             ),
         )
+        return
+    if payload.get("mode") == "file_access_check":
+        # Count only (#2080): nothing queues this by itself and it changes no file.
+        from brain.graph_ms import GraphAuth
+        from brain.intake.message_files import count_file_access
+
+        with httpx.Client(auth=GraphAuth(), timeout=30) as client:
+            report = count_file_access(
+                get_pool(get_settings()), client, limit=int(payload.get("limit") or 200)
+            )
+        logger.info("intake_collect: %s", report)
         return
     if payload.get("mode") == "merge_email_conversations":
         logger.info(

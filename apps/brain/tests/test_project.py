@@ -554,6 +554,30 @@ def test_edge_load_raises_statement_timeout_only_for_its_query(db: Any) -> None:
     assert seen == ["2min"]
 
 
+def test_entity_load_allows_index_only_and_restores(db: Any) -> None:
+    """#1920: the entity read may use the narrow mention index; nothing leaks."""
+    from brain.graph import project as project_mod
+
+    seen: list[str] = []
+
+    class _Spy:
+        def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+            if "cmap.entity e" in str(query):
+                seen.append(
+                    db.execute("SHOW enable_indexonlyscan").fetchone()[0]
+                    + db.execute("SHOW enable_indexscan").fetchone()[0]
+                )
+            return db.execute(query, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(db, name)
+
+    db.execute("SET LOCAL enable_indexscan = off")
+    project_mod._load_entities(_Spy())
+    assert seen == ["onon"]
+    assert db.execute("SHOW enable_indexscan").fetchone()[0] == "off"
+
+
 def test_cypher_control_chars_and_injection_sanitized(db: Any) -> None:
     """Context-layer Step 2.2: control bytes stripped; Cypher text stays data."""
     from brain.graph.project import _sanitize_cypher_str

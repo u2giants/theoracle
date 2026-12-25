@@ -199,7 +199,7 @@ def _record_read_notes(source_id: str, notes: list[dict[str, Any]]) -> None:
         conn.commit()
 
 
-def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:
+def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  # noqa: C901 - over the limit before the check existed
     """Read one source: chunk, embed, mark extracting, queue extraction."""
     payload = job.get("payload") or {}
     source_id = str(payload.get("source_id") or "")

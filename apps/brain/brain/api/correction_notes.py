@@ -19,6 +19,7 @@ from brain.api.deps import User, current_user, require_admin
 from brain.api.sources import EASTERN, ingest_source_transaction
 from brain.correction_triage import CorrectionTriageError, triage_correction_note
 from brain.db import enqueue_job, get_pool
+from brain.feedback import sync_disputes
 from brain.read.dates import ORIGIN_ADMIN
 from brain.read.detect import KIND_TEXT
 from brain.scoring import validate_source_role
@@ -348,6 +349,7 @@ def apply_correction_note(
                 "WHERE id = %s::uuid",
                 (source_id, user.auth_user_id, review_note, str(note_id)),
             )
+            sync_disputes(conn)
             updated = _fetch_note(conn, note_id)
     return {"note": updated, "source_id": source_id}
 
@@ -377,6 +379,7 @@ def dismiss_correction_note(
             "WHERE id = %s::uuid",
             (user.auth_user_id, review_note, str(note_id)),
         )
+        sync_disputes(conn)
         conn.commit()
         updated = _fetch_note(conn, note_id)
     return {"note": updated}

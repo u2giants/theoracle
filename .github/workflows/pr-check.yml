@@ -75,7 +75,7 @@ jobs:
       - name: Install dependencies
         # Match the Vercel install command so CI catches the same problems
         # Vercel would. See vercel.json at the repo root.
-        run: pnpm install --frozen-lockfile=false
+        run: pnpm install --frozen-lockfile
 
       - name: Vercel build contract guard
         # Vercel rejects buildCommand values longer than 256 characters.
@@ -103,3 +103,38 @@ jobs:
       # PR check to a production database read. It now runs in
       # drift-watch.yml on push to main — CI is production-read-free
       # (ai-devops #2367 step 4.2).
+
+  web-tests:
+    # Advisory (owner ruling 2026-10-30: only data-damage and secret-leak checks
+    # may block a merge). Do not add it to the "Require brain tests" ruleset.
+    # Separate from the build so a slow build cannot hide a test failure (#2105).
+    name: web tests
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.5.0
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Unit tests
+        run: pnpm --filter @oracle/web test
+
+      - name: Lint
+        # Runs even when a test failed, so one push shows both results.
+        if: ${{ !cancelled() }}
+        run: pnpm --filter @oracle/web lint

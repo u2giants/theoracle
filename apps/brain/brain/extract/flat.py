@@ -40,7 +40,9 @@ from brain.extract.structured import (
     map_tabular_source,
     parse_clickup_header,
 )
+from brain.extract.tables import save_plan, source_plan
 from brain.llm import (
+    is_billing_refusal,
     is_non_retryable_exception,
     mark_non_retryable,
     parse_json_reply,
@@ -454,7 +456,12 @@ def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
     counters.frontier_allowed()
     prompt = load_flat_prompt().replace("{{chunk_text}}", text)
     messages = [{"role": "user", "content": prompt}]
-    body = _post_chat(messages, counters.settings)
+    try:
+        body = _post_chat(messages, counters.settings)
+    except Exception as exc:
+        if is_billing_refusal(exc) and counters.usage.get("frontier_calls"):
+            counters.bump("frontier_calls", -1)  # it read nothing and cost nothing (#1922)
+        raise
     try:
         content = body["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
@@ -533,15 +540,16 @@ def _process_chunk(
 
 
 def _load_chunks(
-    source_id: str, after: int = -1, limit: int | None = None
+    source_id: str, after: int = -1, limit: int | None = None,
+    skip: set[str] | frozenset[str] = frozenset(),
 ) -> list[tuple[str, str, int]]:
     """Read a bounded page in source order (direct callers may read all)."""
     pool = get_pool()
     with pool.connection() as conn:
         rows = conn.execute(
             "SELECT id, text, ordinal FROM cmap.chunk WHERE source_id = %s "
-            "AND ordinal > %s ORDER BY ordinal LIMIT %s",
-            (source_id, after, limit),
+            "AND ordinal > %s AND id <> ALL(%s::uuid[]) ORDER BY ordinal LIMIT %s",
+            (source_id, after, list(skip), limit),
         ).fetchall()
     return [(str(chunk_id), text, ordinal) for chunk_id, text, ordinal in rows]
 
@@ -722,7 +730,7 @@ def _no_passage_read(source_id: str) -> bool:
         ).fetchone()[0] is True
 
 
-def handle_classify_extract(
+def handle_classify_extract(  # noqa: C901 - over the limit before the check existed
     job: dict[str, Any], *, should_pause: Callable[[], bool] | None = None
 ) -> FlatProgress | None:
     """Classify every chunk of one source and extract its flat mentions."""
@@ -749,8 +757,12 @@ def handle_classify_extract(
     counters = _CallCounters(settings, prior_calls)
 
     header = _clickup_header_chunk(source_id)
+    read = generation if sliced else _source_generation(source_id)
+    table = source_plan(source_id, read[0] if read else None)
     while True:
-        chunks = _load_chunks(source_id, after, CLAIM_CHUNKS + 1 if sliced else None)
+        chunks = _load_chunks(
+            source_id, after, CLAIM_CHUNKS + 1 if sliced else None, table.skip if table else set()
+        )
         has_more = sliced and len(chunks) > CLAIM_CHUNKS
         if has_more:
             chunks = chunks[:CLAIM_CHUNKS]
@@ -864,6 +876,8 @@ def handle_classify_extract(
 
     if header is not None:
         _map_clickup_header(source_id, header[0], header[2])
+    if table is not None:
+        save_plan(source_id, table)
     try:
         with get_pool().connection() as conn:
             tabular = map_tabular_source(conn, source_id)

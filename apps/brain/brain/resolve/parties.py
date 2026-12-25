@@ -348,7 +348,7 @@ def _directory(conn: Any) -> tuple[dict[str, tuple], dict[str, tuple], set[str],
     return by_email, by_local, set(POP_DOMAINS), by_teams
 
 
-def merge_identities(
+def merge_identities(  # noqa: C901 - over the limit before the check existed
     facts: dict[str, PartyFacts], by_email: dict[str, tuple], by_pop_local: dict[str, tuple],
     internal_domains: set[str], by_teams: dict[str, tuple] | None = None,
 ) -> tuple[dict[str, PartyFacts], dict[str, tuple[str, str]], dict[str, tuple]]:

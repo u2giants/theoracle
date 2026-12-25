@@ -185,7 +185,14 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
     """Apply ``redact_mail`` to every JSON response. Fail closed on error."""
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
-        from brain.db import get_pool
+        from brain.db import page_connections
+
+        # Endpoint threads copy this context, so the whole request is covered.
+        with page_connections():
+            return await self._screened(request, call_next)
+
+    async def _screened(self, request: Request, call_next: Any) -> Response:
+        from brain.db import get_pool, question_connections
         from brain.intake.mail_copies import current_rights_version, result_publishable
 
         def unavailable() -> Response:
@@ -199,12 +206,14 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
             # Liveness carries no evidence; it must not wait on the rights check.
             return await call_next(request)
 
+        # Questions pass here too, so these short checks use their connections: slow
+        # pages holding all of their own must not delay or refuse a question.
         def rights_version() -> int:
-            with get_pool().connection() as conn:
+            with question_connections(), get_pool().connection() as conn:
                 return current_rights_version(conn)
 
         def screen(payload: Any) -> Any:
-            with get_pool().connection() as conn:
+            with question_connections(), get_pool().connection() as conn:
                 payload = redact_mail(conn, payload)
                 return payload if result_publishable(conn, built_at) else None
 

@@ -352,7 +352,13 @@ function AnswerView({ answer, isAdmin }: { answer: Answer; isAdmin: boolean }) {
           <p data-testid="context-tokens">Context tokens: {answer.context_tokens}</p>
         )}
       </div>
-      {answer.turn_id && <AnswerFeedback key={answer.turn_id} turnId={answer.turn_id} />}
+      {answer.turn_id && (
+        <AnswerFeedback
+          key={answer.turn_id}
+          turnId={answer.turn_id}
+          statements={answer.citations.filter((c) => c.chunk_id && c.quote)}
+        />
+      )}
       {isAdmin && answer.trace_id && <RetrievalTrace traceId={answer.trace_id} />}
     </div>
   );

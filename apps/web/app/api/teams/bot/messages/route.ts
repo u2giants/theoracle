@@ -21,6 +21,7 @@ import { ActivityTypes, TeamsInfo, TurnContext, type Activity } from 'botbuilder
 import { createRecallLiveBot, type RecallSttProvider } from '@/lib/recall';
 import { brainService } from '@/lib/brain-service';
 import { getTeamsBotAdapter } from '@/lib/teams-bot-adapter';
+import { readActivityBody } from '@/lib/teams-activity-body';
 import { parseQuote } from '@/lib/teams-quote';
 
 export const dynamic = 'force-dynamic';
@@ -191,12 +192,9 @@ async function handleTurn(context: TurnContext, req: NextRequest): Promise<void>
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  let body: Activity;
-  try {
-    body = (await req.json()) as Activity;
-  } catch {
-    return NextResponse.json({ error: 'bad_json' }, { status: 400 });
-  }
+  const parsed = await readActivityBody(req);
+  if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: parsed.status });
+  const body = parsed.body as Activity;
 
   try {
     const adapter = getTeamsBotAdapter();
