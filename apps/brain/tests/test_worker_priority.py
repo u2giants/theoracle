@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from brain import worker
 from brain.__main__ import _reader_kinds
+from brain.chain import GRAPH_STEPS
 
 
 class WorkerPriorityTest(unittest.TestCase):
@@ -250,3 +251,12 @@ class RebuildWorkerTest(unittest.TestCase):
         """#768: whole-map rebuilds must not starve decisions on one worker."""
         self.assertIn("function_assign", worker.WHOLE_MAP_KINDS)
         self.assertNotIn("decisions", worker.WHOLE_MAP_KINDS)
+
+    def test_every_step_after_linking_has_the_rebuild_worker(self):
+        """#520: a process pass waited behind 20,000 older decisions."""
+        for kind, _before in GRAPH_STEPS:
+            with self.subTest(kind=kind):
+                self.assertIn(kind, worker.WHOLE_MAP_KINDS)
+                self.assertIn(kind, worker.PRIORITY_KINDS)
+                self.assertNotIn(kind, worker.scheduled_worker_kinds(5))
+                self.assertIn(kind, worker.main_worker_excludes(5, 1))

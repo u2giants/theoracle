@@ -272,6 +272,10 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # Recommendations follow each report build; behind the decisions backlog
     # they starved while duplicate refreshes piled up (#1297).
     "recommend",
+    # Both follow linking. Behind about 20,000 older decisions a new process pass
+    # or contradiction scan would wait one to four days (#520).
+    "process_pass",
+    "contradictions",
     # The hourly Teams transcript collection (about 6 minutes) sat queued from
     # 2026-12-22 behind about 29,000 mail reads and decisions (#593).
     "meeting_sweep",
@@ -768,7 +772,14 @@ LINKER_KINDS: tuple[str, ...] = ("resolve",)
 # Whole-map rebuilds (minutes to an hour each) run on their own worker: on the
 # main worker they took ~51 of 60 minutes after the 2026-12-13 release and
 # decisions finished 4 an hour (#768).
-WHOLE_MAP_KINDS: tuple[str, ...] = ("communities", "function_assign", "project", "recommend")
+WHOLE_MAP_KINDS: tuple[str, ...] = (
+    "communities",
+    "function_assign",
+    "project",
+    "recommend",
+    "process_pass",
+    "contradictions",
+)
 SCHEDULED_KINDS: tuple[str, ...] = tuple(
     k for k in PRIORITY_KINDS if k not in LINKER_KINDS + WHOLE_MAP_KINDS
 )
