@@ -143,6 +143,9 @@ def record(*, stage: str, model: str, provider: str, data: Any, batch: bool = Fa
         raw = reply.get("usage")
         usage = raw if isinstance(raw, dict) else {}
         sent, cached, received = _tokens(usage)
+        if stage == "embed" and not sent and not received:
+            # Embeddings have no output tokens, so the total is all input.
+            sent = _count(usage.get("total_tokens"))
         total = _Total(calls=1, input_tokens=sent, cached_tokens=cached, output_tokens=received)
         figure = 0.0 if provider in _SUBSCRIPTIONS else _provider_figure(usage, provider)
         if figure is not None:

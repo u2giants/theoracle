@@ -152,6 +152,16 @@ def test_the_shared_call_log_records_answered_calls_only() -> None:
     assert (key.stage, key.provider, total.calls) == ("embed", "openai", 1)
 
 
+def test_embedding_total_only_is_priced_as_input() -> None:
+    llm.log_openrouter_call(
+        model="openai/test-embedding", caller="embed", started=0.0,
+        data={"usage": {"total_tokens": 135}}, base_url=llm.OPENROUTER_BASE_URL,
+    )
+    ((*_, sent, cached, received, usd, unpriced),) = _rows()
+    assert (sent, cached, received, unpriced) == (135, 0, 0, 0)
+    assert usd == pytest.approx(135 * 1e-7)
+
+
 def test_batch_file_lines_are_counted_under_their_job() -> None:
     row = {"custom_id": "a", "response": {"body": {"usage": {"input_tokens": 10, "output_tokens": 2}}}}
     ai_cost.record_batch_rows(
