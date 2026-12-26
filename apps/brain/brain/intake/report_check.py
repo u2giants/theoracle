@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -96,6 +97,17 @@ def private_texts(texts: list[str], *, stored: bool = False) -> set[int] | None:
     bad = {n for n, text in enumerate(texts) if re.search(r"\w", text) and left.get(n) != text}
     # ``cut`` returns nothing at all when nothing is left, so unmarked text is in ``bad``.
     return bad | {n for n, text in enumerate(texts) if n not in bad and _pay(text)}
+
+
+class CheckUnavailableError(RuntimeError):
+    """The check cannot be asked now, so a build writes nothing more (#1921)."""
+
+    http_status = 402  # the worker waits for it as for money: no try is used
+
+
+def can_ask() -> bool:
+    """One small question nothing kept can answer, asked like any other."""
+    return private_texts([f"Check {uuid.uuid4().hex}"]) is not None
 
 
 def scrub(report: dict[str, Any], *, stored: bool = False) -> bool | None:

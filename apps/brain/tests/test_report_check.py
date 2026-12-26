@@ -109,3 +109,34 @@ def test_stored_reports_are_counted_then_cut_or_blanked(db: Any, model: list[str
     assert report_check.check_stored(True)["kept"] == 1
     asked = len(model)
     assert report_check.check_stored(True)["kept"] == 1 and len(model) == asked
+
+
+def test_the_small_question_is_new_each_time_and_booked_like_the_check(
+    db: Any, model: list[str], monkeypatch: Any
+) -> None:
+    assert report_check.can_ask() and report_check.can_ask()
+    assert len(set(model)) == 2  # no kept answer can stand in for asking
+    assert db.execute(
+        "SELECT count(*), sum(usd)::float FROM cmap.private_check "
+        "WHERE NOT stored AND rule = 'private'"
+    ).fetchone() == (2, pytest.approx(0.002))
+    monkeypatch.setattr(report_check.private_reports, "_money_left", lambda *a: False)
+    assert not report_check.can_ask()
+    assert len(model) == 2
+
+
+def test_a_report_that_could_not_be_asked_is_not_counted_as_refused(
+    db: Any, model: list[str], monkeypatch: Any
+) -> None:
+    stats = {"reports_rewritten_private": 0, "reports_refused_private": 0, "reports_not_asked": 0}
+    monkeypatch.setattr(report_check.private_reports, "_money_left", lambda *a: False)
+    again: list[int] = []
+
+    out = communities._kept_out([_report()], lambda i: again.append(i), stats)
+
+    assert out == [None] and again == []
+    assert stats == {
+        "reports_rewritten_private": 0,
+        "reports_refused_private": 0,
+        "reports_not_asked": 1,
+    }
