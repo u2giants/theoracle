@@ -54,11 +54,30 @@ _SHAPE = re.compile(
     r"(?=\S*[!@$%^&*])\S{8,40}(?!\S)"
 )
 _HAS_DIGIT = re.compile(r"\S*\d\S*")
+# An item number (AB12CDEF01), a DesignFlow price or RFQ code (letters and digits
+# mixed, a dash, digits: ABCD1-23456, AB1C2DE-3456-ABCD-A) or a licensor's
+# submission number (ABCDEF-12345AB-20260102-123456, ABCDEF20-ABCDEF-123456).
+_ITEM_CODE = re.compile(
+    r"[A-Z]{2}[A-Z0-9]{6,8}\d{2}[A-Z]?(-[A-Z]{2})?"
+    r"|[A-Z]{3,10}-\d{5}[A-Z]{2}-\d{8}-\d{6}"
+    r"|[A-Z0-9]{2,8}-[A-Z]{3,12}-\d{5,6}"
+)
+_RFQ_CODE = re.compile(r"(?=[A-Z]*\d)(?=\d*[A-Z])[A-Z0-9]{4,10}-\d{3,14}(-[A-Z]{2,6}(-[A-Z])?)?")
+_RFQ_CONTEXT = re.compile(r"\b(?:designflow|rfqs?|quotes?|prices?|pricing|costs?|skus?|items?|styles?)\b", re.I)
+# Order numbers and barcodes; a login code can look the same.
+_ORDER_NUMBER = re.compile(r"\d{7}|\d{12}|\d[A-Z]{2}[A-Z0-9]{3}")
+# A date, or a parcel, waybill or container number.
+_DATE_OR_TRACKING = re.compile(
+    r"\d{1,4}([-/.])\d{1,2}\1\d{1,4}|\d{1,2}-(?i:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*-\d{2,4}"
+    r"|1Z[A-Z0-9]{16}|[A-Z]{3}U\d{7}|\d{10}|\d{12}|\d{15}|\d{20}|\d{22}"
+)
 # On the value's own line. "First pass: ok" must not make a whole chat one about signing in.
 _LABEL = re.compile(r"\b(?:pass|wi-?fi)\s*[:=：]\s*(?=\S)", re.IGNORECASE)
 _SYMBOL_SHAPE = re.compile(r"(?=\S*[A-Za-z])(?=\S*\d)(?=\S*[!@$%^&*])\S+")
 # "Garden2041x": item, order and submission numbers have no small letters, a date has dashes.
 _MIXED_SHAPE = re.compile(r"(?=\S*[a-z])(?=\S*[A-Z])(?=\S*\d)[A-Za-z0-9]{8,}")
+# One word with a digit, a dash or a symbol, and no address, link or price.
+_LONE = re.compile(r"(?!\S*(://|www\.|\.com|\.net|cid:))(?![$#+(])(?=\S*[A-Za-z])(?=\S*[\d!@$%^&*_-])\S{6,40}")
 SHORT_CODE = 8  # a login code is no longer than this, and has no dash
 _ADDRESS_LAST = re.compile(r"\S@\S+$")
 _LABELLED = re.compile(
@@ -94,8 +113,12 @@ def _text(record: dict[str, Any]) -> str:
     return "\n".join(html_to_text(str(part)) for part in parts if part)
 
 
-def _worth_asking(lines: list[str]) -> list[int]:
-    """The lines to show the model: each suspect with its neighbours."""
+def _worth_asking(lines: list[str], lone: Iterable[str] = ()) -> list[int]:
+    """The lines to show the model: each suspect with its neighbours.
+
+    ``lone`` are values that are a whole message: suspects without any word near them.
+    """
+    lone = set(lone)
     lines = [line.replace(PASSWORD_REMOVED, "") for line in lines]  # our mark is no suspect
     code_near: set[int] = set()
     for i, line in enumerate(lines):
@@ -106,6 +129,7 @@ def _worth_asking(lines: list[str]) -> list[int]:
         if (
             _WORD.search(line)
             or _LABEL.search(line)
+            or line.strip() in lone
             or _SHAPE.search(line)
             or (i in code_near and (_CODE_ALONE.fullmatch(line) or _SHORT_WITH_CODE.match(line)))
         ):
@@ -118,6 +142,28 @@ def _is_email(record: dict[str, Any]) -> bool:
     return "uniqueBody" in raw or "toRecipients" in raw
 
 
+def _own_text(record: dict[str, Any]) -> str:
+    """What the sender wrote, without the history under it."""
+    if written := record.get("passage") or record.get("body_text"):
+        return str(written)
+    raw = record["raw"] or {} if "raw" in record else record
+    return html_to_text(str((raw.get("uniqueBody") or raw.get("body") or {}).get("content") or ""))
+
+
+def _is_known_number(value: str, line: str, before: str) -> bool:
+    """Only item, RFQ, price, order or tracking numbers, or dates."""
+    # A password can look like an RFQ code: the label beside or before it must say so.
+    context = line.replace(value, "").strip(" \t.,;:()") or before
+    words = [word.strip(".,;:()") for word in value.split()]
+    return all(
+        _ITEM_CODE.fullmatch(word)
+        or _ORDER_NUMBER.fullmatch(word)
+        or _DATE_OR_TRACKING.fullmatch(word)
+        or (_RFQ_CODE.fullmatch(word) and _RFQ_CONTEXT.search(context))
+        for word in words
+    )
+
+
 def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool:
     """Whether a value the model points at is taken out.
 
@@ -125,7 +171,7 @@ def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool
     speak for one too: a sign-in word in ``near``, a label on the line, an email
     address right before it, a chat message that holds nothing else, the look of a
     password (a symbol, or small and capital letters, with a digit), or the word "code"
-    with a short value. One of them is enough; with none of them the value stays.
+    with a short value. One of them is enough.
     """
     lead = line[: line.find(value)].strip()
     return bool(
@@ -301,7 +347,10 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
         own = _text(record).split("\n")
         lines += own
         owner += [n] * len(own)
-    ask = _worth_asking(lines)
+    sent = [_own_text(record).strip() for record in records if "passage" not in record]
+    ask = _worth_asking(
+        lines, [text for text in sent if _LONE.fullmatch(text) and not _is_known_number(text, text, "")]
+    )
     if not ask:
         return Removed(0, False)
     if not stage_model(get_settings(), "flat"):
@@ -328,7 +377,14 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
             alone = not (
                 email or "passage" in records[mine] or re.search(r"\w", texts[mine].replace(secret, ""))
             )
-            if not _goes(secret, lines[at], before, near, alone=alone):
+            # Somebody asked for a login earlier, or the email says nothing else: only a
+            # number of a known kind stays.
+            asked = _WORD.search(conversation) or not re.search(
+                r"\w", _own_text(records[mine]).replace(secret, "")
+            )
+            if not _goes(secret, lines[at], before, near, alone=alone) and (
+                not asked or _is_known_number(secret, lines[at], before)
+            ):
                 continue
             # A plain word, a number or a short value may be ordinary elsewhere in the chat.
             if secret.isalpha() or secret.isdigit() or len(secret) < COMMON_CHARS:

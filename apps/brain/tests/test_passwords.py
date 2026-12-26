@@ -551,6 +551,61 @@ def test_small_and_capital_letters_with_a_digit_look_like_a_password(value: str,
     assert passwords._goes(value, line, "", line, alone=False) is goes
 
 
+# Invented, and none of them looks like a password by itself.
+QUIET = ("garden2041", "Kite-Garden", "sunflower", "77armchair", "GATE-20-41", "4482193375x")
+
+
+@pytest.fixture()
+def marks_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model that takes the invented passwords and the numbers below for secrets."""
+
+    def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        data = messages[0]["content"].split("<<<\n")[1]
+        found = [
+            {"line": int(n), "value": value}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
+            for value in (*QUIET, PW, ITEM, "12-Dec-2026", "1Z" + "9" * 16)
+            if value in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
+
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(passwords, "stage_chat", chat)
+
+
+@pytest.mark.parametrize("value", [*QUIET, PW])
+@pytest.mark.parametrize("make", [_rows, _emails])
+@pytest.mark.parametrize("between", [0, 1, 2])
+def test_no_reply_with_a_password_stays(
+    marks_replies: None, make: Any, value: str, between: int
+) -> None:
+    for reply in (value, f"try {value} please"):
+        rows = make("what is the login for the portal?", *["ok"] * between, reply)
+        strip_passwords(rows)
+        assert value not in str(rows)
+
+
+def test_a_known_number_far_from_the_login_question_stays_in_an_email(marks_replies: None) -> None:
+    known = (ITEM, "12-Dec-2026", "1Z" + "9" * 16)
+    rows = _emails("what is the login?", "ok", *[f"see {value} and {PW}" for value in known])
+    strip_passwords(rows)
+    assert all(value in str(rows) for value in known) and PW not in str(rows)
+
+
+def test_an_email_that_is_only_a_value_loses_it_without_a_question(marks_replies: None) -> None:
+    values = [value for value in QUIET if value != "sunflower"]
+    for make in (_emails, _rows):
+        rows = make("what do I use for the portal?", *["ok"] * 20, *values)
+        strip_passwords(rows)
+        assert not any(value in str(rows) for value in values)
+
+
+def test_a_word_or_an_item_number_sent_alone_costs_no_question(asked: list[str]) -> None:
+    strip_passwords(_rows("Thanks", ITEM, "7000123", "https://example.test/a1", "$12.50", "ok-ok"))
+    assert not asked
+
+
 def test_a_picture_inside_an_email_costs_no_question(asked: list[str]) -> None:
     rows = _rows(f"These are the SKUs:\n{ITEM}\n[cid:image001.png@01AB2CD3.4E5F6A70]")
     assert strip_passwords(rows)[:2] == (0, False) and not asked
