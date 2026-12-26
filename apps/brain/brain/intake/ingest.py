@@ -52,11 +52,13 @@ from brain.intake.private_talk import (
     Cut,
     applies,
     drop_private,
+    money_stop,
     split_title,
     with_title,
 )
 from brain.intake.retract import (
     lock_intake_source_changes,
+    queue_thread_reassembly,
     retract_or_delete_source_data,
     thread_source_ids,
 )
@@ -1062,7 +1064,10 @@ def _ingest_thread_pooled(
                 quarantine_reason=quarantine_reason,
             )
             if outcome == "capped":
-                write_conn.rollback()
+                # Commit any password redactions applied before the cap check
+                # (stored files were already cleaned); leave ingested_at unmarked
+                # so the next run retries the thread.
+                write_conn.commit()
                 return outcome, passages
             if mark_ingested:
                 write_conn.execute(_MARK_INGESTED, (origin, key))
@@ -1250,7 +1255,6 @@ def run(
                 can_afford=lambda p, rate=per_passage: (
                     counts["estimated_usd"] + p * rate <= cap
                 ),
-                mark_ingested=True,
                 enqueue_read=True,
             )
         except Exception as exc:
@@ -1268,6 +1272,9 @@ def run(
         if outcome == "capped":
             counts["stopped_at_cap"] = True
             break
+        with pool.connection() as mark_conn:
+            mark_conn.execute(_MARK_INGESTED, (th_origin, key))
+            mark_conn.commit()
         cost = passages * per_passage
         if outcome in ("created", "versioned") or passages > 0:
             counts["estimated_usd"] += cost
@@ -1360,6 +1367,10 @@ def _cut_one_pooled(thread_id: str, now: datetime) -> str:
             raise
         logger.warning("%s: thread %s failed: %s", CUT_KIND, thread_id, type(exc).__name__)
         return "failed"
+    if outcome == "waiting" and money_stop() is None:
+        with get_pool().connection() as conn:
+            queue_thread_reassembly(conn, origin, key)
+            conn.commit()
     return outcome
 
 

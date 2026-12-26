@@ -1097,3 +1097,70 @@ def test_private_talk_caches_prompt_reuses_lines_and_batches_inserts(
     assert len(inserts) == 1
     assert "unnest(" in inserts[0][0]
     assert len(inserts[0][1][0]) == 2
+
+
+def test_capped_commits_password_cuts_and_cut_race_requeues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    commits = 0
+    rollbacks = 0
+    requeued: list[tuple[str, str]] = []
+
+    class _Conn:
+        def commit(self) -> None:
+            nonlocal commits
+            commits += 1
+
+        def rollback(self) -> None:
+            nonlocal rollbacks
+            rollbacks += 1
+
+        def execute(self, sql: str, _params: Any = None) -> Any:
+            if "FROM cmap.intake_thread" in sql:
+                if "SELECT origin, thread_key" in sql:
+                    return SimpleNamespace(fetchone=lambda: ("teams_chat", "k1", "t", None))
+                return SimpleNamespace(fetchone=lambda: ("kept", None))
+            if "FROM cmap.source WHERE sha256" in sql:
+                return SimpleNamespace(fetchone=lambda: None)
+            return SimpleNamespace(fetchone=lambda: (False,))
+
+    class _Pool:
+        @contextmanager
+        def connection(self):
+            yield _Conn()
+
+    row = {
+        "id": "m1",
+        "author_ref": "a",
+        "sent_at": T0,
+        "body_text": "PO 4471 ships.",
+        "raw": {},
+        "drop_reason": None,
+        "collected_at": T0,
+        "files": None,
+    }
+    monkeypatch.setattr(ingest, "get_pool", lambda *a, **k: _Pool())
+    monkeypatch.setattr(ingest, "_items", lambda *_a: [dict(row)])
+    monkeypatch.setattr(ingest, "applies", lambda *_a: False)
+    monkeypatch.setattr(ingest, "_must_check", lambda *_a: False)
+    monkeypatch.setattr(
+        ingest, "strip_passwords", lambda *_a, **_k: ingest.Removed(0, False)
+    )
+    outcome, _ = ingest.ingest_thread(
+        None, "teams_chat", "k1", "t", T0, can_afford=lambda _n: False
+    )
+    assert outcome == "capped"
+    assert commits == 1 and rollbacks == 0
+
+    monkeypatch.setattr(ingest, "ingest_thread", lambda *_a, **_k: ("waiting", 0))
+    monkeypatch.setattr(ingest, "money_stop", lambda: None)
+    monkeypatch.setattr(
+        ingest,
+        "queue_thread_reassembly",
+        lambda _conn, origin, key: requeued.append((origin, key)) or True,
+    )
+    assert ingest._cut_one_pooled("t1", T0) == "waiting"
+    assert requeued == [("teams_chat", "k1")]
