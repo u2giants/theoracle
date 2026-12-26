@@ -2424,6 +2424,10 @@ def test_shortlist_uses_binary_hnsw_without_ivfflat(db: Any) -> None:
             return True
         return any(_has_index(child, name) for child in node.get("Plans", []))
 
+    from brain.db import run_sql
+    from brain.migrate import SQL_DIR
+
+    run_sql(SQL_DIR / "089_entity_embedding_binary_hnsw.sql")
     db.execute("DROP INDEX IF EXISTS cmap.entity_embedding_ivfflat_idx")
     db.commit()
     try:
@@ -2452,6 +2456,7 @@ def test_shortlist_uses_binary_hnsw_without_ivfflat(db: Any) -> None:
             )
             assert rerank_hit
             db.execute("SET LOCAL enable_seqscan = off")
+            db.execute("SET LOCAL enable_sort = off")
             plan = db.execute(
                 "EXPLAIN (FORMAT JSON) " + cand_query, cand_params
             ).fetchone()[0][0]["Plan"]
