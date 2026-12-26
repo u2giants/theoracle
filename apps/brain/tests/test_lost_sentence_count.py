@@ -291,6 +291,14 @@ def test_a_numbered_heading_in_a_bullet_stays_whole(
     assert result["unknowns"] == []
 
 
+def test_a_stray_stop_takes_no_sentence_with_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _check(monkeypatch, f"{FACT}. It sends invoices. [1]")
+    assert result["answer_md"] == f"{FACT} It sends invoices. [1]"
+    # After a sentence that was left out, the one pointing at it still goes.
+    result = _check(monkeypatch, f"{FACT}\n\nThe robot signs it. [1]. It sends invoices. [1]")
+    assert result["answer_md"] == FACT
+
+
 @pytest.mark.parametrize("draft", [f"{FACT}.", f"{FACT}.\n\nThe robot signs it. [1]"])
 def test_no_stop_is_left_alone(monkeypatch: pytest.MonkeyPatch, draft: str) -> None:
     assert _check(monkeypatch, draft)["answer_md"] == FACT
@@ -301,6 +309,7 @@ def test_no_stop_is_left_alone(monkeypatch: pytest.MonkeyPatch, draft: str) -> N
     [
         ("- Billing is per line. [1]", "Lines are billed apart. [1]", "- Lines are billed apart. [1]"),
         ("3. Billing. [1]", "3. Lines are billed. [1]", "3. Lines are billed. [1]"),
+        ("3. Billing. [1]", "1. Lines are billed. [1]", "3. Lines are billed. [1]"),
         ("Billing. [1]", "Lines are billed. [1]", "Lines are billed. [1]"),
         ("Orders ship; [1]", "It bills when an order ships; [1].", "It bills when an order ships. [1]"),
         ("**Rule:** Billing. [1]", "Rule:** Lines are billed. [1]", "Rule: Lines are billed. [1]"),
