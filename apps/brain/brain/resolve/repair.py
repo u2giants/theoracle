@@ -3,21 +3,27 @@
 Linking decides once per name, so two mistakes stay for good:
 
 * one thing under two entries that show the same name, because the describer
-  later gave both the name in full (two entries "Emma Li");
+  later gave both the name in full (two entries "Nora Li");
 * a bare first name that went to the first person found with it, although
   several share it: every later "Amy" follows, also in a message that names
   another Amy in full. That message says whom it means.
 
+A shown name is written by the describer, so it is no proof alone: an entry counts
+only when the names people wrote for it bear it out.
+
 Queued by hand as a ``resolve`` job ``{"mode": "count_repairs"}``, so it never runs
-beside linking. The report, with names, is kept with the job, never in the log.
+beside linking. One run stops after 15 minutes; ``"after": <last_name>`` goes on. The report, with names, is kept with the job, never in the log.
 No model is called.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import time
+import unicodedata
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from typing import Any
 
 import psycopg
@@ -41,17 +47,100 @@ MAX_SECONDS = 15 * 60
 SAMPLE = 200
 
 
+BRACKETS = re.compile(r"\s*[(（][^)）]*[)）]")
+SEVERAL = re.compile(r"[,;/&+]|\b(?:and|or|to)\b", re.IGNORECASE)  # "Ann and Bob" is no person
+CUSTOMER_CODE = re.compile(r"([a-z]{2,4})\d{2,4}")
+# Words that end many company names and tell none apart.
+COMPANY_WORDS = frozenset(
+    "ag brand co company corp corporation enterpris entertainment group holding inc ip llc "
+    "ltd product store worldwide".split()
+)
+
+
 def _one_word(name: str) -> bool:
     return len(name.split()) == 1
 
 
-def same_name_groups(conn: Any) -> tuple[list[dict[str, Any]], Counter[str]]:
-    """Entries of one type that show the same name, largest first in each group."""
+def _plain(name: str) -> str:
+    """The name without accents: Pérez is Perez."""
+    return "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
+
+
+def _alike(a: str, b: str, least: float) -> bool:
+    return SequenceMatcher(None, a, b).ratio() >= least
+
+
+def _shown(name: str, entity_type: str) -> str:
+    """A person's title in brackets does not make another person."""
+    return BRACKETS.sub("", name) if entity_type == "Person" else name
+
+
+def borne_out(entity_type: str, name: str, written: list[str]) -> bool:
+    """Whether the names people wrote for an entry fit the name it shows."""
+    words = _plain(normalize_name(_shown(name, entity_type), entity_type)).split()
+    if not words:
+        return False
+    spelled = [_plain(w) for w in written]
+    if entity_type == "Person":
+        return _person_borne_out(words[0], words[-1], spelled)
+    core = list(words)
+    while len(core) > 1 and core[-1] in COMPANY_WORDS:
+        core.pop()
+    whole, head = "".join(words), "".join(core[:2])
+    initials = "".join(word[0] for word in words)
+    for alias in spelled:
+        compact = alias.replace(" ", "")
+        if head in compact or _alike(compact, whole, 0.85):
+            return True
+        # A customer code starts with the name's first letters or its initials.
+        code = CUSTOMER_CODE.fullmatch(compact) if entity_type == "Customer" else None
+        if code and (whole.startswith(code[1]) or initials.startswith(code[1])):
+            return True
+    return False
+
+
+def _has_last_name(alias: str, first: str, last: str) -> bool:
+    """Whether a written name holds the last name; "li" is not in "lin"."""
+    words = alias.split()
+    if len(last) < 4:
+        return last in words or alias in (first + last, first[0] + last)
+    # "ann stonemailto…", "astone"
+    return last in alias if len(words) == 1 else any(
+        w == last or w.startswith(last + "mailto") for w in words
+    )
+
+
+def _person_borne_out(first: str, last: str, spelled: list[str]) -> bool:
+    fits = False
+    own = other = 0
+    for alias in spelled:
+        words, compact = alias.split(), alias.replace(" ", "")
+        if _has_last_name(alias, first, last):
+            own += 1
+            # "ann stone", "stone ann", "astone"
+            fits = fits or first in compact or compact.startswith(first[0])
+        elif len(words) > 1 and words[0] == first and not last.startswith(words[-1]):
+            other += 1  # "michael jones" under Michael Smith
+        fits = fits or any(
+            len(word) >= 3 and (first.startswith(word) or _alike(word, first, 0.8))
+            for word in words
+        )
+    return fits and not (other and other >= own)
+
+
+def same_name_groups(
+    conn: Any,
+) -> tuple[list[dict[str, Any]], Counter[str], list[dict[str, Any]]]:
+    """Entries of one type that are one thing, largest first in each group.
+
+    Also why groups were left, and the entries whose shown name is not borne out.
+    """
     from brain.resolve.resolve import compact_name
 
     corrections = load_corrections(conn)
     groups: list[dict[str, Any]] = []
     skipped: Counter[str] = Counter()
+    doubtful: list[dict[str, Any]] = []
     for entity_type in SAME_NAME_TYPES:
         by_name: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
         for entity_id, name, mentions in conn.execute(
@@ -62,9 +151,10 @@ def same_name_groups(conn: Any) -> tuple[list[dict[str, Any]], Counter[str]]:
             # "[withheld: private]" stands for different names.
             if not name or name.startswith("[withheld"):
                 continue
-            if entity_type == "Person" and _one_word(normalize_name(name, "Person")):
+            shown = _shown(name, entity_type)
+            if entity_type == "Person" and len(normalize_name(shown, "Person").split()) < 2:
                 continue
-            compact = compact_name(name)
+            compact = compact_name(shown)
             if len(compact) >= 3:
                 by_name[compact].append((entity_id, name, mentions or 0))
         conn.commit()
@@ -72,6 +162,32 @@ def same_name_groups(conn: Any) -> tuple[list[dict[str, Any]], Counter[str]]:
             if len(entries) < 2:
                 continue
             entries.sort(key=lambda entry: (-entry[2], entry[0]))
+            written: dict[str, list[str]] = defaultdict(list)
+            for entity_id, alias in conn.execute(
+                "SELECT entity_id::text, normalized_name FROM cmap.entity_alias "
+                "WHERE entity_id = ANY(%s::uuid[])",
+                ([entry[0] for entry in entries],),
+            ).fetchall():
+                written[entity_id].append(alias)
+            fitting = []
+            for entry in entries:
+                entity_id, name, mentions = entry
+                if borne_out(entity_type, name, written[entity_id]):
+                    fitting.append(entry)
+                    continue
+                doubtful.append(
+                    {
+                        "type": entity_type,
+                        "name": name,
+                        "id": entity_id,
+                        "mentions": mentions,
+                        "written": sorted(written[entity_id])[:5],
+                    }
+                )
+            entries = fitting
+            if len(entries) < 2:
+                skipped["name_not_borne_out"] += 1
+                continue
             ids = [entry[0] for entry in entries]
             reason = _apart(conn, corrections, ids)
             if reason:
@@ -84,7 +200,7 @@ def same_name_groups(conn: Any) -> tuple[list[dict[str, Any]], Counter[str]]:
                     "entries": [{"id": i, "mentions": count} for i, _name, count in entries],
                 }
             )
-    return groups, skipped
+    return groups, skipped, doubtful
 
 
 def _apart(conn: Any, corrections: Any, ids: list[str]) -> str | None:
@@ -132,7 +248,8 @@ def _moves_of(
     example: dict[str, str] = {}
     for start in range(0, len(sources), SOURCES_PER_READ):
         rows = conn.execute(
-            "SELECT c.source_id::text, m.id::text, m.entity_id::text, m.normalized_name "
+            "SELECT c.source_id::text, m.id::text, m.entity_id::text, m.normalized_name, "
+            "m.surface_name "
             "FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id "
             "WHERE c.source_id = ANY(%s::uuid[]) AND m.entity_type = 'Person' "
             "AND m.entity_id IS NOT NULL "
@@ -142,10 +259,11 @@ def _moves_of(
         conn.commit()
         named: dict[str, set[str]] = defaultdict(set)
         bare: dict[str, list[str]] = defaultdict(list)
-        for source_id, mention_id, entity_id, surface in rows:
+        for source_id, mention_id, entity_id, normalized, surface in rows:
             person = same.get(entity_id, entity_id)
-            if surface != name:
-                named[source_id].add(person)
+            if normalized != name:
+                if not SEVERAL.search(surface):
+                    named[source_id].add(person)
             elif person == owner:
                 bare[source_id].append(mention_id)
         for source_id, mentions in bare.items():
@@ -162,12 +280,12 @@ def _moves_of(
 
 
 def first_name_moves(
-    conn: Any, same: dict[str, str], deadline: float
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    conn: Any, same: dict[str, str], deadline: float, after: str = ""
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Bare first names held by one person in documents that name another in full.
 
     ``same`` maps a double entry to the one it belongs to, so two entries of one
-    person never count as two people.
+    person never count as two people. Only names after ``after`` are looked at.
     """
     holder: dict[str, str] = {}
     full: dict[str, set[str]] = defaultdict(set)
@@ -177,15 +295,22 @@ def first_name_moves(
     ).fetchall():
         if _one_word(name):
             holder[name] = entity_id
-        elif name.split():
+        elif name.split() and not SEVERAL.search(name):
             full[name.split()[0]].add(entity_id)
     conn.commit()
-    stats = {"names_checked": 0, "names_left": 0, "moves": 0, "several_named": 0}
+    stats: dict[str, Any] = {
+        "names_checked": 0,
+        "names_left": 0,
+        "names_too_slow": 0,
+        "moves": 0,
+        "several_named": 0,
+        "last_name": after,
+    }
     found: list[dict[str, Any]] = []
     for name, held_by in sorted(holder.items()):
         owner = same.get(held_by, held_by)
         others = sorted(e for e in full.get(name, ()) if same.get(e, e) != owner)
-        if not others:
+        if name <= after or not others:
             continue
         if time.monotonic() > deadline:
             stats["names_left"] += 1
@@ -194,8 +319,10 @@ def first_name_moves(
             to, example, several = _moves_of(conn, name, owner, others, same)
         except psycopg.errors.QueryCanceled:
             conn.rollback()
-            stats["names_left"] += 1
+            stats["names_too_slow"] += 1
+            stats["last_name"] = name
             continue
+        stats["last_name"] = name
         stats["names_checked"] += 1
         stats["several_named"] += several
         if to:
@@ -204,16 +331,16 @@ def first_name_moves(
     return found, stats
 
 
-def count_repairs() -> dict[str, Any]:
+def count_repairs(after: str = "") -> dict[str, Any]:
     """What a repair would join and move, with samples to judge it by."""
     with get_pool().connection() as conn:
-        groups, skipped = same_name_groups(conn)
+        groups, skipped, doubtful = same_name_groups(conn)
         same = {
             entry["id"]: group["entries"][0]["id"]
             for group in groups
             for entry in group["entries"][1:]
         }
-        moves, stats = first_name_moves(conn, same, time.monotonic() + MAX_SECONDS)
+        moves, stats = first_name_moves(conn, same, time.monotonic() + MAX_SECONDS, after)
         ids = {m["held_by"] for m in moves} | {person for m in moves for person in m["to"]}
         names: dict[str, str] = dict(
             conn.execute(
@@ -222,6 +349,7 @@ def count_repairs() -> dict[str, Any]:
             ).fetchall()
         )
         conn.commit()
+    doubtful.sort(key=lambda d: -d["mentions"])
     groups.sort(key=lambda g: -sum(e["mentions"] for e in g["entries"][1:]))
     moves.sort(key=lambda m: -m["to"].total())
     return {
@@ -233,7 +361,9 @@ def count_repairs() -> dict[str, Any]:
             ),
             "by_type": dict(Counter(g["type"] for g in groups)),
             "kept_apart": dict(skipped),
+            "doubtful": len(doubtful),
             "sample": groups[:SAMPLE],
+            "doubtful_sample": doubtful[:SAMPLE],
         },
         "first_name": {
             **stats,
@@ -259,7 +389,7 @@ def count_repairs() -> dict[str, Any]:
 
 def handle_count_repairs(job: dict[str, Any]) -> None:
     """Keep the report with the job."""
-    report = count_repairs()
+    report = count_repairs((job.get("payload") or {}).get("after") or "")
     with get_pool().connection() as conn:
         conn.execute(
             "UPDATE cmap.job SET payload = jsonb_set(payload, '{report}', %s::jsonb) "
