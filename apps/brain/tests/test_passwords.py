@@ -482,7 +482,9 @@ def test_an_item_number_or_price_code_stays(marks_codes: None) -> None:
     [
         (f"password: {ITEM}",),
         ("what is the wifi password?", ITEM),
-        (PRICE_CODE, "that is the login"),
+        (f"{PRICE_CODE} {PW}", *["ok"] * 9, "that is the login"),
+        ("me@example.test", "", ITEM, PW),
+        (f"try me@example.test {ITEM}", PW),
         ("did you get the code?", ORDER),
     ],
 )

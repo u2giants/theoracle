@@ -63,6 +63,7 @@ _ITEM_CODE = re.compile(
 )
 # Order numbers and barcodes; a login code can look the same.
 _ORDER_NUMBER = re.compile(r"\d{7}|\d{12}|\d[A-Z]{2}[A-Z0-9]{3}")
+_ADDRESS_LAST = re.compile(r"\S@\S+$")
 _LABELLED = re.compile(
     r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|密码|口令|contrase[nñ]a)\s*"
     r"(?:[:=：]|\bis\b(?!\s+(?:incorrect|wrong|invalid|expired|missing|not working)[.!?]*\s*$))"
@@ -114,17 +115,19 @@ def _worth_asking(lines: list[str]) -> list[int]:
     return sorted(shown)
 
 
-def _is_business_code(value: str, lines: list[str], at: int) -> bool:
-    """Only item, price or order numbers, with no word about signing in near them.
+def _is_business_code(value: str, line: str, before: str, conversation: str) -> bool:
+    """Only item, price or order numbers, in a conversation that is not about signing in.
 
-    A password can have the same shape, so near such a word the value still goes.
+    A password can have the same shape, so with such a word anywhere, or right
+    after an email address, the value still goes.
     """
-    near = " ".join(lines[max(0, at - CONTEXT_LINES) : at + CONTEXT_LINES + 1])
-    if _WORD.search(near.replace(PASSWORD_REMOVED, "")):
+    lead = line[: line.find(value)].strip() or before
+    if _WORD.search(conversation) or _ADDRESS_LAST.search(lead):
         return False
     words = [word.strip(".,;:()") for word in value.split()]
     return all(
-        _ITEM_CODE.fullmatch(word) or (_ORDER_NUMBER.fullmatch(word) and not _CODE_WORD.search(near))
+        _ITEM_CODE.fullmatch(word)
+        or (_ORDER_NUMBER.fullmatch(word) and not _CODE_WORD.search(conversation))
         for word in words
     )
 
@@ -293,6 +296,7 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
     if not stage_model(get_settings(), "flat"):
         raise PasswordCheckError("the password check has no model")
     guess = False
+    conversation = "\n".join(lines).replace(PASSWORD_REMOVED, "")
     everywhere: set[str] = set()
     only_in: dict[int, set[str]] = {}
     plain_words: list[tuple[str, str]] = []
@@ -302,7 +306,9 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
         found, guessed = _ask(text) if conn is None else _kept(conn, text)
         guess |= guessed and bool(found)
         for n, secret in found:
-            if _is_business_code(secret, lines, block[n]):
+            at = block[n]
+            before = next((line.strip() for line in reversed(lines[:at]) if line.strip()), "")
+            if _is_business_code(secret, lines[at], before, conversation):
                 continue
             # A plain word, a number or a short value may be ordinary elsewhere in the chat.
             if secret.isalpha() or secret.isdigit() or len(secret) < COMMON_CHARS:
