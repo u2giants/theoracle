@@ -1111,8 +1111,8 @@ def _fit_rewrite(original: str, rewritten: str) -> str:
         rewritten = rewritten.replace("**", "")
     rewritten = re.sub(r"\s*[;,:]((?:\s*\[\d+\])+)\.?\s*$", r".\1", rewritten)
     marker = _LIST_PREFIX.match(original)
-    if marker and not _LIST_PREFIX.match(rewritten):
-        rewritten = marker[0] + rewritten.lstrip()
+    if marker:
+        rewritten = marker[0] + _LIST_PREFIX.sub("", rewritten, count=1).lstrip()
     return rewritten
 
 
@@ -1300,6 +1300,12 @@ def _verify_support_inner(
     )
     before_cut = False  # the sentence before this one, in its paragraph, was left out
     for index, (sentence, separator) in enumerate(slices):
+        if re.fullmatch(r"[\s.,;:!?]+", sentence):
+            # The stop after a citation that closed its sentence already: no sentence.
+            if pieces and (not before_cut or "\n" in separator):
+                pieces[-1] = pieces[-1].rstrip() + separator
+            before_cut = before_cut and "\n" not in separator
+            continue
         # One that fails its own check is left out below, and counted there.
         orphan = (
             before_cut
@@ -1332,10 +1338,6 @@ def _verify_support_inner(
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
                 unknowns.append(_unknown_line(topic))
-            if pieces and "\n" in separator:
-                pieces[-1] = pieces[-1].rstrip() + separator
-        elif re.fullmatch(r"[\s.,;:!?]+", sentence):
-            # The stop after a citation that closed its sentence already.
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
         elif index in calc_ok:
@@ -3094,6 +3096,7 @@ def _ids_by_text(
         scoped=scoped,
         limit=LEXICAL_CANDIDATE_POOL,
         held=held,
+        listing_where=where.replace(_CURRENT_CHUNK, ""),
     )
     found = _bounded_rows(
         conn,
@@ -3688,6 +3691,7 @@ def _select_chunks(
                     floor=SIMILARITY_FLOOR,
                     limit=CHUNKS_UNRESTRICTED,
                     held=held,
+                    listing_where=where.replace(_CURRENT_CHUNK, ""),
                 )
                 also_in.update(others)
             elif name == "passages_linked":

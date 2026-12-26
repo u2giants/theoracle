@@ -288,7 +288,7 @@ The other search arms still use the vector index.
 
 ## Questions come before background reading (#1920)
 
-Code: `apps/brain/brain/questions.py`, `apps/brain/brain/db.py`, `brain_db_question_pool_size`, `skipped_passages_linked_timeout`
+Code: `apps/brain/brain/questions.py`, `apps/brain/brain/db.py`, `brain_db_question_pool_size`, `apps/brain/brain/answer/answer.py`
 
 - Questions (web and MCP) and `/health` use their own connection pool (`BRAIN_DB_QUESTION_POOL_SIZE`, `brain/db.py`). Every other API request uses a third pool (`BRAIN_DB_PAGE_POOL_SIZE`), chosen in the mail-privacy middleware, so background jobs cannot keep a page waiting. About 33 worker threads share the other 13, so a question otherwise waits for a connection until its searches time out.
 - While a question is in flight, workers claim no new job (`brain/questions.py`); the interview lane is exempt. The wait is held in process memory and never lasts more than three minutes, however many questions overlap. A running job (a thread named `brain-*`) pauses at its next connection checkout under the same limit; a thread already holding a connection never pauses, so no transaction or lock is left waiting. Name a new job thread `brain-...`; never give that prefix to a thread a question waits on.
@@ -438,6 +438,7 @@ Code: `strip_passwords`, `contains_secret`, `apps/brain/brain/intake/passwords.p
 - A cheap word check picks the lines to ask about, so most messages cost nothing.
 - When the model cannot be reached, or no model is set, the read fails and is tried again. When it answers but the answer is unusable, `_suspects` removes what the word check itself points at: one message must not stop a mailbox. That can cost a real number, so it must stay rare, and a re-read never saves such a guess over the stored message.
 - Its errors never quote the reply, because the reply holds the password.
+- An item number, price code, order number or barcode stays when no sign-in word stands anywhere in the conversation, whatever the model says (`_is_business_code`): it took SKUs in ordinary lists for passwords. With such a word, or right after an email address, a value of that shape still goes. The name of a picture inside an email is no reason to ask.
 - The map rebuild copies the chunk and mention heaps block range by block range into temporary tables inside one repeatable-read transaction, then joins them (`brain/graph/project.py`). Do not fold it back into one statement (it held the disk while questions waited) or batch by id range (random reads: about 35 minutes live). A caller that holds its own transaction copies each table in one piece, because ranges are only safe on one snapshot. The last join runs over hash partitions of those temporary tables, the load stops above `LOAD_MAX_TEMP_BYTES` so it cannot fill the database disk, and the pauses for questions are capped per load, so the snapshot does not hold up vacuum for long (#1920).
 
 ## Private talk is cut from a conversation, not from the stored message (Q126, 2026-12-25)

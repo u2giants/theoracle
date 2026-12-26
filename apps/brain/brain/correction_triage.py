@@ -13,11 +13,12 @@ from brain.db import get_pool
 from brain.llm import (
     message_content,
     parse_json_reply,
+    provider_name,
     resolve_provider,
     strip_provider_prefix,
 )
 from brain.provider_registry import ProviderRegistryUnavailable
-from brain.seats import stage_model
+from brain.seats import stage_fallback_model, stage_model
 from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
@@ -192,8 +193,28 @@ def triage_correction_note(
     triage: dict[str, str] | None = None
     last_exc: Exception | None = None
     failures: list[str] = []
+    refused: set[tuple[str, str]] = set()
+
+    def was_refused(candidate: str) -> bool:
+        base_url, _ = resolve_provider(candidate, cfg)
+        return (provider_name(base_url), strip_provider_prefix(candidate, base_url)) in refused
+
+    def remember_request(payload: dict[str, Any]) -> None:
+        nonlocal sent_model
+        # A JSON repair sends a different conversation.
+        sent_model = payload["model"] if len(payload["messages"]) == 1 else ""
+
     for stage, model in models:
+        sent_model = ""
         try:
+            # A refused backup can be the next stage's primary (#2233).
+            # Keep that stage's own backup, with the usual one-backup limit.
+            use_backup = bool(refused) and was_refused(model)
+            if use_backup:
+                backup = stage_fallback_model(cfg, stage, primary_model=model)
+                if not backup or was_refused(backup):
+                    continue
+                model = backup
             body = stage_chat(
                 stage,
                 [{"role": "user", "content": prompt}],
@@ -205,10 +226,14 @@ def triage_correction_note(
                 error_cls=CorrectionTriageError,
                 label="correction_triage",
                 parse=_parse_triage,
+                before_send=remember_request,
+                _allow_model_fallback=not use_backup,
             )
             triage = _parse_triage(message_content(body))
             break
         except _FALLBACK_EXCEPTIONS as exc:
+            if sent_model and getattr(exc, "non_retryable", False):
+                refused.add((getattr(exc, "provider", ""), sent_model))
             last_exc = exc
             failures.append(_format_failure(model, exc))
             logger.warning(

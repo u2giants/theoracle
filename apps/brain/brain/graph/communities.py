@@ -1960,7 +1960,8 @@ def _kept_out(
 
     A finding or open question that fails is left out. A report whose title or
     summary fails is written once more by ``again``; failing that, it is not
-    stored.
+    stored. One that could not be asked is not stored either, and is counted
+    apart: the caller then ends the build with ``_wait_for_check``.
     """
     with ThreadPoolExecutor(8) as pool:
         stands = list(
@@ -1970,13 +1971,26 @@ def _kept_out(
     for index, (report, stood) in enumerate(zip(reports, stands, strict=True)):
         if report is not None and stood is False:
             report = again(index)
-            stood = None if report is None else report_check.scrub(report)
+            stood = False if report is None else report_check.scrub(report)
             stats["reports_rewritten_private"] += 1
         if reports[index] is not None and stood is not True:
-            stats["reports_refused_private"] += 1
+            stats["reports_not_asked" if stood is None else "reports_refused_private"] += 1
             report = None
         out.append(report)
     return out
+
+
+def _wait_for_check(stats: dict[str, Any]) -> None:
+    """End the build here. The job waits and is claimed again; what is stored
+    stays and is reused (#1921)."""
+    logger.warning(
+        "communities: the report check cannot be asked; %d written reports not stored, "
+        "%d refused, %d stored; the build waits",
+        stats["reports_not_asked"],
+        stats["reports_refused_private"],
+        stats["reports"],
+    )
+    raise report_check.CheckUnavailableError("the report check cannot be asked; the build waits")
 
 
 def _count_texts(
@@ -3350,6 +3364,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         "topics_left_closed": 0,
         "reports_rewritten_private": 0,
         "reports_refused_private": 0,
+        "reports_not_asked": 0,
         "open_questions": 0,
         "open_questions_retired": 0,
         "cluster_ids_reused": 0,
@@ -3772,6 +3787,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 break
             before_step()
+            if not report_check.can_ask():
+                _wait_for_check(stats)
             chunk = ask_items[start : start + size]
             chunk_eids = sorted(
                 {eid for cluster in chunk for eid in cluster["member_ids"]}
@@ -3981,6 +3998,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 start,
                 total_ask,
             )
+            if stats["reports_not_asked"]:
+                _wait_for_check(stats)
 
         stats["l0_remaining"] = total_ask - stats["l0_completed"]
 
@@ -4137,6 +4156,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     conn.commit()
                 continue
             l1_aliases: dict[str, str] = {}
+            if not report_check.can_ask():
+                _wait_for_check(stats)
             context, context_incomplete = _context_reports(
                 available,
                 frontier,
@@ -4159,6 +4180,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
 
             report = write("")
             report = _kept_out([report], lambda _: write(NOTHING_PRIVATE), stats)[0]
+            if stats["reports_not_asked"]:
+                _wait_for_check(stats)
             if report is None:
                 stats["reports_failed"] += 1
                 if existing:
@@ -4372,6 +4395,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     conn.commit()
             else:
                 l2_aliases: dict[str, str] = {}
+                if not report_check.can_ask():
+                    _wait_for_check(stats)
                 company_context, context_incomplete = _context_reports(
                     company_inputs,
                     frontier,
@@ -4398,6 +4423,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     lambda _: write_company(f"{COMPANY_EXTRA}\n{NOTHING_PRIVATE}"),
                     stats,
                 )[0]
+                if stats["reports_not_asked"]:
+                    _wait_for_check(stats)
                 if company is not None:
                     company["handoffs"] = matrix_lines
                 def company_fallback(row_id: str | None) -> str | None:
