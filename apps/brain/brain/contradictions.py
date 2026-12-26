@@ -690,13 +690,17 @@ def run_contradictions(
 ) -> dict[str, int]:
     """Classify pending pairs, flag PRECEDES cycles, write gaps."""
     cfg = settings if settings is not None else get_settings()
-    with get_pool().connection() as conn:
-        unresolved = names_are_due(conn, source_id)
-    if unresolved:
-        # The immediate interview path must not wait for the debounced resolve.
-        from brain.resolve.resolve import run_resolve
+    if source_id is not None:
+        with get_pool().connection() as conn:
+            unresolved = names_are_due(conn, source_id)
+        if unresolved:
+            # The immediate interview path must not wait for the debounced resolve.
+            from brain.resolve.resolve import run_resolve
 
-        run_resolve(cfg)
+            run_resolve(cfg)
+    # A full scan leaves linking to the linking worker: some name is always due,
+    # so it ran a second linking pass beside that one (2026-12-26). A relation
+    # with an unlinked name is not read; a later scan compares it.
     with get_pool().connection() as conn:
         relations = _load_relations(conn, source_id)
         seen_pairs = _load_seen_pairs(conn)

@@ -543,6 +543,7 @@ def test_invalid_citation_dropped(
     run_project()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"pretends evidence": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The sign-off stalls at the licensor review step [1]. "
@@ -884,6 +885,7 @@ def test_uncited_sentence_omitted(
     run_project()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"A bare claim": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The sign-off stalls at the licensor review step [1]. "
@@ -927,6 +929,7 @@ def test_global_cannot_cite_unseen_source(
     db.commit()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"A side process": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The release stalls at sign-off [1]. A side process hides the truth [2]."

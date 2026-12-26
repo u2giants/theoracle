@@ -265,10 +265,6 @@ def test_a_settled_section_on_a_proposed_page_is_settled(lead, authority, effect
         ("**Historical formula question, resolved 2026-10-09.**", "Proposed"),
         ("**Settled later (A. Person, 2026-11-25):**", "Proposed"),
         ("**Settled for some pack variants — A. Person.**", "Proposed"),
-        (
-            "**Settled - A. Person: forward moves; backward moves are Proposed.**",
-            "Proposed",
-        ),
         ("**Settled-looking rules**", "Proposed"),
         ("**Former status: Settled 2026-10-09.**", "Proposed"),
         ("Items wait.\n\n**Settled - A. Person, 2026-12-17.**", "Proposed"),
@@ -297,6 +293,48 @@ def test_each_form_of_opening_gives_the_right_status(opening, status):
 def test_an_open_or_replaced_section_lowers_a_settled_page(word, status, rest):
     md = f"# T\n\n**Status:** Settled\n\n## Packs\n\n**{word} {rest}.** Text.\n"
     assert _by_heading(br.parse_topic("t.md", md))["Packs"].status == status
+
+
+@pytest.mark.parametrize(
+    ("opening", "said"),
+    [
+        (
+            "**Status: Settled for moving forward; Proposed for moving back.\nAuthority: A. Person.**",
+            "Settled for moving forward; Proposed for moving back",
+        ),
+        (
+            "**Status:** Settled for ownership (A. Person). Durations are Unknown as marked.",
+            "Settled for ownership (A. Person). Durations are Unknown as marked",
+        ),
+        (
+            "**Status: Settled in part; the remainder is Unknown.** Authority: A. Person.",
+            "Settled in part; the remainder is Unknown",
+        ),
+        (
+            "**Settled - A. Person: forward moves; backward moves are Proposed.**",
+            "Settled - A. Person: forward moves; backward moves are Proposed",
+        ),
+        (
+            "An introduction.\n\n**Status:** Settled for moving forward; Proposed for moving back.",
+            "Settled for moving forward; Proposed for moving back",
+        ),
+        ("**Settled - A. Person, 2026-12-17.** A proposed change was turned down.", ""),
+        ("**Settled.** Text.\n\n**Unknown:** the date.", ""),
+        ("**Status:** Settled\n\nA proposed item waits.", ""),
+        ("**Proposed; the date is Unknown.**", ""),
+    ],
+)
+def test_a_settled_section_with_an_open_part_says_which(opening, said):
+    md = f"# T\n\n**Status:** Settled\n\n## Moves\n\n{opening}\n\n### Detail\n\nText.\n"
+    stored = [p for p in br.passages(br.parse_topic("t.md", md), "sha") if "Moves" in p[0]]
+    assert len(stored) == 2
+    for text, locator in stored:
+        if said:
+            assert br.rule_tag(locator) == f"[POP RULE — PARTLY SETTLED — {said}]"
+            assert f"Rule status: Partly settled — {said}" in text
+        else:
+            assert "PARTLY" not in br.rule_tag(locator)
+            assert "Partly" not in text
 
 
 def test_an_unrecognised_status_opening_is_logged_once(caplog):

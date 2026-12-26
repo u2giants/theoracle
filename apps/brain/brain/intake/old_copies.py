@@ -7,9 +7,10 @@ and stayed open, so the private-talk check over conversations never reads them.
 ``check_private_messages`` with ``{"old_copies": true}`` sorts them out. One whose
 every message stands word for word in open current conversations is ``covered``:
 it needs no question. The others get the same questions as any conversation.
-``cut_private_messages`` then withdraws the covered ones, after proving it again,
-and gives the others a version without the private lines. A source that was never
-read has no passages, reaches no answer, and is left alone.
+``cut_private_messages`` then withdraws the covered ones, after proving it again
+and moving over the facts the other conversation lacks, and gives the others a
+version without the private lines. A source that was never read has no passages,
+reaches no answer, and is left alone.
 """
 
 from __future__ import annotations
@@ -20,9 +21,12 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
+from psycopg.types.json import Json
+
 from brain import storage as storage_mod
 from brain.db import insert_job
 from brain.intake.ingest import store_version
+from brain.intake.moved_facts import NOTE, bring_back, missing_facts, move_facts
 from brain.intake.private_talk import drop_private, split_title, with_title
 from brain.intake.retract import (
     lock_intake_source_changes,
@@ -159,6 +163,16 @@ def settle(conn: Any, source_id: str, *, covered: bool) -> str:
     return outcome
 
 
+def undo(conn: Any, source_ids: list[str]) -> dict[str, int]:
+    """Bring covered copies back, one transaction each, and count what happened."""
+    counts: dict[str, int] = {}
+    for source_id in source_ids:
+        outcome = bring_back(conn, source_id)
+        conn.commit()
+        counts[outcome] = counts.get(outcome, 0) + 1
+    return counts
+
+
 def _still_there(conn: Any, source_id: str) -> bool:
     lock_intake_source_changes(conn)
     return bool(conn.execute(_FIND_SQL, {"only": [source_id]}).fetchall())
@@ -173,12 +187,23 @@ def _withdraw(conn: Any, source_id: str) -> str:
     new = covering(conn, [(source_id, origin)])
     if not new:  # the current conversation has changed since; the next check asks about it
         return "no_longer_covered"
+    facts = missing_facts(conn, source_id, new[source_id])
+    if facts is None:
+        logger.warning("old copy %s stays: a fact has no passage in its cover", source_id)
+        return "fact_without_a_place"
+    note = move_facts(conn, facts)
     # Some copies are recorded as the newer version of the conversation that covers
     # them; it would stay hidden behind a withdrawn source.
-    conn.execute(
-        "DELETE FROM cmap.source_version "
-        "WHERE source_id = %s AND supersedes_source_id = %s AND origin = 'intake_update'",
+    record = conn.execute(
+        "DELETE FROM cmap.source_version WHERE source_id = %s AND supersedes_source_id = %s "
+        "AND origin = 'intake_update' RETURNING decided_at::text",
         (source_id, new[source_id]),
+    ).fetchone()
+    if record:
+        note |= {"newer_than": new[source_id], "decided_at": record[0]}
+    conn.execute(
+        "UPDATE cmap.source SET read_notes = COALESCE(read_notes, '{}') || %s::jsonb WHERE id = %s",
+        (Json({NOTE: note}), source_id),
     )
     retract_or_delete_source_data(conn, [source_id], replaced_by=new)
     return "withdrawn"
