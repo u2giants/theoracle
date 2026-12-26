@@ -31,11 +31,12 @@ class Settings(BaseSettings):
     falkordb_url: str = "redis://localhost:6379"
     openrouter_api_key: str | None = None
     # Dollars per New York day for Meta's Muse models through OpenRouter, which
-    # stand in while Meta refuses our account (Q135). Twice the waiting jobs' cost.
-    brain_muse_openrouter_daily_stop_usd: float = 36.0
+    # stand in while Meta refuses our account (Q135). A last resort: it also stops
+    # live answers, and the key limits below hold queued work back long before it.
+    brain_muse_openrouter_daily_stop_usd: float = 90.0
     # The last dollars of that stop, kept for new messages and answers: queued
     # decisions jobs wait once only this much is left (#520).
-    brain_muse_openrouter_reserve_usd: float = Field(default=6.0, ge=0)
+    brain_muse_openrouter_reserve_usd: float = Field(default=60.0, ge=0)
     # What the OpenRouter key itself may still spend today, by the provider's own
     # number: below the first, work on what is already read waits; below the
     # second, reading new messages does too, so that a question can always be
