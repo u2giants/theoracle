@@ -252,6 +252,51 @@ def _put_rows_back(conn: Any, table: str, rows: list[Any]) -> None:
         )
 
 
+def _undo_assignments(
+    conn: Any, table: str, column: str, old: str, new: str, kept: list[Any]
+) -> None:
+    """Give both entries their functions or role back, as they were before the join.
+
+    A row that is worked out again by itself (a new weight or role) goes back
+    too. Only what an administrator set or removed since then stays.
+    """
+    def said(row: Any) -> tuple[Any, ...] | None:
+        return row and (row["origin"], row.get("weight"), row.get("role_entity_id"))
+
+    def by_function(rows: list[Any]) -> dict[Any, Any]:
+        return {row.get("function_id"): row for row in rows}
+
+    source = by_function([row for row in kept if row[column] == old])
+    _put_rows_back(conn, table, list(source.values()))
+    if not conn.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (new,)).fetchone():
+        return  # deleted since then
+    before = by_function([row for row in kept if row[column] == new])
+    now = by_function([
+        row[0]
+        for row in conn.execute(
+            f"SELECT to_jsonb(t) FROM cmap.{table} t WHERE {column} = %s", (new,)  # noqa: S608
+        ).fetchall()
+    ])
+    rank = ("auto", "extracted", "directory", "admin")
+    restore = []
+    for function in source.keys() | before.keys():
+        joined, own = source.get(function), before.get(function)
+        if own and (not joined or rank.index(own["origin"]) >= rank.index(joined["origin"])):
+            joined = own
+        here = now.get(function)
+        by_admin = "admin" in {row["origin"] for row in (joined, here) if row}
+        if by_admin and said(here) != said(joined):
+            continue
+        conn.execute(
+            f"DELETE FROM cmap.{table} WHERE {column} = %s"  # noqa: S608
+            + (" AND function_id = %s" if function else ""),
+            (new, function) if function else (new,),
+        )
+        if own:
+            restore.append(own)
+    _put_rows_back(conn, table, restore)
+
+
 def _undo_join(conn: Any, job_id: str, old: str, new: str) -> None:
     """Bring a joined entry back, with everything but its mentions."""
     kept: dict[str, list[Any]] = {}
@@ -266,32 +311,14 @@ def _undo_join(conn: Any, job_id: str, old: str, new: str) -> None:
         # The describer writes the description again.
         row["described_at_count"] = 0 if row["described_at_count"] is not None else None
     _put_rows_back(conn, "entity", entity)
-    # A winning assignment is the source row with just the person id changed.
-    # Only restore a displaced row if that exact replacement is still present.
     for table, column in (
         ("entity_function", "entity_id"), ("person_role_map", "person_entity_id"),
     ):
-        rows = kept.pop(table, [])
-        source = [r for r in rows if r[column] == old]
-        previous = {r.get("function_id"): r for r in rows if r[column] == new}
-        priority = ("auto", "extracted", "directory", "admin")
-        restore = source.copy()
-        for row in source:
-            before = previous.get(row.get("function_id"))
-            if before and priority.index(before["origin"]) >= priority.index(row["origin"]):
-                continue
-            removed = conn.execute(
-                f"DELETE FROM cmap.{table} t WHERE t.{column} = %s "  # noqa: S608
-                "AND to_jsonb(t) = %s::jsonb",
-                (new, Json({**row, column: new})),
-            ).rowcount
-            if removed and before:
-                restore.append(before)
-        if restore:
-            _put_rows_back(conn, table, restore)
+        _undo_assignments(conn, table, column, old, new, kept.pop(table, []))
     for table, rows in kept.items():
         _put_rows_back(conn, table, rows)
     invalidate_function_counts(conn, old)
+    invalidate_function_counts(conn, new)
     for log_id, table, column, key, value in conn.execute(
         "SELECT id, table_name, column_name, row_key, old_row FROM cmap.entity_repair "
         "WHERE job_id = %s AND from_id = %s AND to_id = %s AND old_row IS NOT NULL",

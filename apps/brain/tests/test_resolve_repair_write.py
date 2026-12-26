@@ -332,3 +332,73 @@ def test_a_cut_report_is_refused(db: Any, monkeypatch: pytest.MonkeyPatch, step:
     with pytest.raises(ValueError, match="lists 0 of 1"):
         _run(db, _job(db, step=step, report=count))
     assert _state(db) == before
+
+
+def test_an_undo_survives_a_recount_but_keeps_what_an_admin_set(db: Any) -> None:
+    keep, twin = _person(db, "Nora Stone"), _person(db, "Nora Stone (Buyer)")
+    _alias(db, keep, "nora stone")
+    _alias(db, twin, "nora")
+    source = _seed_text(db, "Nora Stone wrote.", "recount")
+    for name, entity_id in (("Nora Stone", keep), ("Nora Stone", keep), ("Nora", twin)):
+        _named(db, source, name, entity_id)
+    db.execute("UPDATE cmap.entity SET mention_count = 2 WHERE id = %s", (keep,))
+    ids = {
+        key: db.execute(
+            "INSERT INTO cmap.function (key, name) VALUES (%s, %s) RETURNING id::text", (key, key)
+        ).fetchone()[0]
+        for key in ("both", "twins", "keeps", "admins", "set", "removed")
+    }
+    for entity_id, key, weight, origin in (
+        (keep, "both", 0.2, "auto"), (twin, "both", 0.4, "auto"),
+        (twin, "twins", 0.4, "auto"), (keep, "keeps", 0.3, "auto"),
+        (keep, "admins", 0.2, "auto"), (twin, "admins", 1, "admin"),
+        (keep, "set", 0.2, "auto"), (keep, "removed", 1, "admin"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.entity_function VALUES (%s, %s, %s, %s)",
+            (entity_id, ids[key], weight, origin),
+        )
+    roles = [_admin_entity(db, "Role", name, _unit(name)) for name in ("Buyer", "Planner")]
+    for entity_id, role, origin in ((keep, roles[0], "extracted"), (twin, roles[1], "directory")):
+        db.execute(
+            "INSERT INTO cmap.person_role_map (person_entity_id, role_entity_id, origin) "
+            "VALUES (%s, %s, %s)",
+            (entity_id, role, origin),
+        )
+    db.commit()
+
+    def rows() -> set[tuple[Any, ...]]:
+        found = db.execute(
+            "SELECT entity_id::text, f.key, round(weight::numeric, 2)::float, origin "
+            "FROM cmap.entity_function JOIN cmap.function f ON f.id = function_id"
+        ).fetchall()
+        found += db.execute(
+            "SELECT person_entity_id::text, role_entity_id::text, origin FROM cmap.person_role_map"
+        ).fetchall()
+        db.commit()
+        return set(found)
+
+    before = rows()
+    count = _job(db)
+    _run(db, count)
+    joined = _job(db, step="join", report=count)
+    assert _run(db, joined)["joined"] == 1
+    # The roll-up works the machine's rows out again; "keeps" loses its evidence.
+    db.execute("UPDATE cmap.entity_function SET weight = 0.9 WHERE origin = 'auto'")
+    db.execute("DELETE FROM cmap.entity_function WHERE function_id = %s", (ids["keeps"],))
+    db.execute(
+        "UPDATE cmap.person_role_map SET role_entity_id = %s, updated_at = now() "
+        "+ interval '1 day' WHERE person_entity_id = %s",
+        (roles[0], keep),
+    )
+    # An administrator changed two.
+    db.execute(
+        "UPDATE cmap.entity_function SET weight = 1, origin = 'admin' WHERE function_id = %s",
+        (ids["set"],),
+    )
+    db.execute("DELETE FROM cmap.entity_function WHERE function_id = %s", (ids["removed"],))
+    db.commit()
+    _run(db, _job(db, step="undo", of=joined))
+    assert rows() == before - {(keep, "set", 0.2, "auto"), (keep, "removed", 1.0, "admin")} | {
+        (keep, "set", 1.0, "admin")
+    }
