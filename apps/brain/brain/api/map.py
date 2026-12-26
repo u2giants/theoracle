@@ -10,7 +10,7 @@ so none of these reads depend on FalkorDB being up.
 from __future__ import annotations
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import psycopg
@@ -879,6 +879,7 @@ def _entity_search_sql(vis_sql: str) -> str:
 def search(
     user: Annotated[User, Depends(current_user)],
     q: str = Query(default="", max_length=200),
+    scope: Literal["all", "entities"] = Query(default="all"),
 ) -> dict[str, Any]:
     """Entities (name or alias), sources (title) and communities (title)."""
     text = q.strip()
@@ -890,18 +891,21 @@ def search(
         entities = conn.execute(
             _entity_search_sql(vis_sql), [contains, contains, contains, *vis_params]
         ).fetchall()
-        sources = conn.execute(
-            f"SELECT s.id, s.kind, s.title FROM cmap.source s "
-            f"WHERE s.title ILIKE %s AND {vis_sql} AND {TITLE_SHOWN_SQL} "
-            "ORDER BY s.title LIMIT 20",
-            [contains, *vis_params],
-        ).fetchall()
-        version = _current_version(conn)
-        communities = conn.execute(
-            "SELECT id, level, title FROM cmap.community "
-            "WHERE title ILIKE %s AND graph_version = %s ORDER BY level DESC, title LIMIT 20",
-            (contains, version if version is not None else -1),
-        ).fetchall()
+        sources: list[tuple[Any, ...]] = []
+        communities: list[tuple[Any, ...]] = []
+        if scope == "all":
+            sources = conn.execute(
+                f"SELECT s.id, s.kind, s.title FROM cmap.source s "
+                f"WHERE s.title ILIKE %s AND {vis_sql} AND {TITLE_SHOWN_SQL} "
+                "ORDER BY s.title LIMIT 20",
+                [contains, *vis_params],
+            ).fetchall()
+            version = _current_version(conn)
+            communities = conn.execute(
+                "SELECT id, level, title FROM cmap.community "
+                "WHERE title ILIKE %s AND graph_version = %s ORDER BY level DESC, title LIMIT 20",
+                (contains, version if version is not None else -1),
+            ).fetchall()
     return {
         "entities": [
             {

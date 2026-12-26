@@ -272,8 +272,11 @@ async function send<T>(path: string, options: BrainRequest): Promise<T> {
   return labelWithheld(await brainRequest<T>(path, options));
 }
 
-export async function brainGet<T>(path: string): Promise<T> {
-  return send<T>(path, {});
+export async function brainGet<T>(
+  path: string,
+  options?: Pick<BrainRequest, 'signal'>,
+): Promise<T> {
+  return send<T>(path, options?.signal ? { signal: options.signal } : {});
 }
 
 export async function brainPost<T>(path: string, payload: unknown): Promise<T> {
