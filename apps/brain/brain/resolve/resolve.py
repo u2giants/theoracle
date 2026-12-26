@@ -57,6 +57,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from brain import embed as embed_mod
+from brain import entity_vector
 from brain.config import Settings, get_settings
 from brain.corrections import (
     Corrections,
@@ -937,17 +938,49 @@ def _shortlist(
         ).fetchall()
     if not mention.has_embedding:
         return []
-    # The mention's vector is a scalar subquery so the entity embedding index
-    # can order the scan (a joined column cannot); the iterative scan may
-    # return rows slightly out of order, so they are re-sorted.
+    row = conn.execute(
+        "SELECT embedding::text FROM cmap.mention WHERE id = %s",
+        (mention.id,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        return []
+    vec = str(row[0])
+    # Two-stage lookup matching answer._select_entities (#2665): shortlist with
+    # the compact binary-quantized HNSW index (sql/089), then rerank exact
+    # cosine distance via cmap.entity_vector (sql/158) once ready.
+    candidate_limit = max(SHORTLIST_K * 8, 64)
+    conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+    conn.execute(f"SET LOCAL hnsw.ef_search = {candidate_limit}")
+    candidate_ids = [
+        r[0]
+        for r in conn.execute(
+            "SELECT e.id FROM cmap.entity e "
+            "WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
+            "ORDER BY binary_quantize(e.embedding)::bit(1024) "
+            "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
+            (mention.entity_type, vec, candidate_limit),
+        ).fetchall()
+    ]
+    if not candidate_ids:
+        return []
+    if entity_vector.ready(conn):
+        return conn.execute(
+            "WITH near AS MATERIALIZED ("
+            "SELECT ev.entity_id AS id, ev.embedding <=> %s::halfvec(1024) AS distance "
+            "FROM cmap.entity_vector ev WHERE ev.entity_id = ANY(%s::uuid[]) "
+            "ORDER BY distance LIMIT %s"
+            ") SELECT e.id, e.canonical_name, e.description "
+            "FROM near JOIN cmap.entity e ON e.id = near.id ORDER BY near.distance",
+            (vec, candidate_ids, SHORTLIST_K),
+        ).fetchall()
     return conn.execute(
         "WITH near AS MATERIALIZED ("
         "SELECT e.id, e.canonical_name, e.description, "
-        "e.embedding <=> (SELECT embedding FROM cmap.mention WHERE id = %s) AS distance "
-        "FROM cmap.entity e WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
+        "e.embedding <=> %s::vector AS distance "
+        "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
         "ORDER BY distance LIMIT %s"
         ") SELECT id, canonical_name, description FROM near ORDER BY distance",
-        (mention.id, mention.entity_type, SHORTLIST_K),
+        (vec, candidate_ids, SHORTLIST_K),
     ).fetchall()
 
 

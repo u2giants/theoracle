@@ -87,14 +87,10 @@ def uuid_ranges(buckets: int = 32) -> list[tuple[str, str]]:
         for start in range(0, 256, step)
     ]
 
-# The entity embedding index is IVFFlat (sql/063): the server has too little
-# memory to build HNSW over ~67k 1024-dim vectors (2026-12-08). Probing 10 of
-# its 100 lists keeps recall high; the iterative scan keeps reading lists
-# until filtered queries (one entity type, a similarity floor) fill LIMIT.
-VECTOR_SESSION_SETTINGS = (
-    "SET ivfflat.probes = 10",
-    "SET ivfflat.iterative_scan = relaxed_order",
-)
+# The entity embedding IVFFlat index (sql/063) was retired in sql/167 once
+# answer search and resolve._shortlist moved to entity_embedding_bq_hnsw_idx
+# (sql/089) + cmap.entity_vector (sql/158); no IVFFlat indexes remain.
+VECTOR_SESSION_SETTINGS: tuple[str, ...] = ()
 
 
 def _configure_connection(conn: psycopg.Connection) -> None:
@@ -264,9 +260,11 @@ def check_database(settings: Settings | None = None) -> bool:
 
 
 _CONCURRENT_INDEX = re.compile(
-    r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)",
+    r"^\s*(CREATE\s+(?:UNIQUE\s+)?|DROP\s+)INDEX\s+CONCURRENTLY\s+"
+    r"(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:(\w+)\.)?(\w+)",
     re.I | re.M,
 )
+_SQL_COMMENT = re.compile(r"--[^\n]*")
 
 
 # #1920: labels written since sql/105 live in cmap.chunk_kind; older ones stay
@@ -326,28 +324,40 @@ def run_sql(
     pool = get_pool(cfg)
     concurrent = _CONCURRENT_INDEX.search(sql)
     if concurrent:
-        # A concurrent index build cannot run in a transaction, and must be
-        # the file's only statement. It takes no write lock while workers run.
-        # An interrupted build leaves an INVALID index that IF NOT EXISTS would
-        # skip forever, so drop it (concurrently) and build again.
-        name = concurrent.group(1)
+        # Concurrent index builds/drops cannot run in a transaction and take no
+        # write lock while workers run. Multi-statement SQL sent in one call
+        # runs in an implicit transaction block even with autocommit=True, so
+        # DROP INDEX CONCURRENTLY files execute one statement at a time. For
+        # CREATE, an interrupted build leaves an INVALID index that IF NOT
+        # EXISTS would skip forever, so drop it (concurrently) first.
+        is_drop = concurrent.group(1).strip().upper().startswith("DROP")
+        name = concurrent.group(3)
         with pool.connection() as conn:
             conn.autocommit = True
             try:
                 conn.execute("SET statement_timeout = '15min'")
-                invalid = conn.execute(
-                    "SELECT format('%%I.%%I', n.nspname, c.relname) FROM pg_index i "
-                    "JOIN pg_class c ON c.oid = i.indexrelid "
-                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE c.relname = %s AND NOT i.indisvalid",
-                    (name,),
-                ).fetchall()
-                for (qualified,) in invalid:
-                    logging.getLogger(__name__).warning(
-                        "dropping invalid index %s before rebuilding it", qualified
-                    )
-                    conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
-                conn.execute(sql)
+                if is_drop:
+                    statements = [
+                        stmt.strip()
+                        for stmt in _SQL_COMMENT.sub("", sql).split(";")
+                        if stmt.strip()
+                    ]
+                    for statement in statements:
+                        conn.execute(statement)
+                else:
+                    invalid = conn.execute(
+                        "SELECT format('%%I.%%I', n.nspname, c.relname) FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE c.relname = %s AND NOT i.indisvalid",
+                        (name,),
+                    ).fetchall()
+                    for (qualified,) in invalid:
+                        logging.getLogger(__name__).warning(
+                            "dropping invalid index %s before rebuilding it", qualified
+                        )
+                        conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
+                    conn.execute(sql)
                 if on_applied is not None:
                     on_applied(conn)
             finally:

@@ -340,3 +340,29 @@ def test_sql_numbers_are_unique() -> None:
     assert found == KNOWN_DUPLICATE_NUMBERS, (
         "pick the next unused number for a new setup file"
     )
+
+
+def test_retired_indexes_absent_and_replacements_intact() -> None:
+    """After full migration replay, retired indexes are absent and replacements remain."""
+    run_migrate()
+    run_migrate(replay_all=True)
+    settings = get_settings()
+    retired = {
+        "entity_embedding_ivfflat_idx",
+        "mention_entity_idx",
+        "mail_occurrence_item_idx",
+    }
+    replacements = {
+        "entity_embedding_bq_hnsw_idx",
+        "mention_entity_chunk_idx",
+        "mail_occurrence_every_copy_idx",
+    }
+    with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+        rows = conn.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = 'cmap' AND indexname = ANY(%s)",
+            (sorted(retired | replacements),),
+        ).fetchall()
+    found = {name for (name,) in rows}
+    assert retired.isdisjoint(found)
+    assert replacements <= found
