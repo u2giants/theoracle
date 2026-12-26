@@ -194,6 +194,7 @@ def triage_correction_note(
     last_exc: Exception | None = None
     failures: list[str] = []
     refused: set[tuple[str, str]] = set()
+    sent_model = ""
 
     def was_refused(candidate: str) -> bool:
         base_url, _ = resolve_provider(candidate, cfg)

@@ -395,7 +395,9 @@ Code: `apps/brain/brain/intake/private_papers.py`, `closed_as_private`, `checked
 - Each file inside a ZIP, each sheet and each 4,000-character stretch of a document without sheets is judged by
   itself. One private part refuses the whole file, and it passes only when every readable part passes. A table is always asked
   about pay as well, because a staff sheet can hold only names, dates and amounts under any sheet name. That question starts with the
-  file's name, which is sometimes the only place that names the person. More than
+  file's name, which is sometimes the only place that names the person. A part with lines
+  of broken signs is asked about once more without them, which can only close it. The file's name is not in the
+  first question: tried on 200 private files, it let more of them pass. More than
   `MAX_PARTS` parts is `too_long`: refused, never passed unseen. After the check changes, raise `VERSION`;
   `check_stored_files --again tables` (or `all`) judges the stored files again.
 - Bills and payment slips for one person's own work are refused too, and so is a contract that states what one freelancer charges, also under a one-person company's name (owner ruling Q157). A supplier or factory that is not one person passes.

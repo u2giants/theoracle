@@ -39,10 +39,11 @@ PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
-VERSION = "6"  # stored with each verdict; raise it when the question changes
+VERSION = "7"  # stored with each verdict; raise it when the question changes
 BY_HAND = "hand"  # someone looked at the file; no later check replaces it
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
+MIN_BROKEN_SIGNS = 8  # a shorter line can be a price or a code
 
 # A carton label read as text, such as "W0000001:00000000001": it looks like a login.
 BARCODE = re.compile(r"\s*[A-Z]\d{7}:\d{11,12}\s*")
@@ -252,6 +253,20 @@ def without_broken_signs(text: str) -> str:
     )
 
 
+def _broken(line: str) -> bool:
+    signs = [c for c in line if not c.isspace() and c not in "|-_.*#~="]
+    return len(signs) >= MIN_BROKEN_SIGNS and (
+        sum(c.isalnum() for c in signs) < MIN_LETTER_SHARE * len(signs)
+    )
+
+
+def without_broken_lines(text: str) -> str:
+    """The text without lines that a broken PDF font turned into signs. Table rows stay."""
+    return "\n".join(
+        line for line in text.split("\n") if line.lstrip().startswith("|") or not _broken(line)
+    )
+
+
 def _letters(texts: list[str]) -> int:
     return sum(c.isalnum() for t in texts for c in t)
 
@@ -310,6 +325,13 @@ def verdict(texts: list[str], name: str = "") -> str:
         return PASSED
     shown = excerpt(texts)
     choice = _ask(shown, CRITERIA)
+    # Half a page of broken text hides what the readable half says. The second question
+    # can close the file and never open it.
+    whole = [without_broken_lines(t) for t in texts]
+    if choice in (*KEEP, UNREADABLE) and whole != texts and readable(whole):
+        again = _ask(excerpt(whole), CRITERIA)
+        if again not in (*KEEP, UNREADABLE):
+            return again
     clean = [without_broken_signs(t) for t in texts]
     if choice == UNREADABLE and readable(clean):
         # Enough text to ask once more. Scrambled private papers come out as nothing
