@@ -496,6 +496,30 @@ def test_a_password_shaped_like_an_item_number_still_goes(
     assert not any(code in str(rows) for code in (ITEM, PRICE_CODE, ORDER))
 
 
+@pytest.mark.parametrize(
+    ("value", "stays"),
+    [
+        ("QQQQ8-12345", True),
+        ("QQ1Q2QQ-12345", True),
+        ("QQQ4Q-123", True),
+        ("Q0101QQ-1234", True),
+        ("QQ1Q234-567890123-QQQ-Q", True),
+        ("44QQ1Q10-12345678-QQ-Q", True),
+        ("QQQ64-1234-QQQQQ-Q", True),
+        ("SUMMER-2026", False),  # no digit before the dash: more likely a password
+        ("Summer1-2026", False),
+        ("QQQ1-12", False),
+        ("QQQ1-1234!", False),
+        ("QQQ1-1234-5678", False),
+    ],
+)
+def test_which_codes_are_price_or_rfq_codes(value: str, stays: bool) -> None:
+    line = f"use designflow code {value}"
+    assert passwords._is_business_code(value, line, "", line) is stays
+    about_login = f"{line}\nthat is the login"
+    assert not passwords._is_business_code(value, line, "", about_login)
+
+
 def test_a_picture_inside_an_email_costs_no_question(asked: list[str]) -> None:
     rows = _rows(f"These are the SKUs:\n{ITEM}\n[cid:image001.png@01AB2CD3.4E5F6A70]")
     assert strip_passwords(rows)[:2] == (0, False) and not asked
