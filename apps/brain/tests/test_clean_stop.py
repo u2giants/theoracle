@@ -25,6 +25,7 @@ SLEEP = "SELECT pg_sleep(20)"
 def _running_again(db: Any) -> Iterator[None]:
     yield
     db_mod._stopping.clear()
+    db_mod._unmarked_cut.clear()
 
 
 def _running(db: Any) -> int:
@@ -74,19 +75,17 @@ def test_stopping_ends_the_jobs_statements_and_nothing_else(db: Any) -> None:
         assert conn.execute("SELECT 1").fetchone() == (1,)
 
 
-def test_a_cut_job_is_left_for_the_next_start_without_a_failure(
-    db: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+ROW = "SELECT state, attempts, error FROM cmap.job WHERE id = %s"
+
+
+def _one_job(
+    db: Any, monkeypatch: pytest.MonkeyPatch, handler: Any
+) -> tuple[Any, threading.Event, threading.Thread]:
     job_id = db.execute(
         "INSERT INTO cmap.job (kind, payload) VALUES ('relations', '{}') RETURNING id"
     ).fetchone()[0]
     db.commit()
     stop = threading.Event()
-
-    def handler(_job: dict[str, Any]) -> None:
-        with get_pool().connection() as conn:
-            conn.execute(SLEEP)
-
     monkeypatch.setattr(worker, "run_handler", handler)
     monkeypatch.setattr(worker, "is_draining", lambda: False)
     thread = threading.Thread(
@@ -96,6 +95,22 @@ def test_a_cut_job_is_left_for_the_next_start_without_a_failure(
         daemon=True,
     )
     thread.start()
+    return job_id, stop, thread
+
+
+@pytest.mark.parametrize("swallows", [False, True])
+def test_a_cut_job_is_left_for_the_next_start_without_a_failure(
+    db: Any, monkeypatch: pytest.MonkeyPatch, swallows: bool
+) -> None:
+    def handler(_job: dict[str, Any]) -> None:
+        try:
+            with get_pool().connection() as conn:
+                conn.execute(SLEEP)
+        except psycopg.Error:
+            if not swallows:  # otherwise it returns as if done
+                raise
+
+    job_id, stop, thread = _one_job(db, monkeypatch, handler)
     _until(db, 1)
 
     stop.set()
@@ -103,14 +118,34 @@ def test_a_cut_job_is_left_for_the_next_start_without_a_failure(
     thread.join(timeout=15)
     assert not thread.is_alive()
 
-    row = "SELECT state, attempts, error FROM cmap.job WHERE id = %s"
-    assert db.execute(row, (job_id,)).fetchone() == ("running", 1, None)
+    assert db.execute(ROW, (job_id,)).fetchone() == ("running", 1, None)
     db.rollback()
     db_mod._stopping.clear()  # the next process, which did not claim it
     db.execute("UPDATE cmap.job SET worker_id = NULL WHERE id = %s", (job_id,))
     db.commit()
     assert worker.requeue_orphans("2999-01-01") == 1
-    assert db.execute(row, (job_id,)).fetchone() == ("queued", 1, None)
+    assert db.execute(ROW, (job_id,)).fetchone() == ("queued", 1, None)
+
+
+def test_a_job_that_finishes_while_stopping_is_recorded(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, finish = threading.Event(), threading.Event()
+
+    def handler(_job: dict[str, Any]) -> None:
+        started.set()
+        assert finish.wait(10)  # an AI reply, say: no statement to cut
+
+    job_id, stop, thread = _one_job(db, monkeypatch, handler)
+    assert started.wait(10)
+
+    stop.set()
+    db_mod.end_job_reads(wait_s=0)
+    finish.set()
+    thread.join(timeout=15)
+    assert not thread.is_alive()
+
+    assert db.execute(ROW, (job_id,)).fetchone() == ("done", 1, None)
 
 
 def test_the_stop_signal_ends_reads_before_the_server_has_finished(
