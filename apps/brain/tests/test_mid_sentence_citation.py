@@ -22,6 +22,10 @@ NUMBERS = {1: 1, 2: 2, 3: 3}
          ['A paper says "bill on shipping" which differs from ours. [1] [2]']),
         ("The paper bills on shipping. [1] (as of June) and ours does not. [2]",
          ["The paper bills on shipping (as of June) and ours does not. [1] [2]"]),
+        ("Goods ship.[1]and payment follows. [2]", ["Goods ship and payment follows. [1] [2]"]),
+        # An ordinary line break inside a paragraph ends no sentence.
+        ("Goods ship. [1]\nwhich starts the payment. [2]",
+         ["Goods ship\nwhich starts the payment. [1] [2]"]),
         # A semicolon ends a statement, as everywhere else in an answer.
         ('A paper says "bill on shipping." [1]; ours differs. [2]',
          ['A paper says "bill on shipping"; [1]', "ours differs. [2]"]),

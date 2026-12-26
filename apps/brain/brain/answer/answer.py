@@ -1590,7 +1590,7 @@ def _support_slices(text: str) -> list[tuple[str, str]]:
 # The stop in 'states "invoice upon shipping;" [3], which differs': the sentence goes on
 # after its source, with a comma, semicolon, bracket or joining word.
 _STOP_INSIDE = re.compile(
-    r"""[.;]+(?=["”’')*_]*(?:[ \t]*\[\d+\])+[ \t]*(?:[,;:](?![ \t]*\[\d)|\([a-z]|"""
+    r"""[.;]+(?=["”’')*_]*(?:[ \t]*\[\d+\])+[ \t]*(?:\r?\n[ \t]*)?(?:[,;:](?![ \t]*\[\d)|\([a-z]|"""
     r"(?:and|or|nor|but|yet|so|which|who|whose|while|whereas|although|though|because)\b))"
 )
 
@@ -1602,6 +1602,7 @@ def _space_citations(text: str) -> str:
     their markers move to the end, and all but the last are kept unchecked.
     A stop inside a sentence would check its second half alone, against the wrong source.
     """
+    text = re.sub(r"(\[\d+\])(?=[A-Za-z])", r"\1 ", text)
     return re.sub(r"(?<=[.!?])(?=\[\d+\])", " ", _STOP_INSIDE.sub("", text))
 
 
