@@ -315,11 +315,16 @@ def test_enough_broken_text_is_asked_about_once_more(
 
 
 @pytest.mark.parametrize(
-    ("again", "expected"),
-    [("person_work_bill", "person_work_bill"), ("business", "passed"), ("unreadable", "passed")],
+    ("first", "again", "expected"),
+    [
+        ("business", "person_work_bill", "person_work_bill"),
+        ("unreadable", "person_bank", "person_bank"),
+        ("business", "business", "passed"),
+        ("business", "unreadable", "passed"),
+    ],
 )
 def test_broken_lines_do_not_hide_what_the_readable_lines_say(
-    monkeypatch: pytest.MonkeyPatch, again: str, expected: str
+    monkeypatch: pytest.MonkeyPatch, first: str, again: str, expected: str
 ) -> None:
     """The page is asked about once more without them; that can close it, never open it."""
     broken = "!\"#$%&' ()*+,-.( )/0%0/12\n&##. $!$#::*%.!8.:%$62"
@@ -330,15 +335,16 @@ def test_broken_lines_do_not_hide_what_the_readable_lines_say(
         if criteria is private_papers.PAY_CRITERIA:
             return "business"
         asked.append(text)
-        return again if len(asked) == 2 else "business"
+        return again if len(asked) == 2 else first
 
     monkeypatch.setattr(private_papers, "_ask", ask)
     assert private_papers.verdict([f"{broken}\n{page}"]) == expected
     assert len(asked) == 2 and "$%&" in asked[0]
     assert "$%&" not in asked[1] and page in asked[1]
-    asked.clear()
-    assert private_papers.verdict([page]) == "passed"
-    assert len(asked) == 1
+    if first == "business":
+        asked.clear()
+        assert private_papers.verdict([page]) == "passed"
+        assert len(asked) == 1
 
 
 # ------------------------------------------------------------- files already stored

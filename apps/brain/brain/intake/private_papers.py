@@ -325,6 +325,13 @@ def verdict(texts: list[str], name: str = "") -> str:
         return PASSED
     shown = excerpt(texts)
     choice = _ask(shown, CRITERIA)
+    # Half a page of broken text hides what the readable half says. The second question
+    # can close the file and never open it.
+    whole = [without_broken_lines(t) for t in texts]
+    if choice in (*KEEP, UNREADABLE) and whole != texts and readable(whole):
+        again = _ask(excerpt(whole), CRITERIA)
+        if again not in (*KEEP, UNREADABLE):
+            return again
     clean = [without_broken_signs(t) for t in texts]
     if choice == UNREADABLE and readable(clean):
         # Enough text to ask once more. Scrambled private papers come out as nothing
@@ -336,13 +343,6 @@ def verdict(texts: list[str], name: str = "") -> str:
             return UNREADABLE
     if choice not in KEEP:
         return choice
-    # Half a page of broken text hides what the readable half says. The second question
-    # can close the file and never open it.
-    whole = [without_broken_lines(t) for t in texts]
-    if whole != texts and readable(whole):
-        again = _ask(excerpt(whole), CRITERIA)
-        if again not in (*KEEP, UNREADABLE):
-            return again
     # A business paper as a whole can still have a line with one person's pay.
     # A table of names, dates and amounts can be pay without any word that says so.
     # Sometimes only the file's name says whose payments they are.
