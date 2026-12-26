@@ -10,7 +10,7 @@ from brain.config import get_settings
 from brain.db import run_sql
 from brain.migrate import SQL_DIR
 
-FILE = SQL_DIR / "162_relation_vacuum_updates.sql"
+FILE = SQL_DIR / "163_relation_vacuum_updates.sql"
 WANTED = {
     "autovacuum_vacuum_scale_factor=0.02",
     "autovacuum_vacuum_insert_scale_factor=0.02",
