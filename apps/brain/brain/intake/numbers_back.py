@@ -1,0 +1,166 @@
+"""Put back the item and order numbers that were taken for passwords (#520).
+
+The number is gone from the stored email, so the email is read from its mailbox
+again. It replaces the stored one only when nothing differs except what was
+removed, and it goes through the same password check first: a real password stays
+out. Changes nothing unless told to; the report holds ids and fixed words only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import httpx
+from psycopg.types.json import Json
+
+from brain.graph_ms import GRAPH, GraphPagingError, get_retry
+from brain.intake.graph_mail import TEXT_BODY
+from brain.intake.held_copies import (
+    _READ,
+    MAX_RESTORE,
+    Verdict,
+    _batch,
+    _Folders,
+    _message_differences,
+    _rebuild_soon,
+)
+from brain.intake.ingest import _items
+from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
+from brain.intake.reopen import reopen_on_change
+from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
+from brain.intake.screen import screen
+
+_WHERE = "i.retracted_at IS NULL AND NOT i.restricted_review"
+_TEXTS = ("uniqueBody", "body", "capture_gap")
+_COPIES_SQL = (
+    "SELECT o.mailbox, o.provider_id FROM cmap.mail_occurrence o "
+    "LEFT JOIN cmap.mailbox_freshness f USING (tenant_id, mailbox) "
+    "WHERE o.intake_item_id = %s::uuid AND o.removed_at IS NULL "
+    "AND COALESCE(f.state, 'fresh') <> 'denied' ORDER BY o.mailbox, o.provider_id"
+)
+
+
+def _marks(body_text: str | None, raw: Any) -> int:
+    return str((body_text, raw)).count(PASSWORD_REMOVED)
+
+
+def _matching_copy(
+    client: httpx.Client,
+    folders: _Folders,
+    copies: list[tuple[str, str]],
+    raw: dict[str, Any],
+    sender: str | None,
+    remaining: Callable[[], float],
+) -> tuple[dict[str, Any] | None, set[str]]:
+    """The first mailbox copy that differs only in what was removed, or why none does."""
+    stored = str((raw.get("uniqueBody") or {}).get("content") or "")
+    history = (raw.get("body") or {}).get("content")
+    found: set[str] = set()
+    for mailbox, provider_id in copies:
+        try:
+            m = get_retry(
+                client,
+                f"{GRAPH}/users/{mailbox}/messages/{provider_id}",
+                params=_READ,
+                headers=TEXT_BODY,
+                remaining=remaining,
+            ).json()
+            if folders.removed(mailbox, m):
+                found.add("deleted_by_someone")
+                continue
+        except (httpx.HTTPError, GraphPagingError, ValueError):
+            found.add("unreadable")
+            continue
+        differs = _message_differences(m, stored, history, sender)
+        if not differs:
+            return m, set()
+        found |= differs
+    return None, found or {"no_copy"}
+
+
+def _checked(
+    pool: Any, item_id: str, key: str, message: dict[str, Any], raw: dict[str, Any]
+) -> tuple[str, dict[str, Any]] | str:
+    """The email's text and record after the password check, or why it has none."""
+    text = str((message.get("uniqueBody") or {}).get("content") or "")
+    new_raw = {k: v for k, v in raw.items() if k not in _TEXTS}
+    new_raw |= {k: message[k] for k in _TEXTS if k in message}
+    text, new_raw, _, drop = screen(text.replace("\r\n", "\n").strip(), new_raw, "")
+    if drop:
+        return "labelled_password"
+    with pool.connection() as conn:
+        # With the rest of its conversation: there may stand what the value is for.
+        rows = _items(conn, "email", key)
+        mine = next((r for r in rows if str(r["id"]) == item_id), None)
+        if mine is None:
+            return "not_used"
+        mine |= {"body_text": text, "raw": new_raw}
+        removed = strip_passwords(rows, conn)
+        conn.commit()
+    return "no_answer" if removed.guessed else (mine["body_text"], mine["raw"])
+
+
+def put_numbers_back(
+    pool: Any, client: httpx.Client, *, ids: Sequence[str], act: bool = False
+) -> dict[str, Any]:
+    """Read the emails ``ids`` again and store them with their numbers, only if ``act``."""
+    if not ids or len(ids) > MAX_RESTORE:
+        raise ValueError(f"numbers are put back for 1 to {MAX_RESTORE} emails at a time")
+    folders = _Folders(client)
+
+    def no_change() -> bool:
+        return False
+
+    def judge(item_id: str, remaining: Callable[[], float]) -> Verdict:
+        with pool.connection() as conn:
+            key, sender, text, raw = conn.execute(
+                "SELECT thread_key, lower(author_ref), body_text, raw "
+                "FROM cmap.intake_item WHERE id = %s::uuid",
+                (item_id,),
+            ).fetchone()
+            copies = conn.execute(_COPIES_SQL, (item_id,)).fetchall()
+        if not _marks(text, raw):
+            return ["nothing_removed"], "", no_change
+        message, why = _matching_copy(client, folders, copies, raw, sender, remaining)
+        if message is None:
+            return sorted(why), "", no_change
+        checked = _checked(pool, item_id, key, message, raw)
+        if isinstance(checked, str):
+            return [checked], "", no_change
+        new_text, new_raw = checked
+        left = _marks(new_text, new_raw)
+        if left >= _marks(text, raw):
+            return ["still_removed"], "", no_change
+
+        def save() -> bool:
+            with pool.connection() as conn:
+                lock_intake_source_changes(conn)
+                saved = conn.execute(
+                    "UPDATE cmap.intake_item SET body_text = %s, raw = %s, content_hash = %s "
+                    "WHERE id = %s::uuid AND body_text = %s AND raw = %s::jsonb "
+                    "AND retracted_at IS NULL AND NOT restricted_review",
+                    (
+                        new_text,
+                        Json(new_raw),
+                        hashlib.sha256(new_text.encode("utf-8")).hexdigest(),
+                        item_id,
+                        text,
+                        Json(raw),
+                    ),
+                ).rowcount
+                if not saved:
+                    return False
+                reopen_on_change(conn, "email", key)
+                queue_thread_reassembly(conn, "email", key)
+                _rebuild_soon(conn, key)
+                conn.commit()
+            return True
+
+        return [], "some_left" if left else "all_back", save
+
+    return _batch(
+        pool, "numbers_back", _WHERE, judge,
+        limit=len(ids), after=None, act=act, only=ids, done=("would_put_back", "put_back"),
+    )
