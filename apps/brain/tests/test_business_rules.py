@@ -202,7 +202,11 @@ def test_lead_status_sentence_is_recognized():
             "owner ruling by Albert Hazan, 2026-09-06",
             None,
         ),
-        ("Settled by Albert Hazan, 2026-12-24 (chat):", "Albert Hazan, 2026-12-24", None),
+        (
+            "Settled by Albert Hazan, 2026-12-24 (chat):",
+            "Albert Hazan, 2026-12-24",
+            None,
+        ),
         (
             "Settled 2026-11-24 (Albert, confirmed by ColdLion).",
             "Albert, confirmed by ColdLion",
@@ -217,22 +221,74 @@ def test_a_settled_section_on_a_proposed_page_is_settled(lead, authority, effect
     )
     sections = _by_heading(br.parse_topic("t.md", md))
     late = sections["Late samples"]
-    assert (late.status, late.authority, late.effective_date) == ("Settled", authority, effective)
+    assert (late.status, late.authority, late.effective_date) == (
+        "Settled",
+        authority,
+        effective,
+    )
     assert sections["Other"].status == "Proposed"
 
 
+# Every way the library opens a section, with invented text.
 @pytest.mark.parametrize(
-    "lead",
+    ("opening", "status"),
     [
-        "Settled later (Albert):",
-        "Settled for some pack variants",
-        "Settled-looking rules",
-        "Unknown — two causes.",
+        ("**Status:** Settled", "Settled"),
+        (
+            "**Status: Settled. Authority: A. Person. Effective: 2026-10-20.**",
+            "Settled",
+        ),
+        ("**Settled.**", "Settled"),
+        (
+            "**Settled, December 13, 2026 (owner statement, A. Person, chat).**",
+            "Settled",
+        ),
+        ("**Settled, owner ruling by A. Person, 2026-12-21.**", "Settled"),
+        ("**Settled: practice reported by A. Person, 2026-09-25.**", "Settled"),
+        ("**Settled (A. Person, 2026-11-10, relaying the salesmen).**", "Settled"),
+        ("**Settled - A. Person, 2026-12-17.**", "Settled"),
+        ("**Settled - A. Person, 2026-11-27 ([rulings](r.md)).**", "Settled"),
+        ("**Settled — A. Person, 2026-09-06.**", "Settled"),
+        ("**Settled — verified against the live list on 2026-08-18.**", "Settled"),
+        ("**Settled by A. Person, 2026-12-24 (chat):**", "Settled"),
+        ("**Settled 2026-11-24 (A. Person, confirmed).**", "Settled"),
+        ("**Historical.**", "Historical"),
+        ("**Historical (retired 2026-10-21).**", "Historical"),
+        ("**Superseded, 2026-08-31.**", "Historical"),
+        ("**Superseded (A. Person, 2026-08-31).**", "Historical"),
+        ("**Unknown:**", "Unknown"),
+        ("**Unknown, measured 2026-09-07.**", "Unknown"),
+        ("**Proposed (not yet approved):**", "Proposed"),
+        # These settle nothing: the page's own status stays.
+        ("**Superseded 2026-08-31; checked again 2026-09-17.**", "Proposed"),
+        ("**Historical formula question, resolved 2026-10-09.**", "Proposed"),
+        ("**Unknown — two causes.**", "Proposed"),
+        ("**Settled later (A. Person, 2026-11-25):**", "Proposed"),
+        ("**Settled for some pack variants — A. Person.**", "Proposed"),
+        (
+            "**Settled - A. Person: forward moves; backward moves are Proposed.**",
+            "Proposed",
+        ),
+        ("**Settled-looking rules**", "Proposed"),
+        ("**Former status: Settled 2026-10-09.**", "Proposed"),
+        ("Items wait.\n\n**Settled - A. Person, 2026-12-17.**", "Proposed"),
+        ("This waits until the page is Settled - A. Person decides.", "Proposed"),
     ],
 )
-def test_a_bold_opening_that_limits_the_status_changes_nothing(lead):
-    md = f"# T\n\n**Status:** Proposed\n\n## Packs\n\n**{lead}** Text.\n"
-    assert _by_heading(br.parse_topic("t.md", md))["Packs"].status == "Proposed"
+def test_each_form_of_opening_gives_the_right_status(opening, status):
+    md = f"# T\n\n**Status:** Proposed\n\n## Packs\n\n{opening} Text.\n"
+    assert _by_heading(br.parse_topic("t.md", md))["Packs"].status == status
+
+
+def test_an_unrecognised_status_opening_is_logged_once(caplog):
+    md = (
+        "# T\n\n**Status:** Proposed\n\n## New form\n\n**Settled at the meeting.** Text.\n\n"
+        "## Known form\n\n**Settled - A. Person, 2026-12-17.** Text.\n\n## Plain\n\nText.\n"
+    )
+    br.parse_topic("t.md", md)
+    assert [r.getMessage() for r in caplog.records] == [
+        "business rules: status opening not recognised, Proposed taken: t.md › New form"
+    ]
 
 
 def test_passage_text_is_plain_and_quotable():

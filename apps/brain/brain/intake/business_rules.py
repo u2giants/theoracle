@@ -35,7 +35,7 @@ FOLDER = "docs/business-rules"
 SYNC_INTERVAL_SECONDS = 6 * 3600
 MAX_SECTION_CHARS = 6000
 # Bump when parsing or passage text changes, so every topic is stored again.
-PARSER_VERSION = "4"
+PARSER_VERSION = "5"
 # Library navigation pages, not rules.
 SKIP_FILES = {"README.md", "application-map.md"}
 SKIP_PREFIXES = ("audit-inventory",)
@@ -131,14 +131,22 @@ def _marker(block: str) -> Status | None:
 def _lead_marker(head: str) -> Status | None:
     """A section opening with a bold status sentence, e.g. ``**Settled, <date> (<who>).**``."""
     m = _LEAD.match(head.strip())
-    if not m:
+    rest = (m.group(2) or "") if m else ""
+    # An opening that settles one part and leaves another open settles nothing.
+    if not m or (
+        _norm(m.group(1)) == "Settled"
+        and re.search(r"\b(proposed|unknown)\b", rest, re.I)
+    ):
         return None
-    rest = m.group(2) or ""
     paren = re.search(r"\(([^)]*)\)", rest)
     stated = _clean(rest[: paren.start()] if paren else rest).rstrip(":")
     date = _DATE.fullmatch(stated) or _LONG_DATE.fullmatch(stated)
     # Who settled it stands before the brackets, unless only a date does.
-    authority = (_clean(paren.group(1)) if paren and (date or not stated) else (None if date else stated)) or None
+    authority = (
+        _clean(paren.group(1))
+        if paren and (date or not stated)
+        else (None if date else stated)
+    ) or None
     effective = stated if _DATE.fullmatch(stated) else None
     long_date = _LONG_DATE.fullmatch(stated)
     if effective is None and long_date:
@@ -270,6 +278,13 @@ def parse_topic(path: str, md: str) -> Topic:
         own = _marker(text) or _heading_status(heading)
         if own is None:
             own = parent
+            if re.match(r"\*\*" + _WORD + r"\b", text, re.IGNORECASE):
+                logger.warning(
+                    "business rules: status opening not recognised, %s taken: %s › %s",
+                    own[0],
+                    path,
+                    heading,
+                )
         elif own[0] == parent[0] and own[1] is None:
             own = (own[0], parent[1], own[2] or parent[2])
         stack.append((level, heading, own))
