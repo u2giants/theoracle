@@ -366,3 +366,152 @@ def test_retired_indexes_absent_and_replacements_intact() -> None:
     found = {name for (name,) in rows}
     assert retired.isdisjoint(found)
     assert replacements <= found
+
+
+def _plan_walk(node: dict) -> tuple[set[str], set[str]]:
+    """Collect ``(node_types, index_names)`` across a Postgres JSON EXPLAIN tree."""
+    types = {str(node.get("Node Type", ""))}
+    indexes = {str(node["Index Name"])} if "Index Name" in node else set()
+    for child in node.get("Plans") or ():
+        child_types, child_indexes = _plan_walk(child)
+        types |= child_types
+        indexes |= child_indexes
+    return types, indexes
+
+
+def test_title_and_merge_fk_indexes_exist_and_are_used() -> None:
+    """#2666: new concurrent indexes exist, are valid, and are chosen after ANALYZE."""
+    run_migrate()
+    expected = {
+        "source_title_btree_idx",
+        "source_title_trgm_idx",
+        "process_event_actor_person_idx",
+        "process_event_actor_role_idx",
+        "decision_record_subject_entity_idx",
+        "process_event_object_entity_idx",
+    }
+    settings = get_settings()
+    with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+        rows = conn.execute(
+            "SELECT c.relname, i.indisvalid "
+            "FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'cmap' AND c.relname = ANY(%s)",
+            (sorted(expected),),
+        ).fetchall()
+        assert {name: valid for name, valid in rows} == dict.fromkeys(expected, True)
+        try:
+            conn.execute(
+                "INSERT INTO cmap.entity (id, entity_type, canonical_name) "
+                "SELECT ('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'Person', 'idx-plan-ent-' || g "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.source "
+                "(id, kind, title, storage_path, sha256, bytes, read_state) "
+                "SELECT ('00000000-0000-4000-b000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'text', "
+                "CASE WHEN g = 1 THEN 'zxqvbm target doc' "
+                "ELSE 'idx-plan-doc-' || g || '-' || repeat('p', 160) END, "
+                "'cmap/idx-plan/' || g, 'idx-plan-sha-' || g, 160, 'read' "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.chunk (id, source_id, ordinal, locator, text, token_count) "
+                "SELECT ('00000000-0000-4000-c000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'00000000-0000-4000-b000-000000000001'::uuid, g, '{}'::jsonb, "
+                "'idx-plan-chunk-' || g, 1 "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.process_event "
+                "(id, activity, occurred_at, actor_person_entity_id, actor_role_entity_id, "
+                "origin, scope_key, source_id, chunk_id, external_event_key, quote) "
+                "SELECT ('00000000-0000-4000-a000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'act', now(), "
+                "('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'clickup', 'idx-plan', "
+                "'00000000-0000-4000-b000-000000000001'::uuid, "
+                "('00000000-0000-4000-c000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'idx-plan-evt-' || g, 'q-' || repeat('e', 160) "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.decision_record "
+                "(id, kind, title, summary, subject_entity_id, source_id, chunk_id, "
+                "quote, confidence) "
+                "SELECT ('00000000-0000-4000-d000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'decision', 't-' || g, 's-' || g, "
+                "('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'00000000-0000-4000-b000-000000000001'::uuid, "
+                "('00000000-0000-4000-c000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'q-' || repeat('d', 160), 0.9 "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.process_object (scope_key, object_type, object_key) "
+                "VALUES ('idx-plan', 'order', 'ord-1') ON CONFLICT DO NOTHING"
+            )
+            conn.execute(
+                "INSERT INTO cmap.process_event_object "
+                "(event_id, scope_key, object_type, object_key, entity_id, qualifier) "
+                "SELECT ('00000000-0000-4000-a000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'idx-plan', 'order', 'ord-1', "
+                "('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'subject' "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "ANALYZE cmap.source, cmap.process_event, "
+                "cmap.decision_record, cmap.process_event_object"
+            )
+            target_ent = "00000000-0000-4000-9000-000000000001"
+            dest_ent = "00000000-0000-4000-9000-000000000002"
+            checks = (
+                (
+                    "source_title_trgm_idx",
+                    "EXPLAIN (FORMAT JSON) SELECT s.id FROM cmap.source s "
+                    "WHERE s.title ILIKE %s",
+                    ("%zxqvbm%",),
+                ),
+                (
+                    "source_title_btree_idx",
+                    "EXPLAIN (FORMAT JSON) SELECT s.title FROM cmap.source s "
+                    "WHERE s.title = ANY(%s::text[]) GROUP BY s.title",
+                    (["zxqvbm target doc"],),
+                ),
+                (
+                    "process_event_actor_person_idx",
+                    "EXPLAIN (FORMAT JSON) UPDATE cmap.process_event "
+                    "SET actor_person_entity_id = %s WHERE actor_person_entity_id = %s",
+                    (dest_ent, target_ent),
+                ),
+                (
+                    "process_event_actor_role_idx",
+                    "EXPLAIN (FORMAT JSON) UPDATE cmap.process_event "
+                    "SET actor_role_entity_id = %s WHERE actor_role_entity_id = %s",
+                    (dest_ent, target_ent),
+                ),
+                (
+                    "decision_record_subject_entity_idx",
+                    "EXPLAIN (FORMAT JSON) UPDATE cmap.decision_record "
+                    "SET subject_entity_id = %s WHERE subject_entity_id = %s",
+                    (dest_ent, target_ent),
+                ),
+                (
+                    "process_event_object_entity_idx",
+                    "EXPLAIN (FORMAT JSON) UPDATE cmap.process_event_object "
+                    "SET entity_id = %s WHERE entity_id = %s",
+                    (dest_ent, target_ent),
+                ),
+            )
+            for idx_name, sql, params in checks:
+                plan = conn.execute(sql, params).fetchone()[0][0]["Plan"]
+                node_types, used_indexes = _plan_walk(plan)
+                assert idx_name in used_indexes, f"{idx_name} not used: {plan}"
+                assert "Seq Scan" not in node_types, f"Seq Scan used for {idx_name}: {plan}"
+        finally:
+            conn.rollback()

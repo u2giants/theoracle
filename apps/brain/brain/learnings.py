@@ -295,20 +295,33 @@ def _mine_eval_misses(conn: Any, terms: dict[str, list[tuple[str, str]]]) -> int
     if row is None:
         return 0
     results = row[0] if isinstance(row[0], list) else json.loads(row[0])
+    missed = [
+        (item, list(item.get("expected_sources") or []))
+        for item in results
+        if not (item.get("error") or item.get("budget_survival_recall") in (None, 1.0))
+    ]
+    all_titles = sorted(
+        {title for _, titles in missed for title in titles if title is not None}
+    )
+    if not all_titles:
+        return 0
+    ids_by_title: dict[str, list[str]] = {}
+    for title, source_id in conn.execute(
+        "SELECT title, id::text FROM cmap.source WHERE title = ANY(%s)",
+        (all_titles,),
+    ).fetchall():
+        ids_by_title.setdefault(str(title), []).append(str(source_id))
     found: dict[str, tuple[str, int, set[str]]] = {}
-    for item in results:
-        if item.get("error") or item.get("budget_survival_recall") in (None, 1.0):
-            continue
-        titles = list(item.get("expected_sources") or [])
-        sources = conn.execute(
-            "SELECT id::text FROM cmap.source WHERE title = ANY(%s)", (titles,)
-        ).fetchall()
-        if not sources:
+    for item, titles in missed:
+        source_ids = {
+            sid for title in titles for sid in ids_by_title.get(title, ())
+        }
+        if not source_ids:
             continue
         for phrase in _trigger_phrases(str(item.get("question") or "")) & terms.keys():
             for term_id, term in terms[phrase]:
                 _, count, ids = found.get(term_id, (term, 0, set()))
-                ids.update(r[0] for r in sources)
+                ids.update(source_ids)
                 found[term_id] = (term, count + 1, ids)
     for term_id, (term, count, ids) in found.items():
         _upsert(conn, term, "term", term_id, "eval_miss", count, sorted(ids))

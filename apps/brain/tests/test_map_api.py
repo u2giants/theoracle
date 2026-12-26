@@ -419,3 +419,223 @@ def test_name_search_matches_names_aliases_and_hides_unseen(db: Any) -> None:
     rows = db.execute(sql, ["%kettle%"] * 3).fetchall()
     assert [str(row[0]) for row in rows] == [high, aliased, long_name, low]
     assert [str(row[0]) for row in db.execute(sql, ["%po%"] * 3).fetchall()] == [aliased]
+
+
+def test_function_detail_only_loads_department_flows(
+    seeded: dict[str, Any],
+    db: Any,
+    client: TestClient,
+    user_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2666: GET /map/functions/{ref} scopes load_main_flows to this department's
+    process flows, skips it when there are none, and hides flows with no visible steps."""
+    import brain.api.map as map_api
+
+    def make_process(name: str, function_id: str | None) -> str:
+        eid = str(
+            db.execute(
+                "INSERT INTO cmap.entity (entity_type, canonical_name, source_count) "
+                "VALUES ('Process', %s, 10) RETURNING id::text",
+                (name,),
+            ).fetchone()[0]
+        )
+        chunk_id = db.execute(
+            "SELECT id FROM cmap.chunk WHERE source_id = %s LIMIT 1",
+            (seeded["transcript_id"],),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+            "normalized_name, quote, entity_id) VALUES (%s, 'Process', %s, %s, 'q', %s)",
+            (chunk_id, name, name.lower(), eid),
+        )
+        if function_id is not None:
+            db.execute(
+                "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+                "VALUES (%s, %s, 1.0, 'admin')",
+                (eid, function_id),
+            )
+        return eid
+
+    def make_flow(proc_id: str, title: str, *, visible: bool) -> str:
+        src_id = seeded["transcript_id"]
+        if not visible:
+            src_id = str(
+                db.execute(
+                    "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, "
+                    "visibility_scope) VALUES ('text', %s, 'x', %s, 1, 'restricted') "
+                    "RETURNING id::text",
+                    (f"hidden-{title}", f"sha-{title}"),
+                ).fetchone()[0]
+            )
+        chunk_id = db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 99, '{}', 'step', 1) RETURNING id",
+            (src_id,),
+        ).fetchone()[0]
+        mention_id = str(
+            db.execute(
+                "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+                "normalized_name, quote, entity_id) VALUES (%s, 'Step', 's', 's', 'q', %s) "
+                "RETURNING id::text",
+                (chunk_id, proc_id),
+            ).fetchone()[0]
+        )
+        step = {
+            "n": 1,
+            "name": "Step 1",
+            "performer_id": None,
+            "system_id": None,
+            "input": "",
+            "output": "",
+            "decision": "",
+            "branch_of": None,
+            "branch_label": "",
+            "ends_process": False,
+            "evidence_ids": [mention_id],
+        }
+        import json
+
+        return str(
+            db.execute(
+                "INSERT INTO cmap.process_flow (process_entity_id, title, scope, main_steps) "
+                "VALUES (%s, %s, 'process', %s::jsonb) RETURNING id::text",
+                (proc_id, title, json.dumps([step])),
+            ).fetchone()[0]
+        )
+
+    other_fn = str(
+        db.execute(
+            "INSERT INTO cmap.function (key, name, description) "
+            "VALUES ('other-dept', 'Other Dept', '') RETURNING id::text"
+        ).fetchone()[0]
+    )
+    empty_fn = str(
+        db.execute(
+            "INSERT INTO cmap.function (key, name, description) "
+            "VALUES ('empty-dept', 'Empty Dept', '') RETURNING id::text"
+        ).fetchone()[0]
+    )
+    del empty_fn
+    no_flow_fn = str(
+        db.execute(
+            "INSERT INTO cmap.function (key, name, description) "
+            "VALUES ('noflow-dept', 'NoFlow Dept', '') RETURNING id::text"
+        ).fetchone()[0]
+    )
+    dept_visible_proc = make_process("Visible Licensing Flow", seeded["licensing_function_id"])
+    dept_hidden_proc = make_process("Hidden Licensing Flow", seeded["licensing_function_id"])
+    other_proc = make_process("Other Dept Flow", other_fn)
+    make_process("No Flow Process", no_flow_fn)
+    dept_visible_flow = make_flow(dept_visible_proc, "Visible Flow", visible=True)
+    dept_hidden_flow = make_flow(dept_hidden_proc, "Hidden Flow", visible=False)
+    other_flow = make_flow(other_proc, "Other Flow", visible=True)
+    db.commit()
+
+    calls: list[list[str] | None] = []
+    real_load = map_api.load_main_flows
+
+    def spy_load(conn: Any, employee_id: str | None = None, **kwargs: Any) -> list[dict[str, Any]]:
+        calls.append(kwargs.get("flow_ids"))
+        return real_load(conn, employee_id, **kwargs)
+
+    monkeypatch.setattr(map_api, "load_main_flows", spy_load)
+
+    body = client.get("/map/functions/licensing", headers=user_headers).json()
+    assert len(calls) == 1
+    assert calls[0] is not None
+    assert set(calls[0]) == {dept_visible_flow, dept_hidden_flow}
+    assert other_flow not in calls[0]
+    procs = {p["id"]: p for p in body["processes"]}
+    assert procs[dept_visible_proc]["flow_id"] == dept_visible_flow
+    assert procs[dept_hidden_proc]["flow_id"] is None
+
+    calls.clear()
+    assert client.get("/map/functions/empty-dept", headers=user_headers).status_code == 200
+    assert calls == []
+
+    assert client.get("/map/functions/noflow-dept", headers=user_headers).status_code == 200
+    assert calls == []
+
+
+def test_function_entities_caps_sources_in_sql(
+    seeded: dict[str, Any], db: Any
+) -> None:
+    """#2666: _function_entities returns at most FUNCTION_SOURCES_PER_ENTITY rows per
+    entity directly from Postgres, ordered by hit count DESC then title ASC."""
+    from brain.api.map import FUNCTION_SOURCES_PER_ENTITY, _function_entities
+
+    fn_id = seeded["licensing_function_id"]
+    eid = str(
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, source_count) "
+            "VALUES ('Process', 'Cap Check Process', 5) RETURNING id::text"
+        ).fetchone()[0]
+    )
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 1.0, 'admin')",
+        (eid, fn_id),
+    )
+    specs = [
+        ("Alpha", 3),
+        ("Bravo", 2),
+        ("Charlie", 2),
+        ("Delta", 1),
+        ("Echo", 1),
+    ]
+    expected_ids: dict[str, str] = {}
+    for title, hits in specs:
+        src_id = str(
+            db.execute(
+                "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, "
+                "visibility_scope) VALUES ('text', %s, 'x', %s, 1, 'workspace') "
+                "RETURNING id::text",
+                (title, f"sha-cap-{title}"),
+            ).fetchone()[0]
+        )
+        expected_ids[title] = src_id
+        for ord_idx in range(hits):
+            chunk_id = db.execute(
+                "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+                "VALUES (%s, %s, '{}', 't', 1) RETURNING id",
+                (src_id, ord_idx),
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+                "normalized_name, quote, entity_id) "
+                "VALUES (%s, 'Process', 'cap', 'cap', 'q', %s)",
+                (chunk_id, eid),
+            )
+    db.commit()
+
+    class _SpyConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.source_row_count: int | None = None
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            cur = self._inner.execute(sql, params)
+            if "ROW_NUMBER()" in sql:
+                rows = cur.fetchall()
+                self.source_row_count = len(rows)
+
+                class _Res:
+                    def fetchall(self_inner) -> list[Any]:
+                        return rows
+
+                return _Res()
+            return cur
+
+    spy = _SpyConn(db)
+    items = _function_entities(spy, fn_id, ("Process",), True, None)
+    by_id = {item["id"]: item for item in items}
+    assert eid in by_id
+    assert [s["title"] for s in by_id[eid]["sources"]] == ["Alpha", "Bravo", "Charlie"]
+    assert [s["id"] for s in by_id[eid]["sources"]] == [
+        expected_ids["Alpha"],
+        expected_ids["Bravo"],
+        expected_ids["Charlie"],
+    ]
+    assert spy.source_row_count is not None
+    assert spy.source_row_count <= len(items) * FUNCTION_SOURCES_PER_ENTITY
