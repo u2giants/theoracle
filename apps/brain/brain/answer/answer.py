@@ -1121,7 +1121,11 @@ def _opens_with_gap(slices: list[tuple[str, str]]) -> bool:
 
 
 def _state_offered_numbers(
-    question: str, result: dict[str, Any], settings: Settings, usage: dict[str, int]
+    question: str,
+    history: list[dict[str, str]],
+    result: dict[str, Any],
+    settings: Settings,
+    usage: dict[str, int],
 ) -> dict[str, Any]:
     """Give an answer that failed its check the stored numbers that answer it.
 
@@ -1134,6 +1138,7 @@ def _state_offered_numbers(
         return result
     prompt = (
         NUMBER_PICK_PROMPT_PATH.read_text(encoding="utf-8")
+        .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{sentences}}", "\n".join(f"{i}. {s}" for i, s in enumerate(offered, 1)))
     )
@@ -6393,7 +6398,7 @@ def _answer_question_inner(
         result = _answer_core(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
-        result = _say_search_cut(_state_offered_numbers(text, result, cfg, counters))
+        result = _say_search_cut(_state_offered_numbers(text, turns, result, cfg, counters))
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)

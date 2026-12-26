@@ -2618,6 +2618,12 @@ def test_a_number_in_other_words_is_given_as_stored(
     assert not kept["answered"] and kept["answer_md"].startswith(answer_mod.PARTLY_VERIFIED)
     for picked in ("none", "99", None):
         assert ask("It was Oct 2026.", picked)["answer_md"] == answer_mod.NOT_VERIFIED
+    # The offered figures are company-wide. The picker needs the earlier customer limit.
+    history = [{"role": "user", "content": "Only consider orders for Acme."}]
+    draft, pick = "It was Oct 2026.", "none"
+    asked.clear()
+    assert not answer_mod.answer_question(question, history=history)["answered"]
+    assert len(asked) == 1 and answer_mod._render_history(history) in asked[0]
     # The store changed after the numbers were offered: still nothing is stated.
     assert not ask("{exact} ", "4")["answered"] and len(asked) == 1
 
