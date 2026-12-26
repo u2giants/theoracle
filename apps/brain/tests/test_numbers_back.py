@@ -94,15 +94,18 @@ def test_a_value_that_is_still_there_is_not_taken_out(
 ) -> None:
     item = _cut(db, "m", "a")
     monkeypatch.setattr(
-        numbers_back, "strip_passwords", lambda *_: Removed(1, False, ("history",))
+        numbers_back,
+        "strip_passwords",
+        lambda *_: Removed(1, False, plain_words=(("history", f"{WHOLE} history"),)),
     )
     _run(mode="numbers_back", ids=[item], act=True)
     assert _saved(db, "numbers_back")["held"] == {item: ["takes_more_out"]}
     assert _text(db, item) == CUT
 
 
+@pytest.mark.parametrize("has_passages", [False, True])
 def test_a_number_is_back_in_the_conversation_too(
-    db: Any, boxes: dict[str, Any], storage: Any
+    db: Any, boxes: dict[str, Any], storage: Any, has_passages: bool
 ) -> None:
     """Not the older version with the same words: its number was taken out since."""
 
@@ -116,11 +119,12 @@ def test_a_number_is_back_in_the_conversation_too(
 
     item = _cut(db, "m", "a", WHOLE)
     first = ingested()[1]
-    db.execute(
-        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
-        "VALUES (%s, 0, '{}'::jsonb, %s, 5)",
-        (first, WHOLE),
-    )
+    if has_passages:
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, '{}'::jsonb, %s, 5)",
+            (first, WHOLE),
+        )
     ingest._clean_versions(db, "email", "m", Removed(1, False, ("zebra",)))
     assert "zebra" not in storage.objects[f"cmap/{first}/thread.json"].decode()
     db.execute(

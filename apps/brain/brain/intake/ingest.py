@@ -652,10 +652,9 @@ def _lost_its_text(conn: Any, source_id: str, data: bytes) -> bool:
     hash of its first text. Once a number wrongly taken for a password is put back,
     the conversation has that hash again (#520).
     """
+    # The file may have been cleaned before any passages were made.
     row = conn.execute(
-        "SELECT storage_path FROM cmap.source s WHERE id = %s AND EXISTS (SELECT 1 "
-        "FROM cmap.chunk c WHERE c.source_id = s.id AND strpos(c.text, %s) > 0)",
-        (source_id, PASSWORD_REMOVED),
+        "SELECT storage_path FROM cmap.source WHERE id = %s", (source_id,)
     ).fetchone()
     if row is None:
         return False

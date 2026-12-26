@@ -100,7 +100,10 @@ def _checked(
         mine |= {"body_text": text, "raw": new_raw}
         removed = strip_passwords(rows, conn)
         conn.commit()
-    if any(secret in str((stored, raw)) for secret in removed.secrets):
+    previous = str((stored, raw))
+    if any(secret in previous for secret in removed.secrets) or any(
+        word in previous for word, _ in removed.plain_words
+    ):
         return "takes_more_out"  # a value that is still there today
     return "no_answer" if removed.guessed else (mine["body_text"], mine["raw"])
 
