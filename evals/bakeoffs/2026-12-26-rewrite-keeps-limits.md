@@ -35,6 +35,23 @@ All 274 different accepted rewrites in the drafts of that night (94 sentences, n
   Ross as the one who asks, where the old check was not shown the title that names it.
 - Only English condition words are compared. In a Chinese sentence only numbers and Latin names are.
 - One reader, who also built it and adjusted it on these same rewrites, so new drafts may do worse.
+- To do once it is live: count the refusals again on the first 20 new answers. The log line `rewrites:` gives
+  the rewrites made and how many lost something, per answer and without text.
+
+## Telling the rewriter to keep them did not help
+
+Tried the same night: one more line in the rewriter's instruction, to keep each condition, name, date and
+speaker. 66 sentences that had failed their first check, two passes for each instruction, 264 rewrites.
+
+| | Today | With the line |
+| --- | --- | --- |
+| Accepted | 72 | 72 |
+| Refused, lost something | 45 | 36 |
+| Refused by the second check | 7 | 19 |
+| Refused, spoke about the evidence | 8 | 5 |
+
+What the rewriter keeps, the quote does not support, so the second check refuses it instead. The
+instruction stays as it was. Do not try this line again.
 
 ## A right sentence rewritten only for its wording
 
@@ -47,3 +64,4 @@ would have refused none of them, but it did refuse one in the tests.
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-26-rewrite-keeps-limits.zip`: 4 files, SHA-256 starts `cecc20dac42a19e3`.
 Holds company text; kept out of this repository.
+The instruction test: `2026-12-26-rewrite-instruction.zip` in the same folder, 3 files, SHA-256 starts `ea2d3b999383087e`.
