@@ -2353,3 +2353,161 @@ def test_passage_embeddings_are_cleared_in_slices(
         (sid,),
     ).fetchone() == (0, True)
 
+
+
+@pytest.mark.parametrize(
+    ("entity_type", "surface", "short"),
+    [
+        ("Artifact", "1513", True),
+        ("Artifact", "#475", True),
+        ("Product", "13.8\"", True),
+        ("Product", "40\u2019", True),
+        ("Artifact", "($.42)", True),
+        ("Artifact", "10/8", True),
+        ("Artifact", "15133", False),
+        ("Artifact", "PO 1513", False),
+        ("Product", "7790 C", False),
+        ("Product", "K-107", False),
+        ("Product", "11x17", False),
+        ("Artifact", "", False),
+        ("Metric", "1513", False),
+        ("Customer", "1513", False),
+    ],
+)
+def test_what_counts_as_a_short_bare_number(
+    entity_type: str, surface: str, short: bool
+) -> None:
+    assert waiting.is_short_number(entity_type, surface) is short
+
+
+@pytest.mark.parametrize(
+    ("fact", "clear"),
+    [
+        ("PO 1513 is listed for Avery Gifts.", True),
+        ("Sales Order 7001 has PO Number 1513.", True),
+        ("P.O. #1513 shipped.", True),
+        ("Purchase order no. 1513 shipped.", True),
+        ("The row belongs to sales order 1513.", True),
+        ("Container size 1513 holds more.", True),
+        ("Invoice 1513 applies to Sales Order 200.", False),
+        ("Item 1513 is a frame.", False),
+        ("Pull request #1513 was merged.", False),
+        ("The frame is listed at store 1513.", False),
+        ("P.O. Box 1513 is the address.", False),
+        ("PO 15134 shipped.", False),
+        ("PO 1513.5 is no order.", False),
+        ("The depot 1513 is closed.", False),
+        ("The subtotal is 1513.", False),
+    ],
+)
+def test_which_facts_say_what_a_number_is(fact: str, clear: bool) -> None:
+    assert waiting._says_what(fact, "1513") is clear
+
+
+def _note(db: Any, mention: str, note: str) -> None:
+    db.execute("UPDATE cmap.mention SET description = %s WHERE id = %s", (note, mention))
+    db.commit()
+
+
+def _fact(db: Any, about: str, other: str, text: str) -> str:
+    """A relation from ``other`` to ``about``, so the number is the far end."""
+    row = db.execute(
+        "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+        "description, stance, confidence, quote) SELECT chunk_id, %s, %s, 'APPLIES_TO', "
+        "%s, 'practice', 0.9, 'q' FROM cmap.mention WHERE id = %s RETURNING id::text",
+        (other, about, text, about),
+    ).fetchone()
+    db.commit()
+    return row[0]
+
+
+def _by_batch(source: str) -> None:
+    run_resolve()
+
+
+def _by_walk(source: str) -> None:
+    with resolve_mod.get_pool().connection() as conn:
+        corrections = resolve_mod.load_corrections(conn)
+    resolve_mod._link_known_names(corrections, resolve_mod.get_entity_vector_cache(), {})
+
+
+def _by_interview(source: str) -> None:
+    resolve_mod.resolve_source(source)
+
+
+@pytest.mark.parametrize("link", [_by_batch, _by_walk, _by_interview])
+def test_a_short_bare_number_is_linked_only_when_it_says_what_it_is(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None, link: Any
+) -> None:
+    """#768: one entry held a price, a store number and a pull request."""
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "a sheet with numbers", "bare-numbers")
+    order = _admin_entity(db, "Artifact", "1513", _unit("1513"))
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+        "VALUES (%s, 'Artifact', '1513', 'en', 'resolve'), "
+        "(%s, 'Artifact', 'po 1513', 'en', 'resolve') ON CONFLICT DO NOTHING",
+        (order, order),
+    )
+    buyer = _mention(db, source, "Customer", "Avery Gifts", _unit("avery"))
+    price, total, invoice, column, told, worded, gone = (
+        _mention(db, source, "Artifact", surface, _unit("n"))
+        for surface in ("$15.13", "1513", "1513", "1513", "1513", "PO 1513", "1513")
+    )
+    _fact(db, price, buyer, "The PO $15.13 is not a name.")
+    _fact(db, total, buyer, "The subtotal is 1513.")
+    _fact(db, invoice, buyer, "Invoice 1513 is for Avery Gifts.")
+    _note(db, column, "Listed under PO Number.")
+    _fact(db, told, buyer, "Avery Gifts sent PO 1513.")
+    withdrawn = _fact(db, gone, buyer, "Avery Gifts sent PO 1513.")
+    db.execute("UPDATE cmap.relation SET retracted_at = now() WHERE id = %s", (withdrawn,))
+    db.commit()
+
+    link(source)
+
+    assert {_entity_of(db, m) for m in (column, told, worded)} == {order}
+    assert {_entity_of(db, m) for m in (price, total, invoice, gone)} == {"None"}
+    assert db.execute(
+        "SELECT count(*) FROM cmap.mention WHERE waits_since IS NOT NULL"
+    ).fetchone() == (4,)
+    db.commit()
+
+
+def test_a_waiting_number_is_linked_once_a_fact_says_what_it_is(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "a sheet with numbers", "late-fact")
+    buyer = _mention(db, source, "Customer", "Avery Gifts", _unit("avery"))
+    known, late, other = (
+        _mention(db, source, "Artifact", "1513", _unit("n")) for _ in range(3)
+    )
+    _note(db, known, "Listed under PO Number.")
+    assert run_resolve()["numbers_aside"] == 2
+    assert not _due(db)
+    db.commit()
+
+    _fact(db, late, buyer, "PO 1513 is for Avery Gifts.")
+    assert run_resolve()["names_waiting"] == 1
+    assert _entity_of(db, late) == _entity_of(db, known) != "None"
+    assert _entity_of(db, other) == "None"
+
+
+def test_a_number_a_person_decided_about_is_linked(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None
+) -> None:
+    """A correction always wins over what the map works out by itself."""
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "a sheet with numbers", "decided")
+    order = _admin_entity(db, "Artifact", "PO 1513", _unit("po"))
+    record_correction(
+        db, target_kind="entity", target_key="1513|Artifact", action="merge",
+        payload={"pair": "po 1513|Artifact"},
+    )
+    db.commit()
+    mention = _mention(db, source, "Artifact", "1513", _unit("n"))
+    run_resolve()
+    assert _entity_of(db, mention) == order

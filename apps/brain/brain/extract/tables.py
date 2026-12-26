@@ -34,6 +34,8 @@ LOOKUP_SHEET = 800
 HEADER_SEARCH_ROWS = 10
 
 KEY_COLUMNS = "auto:key-columns"
+# How the note of a name taken from a key column begins.
+COLUMN_NOTE = "Listed under "
 KEY_COLUMNS_HASH = hashlib.sha256(f"{MODEL}:{KEY_COLUMNS}:v1".encode()).hexdigest()
 
 _CELL_ERROR = re.compile(r"#(?:N/A|VALUE!|REF!|DIV/0!|NAME\?|NUM!|NULL!)")
@@ -89,6 +91,14 @@ class TablePlan:
 
 def _label(cell: str) -> str:
     return " ".join(re.sub(r"[^\w]+", " ", cell.casefold().replace("_", " ")).split())
+
+
+def noted_as_order_or_item(note: str | None) -> bool:
+    """Whether a mention's note says it was taken from an order or item column."""
+    if not note or not note.startswith(COLUMN_NOTE):
+        return False
+    column = _label(note.removeprefix(COLUMN_NOTE))
+    return bool(_ORDER.fullmatch(column) or _ITEM.fullmatch(column))
 
 
 def key_columns(labels: Sequence[str]) -> dict[int, str]:
@@ -273,7 +283,7 @@ def save_plan(source_id: str, plan: TablePlan) -> None:
                         "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
                         (chunk_id, value.entity_type, value.name,
                          normalize_name(value.name, value.entity_type),
-                         f"Listed under {value.column}.", value.quote),
+                         f"{COLUMN_NOTE}{value.column}.", value.quote),
                     ).fetchone()[0]
                 )
                 for value in values
