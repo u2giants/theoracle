@@ -431,6 +431,33 @@ def test_early_secret_hit_cancels_slow_workers_immediately(
     assert any(p.killed for p in slow_procs)
 
 
+def test_slower_credential_takes_precedence_over_fast_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_observed = threading.Event()
+    real_wait = picture_secrets.wait
+
+    def wait_for_checks(*args: Any, **kwargs: Any) -> Any:
+        result = real_wait(*args, **kwargs)
+        failure_observed.set()
+        return result
+
+    def read_layout(_png: bytes, layout: str, **_: Any) -> str:
+        if layout == "3":
+            raise picture_secrets.PictureScreenError("check failed")
+        # Keep the credential out of the first batch of completed checks.
+        assert failure_observed.wait(5)
+        return KEY_LINES[1]
+
+    monkeypatch.setattr(picture_secrets, "wait", wait_for_checks)
+    monkeypatch.setattr(picture_secrets, "_local_text", read_layout)
+    with (
+        picture_secrets.screen_pictures(),
+        pytest.raises(picture_secrets.PictureSecretError),
+    ):
+        picture_secrets.check_picture(_saved(PLAIN_LINES))
+
+
 @pytest.mark.parametrize("mode", ["timeout", "nonzero"])
 def test_single_tile_failure_still_fails_closed(
     monkeypatch: pytest.MonkeyPatch, mode: str
