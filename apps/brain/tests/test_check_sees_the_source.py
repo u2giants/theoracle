@@ -78,16 +78,12 @@ def test_both_see_whether_a_rule_is_approved(
         assert f"{label}\nA factory may send two quotes." in prompt
 
 
-@pytest.mark.parametrize(
-    "sentence", ["Moving back is the rule. [1]", "Moving forward is only proposed. [1]"]
-)
-def test_both_see_that_a_rule_is_only_partly_settled(
-    monkeypatch: pytest.MonkeyPatch, sentence: str
-) -> None:
+def test_both_see_which_part_of_a_rule_is_open(monkeypatch: pytest.MonkeyPatch) -> None:
     cite = _rule("Settled")
-    cite["locator"]["partly_settled"] = True
-    for prompt in _prompts(monkeypatch, sentence, cite):
-        assert "PARTLY SETTLED — THE TEXT SAYS WHICH PART IS NOT APPROVED]\nA factory" in prompt
+    cite["quote"] = "Move forward to the next step, or back to the previous step."
+    cite["locator"]["open_part"] = "Settled for moving forward; Proposed for moving back"
+    for prompt in _prompts(monkeypatch, "Moving back is the rule. [1]", cite):
+        assert "PARTLY SETTLED — Settled for moving forward; Proposed for moving back]\nMove" in prompt
         assert "[POP RULE — SETTLED" not in prompt
 
 

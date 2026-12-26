@@ -79,7 +79,7 @@ class Section:
     status: str
     authority: str | None = None
     effective_date: str | None = None
-    partly: bool = False  # settled, but its status names a part that is not
+    open_part: str = ""  # its status in words, when that names a part that is not settled
 
 
 @dataclass
@@ -129,16 +129,20 @@ def _marker(block: str) -> Status | None:
     )
 
 
-def _is_partly(block: str) -> bool:
-    """A settled status that names an open part: "Settled for A; Proposed for B"."""
-    para = block.strip().split("\n\n", 1)[0]
-    m = _MARKER.search(para)
-    if m:
-        stated = para[m.start() :]
-    else:
-        lead = _LEAD.match(para)
-        stated = lead[0] if lead else ""
-    return bool(re.search(r"\b(?:proposed|unknown|not approved)\b", stated, re.IGNORECASE))
+def _open_part(block: str) -> str:
+    """The status of a settled section that names an open part, else "".
+
+    E.g. "Settled for moving forward; Proposed for moving back".
+    """
+    head = "\n".join(block.strip().splitlines()[:6])
+    m = _MARKER.search(head) or _LEAD.match(head)
+    if not m:
+        return ""
+    stated = m[0] if m.re is _LEAD else head[m.start() :].split("\n\n", 1)[0]
+    stated = re.split(r"\s*Authority:", _clean(stated).removeprefix("Status:"), maxsplit=1)[0]
+    if not re.search(r"\b(?:proposed|unknown|not approved)\b", stated, re.IGNORECASE):
+        return ""
+    return stated.strip().rstrip(".")
 
 
 def _lead_marker(head: str) -> Status | None:
@@ -268,27 +272,27 @@ def parse_topic(path: str, md: str) -> Topic:
     )
     effective = page[2] if page else None
     page_status: Status = (page[0] if page else "Unknown", authority, effective)
-    page_partly = page_status[0] == "Settled" and _is_partly(page_text)
+    page_open = _open_part(page_text) if page_status[0] == "Settled" else ""
     topic = Topic(path, title, page[0] if page else None, authority)
 
     seen: dict[str, int] = {}
-    stack: list[tuple[int, str, Status, bool]] = []
+    stack: list[tuple[int, str, Status, str]] = []
     for level, heading, blines in blocks:
         text = "\n".join(blines).strip()
         if level <= 1:
             if level == 1:
                 github_anchor(heading, seen)
             if text:
-                topic.sections.append(Section([title], "", text, *page_status, page_partly))
+                topic.sections.append(Section([title], "", text, *page_status, page_open))
             continue
         anchor = github_anchor(heading, seen)
         while stack and stack[-1][0] >= level:
             stack.pop()
-        parent, parent_partly = stack[-1][2:] if stack else (page_status, page_partly)
+        parent, parent_open = stack[-1][2:] if stack else (page_status, page_open)
         own = _marker(text) or _heading_status(heading)
-        partly = own is not None and own[0] == "Settled" and _is_partly(text)
+        open_part = _open_part(text) if own is not None and own[0] == "Settled" else ""
         if own is None:
-            own, partly = parent, parent_partly
+            own, open_part = parent, parent_open
             if re.match(r"\*\*" + _WORD + r"\b", text, re.IGNORECASE):
                 logger.warning(
                     "business rules: status opening not recognised, %s taken: %s › %s",
@@ -298,10 +302,10 @@ def parse_topic(path: str, md: str) -> Topic:
                 )
         elif own[0] == parent[0] and own[1] is None:
             own = (own[0], parent[1], own[2] or parent[2])
-        stack.append((level, heading, own, partly))
+        stack.append((level, heading, own, open_part))
         if text:
             names = [title] + [h for _lvl, h, _s, _p in stack]
-            topic.sections.append(Section(names, anchor, text, *own, partly))
+            topic.sections.append(Section(names, anchor, text, *own, open_part))
     return topic
 
 
@@ -328,15 +332,12 @@ def permalink(commit: str, path: str, anchor: str) -> str:
     return f"{url}#{anchor}" if anchor else url
 
 
-PARTLY_SETTLED = "PARTLY SETTLED — THE TEXT SAYS WHICH PART IS NOT APPROVED"
-
-
 def status_label(
-    status: str, authority: str | None, effective: str | None, *, partly: bool = False
+    status: str, authority: str | None, effective: str | None, *, open_part: str = ""
 ) -> str:
     """The rule label shown to the answer model and to people."""
-    if status == "Settled" and partly:
-        return f"[POP RULE — {PARTLY_SETTLED}]"
+    if status == "Settled" and open_part:
+        return f"[POP RULE — PARTLY SETTLED — {open_part}]"
     if status == "Settled":
         return (
             "[POP RULE — "
@@ -357,7 +358,7 @@ def passages(topic: Topic, commit: str) -> list[tuple[str, dict[str, Any]]]:
         link = permalink(commit, topic.path, sec.anchor)
         header = (
             f"POP Business Logic Library — {' › '.join(sec.heading_path)}\n"
-            f"Rule status: {PARTLY_SETTLED if sec.partly else sec.status}"
+            f"Rule status: {f'Partly settled — {sec.open_part}' if sec.open_part else sec.status}"
             + (f". Authority: {sec.authority}" if sec.authority else "")
             + (f". Effective: {sec.effective_date}" if sec.effective_date else "")
             + f".\nRule link: {link}\n\n"
@@ -370,7 +371,7 @@ def passages(topic: Topic, commit: str) -> list[tuple[str, dict[str, Any]]]:
                         "origin": ORIGIN,
                         "kind": "policy",
                         "rule_status": sec.status,
-                        "partly_settled": sec.partly,
+                        "open_part": sec.open_part,
                         "authority": sec.authority,
                         "effective_date": sec.effective_date,
                         "topic": topic.path,
@@ -392,7 +393,7 @@ def rule_tag(locator: Any) -> str | None:
         str(locator.get("rule_status") or "Unknown"),
         locator.get("authority"),
         locator.get("effective_date"),
-        partly=bool(locator.get("partly_settled")),
+        open_part=str(locator.get("open_part") or ""),
     )
 
 
