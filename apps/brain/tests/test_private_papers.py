@@ -647,6 +647,13 @@ def test_one_persons_pay_inside_a_business_account_closes_it(
     assert private_papers.verdict([paid], "Factory 2025.xlsx") == private_papers.PASSED
     assert private_papers.verdict([paid], "Jane_Sample_2025.xlsx") == private_papers.PAY
     assert asked[-1].startswith("FILE NAME: Jane Sample 2025.xlsx\n|")
+    # Inside a ZIP both names are shown: the ZIP's and the inner file's.
+    inner = {"archive_member": "Paid/Jane_Sample_2025.xlsx", "sheet": "A"}
+    papers = private_papers.split_papers([(paid, inner)])
+    assert private_papers.verdict_on(papers, "Files.zip") == private_papers.PAY
+    assert asked[-1].startswith("FILE NAME: Files.zip\nFILE NAME: Paid/Jane Sample 2025.xlsx\n|")
+    papers = private_papers.split_papers([(paid, inner | {"archive_member": "Factory.xlsx"})])
+    assert private_papers.verdict_on(papers, "Files.zip") == private_papers.PASSED
     # Or the name of the sheet, when it holds only names, dates and amounts.
     rows = "| | Jane Sample | John Example |\n| 3/1 - 3/14 | 2,398.58 | 1,100.00 |"
     papers = private_papers.split_papers([(company, {"sheet": "A"}), (rows, {"sheet": "Employees"})])
