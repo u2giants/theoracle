@@ -255,6 +255,8 @@ SUPPORT_MAX_TOKENS = 800
 SUPPORT_PARALLEL = 8
 SUPPORT_PARALLEL_MAX = 24
 SUPPORT_BUDGET_S = 12.0
+# At most this many extra checks per answer, for sentences without a source number.
+SUPPORT_BESIDE_MAX = 6
 SUPPORT_VERDICTS = ("supported", "partly", "not")
 UNCITED_TAG = "(uncited)"
 UNSUPPORTED_TAG = "(unsupported — my inference)"
@@ -678,6 +680,12 @@ _GAP = re.compile(
     r"(?:(?:do|does|did|is|are)(?:\s+not|n['’]t)|(?:contains?|gives?|shows?|has|have)\s+no)\b"
     r"|I\s+(?:can(?:not|['’]t)|could(?:\s+not|n['’]t))"
     r"\s+(?:determine|tell|say|verify|confirm|answer)\b)",
+    re.I,
+)
+# Speaks about the material itself, such as what it lacks: a remark, not a fact about the work.
+_ABOUT_MATERIAL = re.compile(
+    r"\bDATA\b|\b(?:the|this|these|those|no)\s+(?:\w+\s+)?(?:data|records?|sources?|passages?|excerpts?)\b"
+    r"|\bI\s+(?:can(?:not|['’]t)|could(?:\s+not|n['’]t))\b",
     re.I,
 )
 # Opens by pointing at the sentence before it.
@@ -1137,6 +1145,35 @@ def _fit_rewrite(original: str, rewritten: str) -> str:
     return rewritten
 
 
+def _sources_beside(
+    slices: list[tuple[str, str]], numbers: dict[int, list[int]], skip: set[int]
+) -> list[tuple[int, str, list[int]]]:
+    """(slice, its text with the neighbour's markers, those numbers) for uncited sentences.
+
+    The writer often puts one source number behind the last of two sentences that
+    both rest on it. Such a sentence is checked against the cited one next to it in
+    its paragraph or list item, the following one first. Remarks about what the
+    material lacks, and headings, state nothing that could be checked; one that
+    opens with "This" or "They" does not say what it is about.
+    """
+    out: list[tuple[int, str, list[int]]] = []
+    for index, (sentence, separator) in enumerate(slices):
+        if index in skip or not sentence.endswith(UNCITED_TAG) or _is_heading(sentence):
+            continue
+        text = sentence.removesuffix(UNCITED_TAG).rstrip()
+        if _ABOUT_MATERIAL.search(text) or _POINTS_BACK.match(text):
+            continue
+        beside = []
+        if "\n" not in separator:
+            beside.append(index + 1)
+        if index and "\n" not in slices[index - 1][1]:
+            beside.append(index - 1)
+        for other in beside:
+            if found := numbers.get(other):
+                out.append((index, text + "".join(f" [{n}]" for n in found), found))
+    return out
+
+
 def _check_and_rewrite(
     planned: list[tuple[int, str, list[str]]],
     rewrite_from: dict[int, list[str]],
@@ -1272,20 +1309,22 @@ def _verify_support_inner(
     verified_at = datetime.now(UTC).isoformat()
     planned: list[tuple[int, str, list[str]]] = []
     quotes_of: dict[int, list[str]] = {}
+    numbers: dict[int, list[int]] = {}
     rewrite_from: dict[int, list[str]] = {}
     for index, (sentence, _separator) in enumerate(slices):
         if not _has_factual_content(sentence) or index in calc_failed:
             continue
-        found = [int(value) for value in _MARKER.findall(sentence)]
-        cited = [
-            citations[value - 1]
-            for value in found
+        found = [
+            value
+            for value in map(int, _MARKER.findall(sentence))
             if 1 <= value <= len(citations) and citations[value - 1].get("quote")
         ]
+        cited = [citations[value - 1] for value in found]
         if not cited:
             continue
         planned.append((index, sentence, [_with_source(cite) for cite in cited]))
         quotes_of[index] = [str(cite["quote"]) for cite in cited]
+        numbers[index] = list(dict.fromkeys(found))
         rewrite_from[index] = [
             _with_source(
                 cite, titled=str(cite.get("source_id")) in open_sources, authority=False
@@ -1293,9 +1332,25 @@ def _verify_support_inner(
             for cite in cited
         ]
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
+    # They share the wave of the other checks, and never push it over its cap.
+    room = max(0, min(SUPPORT_BESIDE_MAX, SUPPORT_PARALLEL_MAX - len(planned)))
+    beside = {
+        len(slices) + key: item
+        for key, item in enumerate(_sources_beside(slices, numbers, copied | calc_failed)[:room])
+    }
+    extra = [
+        (key, text, [_with_source(citations[n - 1]) for n in found])
+        for key, (_index, text, found) in beside.items()
+    ]
+    # Like a verified calculation, one of these is never reworded.
     verdicts, adopted, tokens, failed, rechecks = _check_and_rewrite(
-        planned, rewrite_from, copied, calc_ok, withheld, shown, settings
+        planned + extra, rewrite_from, copied, calc_ok | set(beside), withheld, shown, settings
     )
+    found_beside: dict[int, str] = {}
+    for key, (index, text, found) in beside.items():
+        if verdicts.get(key) == "supported" and index not in found_beside:
+            found_beside[index] = text
+            quotes_of[index] = [str(citations[n - 1]["quote"]) for n in found]
     pieces: list[str] = []
     lost = uncited = 0
     kept_calc_ids: list[str] = []
@@ -1327,7 +1382,8 @@ def _verify_support_inner(
             for index, sentence, _quotes in planned
             if index in adopted
             or (verdicts.get(index) == "supported" and index not in copied | calc_ok)
-        },
+        }
+        | found_beside,
         quotes_of,
         set(adopted),
     )
@@ -1352,6 +1408,8 @@ def _verify_support_inner(
                 pieces[-1] = pieces[-1].rstrip() + separator
         elif index in adopted:
             pieces.append(adopted[index] + separator)
+        elif index in found_beside:
+            pieces.append(found_beside[index] + separator)
         elif index in calc_failed or index in copied or (
             verdicts.get(index) != "supported"
             and (
@@ -1401,6 +1459,8 @@ def _verify_support_inner(
         "sentence checks: kept=%d lost=%d uncited=%d calculations_failed=%d writer_abstained=%s",
         kept, lost, uncited, len(calc_failed), abstained,
     )
+    if beside:
+        logger.info("sentences beside a source: checked=%d kept=%d", len(beside), len(found_beside))
     abstained = abstained or max(lost, uncited) > kept
     result["answered"] = (
         result.get("answered", True) and not abstained and _has_factual_content(verified_md)
@@ -1420,7 +1480,7 @@ def _verify_support_inner(
         )
     )
     usage["support_calls"] = (
-        usage.get("support_calls", 0) + len(planned) + len(rechecks)
+        usage.get("support_calls", 0) + len(planned) + len(extra) + len(rechecks)
     )
     usage["rewrite_calls"] = usage.get("rewrite_calls", 0) + len(failed)
     usage["support_tokens"] = usage.get("support_tokens", 0) + tokens

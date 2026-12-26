@@ -243,8 +243,9 @@ def test_uncited_designflow_stage_records_are_added(monkeypatch):
         assert [quotes for _, _, quotes in planned] == [
             ["[Source: Stored design title]\nDesign line"],
             [f"[Source: Stored concept title]\n{concept_line}"],
+            ["[Source: Stored design title]\nDesign line"],  # the uncited one beside it
         ]
-        return {planned[0][0]: "supported", planned[1][0]: None}, 0
+        return {planned[0][0]: "supported", planned[1][0]: None, planned[2][0]: "not"}, 0
 
     monkeypatch.setattr(answer_mod, "_run_checks", check_support)
     monkeypatch.setattr(answer_mod, "withheld_texts", lambda *_: ([], set()))
