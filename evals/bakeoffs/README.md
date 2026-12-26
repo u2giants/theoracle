@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-26 | Telling the rewriter to keep conditions, names and dates | Today's instruction against one more line, 66 sentences, two passes | No gain: 72 rewrites accepted either way. Instruction unchanged. | [Record](2026-12-26-rewrite-keeps-limits.md) |
 | 2026-12-26 | Rewrites that lose a condition, name, date or speaker | Accepting them after the check against a plain comparison of the two texts | Refuse them: 67 misleading rewrites of 274 stopped, 35 right ones lost. | [Record](2026-12-26-rewrite-keeps-limits.md) |
 | 2026-12-26 | Keeping a sentence without a source number | Removing it unchecked against checking it with the cited sentence beside it, on Muse Ember 1.1 | Check it: 0 of 28 made calls wrongly kept, no added time. Remarks opening with "This" or "They" stay out. | [Record](2026-12-26-uncited-beside-cited.md) |
 | 2026-12-26 | Source title and rule status shown to the answer's sentence check | The cited quote alone against the quote under its source line, both on Muse Ember 1.1 | Show them: proposed rules stated as the rule pass 0 of 8 times against 8; older real sentences are about even (133 against 136 of 172 right). | [Record](2026-12-26-answer-check-source-title.md) |
