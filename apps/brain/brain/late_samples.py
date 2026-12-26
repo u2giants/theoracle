@@ -65,6 +65,10 @@ FILES_ALLOWED_DAYS = 4
 FILES_UNEXPLAINED_DAYS = 30
 UNEXPLAINED_WAIT = "files_wait_unexplained"
 MIN_BATCHES = 5  # fewer says nothing about how a step usually runs
+# Who gets these counts in a chat answer: "everyone", "totals" (everyone the totals,
+# admins also factory, licensor and product type) or "admins". Admins only until the
+# owner rules on it (Q169, #2197).
+CHAT_AUDIENCE = "admins"
 
 SUBMITTED = ("Concept Submitted", "Concept Resubmitted")
 APPROVED = ("Concept Approved", "Concept approved with Changes")
@@ -699,12 +703,8 @@ def _suggestion(step: str, by: str, name: str, spans: list[dict[str, int]]) -> s
     return f"Plan {needed} days for this stage for {name}, not {allowed}."
 
 
-def load_patterns(conn: Any, today: date | None = None) -> list[dict[str, Any]]:
-    """Which step runs over, how often and by how much, for whom. Worst first.
-
-    Holds factory and licensor names and no person, mail or item. Who may see it
-    is the caller's decision.
-    """
+def _batches(conn: Any, today: date | None) -> list[tuple[Any, ...]]:
+    """The past year's judged batches, each by its latest sample."""
     since = (today or date.today()) - timedelta(days=WINDOW_DAYS)
     batches: dict[tuple[Any, ...], tuple[Any, ...]] = {}
     for row in conn.execute(
@@ -714,8 +714,22 @@ def load_patterns(conn: Any, today: date | None = None) -> list[dict[str, Any]]:
         (since,),
     ).fetchall():
         batches.setdefault(row[:3], row)
+    return list(batches.values())
+
+
+def load_batch_causes(conn: Any, today: date | None = None) -> Counter[str]:
+    """How many judged batches each main cause has, on time included."""
+    return Counter(row[5] for row in _batches(conn, today))
+
+
+def load_patterns(conn: Any, today: date | None = None) -> list[dict[str, Any]]:
+    """Which step runs over, how often and by how much, for whom. Worst first.
+
+    Holds factory and licensor names and no person, mail or item. Who may see it
+    is the caller's decision.
+    """
     groups: dict[tuple[str, str, str], list[tuple[str, str, dict[str, int]]]] = defaultdict(list)
-    for licensor, _, _, product_type, factory, main, reason, spans in batches.values():
+    for licensor, _, _, product_type, factory, main, reason, spans in _batches(conn, today):
         for step in STEP_WORDS:
             if step not in spans:
                 continue
