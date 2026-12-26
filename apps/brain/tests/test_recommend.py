@@ -1024,6 +1024,9 @@ def test_a_hidden_card_does_not_swallow_a_new_one(
     assert rec_mod._link(db, later, insight, [still_open]) is False
     db.commit()
     assert "Later" in problems()
+    db.execute("UPDATE cmap.recommendation SET status = 'rejected' WHERE id = %s", (holder,))
+    db.commit()
+    assert problems() == {"Later"}
 
 
 def test_hidden_words_are_not_sent_to_the_model(
@@ -1078,3 +1081,41 @@ def test_hidden_rejected_recommendation_is_not_written_again(
     stats = run_recommend()
     assert len(fake.prompts) == asked
     assert (stats["recommendations"], stats["duplicates"]) == (asked, 1 - asked)
+
+
+def test_hidden_decision_matches_the_problem_not_shared_documents(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed(db, monkeypatch)
+    sources = _all_sources(db)[:3]
+    community = db.execute("SELECT id::text FROM cmap.community WHERE level = 2").fetchone()[0]
+    card = _card(db, "Artwork waits", sources, community)
+    rec_mod._link(db, card, None, sources, finding="Approvals take too long")
+    db.execute("UPDATE cmap.recommendation SET status = 'rejected' WHERE id = %s", (card,))
+    db.commit()
+    _set(db, sources[0], "retracted_at = now()")
+    assert rec_mod._already_decided(db, community, "Approvals take too long")
+    candidate = {
+        "community_id": community,
+        "level": 2,
+        "entity_ids": [],
+        "finding": {"kind": "complaint", "text": "Invoices are missing"},
+        "source_ids": sources[1:],
+    }
+    monkeypatch.setattr(rec_mod, "_candidates", lambda conn: [candidate])
+    monkeypatch.setattr(resolve_mod, "_post_chat", FakeRecommend(problem="Invoices are missing"))
+    assert run_recommend()["recommendations"] == 1
+
+
+def test_legacy_rejection_survives_unknown_sources(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed(db, monkeypatch)
+    community = db.execute("SELECT id::text FROM cmap.community WHERE level = 2").fetchone()[0]
+    card = _card(db, "Artwork waits", _all_sources(db), community)
+    db.execute(
+        "UPDATE cmap.recommendation SET status = 'rejected', source_ids = '{}' WHERE id = %s",
+        (card,),
+    )
+    assert rec_mod._already_decided(db, community, "Artwork waits")
+    assert not rec_mod._already_decided(db, community, "Invoices are missing")
