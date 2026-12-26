@@ -19,13 +19,12 @@ from typing import Any
 
 from brain.db import MAIN_LANE, get_pool, insert_job
 from brain.intake.check_stored_files import staff_names
-from brain.intake.private_papers import BY_HAND, staff_rows
+from brain.intake.private_papers import BY_HAND, staff_pay
 
 MAX_PASSAGES = 600
 SENT_FROM, SENT_BEFORE = "2026-10-24T04:00:00Z", "2026-11-24T05:00:00Z"
 HELD = "held: too long for the map step, waiting for a release"  # cmap.source.read_error
 RELEASED = "map_released"  # kept on the file's links to its emails
-STAFF_ROWS = "staff_rows"  # the kind of private paper such a file is closed as
 
 # Every live carrier is an email of that month, and nobody released the file.
 _OLD_MAIL_SQL = f"""
@@ -40,34 +39,38 @@ WHERE l.source_id = %s::uuid AND l.retracted_at IS NULL
 
 def too_long(conn: Any, source_id: str, passages: int) -> bool:
     """Whether the hold covers a file with this many passages."""
-    return passages > MAX_PASSAGES and bool(
-        conn.execute(_OLD_MAIL_SQL, (source_id,)).fetchone()[0]
-    )
+    if passages <= MAX_PASSAGES:
+        return False
+    return bool(conn.execute(_OLD_MAIL_SQL, (source_id,)).fetchone()[0])
 
 
-def names_staff(source_id: str, papers: list[list[str]], passages: int) -> bool:
-    """Whether any row of such a file has a staff member's name beside an amount.
+def hides_staff_pay(source_id: str, papers: list[list[str]], passages: int) -> bool:
+    """Whether such a file states a staff member's pay in any of its rows.
 
-    The model sees only some places of a long sheet. Here every row counts before the file
-    is searchable, and one such row refuses it, a sales sheet too: catching too much is safer.
+    The first check shows the model only some places of a long sheet. Here every row is
+    searched before the file is searchable, and all rows with a staff member's name beside
+    an amount are judged. A sales sheet with a salesperson's name passes (Q111).
     """
     with get_pool().connection() as conn:
         if not too_long(conn, source_id, passages):
             return False
-        by_hand = conn.execute(
-            "SELECT 1 FROM cmap.source WHERE id = %s::uuid AND file_check_version = %s",
-            (source_id, BY_HAND),
+        row = conn.execute(
+            "SELECT original_filename, file_check_version FROM cmap.source WHERE id = %s::uuid",
+            (source_id,),
         ).fetchone()
-        return by_hand is None and staff_rows(papers, staff_names(conn)) > 0
+        staff = staff_names(conn)
+    if row is None or row[1] == BY_HAND:
+        return False
+    return staff_pay(papers, staff, row[0] or "")
 
 
 def hold(source_id: str) -> bool:
     """End the file's chain before the map step if the hold covers it."""
     with get_pool().connection() as conn:
-        passages = conn.execute(
+        row = conn.execute(
             "SELECT count(*) FROM cmap.chunk WHERE source_id = %s::uuid", (source_id,)
-        ).fetchone()[0]
-        if not too_long(conn, source_id, passages):
+        ).fetchone()
+        if row is None or not too_long(conn, source_id, row[0]):
             return False
         conn.execute(
             "UPDATE cmap.source SET read_state = 'read', read_error = %s WHERE id = %s::uuid",

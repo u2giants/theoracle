@@ -403,23 +403,40 @@ def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[st
     return list(papers.values())
 
 
+def staff_lines(texts: list[str], names: set[str]) -> list[str]:
+    """The different rows of a long sheet with a staff member's name beside an amount."""
+    if sum(map(len, texts)) <= PART_CHARS:
+        return []  # the model saw all of it
+    found = []
+    lines = (line for text in texts for line in text.split("\n") if line.startswith("|"))
+    for line in dict.fromkeys(lines):
+        cells = [cell.strip() for cell in line.strip("| ").split("|")]
+        if any(c.casefold() in names for c in cells) and any(_MONEY.fullmatch(c) for c in cells):
+            found.append(line)
+    return found
+
+
 def staff_rows(papers: list[list[str]], names: set[str]) -> int:
-    """Rows of long sheets where a cell is a staff member's name beside an amount.
+    """How many such rows a file has.
 
     The model sees only some places of a long sheet, so pay without a pay word can stand
     unseen between them. Sales sheets have such rows too: they are listed, not refused.
     """
-    rows = 0
+    return sum(len(staff_lines(texts, names)) for texts in papers)
+
+
+def staff_pay(papers: list[list[str]], names: set[str], name: str = "") -> bool:
+    """Whether any such row states pay: the model is shown all of them, under the headings."""
     for texts in papers:
-        if sum(map(len, texts)) <= PART_CHARS:
-            continue
-        lines = {line for text in texts for line in text.split("\n") if line.startswith("|")}
-        for line in lines:
-            cells = [cell.strip() for cell in line.strip("| ").split("|")]
-            rows += any(c.casefold() in names for c in cells) and any(
-                _MONEY.fullmatch(c) for c in cells
-            )
-    return rows
+        head = f"FILE NAME: {name.replace('_', ' ')}\n{texts[0][: PAY_WINDOW * 2]}\n[...]\n"
+        block = ""
+        for line in [*staff_lines(texts, names), ""]:
+            if block and (not line or len(block) + len(line) > PAY_BLOCK):
+                if _ask(head + block, PAY_CRITERIA, PAY_QUESTION) == PAY:
+                    return True
+                block = ""
+            block += line and f"{line}\n"
+    return False
 
 
 def verdict_on(papers: list[list[str]], name: str = "") -> str:

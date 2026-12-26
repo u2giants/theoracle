@@ -125,21 +125,26 @@ def test_one_file_can_be_released_and_stays_released(db: Any) -> None:
 @pytest.mark.parametrize(
     ("sent", "row", "stored"),
     [
-        (OLD, "| Jane Sample | 1,250.00 |", False),
-        (OLD, "| Blue mug | 1,250.00 |", True),
-        (NEW, "| Jane Sample | 1,250.00 |", True),
+        (OLD, "| Jane Sample | 7/5 | 1,250.00 |", False),
+        (OLD, "| Jane Sample | sold mugs | 1,250.00 |", True),
+        (OLD, "| Blue mug | 7/5 | 1,250.00 |", True),
+        (NEW, "| Jane Sample | 7/5 | 1,250.00 |", True),
     ],
 )
-def test_every_row_is_searched_for_staff_before_the_file_is_stored(
+def test_every_row_is_searched_for_staff_pay_before_the_file_is_stored(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, sent: datetime, row: str, stored: bool
 ) -> None:
-    """The model is shown only places of a long sheet; here it says business."""
-    monkeypatch.setattr(private_papers, "_ask", lambda *a: private_papers.BUSINESS)
+    """A row deep in a long sheet, which the first check does not show to the model."""
+
+    def ask(text: str, *_: Any) -> str:
+        return private_papers.PAY if "| Jane Sample | 7/5 |" in text else private_papers.BUSINESS
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
     monkeypatch.setattr(pipeline, "embed_and_store", lambda *a, **k: None)
     monkeypatch.setattr(
         pipeline.function_assign_mod, "assign_sources_functions", lambda *a, **k: None
     )
-    chunks = [Chunk({"sheet": "A"}, f"| Mug number {n} | blue |", 5) for n in range(601)]
+    chunks = [Chunk({"sheet": "A"}, f"| Mug number {n} | blue and white |", 5) for n in range(601)]
     chunks[333] = Chunk({"sheet": "A"}, row, 5)
     monkeypatch.setattr(pipeline, "read_chunks", lambda *a, **k: chunks)
     db.execute(
