@@ -27,6 +27,8 @@ LABEL = "[Source: RE: Ross and Burlington pricing] [POP RULE — SETTLED — Alb
          "Sales is barred from changing the date."),
         ("Work waits until the sample passes.", "Work waits.",
          "Work cannot begin before the sample passes."),
+        ("Hold the samples until the buyer confirms.", "Hold the samples.",
+         "The samples wait on the buyer."),
         ("Licensing reports it before work starts.", "Licensing reports it.",
          "Licensing reports it prior to the start of work."),
         ("We bill after the goods arrive.", "We bill the goods.",
