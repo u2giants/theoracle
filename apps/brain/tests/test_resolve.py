@@ -1417,6 +1417,68 @@ def test_known_names_are_linked_without_waiting_for_a_batch(
     assert link() == 0
 
 
+def _walk_two_merged_names(db: Any, stone_entity: str | None, *later: tuple[str, str]) -> list[str]:
+    """Merge "Avery" with "Avery Stone", then ``later`` corrections, then walk one
+    waiting mention of each; returns what they are linked to."""
+    from brain.corrections import load_corrections, record_correction
+    from brain.resolve.index import EntityVectorCache
+
+    source = _seed_text(db, "Avery Stone wrote. Thanks, Avery.", "walk-merged")
+    avery = _admin_entity(db, "Person", "Avery Stone", _unit("avery"))
+    _alias(db, avery, "Person", "avery")
+    if stone_entity is not None:
+        entity = avery if stone_entity == "same" else _admin_entity(
+            db, "Person", stone_entity, _unit("other")
+        )
+        _alias(db, entity, "Person", "avery stone")
+    mentions = [_mention(db, source, "Person", name, None) for name in ("Avery", "Avery Stone")]
+    for action, pair in (("merge", "avery stone|Person"), *later):
+        record_correction(
+            db, target_kind="entity", target_key="avery|Person", action=action,
+            payload={"pair": pair},
+        )
+        db.commit()
+    resolve_mod._link_known_names(load_corrections(db), EntityVectorCache(), {})
+    names = {avery: "avery", "None": "waits"}
+    return [names.get(_entity_of(db, mention), "other") for mention in mentions]
+
+
+def test_the_walk_links_both_names_of_a_merge_that_lead_to_one_entity(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """About 40,000 mentions of one person waited for a batch (2026-12-26)."""
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    assert _walk_two_merged_names(db, "same") == ["avery", "avery"]
+
+
+@pytest.mark.parametrize(
+    ("stone_entity", "later"),
+    [
+        ("Avery Stone Junior", ()),  # the two names lead to two entities
+        (None, ()),  # the other name leads nowhere yet
+        ("same", (("merge", "avery rock|Person"),)),  # a second merge, not known yet
+        ("same", (("split", "avery stone|Person"),)),  # the merge was taken back
+    ],
+)
+def test_the_walk_leaves_an_unclear_merge_to_the_batch(
+    db: Any,
+    frontier_env,
+    monkeypatch: pytest.MonkeyPatch,
+    stone_entity: str | None,
+    later: tuple[tuple[str, str], ...],
+) -> None:
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    assert _walk_two_merged_names(db, stone_entity, *later)[0] == "waits"
+
+
+def test_the_walk_leaves_a_merged_name_that_is_also_kept_apart(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    linked = _walk_two_merged_names(db, "same", ("reject", "avery rock|Person"))
+    assert linked == ["waits", "avery"]
+
+
 def test_known_names_are_linked_when_the_model_refuses(
     db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
