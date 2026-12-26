@@ -75,7 +75,7 @@ as how POP operates.
    `https://github.com/popcre/shared-db/blob/<sha>/docs/business-rules/<file>#<anchor>`.
    A section with no recognizable status is stored as Unknown, never Settled.
    A settled section whose status line also names a proposed or unknown part stays
-   Settled and carries `partly_settled`; answers label it PARTLY SETTLED.
+   Settled and carries those words as `open_part`; answers label it PARTLY SETTLED.
 3. **Storage.** One `cmap.source` row per topic (origin `business_rules`,
    external_ref = file path, sha256 of text, so the existing dedupe and
    retraction in `intake/retract.py` apply) and its passages per section, each
