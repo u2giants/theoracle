@@ -2383,3 +2383,80 @@ def test_passage_embeddings_are_cleared_in_slices(
         (sid,),
     ).fetchone() == (0, True)
 
+
+def test_shortlist_uses_binary_hnsw_without_ivfflat(db: Any) -> None:
+    """_shortlist uses entity_embedding_bq_hnsw_idx and ranks closest entities."""
+    near_vec = _unit("shortlist-near")
+    mid_vec = _at_cosine(near_vec, 0.85, "shortlist-mid")
+    far_vec = _at_cosine(near_vec, 0.25, "shortlist-far")
+    near_id = _admin_entity(db, "Product", "Near Item", near_vec)
+    mid_id = _admin_entity(db, "Product", "Mid Item", mid_vec)
+    _admin_entity(db, "Product", "Far Item", far_vec)
+    _admin_entity(db, "Process", "Wrong Type", near_vec)
+    source = _seed_text(db, "Near Item.", "shortlist-bq")
+    mention_id = _mention(db, source, "Product", "Near Item", near_vec)
+    mention = resolve_mod.Mention(
+        id=mention_id,
+        entity_type="Product",
+        surface_name="Near Item",
+        normalized_name="near item",
+        description=None,
+        quote="Near Item.",
+        source_title="shortlist-bq",
+        has_embedding=True,
+    )
+
+    class _RecordingConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.queries: list[tuple[str, Any]] = []
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            self.queries.append((sql, params))
+            return (
+                self._inner.execute(sql)
+                if params is None
+                else self._inner.execute(sql, params)
+            )
+
+    def _has_index(node: dict[str, Any], name: str) -> bool:
+        if node.get("Index Name") == name:
+            return True
+        return any(_has_index(child, name) for child in node.get("Plans", []))
+
+    db.execute("DROP INDEX IF EXISTS cmap.entity_embedding_ivfflat_idx")
+    db.commit()
+    try:
+        # Exercise both the cmap.entity fallback and the cmap.entity_vector path.
+        for use_entity_vector in (False, True):
+            if use_entity_vector:
+                db.execute(
+                    "UPDATE cmap.entity_vector_backfill SET done_at = now()"
+                )
+            else:
+                db.execute(
+                    "UPDATE cmap.entity_vector_backfill SET done_at = NULL"
+                )
+            rec = _RecordingConn(db)
+            rows = resolve_mod._shortlist(rec, mention, None)
+            ids = [str(row[0]) for row in rows]
+            assert ids[:2] == [near_id, mid_id]
+            assert all(str(row[1]) != "Wrong Type" for row in rows)
+            cand_query, cand_params = next(
+                (q, p) for q, p in rec.queries if "binary_quantize" in q
+            )
+            rerank_hit = any(
+                ("cmap.entity_vector" in q) == use_entity_vector
+                for q, _ in rec.queries
+                if "WITH near AS MATERIALIZED" in q
+            )
+            assert rerank_hit
+            db.execute("SET LOCAL enable_seqscan = off")
+            plan = db.execute(
+                "EXPLAIN (FORMAT JSON) " + cand_query, cand_params
+            ).fetchone()[0][0]["Plan"]
+            assert _has_index(plan, "entity_embedding_bq_hnsw_idx")
+            assert not _has_index(plan, "entity_embedding_ivfflat_idx")
+            db.rollback()
+    finally:
+        db.rollback()
