@@ -566,12 +566,11 @@ def _commit_known(
         and (key := mention_key(name, etype)) not in elsewhere
         and not corrections.has_blocking_pair(key)
     ]
-    index = ResolveIndex()  # only collects what is linked here
     for first in range(0, len(known), KNOWN_LINK_BATCH):
         pause_job_thread()  # nothing is locked between commits
         _commit_wave(
             known[first : first + KNOWN_LINK_BATCH], [], [], {},
-            index, vec_cache, corrections, set(), found,
+            ResolveIndex(), vec_cache, corrections, set(), found,
         )
 
 
