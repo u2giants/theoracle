@@ -1624,3 +1624,63 @@ def test_a_private_paper_is_never_compared(
         "SELECT id::text FROM cmap.relation WHERE rel_type = 'OWNS'"
     ).fetchall())
     assert cx._with_words(db, rel_a, rel_b) is None
+
+
+def _one_name_unlinked(db: Any) -> tuple[str, str, str]:
+    """Two documents that disagree, one name of the second not linked yet."""
+    person = _seed_entity(db, "Jessica")
+    project = _seed_entity(db, "Licensing approval")
+    first = _seed_source(db, "Ownership policy", "2026-03-01")
+    second = _seed_source(db, "Team notes", "2026-03-01")
+    for source in (first, second):
+        _seed_relation(db, source, person, project, "Someone owns it.", f"Said in {source}.")
+    mention = db.execute(
+        "UPDATE cmap.mention m SET entity_id = NULL FROM cmap.chunk c "
+        "WHERE c.id = m.chunk_id AND c.source_id = %s::uuid AND m.normalized_name = 'from' "
+        "RETURNING m.id::text",
+        (second,),
+    ).fetchone()[0]
+    db.commit()
+    return second, str(mention), person
+
+
+def _fake_linking(monkeypatch: pytest.MonkeyPatch, db: Any, mention: str, entity: str) -> list[int]:
+    runs: list[int] = []
+
+    def link(*_: Any, **__: Any) -> dict[str, int]:
+        runs.append(1)
+        db.execute(
+            "UPDATE cmap.mention SET entity_id = %s::uuid WHERE id = %s::uuid", (entity, mention)
+        )
+        db.commit()
+        return {}
+
+    monkeypatch.setattr("brain.resolve.resolve.run_resolve", link)
+    return runs
+
+
+def test_a_full_scan_links_no_names_and_leaves_unlinked_statements_for_later(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, mention, person = _one_name_unlinked(db)
+    fake = _fake_classifier(monkeypatch, "true contradiction")
+    runs = _fake_linking(monkeypatch, db, mention, person)
+    assert cx.run_contradictions()["pairs_seen"] == 0
+    assert runs == [] and fake.prompts == []
+    # The linking worker has linked the name since: the next scan compares it.
+    db.execute(
+        "UPDATE cmap.mention SET entity_id = %s::uuid WHERE id = %s::uuid", (person, mention)
+    )
+    db.commit()
+    assert cx.run_contradictions()["conflicts"] == 1
+    assert runs == []
+
+
+def test_the_scan_of_one_answer_links_its_names_first(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answer, mention, person = _one_name_unlinked(db)
+    _fake_classifier(monkeypatch, "true contradiction")
+    runs = _fake_linking(monkeypatch, db, mention, person)
+    assert cx.run_contradictions(source_id=answer)["conflicts"] == 1
+    assert runs == [1]
