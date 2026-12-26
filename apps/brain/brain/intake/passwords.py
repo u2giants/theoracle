@@ -54,21 +54,13 @@ _SHAPE = re.compile(
     r"(?=\S*[!@$%^&*])\S{8,40}(?!\S)"
 )
 _HAS_DIGIT = re.compile(r"\S*\d\S*")
-# An item number (AB12CDEF01), a DesignFlow price or RFQ code (letters and digits
-# mixed, a dash, digits: ABCD1-23456, AB1C2DE-3456-ABCD-A) or a licensor's
-# submission number (ABCDEF-12345AB-20260102-123456, ABCDEF20-ABCDEF-123456).
-_ITEM_CODE = re.compile(
-    r"[A-Z]{2}[A-Z0-9]{6,8}\d{2}[A-Z]?(-[A-Z]{2})?"
-    r"|[A-Z]{3,10}-\d{5}[A-Z]{2}-\d{8}-\d{6}"
-    r"|[A-Z0-9]{2,8}-[A-Z]{3,12}-\d{5,6}"
-)
-_RFQ_CODE = re.compile(r"(?=[A-Z]*\d)(?=\d*[A-Z])[A-Z0-9]{4,10}-\d{3,14}(-[A-Z]{2,6}(-[A-Z])?)?")
-_RFQ_CONTEXT = re.compile(r"\b(?:designflow|rfqs?|quotes?|prices?|pricing|costs?|skus?|items?|styles?)\b", re.I)
-# Order numbers and barcodes; a login code can look the same.
-_ORDER_NUMBER = re.compile(r"\d{7}|\d{12}|\d[A-Z]{2}[A-Z0-9]{3}")
+# On the value's own line. "First pass: ok" must not make a whole chat one about signing in.
+_LABEL = re.compile(r"\b(?:pass|wi-?fi)\s*[:=：]\s*(?=\S)", re.IGNORECASE)
+_SYMBOL_SHAPE = re.compile(r"(?=\S*[A-Za-z])(?=\S*\d)(?=\S*[!@$%^&*])\S+")
+SHORT_CODE = 8  # a login code is no longer than this, and has no dash
 _ADDRESS_LAST = re.compile(r"\S@\S+$")
 _LABELLED = re.compile(
-    r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|密码|口令|contrase[nñ]a)\s*"
+    r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|\bpass(?=\s*[:=：])|密码|口令|contrase[nñ]a)\s*"
     r"(?:[:=：]|\bis\b(?!\s+(?:incorrect|wrong|invalid|expired|missing|not working)[.!?]*\s*$))"
     r"\s*(\S.*)",
     re.IGNORECASE,
@@ -111,6 +103,7 @@ def _worth_asking(lines: list[str]) -> list[int]:
     for i, line in enumerate(lines):
         if (
             _WORD.search(line)
+            or _LABEL.search(line)
             or _SHAPE.search(line)
             or (i in code_near and (_CODE_ALONE.fullmatch(line) or _SHORT_WITH_CODE.match(line)))
         ):
@@ -118,24 +111,27 @@ def _worth_asking(lines: list[str]) -> list[int]:
     return sorted(shown)
 
 
-def _is_business_code(value: str, line: str, before: str, conversation: str) -> bool:
-    """Only item, price or order numbers, in a conversation that is not about signing in.
+def _is_email(record: dict[str, Any]) -> bool:
+    raw = record["raw"] or {} if "raw" in record else record
+    return "uniqueBody" in raw or "toRecipients" in raw
 
-    A password can have the same shape, so with such a word anywhere, or right
-    after an email address, the value still goes.
+
+def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool:
+    """Whether a value the model points at is taken out.
+
+    The model takes item and order numbers for passwords, so something else has to
+    speak for one too: a sign-in word in ``near``, a label on the line, an email
+    address right before it, a chat message that holds nothing else, a symbol among
+    letters and digits, or the word "code" with a short value. When in doubt it goes.
     """
-    lead = line[: line.find(value)].strip() or before
-    if _WORD.search(conversation) or _ADDRESS_LAST.search(lead):
-        return False
-    # A password can look like an RFQ code. Use the surrounding label, never
-    # the candidate itself. A standalone code can follow its label.
-    context = line.replace(value, "").strip(" \t.,;:()") or before
-    words = [word.strip(".,;:()") for word in value.split()]
-    return all(
-        _ITEM_CODE.fullmatch(word)
-        or (_RFQ_CODE.fullmatch(word) and _RFQ_CONTEXT.search(context))
-        or (_ORDER_NUMBER.fullmatch(word) and not _CODE_WORD.search(conversation))
-        for word in words
+    lead = line[: line.find(value)].strip()
+    return bool(
+        alone
+        or _WORD.search(near)
+        or _LABEL.search(line)
+        or _ADDRESS_LAST.search(lead or before)
+        or any(_SYMBOL_SHAPE.fullmatch(word) for word in value.split())
+        or (_CODE_WORD.search(near) and len(value) <= SHORT_CODE and "-" not in value)
     )
 
 
@@ -293,7 +289,9 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
     records = list(records)
     lines: list[str] = []
     owner: list[int] = []
+    texts: list[str] = []
     for n, record in enumerate(records):
+        texts.append(_text(record).replace(PASSWORD_REMOVED, ""))
         own = _text(record).split("\n")
         lines += own
         owner += [n] * len(own)
@@ -303,7 +301,7 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
     if not stage_model(get_settings(), "flat"):
         raise PasswordCheckError("the password check has no model")
     guess = False
-    conversation = "\n".join(lines).replace(PASSWORD_REMOVED, "")
+    conversation = "\n".join(texts)
     everywhere: set[str] = set()
     only_in: dict[int, set[str]] = {}
     plain_words: list[tuple[str, str]] = []
@@ -314,8 +312,17 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
         guess |= guessed and bool(found)
         for n, secret in found:
             at = block[n]
-            before = next((line.strip() for line in reversed(lines[:at]) if line.strip()), "")
-            if _is_business_code(secret, lines[at], before, conversation):
+            mine = owner[at]
+            email = _is_email(records[mine])
+            # An email brings its history along; a chat message is short, so all of the chat counts.
+            near = "\n".join(texts[max(0, mine - 1) : mine + 1]) if email else conversation
+            earlier = (i for i in range(at - 1, -1, -1) if lines[i].strip())
+            last = next(earlier, None)
+            before = lines[last].strip() if last is not None and (not email or owner[last] == mine) else ""
+            alone = not (
+                email or "passage" in records[mine] or re.search(r"\w", texts[mine].replace(secret, ""))
+            )
+            if not _goes(secret, lines[at], before, near, alone=alone):
                 continue
             # A plain word, a number or a short value may be ordinary elsewhere in the chat.
             if secret.isalpha() or secret.isdigit() or len(secret) < COMMON_CHARS:

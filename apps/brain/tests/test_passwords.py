@@ -470,18 +470,17 @@ def marks_codes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(passwords, "stage_chat", chat)
 
 
-@pytest.mark.parametrize("label", ["Wi-Fi:", "Try this:", "RFQ:", "RFQ:\n"])
-def test_rfq_shape_needs_business_context(marks_codes: None, label: str) -> None:
-    rows = _rows(f"{label} SUMMER1-2026", "Door code: 1234")
-    strip_passwords(rows)
-    expected = "SUMMER1-2026" if label.startswith("RFQ:") else PASSWORD_REMOVED
-    assert rows[0]["body_text"] == f"{label} {expected}"
+def _emails(*texts: str) -> list[dict[str, Any]]:
+    return [{"body_text": text, "raw": {"uniqueBody": {"content": text}}} for text in texts]
 
 
-def test_an_item_number_or_price_code_stays(marks_codes: None) -> None:
-    rows = _rows(f"These are the SKUs:\n{ITEM}", f"Your cost for {PRICE_CODE}. See {PW}", *["ok"] * 7, ORDER)
+@pytest.mark.parametrize("make", [_rows, _emails])
+def test_a_number_stays_when_nothing_speaks_for_a_password(marks_codes: None, make: Any) -> None:
+    rows = make(
+        f"These are the SKUs:\n{ITEM}", f"Your cost for {PRICE_CODE}. See {PW}", f"PO {ORDER} ships"
+    )
     strip_passwords(rows)
-    assert ITEM in rows[0]["body_text"] and rows[-1]["body_text"] == ORDER
+    assert ITEM in rows[0]["body_text"] and ORDER in rows[2]["body_text"]
     assert rows[1]["body_text"] == f"Your cost for {PRICE_CODE}. See {PASSWORD_REMOVED}"
 
 
@@ -489,11 +488,17 @@ def test_an_item_number_or_price_code_stays(marks_codes: None) -> None:
     "texts",
     [
         (f"password: {ITEM}",),
-        ("what is the wifi password?", ITEM),
-        (f"{PRICE_CODE} {PW}", *["ok"] * 9, "that is the login"),
-        ("me@example.test", "", ITEM, PW),
+        (f"Pass: {ITEM}",),
+        (f"PW: {ITEM}",),
+        (f"PIN {ORDER}",),
+        (f"login {ITEM}",),
+        (f"Wi-Fi: {ITEM}",),
+        ("what is the wifi password?", f"it is {ITEM}"),
+        (f"I tried {ITEM} and {PW}", *["ok"] * 9, "that is the login"),
+        ("me@example.test", "", f"{ITEM} and {PW}"),
         (f"try me@example.test {ITEM}", PW),
-        ("did you get the code?", ORDER),
+        ("did you get the code?", f"it says {ORDER}"),
+        (PW, ITEM),
     ],
 )
 def test_a_password_shaped_like_an_item_number_still_goes(
@@ -501,34 +506,32 @@ def test_a_password_shaped_like_an_item_number_still_goes(
 ) -> None:
     rows = _rows(*texts)
     strip_passwords(rows)
-    assert not any(code in str(rows) for code in (ITEM, PRICE_CODE, ORDER))
+    assert not any(code in str(rows) for code in (ITEM, PRICE_CODE, ORDER, PW))
+
+
+def test_a_word_after_pass_goes_and_a_first_pass_costs_no_item_number(marks_codes: None) -> None:
+    rows = _rows("Pass: SUMMER1-2026", f"First pass: ok, see {ITEM} and {PW}")
+    strip_passwords(rows)
+    assert rows[0]["body_text"] == f"Pass: {PASSWORD_REMOVED}"
+    rows = _rows("First pass: ok", f"see {ITEM} and {PW}")
+    strip_passwords(rows)
+    assert rows[1]["body_text"] == f"see {ITEM} and {PASSWORD_REMOVED}"
+
+
+def test_in_an_email_only_its_own_text_and_the_one_before_count(marks_codes: None) -> None:
+    rows = _emails("Your login is ready", f"Use {ITEM} please {PW}", f"Ship {ITEM}9 {PW}", f"SKU {PRICE_CODE} {PW}")
+    strip_passwords(rows)
+    assert ITEM not in rows[1]["body_text"]
+    assert PRICE_CODE in rows[3]["body_text"] and PW not in str(rows)
 
 
 @pytest.mark.parametrize(
-    ("value", "stays"),
-    [
-        ("QQQQ8-12345", True),
-        ("QQ1Q2QQ-12345", True),
-        ("QQQ4Q-123", True),
-        ("Q0101QQ-1234", True),
-        ("QQ1Q234-567890123-QQQ-Q", True),
-        ("44QQ1Q10-12345678-QQ-Q", True),
-        ("QQQ64-1234-QQQQQ-Q", True),
-        ("QQQQQQ20-QQQQQQQQQQQQ-123456", True),
-        ("QQ-QQQQQQQQ-123456", True),
-        ("Sunny-Garden-123456", False),
-        ("SUMMER-2026", False),  # no digit before the dash: more likely a password
-        ("Summer1-2026", False),
-        ("QQQ1-12", False),
-        ("QQQ1-1234!", False),
-        ("QQQ1-1234-5678", False),
-    ],
+    ("value", "goes"),
+    [("448210", True), ("44821099", True), ("448210990", False), ("QQ1-448", False)],
 )
-def test_which_codes_are_price_or_rfq_codes(value: str, stays: bool) -> None:
-    line = f"use designflow code {value}"
-    assert passwords._is_business_code(value, line, "", line) is stays
-    about_login = f"{line}\nthat is the login"
-    assert not passwords._is_business_code(value, line, "", about_login)
+def test_only_a_short_value_without_a_dash_is_a_code(value: str, goes: bool) -> None:
+    line = f"I received two DHL codes: {value}"
+    assert passwords._goes(value, line, "", line, alone=False) is goes
 
 
 def test_a_picture_inside_an_email_costs_no_question(asked: list[str]) -> None:
