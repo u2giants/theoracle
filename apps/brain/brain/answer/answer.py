@@ -1098,6 +1098,10 @@ PARTLY_VERIFIED = (
     "the remaining details.\n\n"
 )
 NOT_FULLY_ANSWERED = "The records do not fully answer this question.\n\n"
+SEARCH_CUT = (
+    "Part of the search did not finish, so this answer may be missing something. "
+    "Please ask again.\n\n"
+)
 GAP_PREFIX = "Not answered: "
 
 
@@ -3029,6 +3033,8 @@ NEIGHBOR_SHARE_OF_RESERVE = 0.25
 NAMED_DOC_SOURCES = 10
 # #768 C1-BR: business-rule passages always offered to the answer.
 POLICY_CHUNKS = 4
+# #1920: rules taken from their small index before the filters are applied.
+RULE_CANDIDATES = 16
 NAMED_DOC_CHUNKS_PER_SOURCE = 3
 _TITLE_TSV = "to_tsvector('english', regexp_replace(s.title, '[_.-]+', ' ', 'g'))"
 
@@ -3807,6 +3813,45 @@ def _run_searches(
     return part[1]
 
 
+def _rules_indexed(conn: Any) -> bool:
+    """True once the rules' index is built; it is built beside the running app."""
+    row = conn.execute(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = "
+        "to_regclass('cmap.chunk_rule_embedding_idx')"
+    ).fetchone()
+    return row == (True,)
+
+
+def _indexed_rules(
+    conn: Any,
+    queries: list[tuple[str, str, list[Any]]],
+    columns: str,
+    where: str,
+    vec: str,
+    function_params: list[Any],
+) -> list[tuple[str, str, list[Any]]]:
+    """The rules search from their own index, once it is built.
+
+    The index names the closest rules; status, visibility and withdrawal are
+    read from the rows themselves, as before.
+    """
+    if not _rules_indexed(conn):
+        return queries
+    rules = (
+        "passages_rules",
+        "WITH near AS MATERIALIZED (SELECT c.id FROM cmap.chunk c "
+        "WHERE c.locator->>'origin' = 'business_rules' AND c.embedding IS NOT NULL "
+        "ORDER BY c.embedding::halfvec(1024) <=> %s::halfvec(1024) LIMIT %s), "
+        "mine AS MATERIALIZED ("
+        + columns
+        + "WHERE c.id = ANY(ARRAY(SELECT id FROM near)) AND s.origin = 'business_rules'"
+        + where
+        + ") SELECT * FROM mine WHERE 1 - distance >= %s ORDER BY distance LIMIT %s",
+        [vec, RULE_CANDIDATES, vec] + function_params + [SIMILARITY_FLOOR, POLICY_CHUNKS],
+    )
+    return [rules if query[0] == "passages_rules" else query for query in queries]
+
+
 def _select_chunks(
     vector: list[float],
     source_ids: list[str],
@@ -3913,6 +3958,7 @@ def _select_chunks(
     )
     with get_pool().connection() if conn is None else nullcontext(conn) as conn:
         _configure_hnsw_scan(conn)
+        queries = _indexed_rules(conn, queries, columns, where, vec, function_params)
         by_text = (
             get_settings().brain_passage_signature_search_enabled
             and bool(question)
@@ -4979,6 +5025,39 @@ def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> s
     return "\n".join(lines)
 
 
+def _search_was_cut(strategies: list[str]) -> bool:
+    return any(n.startswith("skipped_") and n.endswith("_timeout") for n in strategies)
+
+
+def _cut_note(strategies: list[str]) -> str:
+    """What the writer is told when part of the search did not finish (#1920)."""
+    if not _search_was_cut(strategies):
+        return ""
+    return (
+        "\n\nPART OF THE SEARCH DID NOT FINISH: the DATA may lack what answers the "
+        "question. Never write that the records or the DATA do not address, hold or "
+        "state something. Add no sentence about the search: that is said for you."
+    )
+
+
+def _say_search_cut(result: dict[str, Any]) -> dict[str, Any]:
+    """A gap after a cut search is not a gap in the records: say which it is."""
+    trace = result.get("_trace") or {}
+    if not _search_was_cut(trace.get("strategies_fired") or []):
+        return result
+    text = str(result.get("answer_md") or "")
+    if not result.get("context_tokens"):
+        text = ""  # nothing was read, so nothing can be said about the records
+    elif (
+        result.get("answered", True)
+        and not text.startswith(NOT_FULLY_ANSWERED)
+        and not result.get("unknowns")
+    ):
+        return result
+    result["answer_md"] = (SEARCH_CUT + text.removeprefix(NOT_FULLY_ANSWERED)).strip()
+    return result
+
+
 def _dont_know(
     question: str,
     functions_consulted: list[dict[str, Any]],
@@ -5293,7 +5372,7 @@ def _local_answer(
     template = LOCAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         (lens_block(_LENS.get()) + template)
-        .replace("{{framing}}", framing_block(question))
+        .replace("{{framing}}", framing_block(question) + _cut_note(strategies))
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{function_reports}}", rendered["function_reports"] or "(none)")
@@ -6314,7 +6393,7 @@ def _answer_question_inner(
         result = _answer_core(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
-        result = _state_offered_numbers(text, result, cfg, counters)
+        result = _say_search_cut(_state_offered_numbers(text, result, cfg, counters))
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)
