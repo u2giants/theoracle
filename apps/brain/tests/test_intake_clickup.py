@@ -748,6 +748,97 @@ def test_a_deleted_comment_leaves_with_its_replies_but_only_after_a_full_read(
     db.rollback()
 
 
+def test_missing_query_respects_sql_limit_and_null_parent_ids(
+    db: psycopg.Connection,
+) -> None:
+    """#2668: grouped _MISSING ignores JSON null parent_comment_id and pushes SQL LIMIT."""
+    from brain.intake import clickup_replies
+
+    # t_older: oldest, 2 expected vs 1 live -> 1st
+    clickup.store_task(
+        db,
+        make_task("t_older"),
+        clickup.task_items(
+            make_task("t_older"),
+            [
+                {**_comment(50, 1790000100000), "reply_count": "2"},
+                {**_comment(51, 1790000200000), "parent_comment_id": "50"},
+            ],
+        ),
+    )
+    # t_null: 1 expected, unrelated item has JSON null parent_comment_id -> still missing (2nd)
+    clickup.store_task(
+        db,
+        make_task("t_null"),
+        clickup.task_items(
+            make_task("t_null"),
+            [
+                {**_comment(10, 1790000300000), "reply_count": "1"},
+                {**_comment(11, 1790000400000), "parent_comment_id": None},
+            ],
+        ),
+    )
+    # t_null_zero: 0 expected + JSON null parent_comment_id -> never missing
+    clickup.store_task(
+        db,
+        make_task("t_null_zero"),
+        clickup.task_items(
+            make_task("t_null_zero"),
+            [
+                {**_comment(20, 1790000500000), "reply_count": "0"},
+                {**_comment(21, 1790000600000), "parent_comment_id": None},
+            ],
+        ),
+    )
+    # t_done: 1 expected, 1 live reply -> complete
+    clickup.store_task(
+        db,
+        make_task("t_done"),
+        clickup.task_items(
+            make_task("t_done"),
+            [
+                {**_comment(30, 1790000700000), "reply_count": "1"},
+                {**_comment(31, 1790000800000), "parent_comment_id": "30"},
+            ],
+        ),
+    )
+    # t_retracted: 1 expected, only reply retracted -> missing (3rd)
+    clickup.store_task(
+        db,
+        make_task("t_retracted"),
+        clickup.task_items(
+            make_task("t_retracted"),
+            [
+                {**_comment(40, 1790000900000), "reply_count": "1"},
+                {**_comment(41, 1790001000000), "parent_comment_id": "40"},
+            ],
+        ),
+    )
+    db.execute(
+        "UPDATE cmap.intake_item SET retracted_at = now() "
+        "WHERE origin = 'clickup' AND external_id = 'comment:41'"
+    )
+    for key, hours in (("t_older", 3), ("t_null", 2), ("t_retracted", 1)):
+        db.execute(
+            "UPDATE cmap.intake_item SET collected_at = now() - make_interval(hours => %s) "
+            "WHERE origin = 'clickup' AND thread_key = %s",
+            (hours, key),
+        )
+    db.commit()
+
+    assert clickup_replies._missing_keys(db) == ["t_older", "t_null", "t_retracted"]
+    assert clickup_replies._missing_keys(db, limit=2) == ["t_older", "t_null"]
+    assert clickup_replies._missing_keys(db, limit=2, exclude=["t_older"]) == [
+        "t_null",
+        "t_retracted",
+    ]
+    plan = "\n".join(
+        r[0] for r in db.execute(f"EXPLAIN {clickup_replies._MISSING} LIMIT %s", (2,)).fetchall()
+    )
+    assert "Limit" in plan
+    assert "SubPlan" not in plan
+
+
 # --- a person who left ClickUp (#768) ---------------------------------------
 
 GONE = [("gone@example.test", "Zed Nobody")]
