@@ -1351,6 +1351,12 @@ def _check_and_rewrite(
             for index in failed
             if worth_rechecking(index, verdicts.get(index), rewrites.get(index))
         ]
+        wider = sum(
+            _loses_a_limit(sentence_by_index[i], text, quotes_by_index[i])
+            for i, text in rewrites.items()
+            if text is not None
+        )
+        logger.info("rewrites: made=%d lost_a_limit=%d", len(rewrites), wider)
         if rechecks:
             recheck_verdicts = {
                 i: early_rechecks[i][0] for i, *_ in rechecks if i in early_rechecks

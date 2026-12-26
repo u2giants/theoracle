@@ -35,6 +35,8 @@ All 274 different accepted rewrites in the drafts of that night (94 sentences, n
   Ross as the one who asks, where the old check was not shown the title that names it.
 - Only English condition words are compared. In a Chinese sentence only numbers and Latin names are.
 - One reader, who also built it and adjusted it on these same rewrites, so new drafts may do worse.
+- To do once it is live: count the refusals again on the first 20 new answers. The log line `rewrites:` gives
+  the rewrites made and how many lost something, per answer and without text.
 
 ## Evidence archive
 
