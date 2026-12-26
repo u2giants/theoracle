@@ -1752,6 +1752,7 @@ def test_a_rare_name_from_email_waits_until_it_matters(
 CLOSED = [
     "retracted_at = now()",
     "visibility_scope = 'quarantined'",
+    "visibility_scope = 'restricted', allowed_employee_ids = ARRAY[gen_random_uuid()]",
     "visibility_scope = 'restricted', quarantine_reason = 'private_paper'",
 ]
 
@@ -1838,23 +1839,6 @@ def test_a_closed_paper_does_not_make_a_name_frequent(
     rare = _mention(db, mail, "Metric", "0.18mm paper", _unit("p"))
     assert run_resolve()["names_waiting"] == 1
     assert _entity_of(db, rare) == "None"
-
-
-def test_a_paper_open_to_named_people_is_still_linked(
-    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
-) -> None:
-    _fake(monkeypatch)
-    fake_embeddings(monkeypatch)
-    paper = _seed_text(db, "artwork log", "named-people")
-    db.execute(
-        "UPDATE cmap.source SET visibility_scope = 'restricted', "
-        "allowed_employee_ids = ARRAY[gen_random_uuid()] WHERE id = %s",
-        (paper,),
-    )
-    db.commit()
-    mention = _mention(db, paper, "System", "artwork log", _unit("x"))
-    run_resolve()
-    assert _entity_of(db, mention) != "None"
 
 
 def test_nothing_waits_before_its_indexes_are_built(
