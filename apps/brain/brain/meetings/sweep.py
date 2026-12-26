@@ -16,6 +16,7 @@ import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import UTC, datetime
 from typing import Any
 
@@ -339,7 +340,9 @@ def summarize_pending(cfg: Settings) -> dict[str, int]:
         results = [_run_summary(rows[0])]
     else:
         with ThreadPoolExecutor(max_workers=min(SUMMARY_THREADS, len(rows))) as executor:
-            results = list(executor.map(_run_summary, rows))
+            # Each concurrent call needs its own copy of the worker's pricing and lane.
+            futures = [executor.submit(copy_context().run, _run_summary, row) for row in rows]
+            results = [future.result() for future in futures]
 
     with pool.connection() as conn:
         for row_id, summary, err in results:

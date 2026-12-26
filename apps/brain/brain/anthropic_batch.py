@@ -11,10 +11,11 @@ the caller can fall back to a normal call with a logged warning.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -27,16 +28,19 @@ MAX_WAIT_SECONDS = 1800.0
 DEFAULT_MAX_TOKENS = 1024
 _CUSTOM_ID = "oracle-1"
 _CLIENT_LOCK = threading.Lock()
-_SHARED_CLIENT: httpx.Client | None = None
+_SHARED_CLIENT: httpx.AsyncClient | None = None
+_LOOP: asyncio.AbstractEventLoop | None = None
 
 
-def _shared_client() -> httpx.Client:
-    """Return one process-wide synchronous client so batch calls reuse TLS."""
-    global _SHARED_CLIENT
+def _shared_loop() -> asyncio.AbstractEventLoop:
+    """Keep pooled connections on one loop, even for callers already running a loop."""
+    global _LOOP
     with _CLIENT_LOCK:
-        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
-            _SHARED_CLIENT = httpx.Client()
-        return _SHARED_CLIENT
+        if _LOOP is None:
+            loop = asyncio.new_event_loop()
+            threading.Thread(target=loop.run_forever, name="anthropic-batch", daemon=True).start()
+            _LOOP = loop
+        return _LOOP
 
 
 def _request_timeout(timeout: float, deadline: float, clock_fn: Callable[[], float]) -> float:
@@ -135,31 +139,44 @@ def run_one(
     api_key: str,
     wait_seconds: float = MAX_WAIT_SECONDS,
     timeout: float = 60.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Submit one request as a batch, wait for it, return a chat-completions reply."""
     wait_seconds = min(max(wait_seconds, 1.0), MAX_WAIT_SECONDS)
     deadline = clock_fn() + wait_seconds
     headers = {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION}
+
+    async def submit() -> dict[str, Any]:
+        global _SHARED_CLIENT
+        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+            _SHARED_CLIENT = httpx.AsyncClient()
+        return await _run(_SHARED_CLIENT, body, headers, timeout, deadline, clock_fn, sleep_fn)
+
+    # HTTPX limits inactivity, so interrupt even a response that keeps sending bytes.
+    loop = _shared_loop()
+    future = asyncio.run_coroutine_threadsafe(submit(), loop)
     try:
-        return _run(_shared_client(), body, headers, timeout, deadline, clock_fn, sleep_fn)
-    except (TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        return future.result(timeout=max(0.0, deadline - clock_fn()))
+    except TimeoutError as exc:
+        future.cancel()
+        raise AnthropicBatchError("batch request timed out") from exc
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
         raise AnthropicBatchError(f"batch request failed ({type(exc).__name__})") from exc
 
 
-def _run(
-    client: httpx.Client,
+async def _run(
+    client: httpx.AsyncClient,
     body: dict[str, Any],
     headers: dict[str, str],
     timeout: float,
     deadline: float,
     clock_fn: Callable[[], float],
-    sleep_fn: Callable[[float], None],
+    sleep_fn: Callable[[float], Awaitable[None]],
 ) -> dict[str, Any]:
     if clock_fn() >= deadline:
         raise TimeoutError
-    created = client.post(
+    created = await client.post(
         BATCHES_URL,
         headers=headers,
         json={"requests": [{"custom_id": _CUSTOM_ID, "params": _native_request(body)}]},
@@ -177,26 +194,27 @@ def _run(
     poll_deadline = deadline - min(5.0, max(0.0, deadline - clock_fn()) / 10)
     delay = 2.0
     try:
-        while batch.get("processing_status") != "ended":
-            remaining_poll = poll_deadline - clock_fn()
-            if remaining_poll <= 0:
-                raise TimeoutError
-            sleep_fn(min(delay, remaining_poll))
-            if clock_fn() >= poll_deadline:
-                raise TimeoutError
-            delay = min(delay * 2, 30.0)
-            polled = client.get(
-                f"{BATCHES_URL}/{batch_id}",
-                headers=headers,
-                timeout=_request_timeout(timeout, poll_deadline, clock_fn),
-            )
-            if polled.status_code >= 300:
-                raise AnthropicBatchError(f"batch poll returned HTTP {polled.status_code}")
-            batch = polled.json()
+        async with asyncio.timeout(max(0.0, poll_deadline - clock_fn())):
+            while batch.get("processing_status") != "ended":
+                remaining_poll = poll_deadline - clock_fn()
+                if remaining_poll <= 0:
+                    raise TimeoutError
+                await sleep_fn(min(delay, remaining_poll))
+                if clock_fn() >= poll_deadline:
+                    raise TimeoutError
+                delay = min(delay * 2, 30.0)
+                polled = await client.get(
+                    f"{BATCHES_URL}/{batch_id}",
+                    headers=headers,
+                    timeout=_request_timeout(timeout, poll_deadline, clock_fn),
+                )
+                if polled.status_code >= 300:
+                    raise AnthropicBatchError(f"batch poll returned HTTP {polled.status_code}")
+                batch = polled.json()
     except (TimeoutError, httpx.HTTPError, ValueError, AttributeError, AnthropicBatchError):
         if clock_fn() < deadline:
             try:
-                client.post(
+                await client.post(
                     f"{BATCHES_URL}/{batch_id}/cancel",
                     headers=headers,
                     timeout=_request_timeout(timeout, deadline, clock_fn),
@@ -207,7 +225,7 @@ def _run(
     if clock_fn() >= deadline:
         raise TimeoutError
     results_url = batch.get("results_url") or f"{BATCHES_URL}/{batch_id}/results"
-    got = client.get(
+    got = await client.get(
         str(results_url),
         headers=headers,
         timeout=_request_timeout(timeout, deadline, clock_fn),

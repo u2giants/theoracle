@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -415,6 +416,26 @@ def test_only_what_oracle_kept_is_summarized_and_failures_go_last(
     assert rows["s-recent"][0] == "Clean meeting summary."
     assert rows["s-old"][0] == "Clean meeting summary."
     assert rows["s-old"][1] is None
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_parallel_summaries_keep_caller_pricing(
+    monkeypatch: pytest.MonkeyPatch, background: bool
+) -> None:
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    conn.execute.return_value.fetchall.return_value = [(1, "first"), (2, "second")]
+    monkeypatch.setattr(sweep, "get_pool", lambda cfg: pool)
+    barrier = threading.Barrier(2, timeout=5)
+
+    def summarize(text: str, cfg: Any) -> str:
+        barrier.wait()
+        assert llm.is_background() is background
+        return text
+
+    monkeypatch.setattr(sweep, "summarize", summarize)
+    with llm.background_pricing() if background else nullcontext():
+        assert sweep.summarize_pending(get_settings()) == {"summarized": 2, "summary_failed": 0}
 
 
 def test_summarize_pending_runs_in_parallel_without_holding_db(
