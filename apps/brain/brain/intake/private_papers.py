@@ -39,7 +39,7 @@ PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
-VERSION = "5"  # stored with each verdict; raise it when the question changes
+VERSION = "6"  # stored with each verdict; raise it when the question changes
 BY_HAND = "hand"  # someone looked at the file; no later check replaces it
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
@@ -323,7 +323,9 @@ def verdict(texts: list[str], name: str = "") -> str:
         return choice
     # A business paper as a whole can still have a line with one person's pay.
     # A table of names, dates and amounts can be pay without any word that says so.
-    tables = [shown] if re.search(r"^\|", shown, re.MULTILINE) else []
+    # Sometimes only the file's name says whose payments they are.
+    title = f"FILE NAME: {name.replace('_', ' ')}\n" if name else ""
+    tables = [title + shown] if re.search(r"^\|", shown, re.MULTILINE) else []
     blocks = pay_blocks(texts, name) + tables
     if any(_ask(b, PAY_CRITERIA, PAY_QUESTION) == PAY for b in blocks):
         return PAY
