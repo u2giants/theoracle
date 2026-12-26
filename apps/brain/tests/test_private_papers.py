@@ -314,6 +314,33 @@ def test_enough_broken_text_is_asked_about_once_more(
         assert "unreadable" not in asked[1][1] and "\x1b" not in asked[1][0]
 
 
+@pytest.mark.parametrize(
+    ("again", "expected"),
+    [("person_work_bill", "person_work_bill"), ("business", "passed"), ("unreadable", "passed")],
+)
+def test_broken_lines_do_not_hide_what_the_readable_lines_say(
+    monkeypatch: pytest.MonkeyPatch, again: str, expected: str
+) -> None:
+    """The page is asked about once more without them; that can close it, never open it."""
+    broken = "!\"#$%&' ()*+,-.( )/0%0/12\n&##. $!$#::*%.!8.:%$62"
+    page = "Payee Jane Sample Architect\nAmount $5,000.00 inv 3\n| ??!! --- ??!!%% | 4 |"
+    asked: list[str] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        if criteria is private_papers.PAY_CRITERIA:
+            return "business"
+        asked.append(text)
+        return again if len(asked) == 2 else "business"
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    assert private_papers.verdict([f"{broken}\n{page}"]) == expected
+    assert len(asked) == 2 and "$%&" in asked[0]
+    assert "$%&" not in asked[1] and page in asked[1]
+    asked.clear()
+    assert private_papers.verdict([page]) == "passed"
+    assert len(asked) == 1
+
+
 # ------------------------------------------------------------- files already stored
 
 
