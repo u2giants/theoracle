@@ -575,6 +575,34 @@ def _commit_known(
         )
 
 
+def _corrected_names(corrections: Corrections) -> set[tuple[str, str]]:
+    """Both sides of a merge, split or rejection need ordinary matching."""
+    return {
+        (etype, name)
+        for pair in corrections.pairs
+        for key in pair
+        for name, _, etype in [key.rpartition("|")]
+        if name and etype
+    }
+
+
+def _resume_corrected_names(conn: psycopg.Connection, corrections: Corrections) -> None:
+    names = sorted(_corrected_names(corrections))
+    if not names:
+        return
+    resumed = conn.execute(
+        "UPDATE cmap.mention m SET waits_since = NULL "
+        "FROM unnest(%s::text[], %s::text[]) AS q(entity_type, name), "
+        "cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE m.entity_type = q.entity_type AND m.normalized_name = q.name "
+        f"AND m.chunk_id = c.id AND {MENTION_WAITS} AND {SOURCE_OPEN}",
+        ([t for t, _ in names], [n for _, n in names]),
+    )
+    if resumed.rowcount:
+        # A newly due mention may be behind the batch's saved source.
+        _walk_after.clear()
+
+
 def _link_waiting_names(
     corrections: Corrections, vec_cache: EntityVectorCache, stats: dict[str, int]
 ) -> None:
@@ -623,16 +651,14 @@ def _link_known_names(
                     "m.normalized_name, a.entity_id::text "
                     "FROM cmap.chunk c JOIN cmap.mention m "
                     f"ON m.chunk_id = c.id AND {MENTION_DUE} "
-                    "LEFT JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
+                    "JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
                     "AND a.normalized_name = m.normalized_name "
                     "WHERE c.source_id = ANY(%s::uuid[])",
                     ([sid for _, sid in page],),
                 ).fetchall()
-            known = [row for row in rows if row[4] is not None]
-            _commit_known(known, corrections, vec_cache, found)
-            unknown = [(row[0], row[1], row[3]) for row in rows if row[4] is None]
-            aside = set_rare_aside(unknown)
-            stats["set_aside"] = stats.get("set_aside", 0) + len(aside)
+            # Only the ordinary batch checks corrections, prior mentions and
+            # spelling variants before deciding which unknown names can wait.
+            _commit_known(rows, corrections, vec_cache, found)
             start += UNRESOLVED_PAGE_SOURCES
             _save_known_after(page[-1])
         if start >= len(sources):
@@ -2027,8 +2053,13 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                 stats,
             )
 
+        corrected = _corrected_names(corrections)
         aside = set_rare_aside(
-            [(m.id, m.entity_type, m.normalized_name) for m in remaining]
+            [
+                (m.id, m.entity_type, m.normalized_name)
+                for m in remaining
+                if (m.entity_type, m.normalized_name) not in corrected
+            ]
         )
         stats["set_aside"] = stats.get("set_aside", 0) + len(aside)
         remaining = [m for m in remaining if m.id not in aside]
@@ -2499,6 +2530,7 @@ def run_resolve(
     stats: dict[str, int] = {}
     with get_pool().connection() as conn:
         corrections = load_corrections(conn)
+        _resume_corrected_names(conn, corrections)
     vec_cache = get_entity_vector_cache(cfg)
     walked = dict(_walk_after)
     # A walk a restart cut short goes on first: a batch can take longer than the
@@ -2534,9 +2566,11 @@ def run_resolve(
             _link_known_names(corrections, vec_cache, stats)
             logger.info("resolve: the model failed; stats=%s", stats)
         raise
-    stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
-    if stats["more_pending"] and not walk_open:
+    full_batch = loaded >= RESOLVE_BATCH_MENTIONS
+    if not walk_open and (full_batch or _known_after):
         _link_known_names(corrections, vec_cache, stats)
+    # Finish a timed-out walk even when the last batch was short.
+    stats["more_pending"] = int(full_batch or bool(_known_after))
     if rare_names_may_wait():
         _link_waiting_names(corrections, vec_cache, stats)
     try:
