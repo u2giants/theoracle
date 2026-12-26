@@ -3380,6 +3380,50 @@ def _linked_rows(
     return sorted(rows, key=lambda row: (row[13], row[0]))[:CHUNKS_RESTRICTED]
 
 
+def _ranked_linked_rows(
+    conn: Any,
+    sources: list[str],
+    vector: list[float],
+    *,
+    columns: str,
+    where: str,
+    function_params: list[Any],
+    deadline: float,
+    strategies: list[str] | None,
+    also_in: dict[str, list[dict[str, str]]],
+) -> list[Any]:
+    """The closest passages of the linked documents, by the open search's ranking.
+
+    #1920: reading every linked document took 5-17 s. The same ranking, held to
+    those documents by the same filter, finds the same texts in about a second.
+    All its statements together get one statement's time.
+    """
+    started = time.monotonic()
+    stop = min(deadline, started + SEARCH_QUERY_TIMEOUT_MS / 1000)
+    linked_where = where + " AND c.source_id = ANY(%s::uuid[])"
+    rows, others = passage_index.search(
+        _open_statements(conn, lambda: stop, strategies, "passages_linked"),
+        vector,
+        vec=vector_literal(vector),
+        columns=columns,
+        where=linked_where,
+        where_params=[*function_params, sources],
+        scoped=True,
+        floor=SIMILARITY_FLOOR,
+        limit=CHUNKS_RESTRICTED,
+        listing_where=linked_where.replace(_CURRENT_CHUNK, ""),
+    )
+    logger.info(
+        "linked search ranked %d documents in %.1fs",
+        len(sources),
+        time.monotonic() - started,
+    )
+    # The open search lists copies from every permitted document: keep those.
+    for chunk_id, held_by in others.items():
+        also_in.setdefault(chunk_id, held_by)
+    return rows
+
+
 @dataclass
 class _ChunkRetrieval:
     is_operational_lookup: bool = False
@@ -3490,14 +3534,17 @@ def _search_deadline(graph: Future[_GraphPart] | None, started: float) -> float:
 
 
 def _open_statements(
-    conn: Any, deadline: Callable[[], float], strategies: list[str] | None
+    conn: Any,
+    deadline: Callable[[], float],
+    strategies: list[str] | None,
+    name: str = "passages_open",
 ) -> Callable[[str, list[Any]], list[Any]]:
     """How the signature search runs each of its statements."""
 
     def run(sql: str, params: list[Any]) -> list[Any]:
         return _bounded_rows(
             conn,
-            "passages_open",
+            name,
             sql,
             params,
             deadline=deadline(),
@@ -3694,6 +3741,18 @@ def _select_chunks(
                     listing_where=where.replace(_CURRENT_CHUNK, ""),
                 )
                 also_in.update(others)
+            elif name == "passages_linked" and by_text:
+                arm_rows[name] = _ranked_linked_rows(
+                    conn,
+                    params[1],
+                    vector,
+                    columns=columns,
+                    where=where,
+                    function_params=function_params,
+                    deadline=limit,
+                    strategies=strategies,
+                    also_in=also_in,
+                )
             elif name == "passages_linked":
                 arm_rows[name] = _linked_rows(
                     conn, sql, params, deadline=limit, strategies=strategies
