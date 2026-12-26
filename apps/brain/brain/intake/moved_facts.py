@@ -108,7 +108,11 @@ def move_facts(conn: Any, facts: list[tuple[Any, str]]) -> dict[str, Any]:
 
 
 def bring_back(conn: Any, source_id: str) -> str:
-    """Undo the withdrawal of a covered copy; it is read again. The caller commits."""
+    """Undo the withdrawal of a covered copy; it is read again. The caller commits.
+
+    Only with the note every such withdrawal leaves: a version replaced by one without
+    its private lines has ``replaced_by`` too, and must never open again.
+    """
     lock_intake_source_changes(conn)
     row = conn.execute(
         "SELECT read_notes->%s::text FROM cmap.source WHERE id = %s "
@@ -117,7 +121,9 @@ def bring_back(conn: Any, source_id: str) -> str:
     ).fetchone()
     if row is None:
         return "not_withdrawn"
-    note = row[0] or {"facts": [], "names": []}
+    note = row[0]
+    if note is None:
+        return "not_a_covered_copy"
     if note.get("newer_than"):  # the version record the withdrawal took away
         conn.execute(
             "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, "

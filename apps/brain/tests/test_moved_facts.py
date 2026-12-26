@@ -9,6 +9,7 @@ import pytest
 
 from brain.intake import old_copies
 from brain.intake.moved_facts import NOTE
+from brain.intake.retract import retract_or_delete_source_data
 
 RULE = "Use only the round head on the small clock."
 CODE = "Item AB12 has quote number 7731."
@@ -144,3 +145,15 @@ def test_a_withdrawal_can_be_undone(db: Any, pair: Any) -> None:
     )
     assert row.fetchone() == (None, None, "queued", False)
     assert old_copies.bring_back(db, old) == "not_withdrawn"
+
+
+def test_a_version_replaced_by_a_cut_one_never_opens_again(db: Any, pair: Any) -> None:
+    old, new, withdraw = pair
+    private = _source(db, "A private line.")
+    retract_or_delete_source_data(db, [private], cut_by={private: new})
+    db.execute("UPDATE cmap.source SET replaced_by = %s WHERE id = %s", (new, private))
+    assert old_copies.bring_back(db, private) == "not_a_covered_copy"
+    closed = db.execute("SELECT retracted_at IS NULL FROM cmap.source WHERE id = %s", (private,))
+    assert not closed.fetchone()[0]
+    # A covered copy that had no fact to move still leaves its note.
+    assert withdraw() == "withdrawn" and old_copies.bring_back(db, old) == "brought_back"
