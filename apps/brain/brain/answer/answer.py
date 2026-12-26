@@ -1153,14 +1153,15 @@ def _sources_beside(
     The writer often puts one source number behind the last of two sentences that
     both rest on it. Such a sentence is checked against the cited one next to it in
     its paragraph or list item, the following one first. Remarks about what the
-    material lacks, and headings, state nothing that could be checked.
+    material lacks, and headings, state nothing that could be checked; one that
+    opens with "This" or "They" does not say what it is about.
     """
     out: list[tuple[int, str, list[int]]] = []
     for index, (sentence, separator) in enumerate(slices):
         if index in skip or not sentence.endswith(UNCITED_TAG) or _is_heading(sentence):
             continue
         text = sentence.removesuffix(UNCITED_TAG).rstrip()
-        if _ABOUT_MATERIAL.search(text):
+        if _ABOUT_MATERIAL.search(text) or _POINTS_BACK.match(text):
             continue
         beside = []
         if "\n" not in separator:
@@ -1398,11 +1399,7 @@ def _verify_support_inner(
         orphan = (
             before_cut
             and index not in calc_ok
-            and (
-                index in adopted
-                or index in found_beside
-                or verdicts.get(index) == "supported"
-            )
+            and (index in adopted or verdicts.get(index) == "supported")
             and _POINTS_BACK.match(sentence)
         )
         count = len(pieces)

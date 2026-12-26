@@ -74,6 +74,7 @@ def test_one_the_source_does_not_support_goes_as_before(monkeypatch: pytest.Monk
         f"- {WHO} (uncited)\n- {DUTY} [1]",
         f"The data does not name the owner. (uncited) {DUTY} [1]",
         f"No approved rule in the DATA answers this. (uncited) {DUTY} [1]",
+        f"This is a contract term, so POP cannot overrule it. (uncited) {DUTY} [1]",
         f"{WHO} (uncited) It is so. (uncited) It is rare.",
     ],
 )
@@ -91,15 +92,6 @@ def test_private_wording_is_not_let_in(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert WHO not in out["answer_md"]
     assert f"{WHO} [1]" not in asked
-
-
-def test_one_that_points_at_a_removed_sentence_goes_too(monkeypatch: pytest.MonkeyPatch) -> None:
-    out, _ = _answer(
-        monkeypatch,
-        f"The plan is late. [1] This is a proposal. (uncited) {DUTY} [2]",
-        {("This is a proposal.", "quote 2"), (DUTY, "quote 2")},
-    )
-    assert out["answer_md"] == f"{DUTY} [1]"
 
 
 def test_only_numbers_with_a_quote_are_taken_over(monkeypatch: pytest.MonkeyPatch) -> None:
