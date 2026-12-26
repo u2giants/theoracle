@@ -25,6 +25,8 @@ EXPECTED_TABLES = {
     "party",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
     "entity_vector",  # added by #1920 (sql/158_entity_vector_copy.sql)
     "entity_vector_backfill",  # added by #1920 (sql/158_entity_vector_copy.sql)
+    "entity_signature",  # added by #1920 (sql/161_entity_signature.sql)
+    "entity_signature_backfill",  # added by #1920 (sql/161_entity_signature.sql)
     "party_alias",  # added by #768 R1 follow-up (sql/085_party_aliases.sql)
     "exchange_reading",  # added by #768 R1 (sql/083_party_roles_and_exchange_readings.sql)
     "source_parent_link",  # added by #768 (sql/064_clickup_content_recovery.sql)

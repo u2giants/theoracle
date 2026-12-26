@@ -30,6 +30,7 @@ from brain.extract.relations import handle_relations
 from brain.graph import communities as communities_mod
 from brain.graph.communities import edge_rank, run_communities
 from brain.graph.project import run_project
+from brain.intake import report_check
 from brain.intake.retract import retract_or_delete_source_data
 from brain.llm import background_pricing, is_background
 from brain.resolve import index as index_mod
@@ -411,6 +412,24 @@ def test_a_department_reads_a_topic_cleared_for_a_closed_source(
             "ORDER BY graph_version DESC LIMIT 1",
             (source, source, level),
         ).fetchone() == (True, True, True), level
+
+
+def test_a_build_stores_no_report_the_private_talk_check_refuses(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921, Q126: written once more, and still refused, so nothing is stored."""
+    _locked_source_map(monkeypatch, db)
+    monkeypatch.setattr(report_check, "private_texts", lambda texts, **kw: set(range(4)))
+    run_project()
+    db.execute("DELETE FROM cmap.community")  # nothing to reuse
+    db.commit()
+    stats = run_communities()
+
+    assert stats["reports_refused_private"] == stats["reports_rewritten_private"] > 0
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE content_hash IS NOT NULL "
+        "AND report_md IS NOT NULL"
+    ).fetchone() == (0,)
 
 
 def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:

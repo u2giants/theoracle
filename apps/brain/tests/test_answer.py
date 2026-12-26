@@ -1419,6 +1419,47 @@ def test_entity_search_retains_eligible_evidence(
     assert all(passage not in "".join(fake.prompts) for passage in passages[1:])
 
 
+@pytest.mark.parametrize("scoped", [True, False])
+def test_entity_signatures_find_what_the_index_walk_finds(
+    answer_env: None, db: Any, scoped: bool
+) -> None:
+    """#1920: ranking every signature gives the same entities, in the same scope."""
+    functions = _seed_functions(db)
+    ids = {}
+    for name, theta, function in (
+        ("Near inside", 0.1, "licensing"),
+        ("Farther inside", 0.4, "licensing"),
+        ("Near outside", 0.0, "logistics"),
+    ):
+        chunk = _seed_function_chunk(db, functions[function], f"{name} is recorded.", name)
+        ids[name] = _seed_search_entity(db, chunk, name, theta)
+        db.execute(
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+            "VALUES (%s, %s, 0.9, 'auto')",
+            (ids[name], functions[function]),
+        )
+    scope = [functions["licensing"]] if scoped else None
+    state = "UPDATE cmap.entity_signature_backfill SET done_at = "
+
+    def found() -> list[str]:
+        db.commit()
+        rows = answer_mod._select_entities(
+            "What is recorded?", _direction(0.0), function_ids=scope
+        )
+        return [row["id"] for row in rows]
+
+    db.execute(state + "NULL")
+    walked = found()
+    db.execute(state + "now()")
+    try:
+        assert found() == walked
+        assert (ids["Near outside"] in walked) is not scoped
+        assert ids["Near inside"] in walked
+    finally:
+        db.execute(state + "NULL")
+        db.commit()
+
+
 def test_followup_inherits_function(
     answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:

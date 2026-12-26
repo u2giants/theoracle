@@ -490,6 +490,19 @@ def handle_check_held_reports(job: dict[str, Any]) -> None:
     """
     cfg = get_settings()
     payload = job.get("payload") or {}
+    if payload.get("texts"):
+        # The reports that already have text: count, and with ``write`` check (#1921).
+        from brain.intake import report_check  # noqa: PLC0415  (it imports this module)
+
+        found = report_check.check_stored(bool(payload.get("write")))
+        with get_pool().connection() as conn:
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
+                (Json({"texts_found": found}), job["id"]),
+            )
+            conn.commit()
+        logger.info("%s: texts %s", KIND, found)
+        return
     if payload.get("closed"):
         write = bool(payload.get("write"))
         with get_pool().connection() as conn:

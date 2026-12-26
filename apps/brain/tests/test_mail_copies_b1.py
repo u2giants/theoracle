@@ -14,7 +14,11 @@ from typing import Any
 import pytest
 from psycopg.types.json import Json
 
-from brain.intake import mail_copies  # fails until B1 lands
+from brain.intake import (
+    ingest,
+    mail_copies,  # fails until B1 lands
+)
+from brain.visibility import _set_visibility, close_private_paper
 
 TENANT = "tenant-test"
 BOX_A = "a@test.invalid"
@@ -1122,6 +1126,57 @@ def test_a_routine_source_must_still_be_live_and_visible(db: Any, change: str) -
     db.execute(f"UPDATE cmap.source SET {change} WHERE id = %s", (source,))
     with pytest.raises(mail_copies.ReportInputsWithdrawn):
         mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+
+
+def _read_and_moved(db: Any) -> tuple[str, str, tuple[int, int, int]]:
+    """A conversation's source a report read, its message, and the versions then."""
+    source = _source(db, "mail still open")
+    item = _mail_item(db, provider_id="moved", thread_key="moved")
+    _link_thread_source(db, "moved", source)
+    return source, item, mail_copies.current_map_rights_versions(db)
+
+
+def test_a_moved_number_alone_does_not_refuse_a_report(db: Any) -> None:
+    """#1921: ordinary mail changes threw away reports on sources still open."""
+    source, item, start = _read_and_moved(db)
+    mail_copies.invalidate_items_sources(db, [item])
+    assert mail_copies.current_map_rights_versions(db)[1] > start[1]
+    mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+
+
+def test_a_source_closed_during_the_run_refuses_the_report(db: Any) -> None:
+    source, _item, start = _read_and_moved(db)
+    close_private_paper(db, source)
+    with pytest.raises(mail_copies.ReportInputsWithdrawn):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+
+
+def test_a_source_cut_during_the_run_refuses_the_report(db: Any) -> None:
+    source, _item, start = _read_and_moved(db)
+    ingest._withdraw_uncut(db, "email", "moved", None)
+    with pytest.raises(mail_copies.ReportInputsWithdrawn):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+
+
+def test_a_source_narrowed_to_some_people_refuses_the_report(db: Any) -> None:
+    source, _item, start = _read_and_moved(db)
+    _set_visibility(db, source, "restricted", [EMP_A], "narrowed", False)
+    with pytest.raises(mail_copies.ReportInputsWithdrawn):
+        mail_copies.require_current_map_report_inputs(db, start, source_ids=[source])
+
+
+def test_a_closed_source_asked_about_is_refused_once_it_changes(db: Any) -> None:
+    source, item, _start = _read_and_moved(db)
+    close_private_paper(db, source)
+    start = mail_copies.current_map_rights_versions(db)
+    mail_copies.require_current_map_report_inputs(
+        db, start, source_ids=[source], cleared=[source]
+    )
+    mail_copies.invalidate_items_sources(db, [item])
+    with pytest.raises(mail_copies.ReportInputsWithdrawn):
+        mail_copies.require_current_map_report_inputs(
+            db, start, source_ids=[source], cleared=[source]
+        )
 
 
 def test_reread_unheld_without_sources_does_not_wipe_communities(db: Any) -> None:

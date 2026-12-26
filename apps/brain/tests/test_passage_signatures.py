@@ -487,6 +487,46 @@ def test_word_search_in_a_small_function_looks_inside_the_function(
     assert found == [_chunk(db, inside)]
 
 
+def test_the_word_search_reuses_the_permitted_texts_of_the_passage_search(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: listing a department's texts once must give the same word matches."""
+    small, large = _seed_functions(db).values()
+    inside = [
+        _passage(db, f"Deposit rule number {n} of the small function.", f"held-in-{n}", n / 10)
+        for n in range(3)
+    ]
+    outside = _passage(db, "Deposit note of another function.", "held-out", 0.0)
+    for source_id, function_id in [*((i, small) for i in inside), (outside, large)]:
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight) VALUES (%s, %s, 0.9)",
+            (_chunk(db, source_id), function_id),
+        )
+    db.commit()
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+    built: list[list[str] | None] = []
+    plain = passage_index.matching
+
+    def matching(*args: Any, **kwargs: Any) -> tuple[str, list[Any]]:
+        built.append(kwargs.get("held"))
+        return plain(*args, **kwargs)
+
+    def select() -> list[tuple[str, tuple[str, ...]]]:
+        chunks = A._select_chunks(_direction(0.0), [], False, [small], "deposit rule")
+        return [(c["source_id"], tuple(c["arms"])) for c in chunks]
+
+    monkeypatch.setattr(passage_index, "matching", matching)
+    shared = select()
+    reused = list(built)
+    monkeypatch.setattr(
+        passage_index, "matching", lambda *a, **k: plain(*a, **{**k, "held": None})
+    )
+
+    assert select() == shared
+    assert reused and all(held for held in reused)
+    assert outside not in {source for source, _ in shared}
+
+
 def test_a_failed_signature_lookup_loses_only_its_own_arm(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

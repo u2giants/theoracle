@@ -18,9 +18,13 @@ from test_communities import (
 from test_project import _seed_approval_map
 
 from brain.graph import communities as communities_mod
-from brain.graph.communities import compose_fallbacks, run_communities
+from brain.graph.communities import (
+    compose_fallbacks,
+    prune_old_versions,
+    run_communities,
+)
 from brain.graph.project import run_project
-from brain.intake import mail_copies
+from brain.intake import mail_copies, report_check
 from brain.intake.retract import retract_or_delete_source_data
 from brain.resolve import resolve as resolve_mod
 from brain.translate import translations_for, upsert_translation
@@ -373,3 +377,75 @@ def test_a_report_and_its_questions_are_saved_together(
         run_communities()
     db.commit()
     assert db.execute("SELECT count(*) FROM cmap.open_question").fetchone()[0] == 1
+
+
+def test_a_stand_in_repeats_no_decision_the_private_check_refuses(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q126: recorded decisions are asked about where the stand-in is composed."""
+    seen: list[str] = []
+
+    def refuse(texts: list[str], **kw: Any) -> set[int]:
+        seen.extend(texts)
+        return {n for n, text in enumerate(texts) if "let go" in text}
+
+    monkeypatch.setattr(report_check, "private_texts", refuse)
+    function_id = str(
+        db.execute(
+            "INSERT INTO cmap.function (key, name) VALUES ('x', 'X') RETURNING id"
+        ).fetchone()[0]
+    )
+    source = _source(db, "decisions")
+    _decision(db, function_id, source, "Ship the autumn line early")
+    _decision(db, function_id, _source(db, "staffing"), "Chris was let go")
+    db.execute(
+        "INSERT INTO cmap.community (id, level, function_id, entity_ids, graph_version) "
+        "VALUES (%s, 1, %s, '{}', 1)",
+        (function_id, function_id),
+    )
+    db.commit()
+    compose_fallbacks(db)
+    db.commit()
+
+    md = db.execute(
+        "SELECT report_md FROM cmap.community WHERE id = %s", (function_id,)
+    ).fetchone()[0]
+    assert seen and "autumn line" in md and "let go" not in md
+
+
+def test_the_newest_text_of_a_department_and_the_company_is_not_pruned(db: Any) -> None:
+    """#1921: kept until a newer one has text, and a withdrawal still reaches it."""
+    source = _source(db, "old")
+    function_id = str(
+        db.execute(
+            "INSERT INTO cmap.function (key, name) VALUES ('y', 'Y') RETURNING id"
+        ).fetchone()[0]
+    )
+
+    def row(level: int, version: int, text: str | None, function: str | None) -> str:
+        return str(
+            db.execute(
+                "INSERT INTO cmap.community (level, function_id, title, report_md, "
+                "findings, entity_ids, graph_version, source_ids) "
+                "VALUES (%s, %s, 't', %s, '[]', '{}', %s, %s::uuid[]) RETURNING id",
+                (level, function, text, version, [source]),
+            ).fetchone()[0]
+        )
+
+    department = row(1, 1, "# Y", function_id)
+    older_company = row(2, 1, "# old", None)
+    company = row(2, 2, "# company", None)
+    row(2, 9, None, None)  # a newer one with no text takes nothing away
+    topic = row(0, 1, "# topic", function_id)
+    db.commit()
+
+    prune_old_versions(db, 9, [])
+    db.commit()
+    left = {str(r[0]) for r in db.execute("SELECT id FROM cmap.community").fetchall()}
+    assert {department, company} <= left and not {older_company, topic} & left
+
+    retract_or_delete_source_data(db, [source])
+    db.commit()
+    assert db.execute(
+        "SELECT report_md FROM cmap.community WHERE id = %s", (department,)
+    ).fetchone() in (None, (None,))

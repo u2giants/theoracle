@@ -1841,40 +1841,68 @@ def _select_entities(
         # #1920: the full-vector index reads tens of thousands of pages per
         # question. The binary index is about 20x smaller and picks candidates;
         # the exact cosine distance then ranks them.
-        pool_scope = scope
-        if scope_params and _bounded_rows(
-            conn,
-            "entity_scope",
-            "SELECT 1 FROM cmap.entity_function WHERE function_id = ANY(%s::uuid[]) "
-            "AND weight >= %s OFFSET %s LIMIT 1",
-            [*scope_params, LARGE_ENTITY_SCOPE - 1],
-            deadline=deadline,
-            strategies=strategies,
-        ):
-            # IS TRUE keeps this a hashed test on the vector index's own rows.
-            pool_scope = (
-                " AND (e.id IN (SELECT ef.entity_id FROM cmap.entity_function ef "
-                "WHERE ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)) IS TRUE"
-            )
-        pool_ids = [
-            str(row[0])
-            for row in _bounded_rows(
+        if entity_vector.signatures_ready(conn):
+            # Passed as bits, so no plan works them out again for every row.
+            signature = "".join("1" if value > 0 else "0" for value in vector)
+            # #1920: every signature is ranked exactly. The index walk below
+            # read about 20,000 pages and took 2 to 22 seconds.
+            signed_scope = ""
+            if scope_params:
+                # IS TRUE keeps this a hashed test on one pass over the table.
+                signed_scope = (
+                    " WHERE (s.entity_id IN (SELECT ef.entity_id "
+                    "FROM cmap.entity_function ef "
+                    "WHERE ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)) IS TRUE"
+                )
+            pool_ids = [
+                str(row[0])
+                for row in _bounded_rows(
+                    conn,
+                    "entity_nearest",
+                    "SELECT s.entity_id::text FROM cmap.entity_signature s"
+                    + signed_scope
+                    + " ORDER BY s.bits <~> %s::bit(1024), s.entity_id LIMIT %s",
+                    [*scope_params, signature, ENTITY_CANDIDATE_POOL],
+                    deadline=deadline,
+                    strategies=strategies,
+                    timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
+                )
+            ]
+        else:
+            pool_scope = scope
+            if scope_params and _bounded_rows(
                 conn,
-                "entity_nearest",
-                "SELECT e.id::text FROM cmap.entity e WHERE e.embedding IS NOT NULL"
-                + pool_scope
-                + " ORDER BY binary_quantize(e.embedding)::bit(1024) "
-                "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
-                [*scope_params, vec, ENTITY_CANDIDATE_POOL],
+                "entity_scope",
+                "SELECT 1 FROM cmap.entity_function WHERE function_id = ANY(%s::uuid[]) "
+                "AND weight >= %s OFFSET %s LIMIT 1",
+                [*scope_params, LARGE_ENTITY_SCOPE - 1],
                 deadline=deadline,
                 strategies=strategies,
-                timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
-                setup=(
-                    "SET LOCAL hnsw.iterative_scan = relaxed_order",
-                    "SET LOCAL hnsw.ef_search = 1000",
-                ),
-            )
-        ]
+            ):
+                # IS TRUE keeps this a hashed test on the vector index's own rows.
+                pool_scope = (
+                    " AND (e.id IN (SELECT ef.entity_id FROM cmap.entity_function ef "
+                    "WHERE ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)) IS TRUE"
+                )
+            pool_ids = [
+                str(row[0])
+                for row in _bounded_rows(
+                    conn,
+                    "entity_nearest",
+                    "SELECT e.id::text FROM cmap.entity e WHERE e.embedding IS NOT NULL"
+                    + pool_scope
+                    + " ORDER BY binary_quantize(e.embedding)::bit(1024) "
+                    "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
+                    [*scope_params, vec, ENTITY_CANDIDATE_POOL],
+                    deadline=deadline,
+                    strategies=strategies,
+                    timeout_ms=NEAREST_ENTITY_TIMEOUT_MS,
+                    setup=(
+                        "SET LOCAL hnsw.iterative_scan = relaxed_order",
+                        "SET LOCAL hnsw.ef_search = 1000",
+                    ),
+                )
+            ]
         rows: list[Any] = []
         if pool_ids:
             rows = _bounded_rows(
@@ -2710,6 +2738,7 @@ def _lexical_arms(
     by_key: bool = False,
     by_text: list[float] | None = None,
     scoped: bool = False,
+    held: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
 
@@ -2725,7 +2754,8 @@ def _lexical_arms(
     compared, never walked to through the vector index. With ``by_text``
     (the question's vector), English words are looked for among the closest
     passage texts instead of by walking the vector index (#1920); ``scoped``
-    says ``where`` limits them to some functions.
+    says ``where`` limits them to some functions, and ``held`` is the closest
+    permitted texts if the passage search already built them.
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -2794,6 +2824,7 @@ def _lexical_arms(
                     where=where,
                     params=params,
                     scoped=scoped,
+                    held=held,
                     deadline=deadline,
                     strategies=strategies,
                 )
@@ -2848,6 +2879,7 @@ def _ids_by_text(
     where: str,
     params: list[Any],
     scoped: bool,
+    held: list[str] | None,
     deadline: float | None,
     strategies: list[str] | None,
 ) -> list[str]:
@@ -2870,6 +2902,7 @@ def _ids_by_text(
         where_params=params,
         scoped=scoped,
         limit=LEXICAL_CANDIDATE_POOL,
+        held=held,
     )
     found = _bounded_rows(
         conn,
@@ -3425,6 +3458,9 @@ def _select_chunks(
             and passage_index.ready(conn)
         )
         also_in: dict[str, list[dict[str, str]]] = {}
+        # #1920: a department's closest permitted texts take seconds to list.
+        # The passage search builds them once; the word search reuses them.
+        held: list[str] = []
         arm_rows: dict[str, list[Any]] = {}
 
         def run(name: str, sql: str, params: list[Any]) -> None:
@@ -3440,6 +3476,7 @@ def _select_chunks(
                     scoped=function_ids is not None,
                     floor=SIMILARITY_FLOOR,
                     limit=CHUNKS_UNRESTRICTED,
+                    held=held,
                 )
                 also_in.update(others)
             elif name == "passages_linked":
@@ -3468,6 +3505,7 @@ def _select_chunks(
                 strategies=strategies,
                 by_text=vector if by_text else None,
                 scoped=function_ids is not None,
+                held=held,
             )
 
         def by_title() -> None:
@@ -4517,57 +4555,57 @@ def _local_answer(
     with _timed("embed"):
         vector = embed_texts([question], settings, usage)[0]
     strategies: list[str] = []
-    with _timed("entities"):
-        # #768: the whole stage, pool wait included, has a hard cap.
-        entity_strategies: list[str] = []
-        entity_future = _ARM_POOL.submit(
-            contextvars.copy_context().run,
-            lambda: _select_entities(
-                question, vector, include_history, function_ids, entity_strategies
-            ),
-        )
-        try:
-            entities = entity_future.result(timeout=ENTITY_STAGE_TIMEOUT_S)
-            strategies.extend(entity_strategies)
-        except FuturesTimeout:
-            logger.warning(
-                "answer stage entities timed out after %.0fs; answering without them",
-                ENTITY_STAGE_TIMEOUT_S,
-            )
-            strategies.append("skipped_entities_timeout")
-            entities = []
-    # #768: arms that need only the question start now and run in parallel
-    # with graph, chunks and each other, instead of one after another.
-    early = {
-        "item_trace": _prefetch(lambda: item_trace_items(question)),
-        "clickup_duration": _prefetch(lambda: _measured_items(question)),
-        "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
-        "decisions": _prefetch(
-            lambda: _select_decisions(vector, function_ids, include_history, settings)
-        ),
-        "function_reports": _prefetch(
-            lambda: _function_report_items(
-                prioritized_report_ids or function_ids,
-                include_history,
-                level=1,
-                prioritize=prioritized_report_ids is not None,
-            )
-        ),
-    }
-    if with_company_report:
-        early["company_report"] = _prefetch(
-            lambda: _function_report_items(None, include_history, level=2)
-        )
-    if is_journey_question(question):
-        early["journey"] = _prefetch(journey_items)
     retrieval = _ChunkRetrieval()
     # #1920: the passage searches that need only the question start now and run
-    # beside the graph step.
+    # beside the entity and graph steps.
     with _SearchBeside(
         lambda graph: _search_beside(
             graph, vector, include_history, function_ids, question, strategies, retrieval
         )
     ) as beside:
+        with _timed("entities"):
+            # #768: the whole stage, pool wait included, has a hard cap.
+            entity_strategies: list[str] = []
+            entity_future = _ARM_POOL.submit(
+                contextvars.copy_context().run,
+                lambda: _select_entities(
+                    question, vector, include_history, function_ids, entity_strategies
+                ),
+            )
+            try:
+                entities = entity_future.result(timeout=ENTITY_STAGE_TIMEOUT_S)
+                strategies.extend(entity_strategies)
+            except FuturesTimeout:
+                logger.warning(
+                    "answer stage entities timed out after %.0fs; answering without them",
+                    ENTITY_STAGE_TIMEOUT_S,
+                )
+                strategies.append("skipped_entities_timeout")
+                entities = []
+        # #768: arms that need only the question start now and run in parallel
+        # with graph, chunks and each other, instead of one after another.
+        early = {
+            "item_trace": _prefetch(lambda: item_trace_items(question)),
+            "clickup_duration": _prefetch(lambda: _measured_items(question)),
+            "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
+            "decisions": _prefetch(
+                lambda: _select_decisions(vector, function_ids, include_history, settings)
+            ),
+            "function_reports": _prefetch(
+                lambda: _function_report_items(
+                    prioritized_report_ids or function_ids,
+                    include_history,
+                    level=1,
+                    prioritize=prioritized_report_ids is not None,
+                )
+            ),
+        }
+        if with_company_report:
+            early["company_report"] = _prefetch(
+                lambda: _function_report_items(None, include_history, level=2)
+            )
+        if is_journey_question(question):
+            early["journey"] = _prefetch(journey_items)
         # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
         nodes, edges = _optional(
             "graph_context",

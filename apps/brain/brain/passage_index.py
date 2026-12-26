@@ -21,6 +21,7 @@ from typing import Any
 
 import psycopg
 
+from brain import entity_vector
 from brain.config import get_settings
 from brain.db import get_pool
 
@@ -134,6 +135,7 @@ def keep_signatures_cached() -> None:
         conn.execute(
             "SELECT count(*) FROM cmap.passage_signature WHERE bit_count(bits) >= 0"
         ).fetchone()
+        entity_vector.keep_signatures_cached(conn)
 
 
 def ready(conn: Any) -> bool:
@@ -197,6 +199,7 @@ def matching(
     where_params: list[Any],
     scoped: bool,
     limit: int,
+    held: list[str] | None = None,
 ) -> tuple[str, list[Any]]:
     """One permitted passage per distinct text holding the words, nearest first.
 
@@ -204,9 +207,18 @@ def matching(
     ``limit`` rows means the words must be searched for on their own. With
     ``scoped`` they are the closest among the texts ``where`` permits: a
     function may hold 1% of the texts, so the closest of all would miss it.
+    ``held`` is that list when this question's ``search`` already built it; the
+    passage returned is still tested against ``where``.
     """
     closest, params = _CLOSEST_SQL, _closest_params(vector, vec)
-    if scoped:
+    if held:
+        closest = (
+            "SELECT v.key, v.embedding <=> %s::halfvec(1024) AS distance "
+            "FROM cmap.passage_vector v WHERE v.key = ANY(%s::uuid[]) "
+            "ORDER BY distance, v.key"
+        )
+        params = [vec, held]
+    elif scoped:
         closest = (
             f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{where}), "
             "picked AS MATERIALIZED (SELECT g.key FROM cmap.passage_signature g "
@@ -240,13 +252,15 @@ def search(
     scoped: bool,
     floor: float,
     limit: int,
+    held: list[str] | None = None,
 ) -> tuple[list[Any], dict[str, list[dict[str, str]]]]:
     """The closest permitted passages, one per distinct text.
 
     ``columns``, ``where`` and ``where_params`` are the ones every passage
     search uses; ``run`` executes one statement within the question's time.
     Returns the rows and, per passage id, the other sources holding the same
-    text that the person may see.
+    text that the person may see. With ``scoped``, ``held`` receives the closest
+    permitted texts, for ``matching`` in the same question.
     """
     bits = "".join("1" if value > 0 else "0" for value in vector)
     if scoped:
@@ -260,6 +274,8 @@ def search(
             "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s",
             [*where_params, bits, CANDIDATES],
         )
+        if held is not None:
+            held.extend(str(row[0]) for row in candidates)
     else:
         # No ORDER BY outside: the lateral lookup walks ``near`` in its order and
         # stops at enough, instead of checking all of it and sorting.

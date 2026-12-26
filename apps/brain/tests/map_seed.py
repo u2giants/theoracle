@@ -46,6 +46,7 @@ from brain.graph.communities import (  # noqa: E402
     run_communities,  # noqa: E402
 )
 from brain.graph.project import run_project  # noqa: E402
+from brain.intake import report_check  # noqa: E402
 from brain.resolve import resolve as resolve_mod  # noqa: E402
 from brain.resolve.resolve import run_resolve  # noqa: E402
 
@@ -174,6 +175,8 @@ def seed_map(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     )
     db.commit()
     monkeypatch.setattr(resolve_mod, "_post_chat", MapReports())
+    # No private-talk model here; the check has its own tests.
+    monkeypatch.setattr(report_check, "private_texts", lambda texts, **kw: set())
     run_communities()
     jessica = db.execute(
         "SELECT id, canonical_name FROM cmap.entity WHERE canonical_name ILIKE '%%jessica%%' "
