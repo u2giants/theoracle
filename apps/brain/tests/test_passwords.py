@@ -506,6 +506,9 @@ def test_a_password_shaped_like_an_item_number_still_goes(
         ("QQ1Q234-567890123-QQQ-Q", True),
         ("44QQ1Q10-12345678-QQ-Q", True),
         ("QQQ64-1234-QQQQQ-Q", True),
+        ("QQQQQQ20-QQQQQQQQQQQQ-123456", True),
+        ("QQ-QQQQQQQQ-123456", True),
+        ("Sunny-Garden-123456", False),
         ("SUMMER-2026", False),  # no digit before the dash: more likely a password
         ("Summer1-2026", False),
         ("QQQ1-12", False),

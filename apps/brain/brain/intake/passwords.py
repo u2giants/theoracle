@@ -56,11 +56,12 @@ _SHAPE = re.compile(
 _HAS_DIGIT = re.compile(r"\S*\d\S*")
 # An item number (AB12CDEF01), a DesignFlow price or RFQ code (letters and digits
 # mixed, a dash, digits: ABCD1-23456, AB1C2DE-3456-ABCD-A) or a licensor's
-# submission number (ABCDEF-12345AB-20260102-123456).
+# submission number (ABCDEF-12345AB-20260102-123456, ABCDEF20-ABCDEF-123456).
 _ITEM_CODE = re.compile(
     r"[A-Z]{2}[A-Z0-9]{6,8}\d{2}[A-Z]?(-[A-Z]{2})?"
     r"|(?=[A-Z]*\d)(?=\d*[A-Z])[A-Z0-9]{4,10}-\d{3,14}(-[A-Z]{2,6}(-[A-Z])?)?"
     r"|[A-Z]{3,10}-\d{5}[A-Z]{2}-\d{8}-\d{6}"
+    r"|[A-Z0-9]{2,8}-[A-Z]{3,12}-\d{5,6}"
 )
 # Order numbers and barcodes; a login code can look the same.
 _ORDER_NUMBER = re.compile(r"\d{7}|\d{12}|\d[A-Z]{2}[A-Z0-9]{3}")

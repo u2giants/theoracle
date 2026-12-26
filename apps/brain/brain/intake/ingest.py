@@ -645,6 +645,29 @@ def _next_audience(
     return given
 
 
+def _lost_its_text(conn: Any, source_id: str, data: bytes) -> bool:
+    """Whether a value was taken out of a stored version that ``data`` still holds.
+
+    ``_clean_versions`` changes the passages and the file, but the version keeps the
+    hash of its first text. Once a number wrongly taken for a password is put back,
+    the conversation has that hash again (#520).
+    """
+    row = conn.execute(
+        "SELECT storage_path FROM cmap.source s WHERE id = %s AND EXISTS (SELECT 1 "
+        "FROM cmap.chunk c WHERE c.source_id = s.id AND strpos(c.text, %s) > 0)",
+        (source_id, PASSWORD_REMOVED),
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        stored = storage_mod.get_storage().download(row[0])
+    except storage_mod.StorageError as exc:
+        if exc.status == 404:
+            return False
+        raise
+    return json.loads(stored) != json.loads(data)
+
+
 def store_version(
     conn: Any,
     data: bytes,
@@ -780,25 +803,33 @@ def ingest_thread(
             "FROM cmap.source WHERE sha256 = %s",
             (sha,),
         ).fetchone()
-        if existing is None or existing[4] is None:
+        if existing is None:
             break
-        # Item retraction timestamps the item and its source versions in the
-        # same transaction. Only a version in this thread's history that was
-        # retracted by such an operation may give way to a clean reassembly.
-        item_retraction = conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM cmap.intake_item "
-            "WHERE origin = %s AND thread_key = %s AND ("
-            "(suppress_recollect AND retracted_at = %s) OR "
-            "withdrawal_evidence->'restored_retractions' @> jsonb_build_array(%s::timestamptz)))",
-            (origin, key, existing[4], existing[4]),
-        ).fetchone()[0]
-        shared = not item_retraction and _hidden_by_shared_text(
-            conn, origin, key, existing[0], existing[4]
-        )
-        if not (item_retraction or shared) or existing[0] not in thread_source_ids(
-            conn, origin, key
-        ):
-            return "retracted", 0
+        shared = False
+        if existing[4] is None:
+            if origin not in ("email", "teams_chat") or not _lost_its_text(
+                conn, existing[0], data
+            ):
+                break
+        else:
+            # Item retraction timestamps the item and its source versions in the
+            # same transaction. Only a version in this thread's history that was
+            # retracted by such an operation may give way to a clean reassembly.
+            item_retraction = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM cmap.intake_item "
+                "WHERE origin = %s AND thread_key = %s AND ("
+                "(suppress_recollect AND retracted_at = %s) OR "
+                "withdrawal_evidence->'restored_retractions' "
+                "@> jsonb_build_array(%s::timestamptz)))",
+                (origin, key, existing[4], existing[4]),
+            ).fetchone()[0]
+            shared = not item_retraction and _hidden_by_shared_text(
+                conn, origin, key, existing[0], existing[4]
+            )
+            if not (item_retraction or shared) or existing[0] not in thread_source_ids(
+                conn, origin, key
+            ):
+                return "retracted", 0
         # Distinguish the new payload without erasing the previous version or
         # changing any turn. A retry derives the same hash and reuses it.
         data = json.dumps(
