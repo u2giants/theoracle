@@ -2225,6 +2225,13 @@ def _store(
         ),
     ).fetchone()
     community_id = str(row[0])
+    if row_id is not None:
+        # Only translations supplied by this write still describe the report.
+        conn.execute(
+            "DELETE FROM cmap.translation WHERE kind = 'community' AND ref_id = %s "
+            "AND lang = 'zh-CN' AND field IN ('title', 'summary')",
+            (community_id,),
+        )
     translations = [
         ("title", "en", canonical["title"]),
         ("summary", "en", canonical["summary"]),
@@ -3605,15 +3612,16 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cluster["row_id"] = previous["row_id"]
                 # Never carry text forward without all its original sources.
                 prior_sources = previous["source_ids"]
-                covered = prior_sources is not None and prior_sources.issubset(
-                    cluster["source_ids"]
+                covered = (
+                    not previous["rewrite"]
+                    and prior_sources is not None
+                    and prior_sources.issubset(cluster["source_ids"])
                 )
                 cluster["title_override"] = (
                     (previous["title"] or None) if covered else None
                 )
                 cluster["reuse"] = (
                     covered
-                    and not previous["rewrite"]
                     and not previous["incomplete"]
                     and bool(previous["title"])
                     and previous["content_hash"] == cluster["content_hash"]

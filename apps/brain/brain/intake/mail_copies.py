@@ -490,8 +490,9 @@ def keep_replaced_reports(
 ) -> None:
     """A replaced source's reports keep their text and wait to be rewritten (#1921).
 
-    They cite the new copy, so withdrawing it blanks them, and remember the old
-    one, so erasing that still does. A report with unknown lineage is blanked.
+    Track the new copy for withdrawal and the old one for erasure. Keep each
+    finding's original citations until a rewrite establishes new support.
+    A report with unknown lineage is blanked.
     A report waiting for the private-line check follows too: naming a withdrawn
     source, it could never come back (#520). ``only`` limits this to one report
     on the map.
@@ -504,12 +505,11 @@ def keep_replaced_reports(
             "source_ids = array_append(array_remove(array_remove("
             "source_ids, %(new)s::uuid), %(old)s::uuid), %(new)s::uuid), "
             "rewrite_sources = ARRAY(SELECT DISTINCT x FROM unnest("
-            "COALESCE(rewrite_sources, '{}') || ARRAY[%(old)s, %(new)s]::uuid[]) x), "
-            "findings = replace(findings::text, %(old_id)s, %(new_id)s)::jsonb "
+            "COALESCE(rewrite_sources, '{}') || ARRAY[%(old)s, %(new)s]::uuid[]) x) "
             "WHERE source_ids IS NOT NULL AND (%(old)s::uuid = ANY(source_ids) "
             "OR %(old)s::uuid = ANY(rewrite_sources)) "
             "AND (%(only)s::uuid IS NULL OR id = %(only)s::uuid)",
-            {"old": old, "new": new, "old_id": old, "new_id": new, "only": only},
+            {"old": old, "new": new, "only": only},
         )
         if only is not None:
             continue
@@ -521,7 +521,6 @@ def keep_replaced_reports(
             "source_ids, %(new)s::uuid), %(old)s::uuid), %(new)s::uuid), "
             "rewrite_sources = ARRAY(SELECT DISTINCT x FROM unnest("
             "COALESCE(rewrite_sources, '{}') || ARRAY[%(old)s, %(new)s]::uuid[]) x), "
-            "findings = replace(findings::text, %(old_id)s, %(new_id)s)::jsonb, "
             "replaced = CASE WHEN %(old_id)s IN (SELECT value FROM jsonb_each_text(replaced)) "
             "THEN replaced || jsonb_build_object(%(old_id)s::text, %(new_id)s::text) "
             "ELSE replaced END "

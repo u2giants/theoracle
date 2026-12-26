@@ -39,6 +39,7 @@ from brain.intake.retract import (
     retract_or_delete_source_data,
 )
 from brain.resolve.resolve import _drop_unrewritable, run_resolve
+from brain.translate import upsert_translation
 from brain.visibility import _set_visibility, replaced_visible_sql
 
 TEXT = "KEPT-SENTENCE"
@@ -74,7 +75,7 @@ def test_a_replaced_source_keeps_the_report_and_marks_it(db: Any) -> None:
     report_md, sources, waiting, finding = _row(db, report)
     assert TEXT in report_md
     assert sources == [new] and sorted(waiting) == sorted([old, new])
-    assert finding == [new]
+    assert finding == [old]
 
 
 @pytest.mark.parametrize(
@@ -130,7 +131,8 @@ def test_replaced_twice_the_mark_follows_the_newest_copy(db: Any) -> None:
     newest = _source(db, "newest copy")
     _replace(db, old, new)
     _replace(db, new, newest)
-    report_md, sources, waiting, _finding = _row(db, report)
+    report_md, sources, waiting, finding = _row(db, report)
+    assert finding == [old]
     assert TEXT in report_md and sources == [newest]
     assert sorted(waiting) == sorted([old, new, newest])
     retract_or_delete_source_data(db, [newest])
@@ -197,6 +199,30 @@ def test_the_build_sweep_keeps_the_mark_until_the_new_copy_goes(db: Any) -> None
     assert _row(db, report)[0] is None
 
 
+def test_marked_topic_refreshes_title_and_translations_with_same_sources(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_departments(db)
+    fake = _fake(monkeypatch)
+    run_communities()
+    topic = db.execute(
+        "UPDATE cmap.community SET rewrite_sources = source_ids "
+        "WHERE level = 0 AND cardinality(source_ids) > 0 RETURNING id::text"
+    ).fetchone()[0]
+    for field in ("title", "summary"):
+        upsert_translation("community", topic, field, "zh-CN", "旧内容", conn=db)
+    db.commit()
+    fake.title = "Revised approval process"
+    run_communities()
+    assert db.execute(
+        "SELECT title, rewrite_sources FROM cmap.community WHERE id = %s", (topic,)
+    ).fetchone() == (fake.title, None)
+    assert not db.execute(
+        "SELECT 1 FROM cmap.translation WHERE kind = 'community' "
+        "AND ref_id = %s AND lang = 'zh-CN'", (topic,)
+    ).fetchone()
+
+
 def test_the_next_build_rewrites_a_marked_report(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
@@ -236,6 +262,8 @@ def test_a_replaced_source_keeps_descriptions_until_rewritten(
     frontier_env,  # noqa: F811
 ) -> None:
     old, ids = _described_pair(db, monkeypatch)
+    for eid in ids:
+        upsert_translation("entity", eid, "description", "zh-CN", "旧内容", conn=db)
     new = _seed_text(db, "artwork log and swatch book, revised", "new-1921")
     _replace(db, old, new)
     assert _texts(db) == ["old", "old"]
@@ -258,6 +286,10 @@ def test_a_replaced_source_keeps_descriptions_until_rewritten(
     assert len(rows) == 2, "no mark is left"
     assert rows["Swatch Book"] is None, "nothing left to rewrite it from"
     assert rows["Artwork Log"] not in (None, "old")
+    assert not db.execute(
+        "SELECT 1 FROM cmap.translation WHERE kind = 'entity' "
+        "AND ref_id = ANY(%s::uuid[]) AND lang = 'zh-CN'", (ids,)
+    ).fetchone()
 
 
 def test_a_kept_description_waits_while_the_new_copy_has_no_text(
