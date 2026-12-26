@@ -754,6 +754,10 @@ def test_missing_query_respects_sql_limit_and_null_parent_ids(
     """#2668: grouped _MISSING ignores JSON null parent_comment_id and pushes SQL LIMIT."""
     from brain.intake import clickup_replies
 
+    db.execute("DELETE FROM cmap.intake_item WHERE origin = 'clickup'")
+    db.execute("DELETE FROM cmap.intake_thread WHERE origin = 'clickup'")
+    db.commit()
+
     # t_older: oldest, 2 expected vs 1 live -> 1st
     clickup.store_task(
         db,
