@@ -10,14 +10,20 @@ question still finds the text. It is linked once its name is known:
 * a third mention, or one outside email, is not marked and is linked as usual;
 * the next run then links the waiting ones by name (``_link_waiting_names``).
 
+A short bare number waits too, however often it occurs (``set_numbers_aside``). Of
+50 such entries read on 2026-12-26, 35 mixed meanings: a price, a store number and
+a pull request under one number.
+
 "No mention is unlinked" therefore never holds: ask ``MENTION_DUE`` instead.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from brain.db import get_pool
+from brain.extract.tables import noted_as_order_or_item
 
 # Conditions on ``cmap.mention m``; one of them holds for every unlinked mention.
 MENTION_DUE = "m.entity_id IS NULL AND m.waits_since IS NULL"
@@ -35,6 +41,19 @@ SOURCE_OPEN = (
 RARE_BELOW = 3
 # A customer mentioned once still matters.
 NEVER_WAIT_TYPES = ("Person", "Customer", "Vendor", "Licensor")
+NUMBER_TYPES = ("Artifact", "Product")
+NUMBER_DIGITS = 4
+# Only digits, separators, signs and quote marks; a letter makes it a name.
+_BARE_NUMBER = re.compile(r"\W*\d[\d\s.,/$%#:'\"\u2018-\u201d\u2032\u2033-]*\W*")
+_WHOLE_NUMBER = re.compile(r"#?\s*(\d+)")
+# What a fact must say right before the number. Left out on purpose: "invoice" (an
+# invoice and a sales order of one customer can have the same number) and "item"
+# (a place in a list).
+_NUMBER_OF = (
+    r"(?<!\w)(?:p\.?o\.?|purchase order|sales order|container size)"
+    r"(?:\s(?:no\.?|number))?[\s:#]*"
+)
+_FACTS_AT_ONCE = 1000
 _INDEXES = ("mention_due_chunk_idx", "mention_waiting_name_idx")
 
 
@@ -97,6 +116,69 @@ def set_rare_aside(mentions: list[tuple[str, str, str]]) -> set[str]:
         ).fetchall()
         conn.commit()
     return {str(row[0]) for row in marked}
+
+
+def is_short_number(entity_type: str, surface: str) -> bool:
+    """Whether a name is only a number of up to four digits, signs aside."""
+    return (
+        entity_type in NUMBER_TYPES
+        and sum(char.isdigit() for char in surface) <= NUMBER_DIGITS
+        and _BARE_NUMBER.fullmatch(surface) is not None
+    )
+
+
+def _says_what(fact: str, number: str) -> bool:
+    return (
+        re.search(rf"{_NUMBER_OF}{number}(?!\w|[.,]\d)", fact, re.IGNORECASE) is not None
+    )
+
+
+def unclear_numbers(mentions: list[tuple[str, str, str, str | None]]) -> set[str]:
+    """Ids of the short bare numbers among (id, type, surface, note) to leave alone.
+
+    A number is linked when it comes from an order or item column, or when a fact
+    about that very mention calls it a PO, a sales order or a container size.
+    """
+    unclear = {
+        mid: _WHOLE_NUMBER.fullmatch(surface.strip())
+        for mid, etype, surface, note in mentions
+        if is_short_number(etype, surface) and not noted_as_order_or_item(note)
+    }
+    if not unclear or not rare_names_may_wait():
+        return set()
+    whole = sorted(mid for mid, number in unclear.items() if number)
+    clear: set[str] = set()
+    with get_pool().connection() as conn:
+        for start in range(0, len(whole), _FACTS_AT_ONCE):
+            for mid, fact in conn.execute(
+                "SELECT q.id::text, r.description FROM unnest(%s::uuid[]) AS q(id) "
+                "CROSS JOIN LATERAL ("
+                "  SELECT description FROM cmap.relation WHERE from_mention_id = q.id "
+                "  AND valid_to IS NULL AND retracted_at IS NULL "
+                "  UNION ALL "
+                "  SELECT description FROM cmap.relation WHERE to_mention_id = q.id "
+                "  AND valid_to IS NULL AND retracted_at IS NULL"
+                ") r WHERE r.description IS NOT NULL",
+                (whole[start : start + _FACTS_AT_ONCE],),
+            ).fetchall():
+                number = unclear[mid]
+                if number and _says_what(str(fact), number[1]):
+                    clear.add(mid)
+    return unclear.keys() - clear
+
+
+def set_numbers_aside(mentions: list[tuple[str, str, str, str | None]]) -> set[str]:
+    """Let the unclear numbers among the due mentions wait; return their ids."""
+    unclear = unclear_numbers(mentions)
+    if unclear:
+        with get_pool().connection() as conn:
+            conn.execute(
+                "UPDATE cmap.mention m SET waits_since = now() "
+                f"WHERE m.id = ANY(%s::uuid[]) AND {MENTION_DUE}",
+                (sorted(unclear),),
+            )
+            conn.commit()
+    return unclear
 
 
 def waiting_count() -> int:
