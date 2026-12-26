@@ -67,6 +67,11 @@ def _seed(db: Any) -> tuple[dict[str, Any], str]:
         "UPDATE cmap.process_flow SET sources = sources || %s::uuid WHERE id = %s",
         (other, flow["id"]),
     )
+    db.execute(
+        "UPDATE cmap.flow_step SET observed_person_entity_ids = ARRAY[gen_random_uuid()] "
+        "WHERE flow_id = %s AND ordinal = 2",
+        (flow["id"],),
+    )
     db.execute("UPDATE cmap.source SET read_notes = '{\"process_pass\": \"x\"}'")
     db.commit()
     return flow, other
@@ -77,6 +82,10 @@ def test_a_restricted_document_leaves_no_words_in_a_process(db: Any) -> None:
     assert still_shared(db, flow["source"])
     _set_visibility(db, flow["source"], "restricted", [], "synthetic", False)
     assert not still_shared(db, flow["source"])
+    assert db.execute(
+        "SELECT observed_person_entity_ids FROM cmap.flow_step WHERE flow_id = %s AND ordinal = 2",
+        (flow["id"],),
+    ).fetchone() == ([],)
     steps = _steps(db, flow["id"])
     # Step 1 had no other document; step 2 waits for the other one's words.
     assert steps == {2: (None, None, None, 1), 3: ("open words", None, None, 1)}
@@ -95,6 +104,10 @@ def test_a_restricted_document_leaves_no_words_in_a_process(db: Any) -> None:
 def test_closing_another_document_changes_only_its_own_step(db: Any) -> None:
     flow, other = _seed(db)
     assert forget_flow_words(db, [other]) == 1
+    assert db.execute(
+        "SELECT observed_person_entity_ids FROM cmap.flow_step WHERE flow_id = %s AND ordinal = 2",
+        (flow["id"],),
+    ).fetchone() == ([],)
     steps = _steps(db, flow["id"])
     assert set(steps) == {1, 2}
     assert steps[2][0] == "private words" and steps[2][3] == 1

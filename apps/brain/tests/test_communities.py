@@ -696,7 +696,7 @@ def test_report_findings_cite_sources(monkeypatch: pytest.MonkeyPatch, db: Any) 
     # It keeps the documents of its report that it can come from (#2342).
     assert db.execute(
         "SELECT cardinality(q.source_ids) > 0 AND EXISTS (SELECT 1 FROM cmap.community c "
-        "WHERE c.title = q.why AND c.source_ids @> q.source_ids) FROM cmap.open_question q"
+        "WHERE c.title = q.why AND c.source_ids = q.source_ids) FROM cmap.open_question q"
     ).fetchall() == [(True,)]
     company_prompt = fake.prompts[-1]
     assert "Top 10 cross-department issues" in company_prompt
@@ -2655,10 +2655,6 @@ def test_an_entity_line_names_a_document_that_mentions_it() -> None:
     assert own in line  # the true citation
     assert "22222222" not in line  # another entity's document would be a wrong one
     assert sum(own in other for other in lines) == 1  # the quotes never showed it
-    shown = communities_mod._shown_quote_sources(
-        {"member_ids": ["a", "b"]}, {"a": [row], "b": others}
-    )
-    assert own in shown  # so a question written from it is hidden with it (#2342)
 
 
 def test_a_parent_report_is_shown_which_source_stands_behind_each_finding() -> None:

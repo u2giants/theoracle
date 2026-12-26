@@ -92,17 +92,20 @@ def _screened(conn: Any, rows: list[tuple]) -> list[dict[str, Any]]:
 _TITLE_LISTS = ("expected_sources", "cited_sources", "expected_sources_cited")
 
 
-def _without_document_text(conn: Any, rows: list[tuple]) -> list[tuple]:
+def _without_document_text(conn: Any, rows: list[tuple], employee_id: str) -> list[tuple]:
     """Runs without their answers; a hidden title keeps its place in the count."""
     runs = [row[4] if isinstance(row[4], list) else json.loads(row[4]) for row in rows]
-    titles = {t for run in runs for item in run for k in _TITLE_LISTS for t in item.get(k) or []}
-    hidden = hidden_title_texts(conn, titles)
+    fields = []
     for run in runs:
         for item in run:
             item["answer_md"] = ""
-            for key in _TITLE_LISTS:
-                if key in item:
-                    item[key] = ["Withheld" if t in hidden else t for t in item[key] or []]
+            fields.extend((item, key) for key in _TITLE_LISTS if key in item)
+            for hop in item.get("hops") or []:
+                fields.extend((hop, key) for key in ("required", "retrieved", "kept") if key in hop)
+    titles = {t for obj, key in fields for t in obj[key] or []}
+    hidden = hidden_title_texts(conn, titles, employee_id=employee_id)
+    for obj, key in fields:
+        obj[key] = ["Withheld" if t in hidden else t for t in obj[key] or []]
     return [(*row[:4], run, *row[5:]) for row, run in zip(rows, runs, strict=True)]
 
 
@@ -523,7 +526,7 @@ def list_runs(
             (limit + 1,),
         ).fetchall()
         if user is not None:
-            rows = _without_document_text(conn, rows)
+            rows = _without_document_text(conn, rows, user.employee_id)
         job = conn.execute(
             "SELECT state, error, created_at FROM cmap.job WHERE kind = 'evaluate' "
             "ORDER BY created_at DESC LIMIT 1"

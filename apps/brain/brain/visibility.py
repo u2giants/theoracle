@@ -76,11 +76,11 @@ def written_from_visible_sql(
     ``source_ids`` passes: where that means "not known", check it as well.
 
     A source that only gave way to a newer copy still counts while this employee
-    may open that copy (``replaced_visible_sql``). A file not checked yet still
-    counts: the switch hides files, not stored reports.
+    may open that copy and it retains every passage used as possible input.
+    Unchecked files still count here because the switch only hides files.
     """
     vis_sql, vis_params = source_visible_sql("seen", employee_id, unchecked_files=True)
-    newer_sql, newer_params = replaced_visible_sql("used.id", employee_id)
+    newer_sql, newer_params = replaced_visible_sql("used.id", employee_id, check_text=True)
     return (
         f"NOT EXISTS (SELECT 1 FROM unnest({alias}.source_ids) used(id) WHERE NOT EXISTS ("
         f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}) "
@@ -90,7 +90,7 @@ def written_from_visible_sql(
 
 
 def replaced_visible_sql(
-    id_sql: str, employee_id: str | None = None
+    id_sql: str, employee_id: str | None = None, *, check_text: bool = False
 ) -> tuple[str, list[Any]]:
     """SQL predicate and params: the source ``id_sql`` only gave way to a newer
     copy that ``employee_id`` may open (#1921).
@@ -102,12 +102,21 @@ def replaced_visible_sql(
     newest_sql, params = source_visible_sql(
         "newest_copy", employee_id, unchecked_files=True
     )
+    # Mixed text has no passage-level provenance. A provider can reuse a file
+    # identifier after removing private lines. Compare the actual passages.
+    retained = ""
+    if check_text:
+        retained = (
+            " AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = replaced_copy.id)"
+            " AND NOT EXISTS (SELECT c.text FROM cmap.chunk c WHERE c.source_id = replaced_copy.id"
+            " EXCEPT SELECT c.text FROM cmap.chunk c WHERE c.source_id = newest_copy.id)"
+        )
     return (
         "EXISTS (SELECT 1 FROM cmap.source replaced_copy "
         "JOIN cmap.source newest_copy ON newest_copy.id = replaced_copy.replaced_by "
         f"WHERE replaced_copy.id = {id_sql} "
         "AND replaced_copy.retracted_at IS NOT NULL "
-        f"AND replaced_copy.visibility_scope = 'workspace' AND {newest_sql})",
+        f"AND replaced_copy.visibility_scope = 'workspace' AND {newest_sql}{retained})",
         params,
     )
 

@@ -122,8 +122,8 @@ def forget_flow_words(
     """Take what these sources wrote out of every process flow (#2263).
 
     A step stays only while another source backs it, or while a live message of
-    ``threads`` (origin, thread key) still says its quote. The source that then
-    stands first is read again to describe it. Returns the flows that lost
+    ``threads`` (origin, thread key) still says its quote. Surviving sources are read again
+    to rebuild assignments. Returns the flows that lost
     words; the caller commits.
     """
     ids = [str(s) for s in source_ids]
@@ -182,8 +182,8 @@ def _drop_words(
     ``still_said`` lists evidence that stays: a live message still says it.
     ``named`` flows also lose their title, trigger and outcome. The summarised
     steps mix every step, so a flow that lost words is summarised again. Returns
-    the number of those flows and the evidence now first in the steps that lost
-    theirs.
+    the number of those flows and all surviving evidence to rebuild merged
+    employee assignments.
     """
     pruned = conn.execute(
         """
@@ -210,11 +210,12 @@ def _drop_words(
             decision = CASE WHEN step.own THEN NULL ELSE s.decision END,
             typical_duration = CASE WHEN step.own THEN NULL ELSE s.typical_duration END,
             performer_entity_id = CASE WHEN step.own THEN NULL ELSE s.performer_entity_id END,
-            performer_role_entity_id =
-                CASE WHEN step.own THEN NULL ELSE s.performer_role_entity_id END,
+            -- Observations and the fallback role merge across all evidence.
+            observed_person_entity_ids = '{}',
+            performer_role_entity_id = NULL,
             system_entity_id = CASE WHEN step.own THEN NULL ELSE s.system_entity_id END
         FROM step WHERE s.id = step.step_id
-        RETURNING s.flow_id::text, step.own, step.rest[1]::text
+        RETURNING s.flow_id::text, step.rest
         """,
         (source_ids, source_ids, still_said, flow_ids),
     ).fetchall()
@@ -234,7 +235,7 @@ def _drop_words(
         "FROM cmap.entity e WHERE e.id = f.process_entity_id AND f.id = ANY(%s::uuid[])",
         (named,),
     )
-    changed = sorted({*named, *(row[0] for row in pruned if row[1])})
+    changed = sorted({*named, *(row[0] for row in pruned)})
     conn.execute(
         "UPDATE cmap.process_flow SET version = version + 1, scope = NULL, "
         "scope_reason = NULL, main_steps = NULL, main_trigger = NULL, main_outcome = NULL, "
@@ -242,7 +243,7 @@ def _drop_words(
         "WHERE id = ANY(%s::uuid[])",
         (changed,),
     )
-    return len(changed), [row[2] for row in pruned if row[1] and row[2]]
+    return len(changed), [str(eid) for _, rest in pruned for eid in rest]
 
 
 def _live_conversations(

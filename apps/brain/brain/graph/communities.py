@@ -2715,15 +2715,6 @@ def _prepare_open_questions(
     ]
 
 
-def _shown_quote_sources(
-    cluster: dict[str, Any], quotes_by_entity: dict[str, list[tuple[Any, ...]]]
-) -> set[str]:
-    """The documents a topic's prompt shows, picked as ``_context_l0_lines`` does."""
-    rows = [q for eid in cluster["member_ids"] for q in quotes_by_entity.get(eid, ())]
-    beside = {_member_source(quotes_by_entity.get(eid, ())) for eid in cluster["member_ids"]}
-    return {item["source_id"] for item in _pick_quotes_from_rows(rows)} | (beside - {None})
-
-
 def _member_source(rows: Sequence[tuple[Any, ...]]) -> str | None:
     """One document that mentions this entity, for its line in the prompt (#2448).
 
@@ -2732,20 +2723,6 @@ def _member_source(rows: Sequence[tuple[Any, ...]]) -> str | None:
     """
     picked = _pick_quotes_from_rows(rows)
     return picked[0]["source_id"] if picked else None
-
-
-def _question_sources(
-    report: dict[str, Any], shown: Iterable[str], valid_sources: set[str]
-) -> list[str]:
-    """The documents a report's questions can come from (#2342).
-
-    Those its findings name and those its prompt showed: quotes for a topic,
-    the findings of the reports below for a department or the company. Not every
-    document of every member, thousands of them, or any withdrawal would hide
-    the question. The report itself follows those, and writing it again
-    replaces its questions.
-    """
-    return sorted((_cited(report.get("findings")) | set(shown)) & valid_sources)
 
 
 def _insert_open_questions(
@@ -2757,7 +2734,8 @@ def _insert_open_questions(
 ) -> int:
     """Write one report's prepared questions; the caller commits.
 
-    ``source_ids`` (``_question_sources``) decide who is shown a question.
+    Keep the report's full inputs. Descriptions, disagreements and child
+    summaries can inform a question even when no finding cites them.
     """
     for question, verdict in questions:
         conn.execute(
@@ -3976,9 +3954,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     conn,
                     report,
                     cluster["member_ids"],
-                    _question_sources(
-                        report, _shown_quote_sources(cluster, quotes_by_entity), valid_sources
-                    ),
+                    cluster["source_ids"],
                     questions,
                 )
                 # One commit per report and its questions: a withdrawn source or
@@ -4235,9 +4211,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 conn,
                 report,
                 member_ids,
-                _question_sources(
-                    report, (sid for c in available for sid in c["source_ids"]), valid_sources
-                ),
+                l1_source_ids,
                 frontier,
                 cfg,
                 seen_questions,
@@ -4475,11 +4449,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         conn,
                         company,
                         entity_ids,
-                        _question_sources(
-                            company,
-                            (sid for c in company_inputs for sid in c["source_ids"]),
-                            valid_sources,
-                        ),
+                        company_source_ids,
                         frontier,
                         cfg,
                         seen_questions,

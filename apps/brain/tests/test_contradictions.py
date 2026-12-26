@@ -1309,12 +1309,6 @@ def _source_id(db: Any, title: str) -> str:
     return str(row[0])
 
 
-def test_question_sources_are_the_findings_and_what_the_prompt_showed() -> None:
-    report = {"findings": [{"source_ids": ["a", "gone"]}, {"source_ids": ["b"]}]}
-    known = {"a", "b", "c", "member-only"}
-    assert communities._question_sources(report, ["c", "b"], known) == ["a", "b", "c"]
-
-
 def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None:
     person, note = _seed_conflict(db)
     guide = _source_id(db, "Open approval guide")
@@ -1345,15 +1339,20 @@ def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None
     db.commit()
     for _ in range(2):
         run_sql(SQL_DIR / "136_report_question_sources.sql")
+        run_sql(SQL_DIR / "166_report_question_inputs.sql")
     stored = dict(
         db.execute("SELECT question, source_ids::text[] FROM cmap.open_question").fetchall()
     )
     db.commit()
     assert stored == {
-        "Known?": [guide], "Two reports?": [], "Gone?": [], "Closed?": [], "Moved?": None,
+        "Known?": sorted([guide, note]), "Two reports?": [], "Gone?": [], "Closed?": [], "Moved?": None,
         "Conflict?": None,
     }
     assert set(_shown(db, EMPLOYEE_ID, person)) == {"Known?", "Moved?"}
+
+    _narrow(db, note, "restricted", [ADMIN_ID])
+    assert "Known?" not in _shown(db, EMPLOYEE_ID, person)
+    assert "Known?" in _shown(db, ADMIN_ID, person)
 
     # An answered question that was reopened later, without a list (148).
     for question, state in (("Reopened?", "open"), ("Answered?", "answered")):
@@ -1490,9 +1489,17 @@ def test_a_file_replaced_by_a_newer_copy_does_not_hide_a_question(db: Any) -> No
 
     assert not shown()  # withdrawn, with no newer copy
     new = copy("Price list v2", gone=False)
+    for sid, text in ((old, "Removed price"), (new, "Public price")):
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, '{}', %s, 2)", (sid, text),
+        )
     db.commit()
     assert not shown()  # a live file that did not take its place changes nothing
     db.execute("UPDATE cmap.source SET replaced_by = %s WHERE id = %s", (new, old))
+    db.commit()
+    assert not shown()  # the provider kept the identifier but removed the words
+    db.execute("UPDATE cmap.chunk SET text = 'Removed price' WHERE source_id = %s", (new,))
     db.commit()
     assert shown()
     _narrow(db, new, "restricted", [ADMIN_ID])
