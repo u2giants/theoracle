@@ -378,9 +378,13 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
                 email or "passage" in records[mine] or re.search(r"\w", texts[mine].replace(secret, ""))
             )
             # Somebody asked for a login earlier, or the email says nothing else: only a
-            # number of a known kind stays.
-            asked = _WORD.search(conversation) or not re.search(
-                r"\w", _own_text(records[mine]).replace(secret, "")
+            # number of a known kind stays. So too for a message fresh from its provider:
+            # the rest of its conversation is not here, and stored text is read before
+            # the two are checked together.
+            asked = (
+                not {"raw", "passage"} & records[mine].keys()
+                or _WORD.search(conversation)
+                or not re.search(r"\w", _own_text(records[mine]).replace(secret, ""))
             )
             if not _goes(secret, lines[at], before, near, alone=alone) and (
                 not asked or _is_known_number(secret, lines[at], before)

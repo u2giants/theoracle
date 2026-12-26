@@ -601,6 +601,20 @@ def test_an_email_that_is_only_a_value_loses_it_without_a_question(marks_replies
         assert not any(value in str(rows) for value in values)
 
 
+@pytest.mark.parametrize("value", [*QUIET, PW])
+def test_a_new_message_loses_every_marked_value_of_no_known_kind(
+    marks_replies: None, value: str
+) -> None:
+    # Checked before its conversation is there: the question may stand in an earlier message.
+    text = f"try {value} please, or {PW}, for {ITEM}"
+    for message in (
+        {"uniqueBody": {"content": text}, "body": {"content": text}},
+        {"body": {"content": text}},
+    ):
+        strip_passwords([message])
+        assert value not in str(message) and PW not in str(message) and ITEM in str(message)
+
+
 def test_a_word_or_an_item_number_sent_alone_costs_no_question(asked: list[str]) -> None:
     strip_passwords(_rows("Thanks", ITEM, "7000123", "https://example.test/a1", "$12.50", "ok-ok"))
     assert not asked
