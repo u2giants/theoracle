@@ -187,8 +187,8 @@ def test_experiment_cannot_borrow_option_citations(support):
 def test_repeat_on_merged_card_reaches_survivor():
     conn = Mock()
     conn.execute.return_value.fetchone.side_effect = [("survivor",), (None,)]
-    assert not recommend._link(conn, "merged", None, ["new"], "metric")
-    assert conn.execute.call_args.args[1] == (["new"], "metric", "survivor")
+    assert not recommend._link(conn, "merged", None, ["new"], "metric", "Artwork waits")
+    assert conn.execute.call_args.args[1] == (["new"], "Artwork waits", "metric", "survivor")
 
 
 def test_follow_up_uses_saved_sources_and_abstains_without_history():
