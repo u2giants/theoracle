@@ -53,6 +53,13 @@ speaker. 66 sentences that had failed their first check, two passes for each ins
 What the rewriter keeps, the quote does not support, so the second check refuses it instead. The
 instruction stays as it was. Do not try this line again.
 
+## A right sentence rewritten only for its wording
+
+A supported sentence is also rewritten when it copies a private source. There a refusal costs a right
+sentence, and its quotes already hold all it says, so the second check can judge the rewrite. For these only
+a lost "proposed" is refused. The drafts above hold 15 such rewrites, of 15 sentences; the full comparison
+would have refused none of them, but it did refuse one in the tests.
+
 ## Evidence archive
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-26-rewrite-keeps-limits.zip`: 4 files, SHA-256 starts `cecc20dac42a19e3`.
