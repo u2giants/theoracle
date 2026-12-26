@@ -642,6 +642,11 @@ def test_one_persons_pay_inside_a_business_account_closes_it(
     sheet = "| Example Stores | 40,000.00 | 1,200.00 |"
     assert private_papers.verdict([sheet]) == private_papers.PASSED
     assert private_papers.verdict([sheet], "Sample_Commission_May.xlsx") == private_papers.PAY
+    # The name can also hold just the person, whose payments the table lists.
+    paid = "| Invoice No | Date | Amount |\n| 008 | 2025-01-15 | 1,000.00 |"
+    assert private_papers.verdict([paid], "Factory 2025.xlsx") == private_papers.PASSED
+    assert private_papers.verdict([paid], "Jane_Sample_2025.xlsx") == private_papers.PAY
+    assert asked[-1].startswith("FILE NAME: Jane Sample 2025.xlsx\n|")
     # Or the name of the sheet, when it holds only names, dates and amounts.
     rows = "| | Jane Sample | John Example |\n| 3/1 - 3/14 | 2,398.58 | 1,100.00 |"
     papers = private_papers.split_papers([(company, {"sheet": "A"}), (rows, {"sheet": "Employees"})])
