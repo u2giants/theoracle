@@ -1057,11 +1057,20 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
 
     Payload: ``{"from_job": <its id>}``. Each run takes the next ``CUT_PER_JOB``
     conversations and queues the run after it. After a check of old copies
-    (``brain.intake.old_copies``) it settles those instead.
+    (``brain.intake.old_copies``) it settles those instead. ``{"bring_back": [ids]}``
+    undoes that for withdrawn copies.
     """
     from brain.intake import old_copies  # noqa: PLC0415  (it imports this module)
 
     payload = job.get("payload") or {}
+    if payload.get("bring_back"):
+        with get_pool().connection() as conn:
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
+                (Json({"report": old_copies.undo(conn, payload["bring_back"])}), job["id"]),
+            )
+            conn.commit()
+        return
     start = int(payload.get("start") or 0)
     now = datetime.now(UTC)
     counts: dict[str, int] = {}
