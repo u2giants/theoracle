@@ -446,3 +446,54 @@ def test_without_an_answer_a_labelled_word_goes_too(
     assert clean_passages([discussion, f"{label}tulip-garden", f"{label}rose garden"]) == [
         discussion, f"{label}{PASSWORD_REMOVED}", f"{label}{PASSWORD_REMOVED}",
     ]
+
+
+ITEM, PRICE_CODE, ORDER = "QQQ2XYZQRS01", "QQ1X234-5678", "7000123"
+
+
+@pytest.fixture()
+def marks_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model that wrongly takes every item number and price code for a secret."""
+
+    def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        data = messages[0]["content"].split("<<<\n")[1]
+        found = [
+            {"line": int(n), "value": value}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
+            for value in (ITEM, PRICE_CODE, ORDER, PW)
+            if value in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
+
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(passwords, "stage_chat", chat)
+
+
+def test_an_item_number_or_price_code_stays(marks_codes: None) -> None:
+    rows = _rows(f"These are the SKUs:\n{ITEM}", f"Your cost for {PRICE_CODE}. See {PW}", *["ok"] * 7, ORDER)
+    strip_passwords(rows)
+    assert ITEM in rows[0]["body_text"] and rows[-1]["body_text"] == ORDER
+    assert rows[1]["body_text"] == f"Your cost for {PRICE_CODE}. See {PASSWORD_REMOVED}"
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        (f"password: {ITEM}",),
+        ("what is the wifi password?", ITEM),
+        (PRICE_CODE, "that is the login"),
+        ("did you get the code?", ORDER),
+    ],
+)
+def test_a_password_shaped_like_an_item_number_still_goes(
+    marks_codes: None, texts: tuple[str, ...]
+) -> None:
+    rows = _rows(*texts)
+    strip_passwords(rows)
+    assert not any(code in str(rows) for code in (ITEM, PRICE_CODE, ORDER))
+
+
+def test_a_picture_inside_an_email_costs_no_question(asked: list[str]) -> None:
+    rows = _rows(f"These are the SKUs:\n{ITEM}\n[cid:image001.png@01AB2CD3.4E5F6A70]")
+    assert strip_passwords(rows)[:2] == (0, False) and not asked

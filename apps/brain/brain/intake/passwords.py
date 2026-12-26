@@ -48,11 +48,21 @@ _CODE_WORD = re.compile(r"\bcodes?\b", re.IGNORECASE)
 _CODE_ALONE = re.compile(r"\W*\d{4,8}\W*")
 _SHORT_WITH_CODE = re.compile(r"(?=.{4,40}$).*(?<!\S)\d{4,8}(?!\S)")  # "448210 thanks"
 # Letters, digits and a symbol run together: a password with no word near it.
+# The name of a picture inside an email ("[cid:image001.png@01AB...]") is none.
 _SHAPE = re.compile(
-    r"(?<!\S)(?![$#+(])(?!\S*(://|www\.|\.com|\.net))(?=\S*[A-Za-z])(?=\S*\d)"
+    r"(?<!\S)(?![$#+(])(?!\S*(cid:|://|www\.|\.com|\.net))(?=\S*[A-Za-z])(?=\S*\d)"
     r"(?=\S*[!@$%^&*])\S{8,40}(?!\S)"
 )
 _HAS_DIGIT = re.compile(r"\S*\d\S*")
+# An item number (AB12CDEF01), a price code (AB1C234-5678) or a licensor's
+# submission number (ABCDEF-12345AB-20260102-123456).
+_ITEM_CODE = re.compile(
+    r"[A-Z]{2}[A-Z0-9]{6,8}\d{2}[A-Z]?(-[A-Z]{2})?"
+    r"|[A-Z0-9]{2,4}[A-Z]\d{2,3}[A-Z]{0,2}-\d{3,11}(-[A-Z]{3}(-[A-Z])?)?"
+    r"|[A-Z]{3,10}-\d{5}[A-Z]{2}-\d{8}-\d{6}"
+)
+# Order numbers and barcodes; a login code can look the same.
+_ORDER_NUMBER = re.compile(r"\d{7}|\d{12}|\d[A-Z]{2}[A-Z0-9]{3}")
 _LABELLED = re.compile(
     r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|密码|口令|contrase[nñ]a)\s*"
     r"(?:[:=：]|\bis\b(?!\s+(?:incorrect|wrong|invalid|expired|missing|not working)[.!?]*\s*$))"
@@ -102,6 +112,21 @@ def _worth_asking(lines: list[str]) -> list[int]:
         ):
             shown.update(range(max(0, i - CONTEXT_LINES), min(len(lines), i + CONTEXT_LINES + 1)))
     return sorted(shown)
+
+
+def _is_business_code(value: str, lines: list[str], at: int) -> bool:
+    """Only item, price or order numbers, with no word about signing in near them.
+
+    A password can have the same shape, so near such a word the value still goes.
+    """
+    near = " ".join(lines[max(0, at - CONTEXT_LINES) : at + CONTEXT_LINES + 1])
+    if _WORD.search(near.replace(PASSWORD_REMOVED, "")):
+        return False
+    words = [word.strip(".,;:()") for word in value.split()]
+    return all(
+        _ITEM_CODE.fullmatch(word) or (_ORDER_NUMBER.fullmatch(word) and not _CODE_WORD.search(near))
+        for word in words
+    )
 
 
 def _suspects(lines: tuple[str, ...]) -> list[tuple[int, str]]:
@@ -277,6 +302,8 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
         found, guessed = _ask(text) if conn is None else _kept(conn, text)
         guess |= guessed and bool(found)
         for n, secret in found:
+            if _is_business_code(secret, lines, block[n]):
+                continue
             # A plain word, a number or a short value may be ordinary elsewhere in the chat.
             if secret.isalpha() or secret.isdigit() or len(secret) < COMMON_CHARS:
                 only_in.setdefault(owner[block[n]], set()).add(secret)
