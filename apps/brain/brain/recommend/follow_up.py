@@ -135,10 +135,11 @@ def _number(
 ) -> tuple[str, str, dict[str, Any]]:
     """Verdict, sentence and values from the linked number."""
     changed = implemented_at.strftime("%Y-%m")
+    due_month = (implemented_at + timedelta(days=days)).strftime("%Y-%m")
     count = max(days // 30, 1)
     months = monthly(metric)
     before = [m for m in months if m[0] < changed][-count:]
-    after = [m for m in months if m[0] > changed][:count]
+    after = [m for m in months if changed < m[0] < due_month][:count]
     if not before or not after:
         side = "after" if before else "before"
         return "unknown", f"{metric['name']} has no whole month {side} the change yet.", {}
@@ -194,9 +195,11 @@ def run_due_checks(now: datetime | None = None) -> dict[str, int]:
         metrics = {m["id"]: m for m in load_metrics(conn)} if due else {}
         for check_id, days, rec_id, status, insight_id, implemented_at, metric_id, sources in due:
             verdict, summary, measured = _evidence(conn, insight_id, implemented_at, days, sources)
-            if metric_id in metrics:
-                told, number_said, values = _number(metrics[metric_id], implemented_at, days)
-                verdict = told if values else verdict
+            if metric_id is not None:
+                if metric_id in metrics:
+                    verdict, number_said, values = _number(metrics[metric_id], implemented_at, days)
+                else:
+                    verdict, number_said, values = "unknown", "The linked number is unavailable.", {}
                 summary = f"{number_said} {summary}" if measured else number_said
                 measured = {**values, **measured}
             conn.execute(

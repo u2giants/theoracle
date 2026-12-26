@@ -812,9 +812,10 @@ def test_before_after_recorded(
     db.commit()
     assert run_due_checks(datetime(2026, 12, 24, tzinfo=UTC)) == {"checks": 3}
     (card,) = client.get("/recommendations", headers=user_headers).json()["recommendations"]
-    assert [c["verdict"] for c in card["checks"]] == ["better"] * 3
-    assert card["checks"][0]["summary"] == (
-        "Licensor approval time averaged 22 days in Aug 2026 and 12 in Oct 2026, "
+    assert [c["verdict"] for c in card["checks"]] == ["unknown", "better", "better"]
+    assert "no whole month after" in card["checks"][0]["summary"]
+    assert card["checks"][1]["summary"] == (
+        "Licensor approval time averaged 21 days in Jul 2026 to Aug 2026 and 12 in Oct 2026, "
         "according to DesignFlow PLM."
     )
     assert "24 days in Jun 2026 to Aug 2026 and 11 in Oct 2026 to Nov 2026" in (
@@ -826,7 +827,7 @@ def test_before_after_recorded(
     db.commit()
     findings = daily_stream_anomalies(db, Budget(0.0), settings_now())["findings"]
     results = [f for f in findings if f["type"] == "recommendation_result"]
-    assert len(results) == 3 and "Approval waits. After 30 days: better." in results[0]["text"]
+    assert len(results) == 3 and "Approval waits. After 30 days: unknown." in results[0]["text"]
     # The summary is shared, so it forgets a card with a withdrawn source (#2263).
     day = daily_stream_anomalies(db, Budget(0.0), settings_now())
     assert source in day["source_ids"]
@@ -835,7 +836,32 @@ def test_before_after_recorded(
     assert not [f for f in day["findings"] if f["type"] == "recommendation_result"]
 
 
-def test_number_without_a_month_after_falls_back_to_the_evidence() -> None:
+def test_missing_linked_number_cannot_use_document_verdict() -> None:
+    from datetime import UTC, datetime
+    from unittest.mock import MagicMock, patch
+
+    from brain.recommend import follow_up
+
+    changed = datetime(2026, 9, 10, tzinfo=UTC)
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    conn.execute.return_value.fetchall.return_value = [
+        (key, 30, "rec", "implemented", "insight", changed, key, [])
+        for key in ("missing", "incomplete", None)
+    ]
+    conn.execute.return_value.fetchone.return_value = (5, 0)
+    metric = {"id": "incomplete", "name": "Approval time", "values": []}
+    with (
+        patch.object(follow_up, "get_pool", return_value=pool),
+        patch.object(follow_up, "load_metrics", return_value=[metric]),
+    ):
+        follow_up.run_due_checks(datetime(2026, 12, 24, tzinfo=UTC))
+    updates = [args[1] for args, _ in conn.execute.call_args_list if args[0].startswith("UPDATE")]
+    assert [row[1] for row in updates] == ["unknown", "unknown", "better"]
+    assert all("5 in the 30 days before" in row[2] for row in updates)
+
+
+def test_number_only_uses_months_completed_by_the_check() -> None:
     from datetime import UTC, datetime
 
     from brain.recommend.follow_up import _number
@@ -846,9 +872,11 @@ def test_number_without_a_month_after_falls_back_to_the_evidence() -> None:
         "values": [{"period": p, "value": v, "dims": {}} for p, v in (("2026-08", 10), ("2026-10", 5))],
     }
     assert _number(metric, datetime(2026, 11, 2, tzinfo=UTC), 30)[2] == {}
-    assert _number(metric, datetime(2026, 9, 2, tzinfo=UTC), 30)[0] == "worse"
+    changed = datetime(2026, 9, 2, tzinfo=UTC)
+    assert _number(metric, changed, 30)[0] == "unknown"
+    assert _number(metric, changed, 60)[0] == "worse"
     metric["better"] = None
-    assert _number(metric, datetime(2026, 9, 2, tzinfo=UTC), 30)[0] == "unknown"
+    assert _number(metric, changed, 60)[0] == "unknown"
 
 
 # ------------------------------- #2263: text from withdrawn or restricted sources
