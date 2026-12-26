@@ -68,6 +68,9 @@ def test_a_cut_search_is_never_told_as_a_gap_in_the_records() -> None:
             "_trace": {"strategies_fired": strategies},
         }
 
+    full = result(True, cut) | {"answer_md": "Both points are supported [1]."}
+    assert A._say_search_cut(dict(full)) == full  # no gap, so nothing is added
+
     said = A._say_search_cut(result(True, cut))["answer_md"]
     assert said.startswith(A.SEARCH_CUT) and "records do not" not in said
     assert A._say_search_cut(result(True, ["vector"]))["answer_md"].startswith(

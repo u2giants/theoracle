@@ -4946,8 +4946,7 @@ def _cut_note(strategies: list[str]) -> str:
     return (
         "\n\nPART OF THE SEARCH DID NOT FINISH: the DATA may lack what answers the "
         "question. Never write that the records or the DATA do not address, hold or "
-        "state it. Say that part of the search did not finish, and give only what the "
-        "DATA supports."
+        "state something. Add no sentence about the search: that is said for you."
     )
 
 
