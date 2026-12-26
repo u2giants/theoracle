@@ -479,6 +479,43 @@ def test_summarize_pending_runs_in_parallel_without_holding_db(
     assert rows["par-3"] == ("Summary for Meeting 3 content", None)
 
 
+def test_summarize_pending_preserves_background_pricing_context(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_candidates(db)
+    for i in range(2):
+        ref = f"ctx-{i}"
+        source_id = source(db, ref, "transcript")
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, '{}'::jsonb, %s, 5)",
+            (source_id, f"Context meeting {i}"),
+        )
+        db.execute(
+            "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, title, raw_text, "
+            "state, source_id) VALUES (%s, 'graph', 't', 'raw', 'ingested', %s)",
+            (ref, source_id),
+        )
+    db.commit()
+
+    seen: list[bool] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def fake_summarize(_text: str, _cfg: Any) -> str:
+        barrier.wait()
+        with lock:
+            seen.append(llm.is_background())
+        return "Summary with context."
+
+    monkeypatch.setattr(sweep, "summarize", fake_summarize)
+    assert llm.is_background() is False
+    with llm.background_pricing():
+        assert sweep.summarize_pending(get_settings()) == {"summarized": 2, "summary_failed": 0}
+    assert seen == [True, True]
+    assert llm.is_background() is False
+
+
 def test_maybe_queue_meeting_sweep_single_enqueue_and_dedup(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

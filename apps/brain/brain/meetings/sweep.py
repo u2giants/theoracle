@@ -11,6 +11,7 @@ talk is then taken out and Oracle reads the rest (``private.py``; Albert, Q115,
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import json
 import logging
@@ -339,7 +340,11 @@ def summarize_pending(cfg: Settings) -> dict[str, int]:
         results = [_run_summary(rows[0])]
     else:
         with ThreadPoolExecutor(max_workers=min(SUMMARY_THREADS, len(rows))) as executor:
-            results = list(executor.map(_run_summary, rows))
+            futures = [
+                executor.submit(contextvars.copy_context().run, _run_summary, row)
+                for row in rows
+            ]
+            results = [future.result() for future in futures]
 
     with pool.connection() as conn:
         for row_id, summary, err in results:
