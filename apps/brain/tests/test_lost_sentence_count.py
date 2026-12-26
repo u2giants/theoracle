@@ -176,6 +176,13 @@ def test_a_sentence_goes_with_the_one_it_points_at(monkeypatch: pytest.MonkeyPat
     assert result["answer_md"] == f"{FACT}\n\nIt follows delivery. [1]"
 
 
+def test_a_failed_follow_up_is_still_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    draft = f"{FACT}\n\nThe robot signs it. [1] It is a robot. [1]"
+    result = _check(monkeypatch, draft)
+    assert result["answered"] is False
+    assert len(result["unknowns"]) == 2
+
+
 BILLS = "Coldlion bills customers only after proof of delivery arrives."
 
 
@@ -184,10 +191,22 @@ BILLS = "Coldlion bills customers only after proof of delivery arrives."
     [
         (
             "Coldlion charges clients solely once delivery confirmation is received. [1]",
-            "Coldlion sends bills to its customers solely following receipt of delivery "
-            "confirmation. [1]",
+            "Coldlion invoices clients solely once delivery confirmation is received. [1]",
             BILLS,
-            {0},
+            {1},
+        ),
+        # The same words the other way round are another fact.
+        (
+            "The buyer pays the factory for each sample. [1]",
+            "The factory pays the buyer for each sample. [1]",
+            BILLS,
+            set(),
+        ),
+        (
+            "The factory is paid by the buyer for each sample. [1]",
+            "The factory has paid the buyer for each sample. [1]",
+            BILLS,
+            set(),
         ),
         # Two facts of one quote, told alike: neither goes.
         (

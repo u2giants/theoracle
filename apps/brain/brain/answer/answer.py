@@ -669,31 +669,40 @@ _FILLER = frozenset(
 )
 
 
-def _content_words(text: str) -> set[str]:
+def _content_words(text: str) -> list[str]:
     """Words that carry meaning, cut to five letters so "billing" meets "bills"."""
     words = re.findall(r"[^\W_]+", _MARKER.sub("", text).casefold())
-    return {word[:5] for word in words if word not in _FILLER}
+    return [word[:5] for word in words if word not in _FILLER]
 
 
 def _says_the_same(short: str, full: str, quotes: list[str]) -> bool:
     """True when ``full`` already tells the reader everything ``short`` does.
 
     A word only ``short`` has must be its own wording: one its evidence uses, a
-    name, a number or a negation is a fact ``full`` does not state.
+    name, a number or a negation is a fact ``full`` does not state. Shared words
+    must come in the same order: who pays whom is told by order alone.
     """
-    marks, words = set(_MARKER.findall(short)), _content_words(short)
+    marks, told, full_told = (
+        set(_MARKER.findall(short)), _content_words(short), _content_words(full)
+    )
+    words = set(told)
     if not marks or not quotes or not marks <= set(_MARKER.findall(full)) or len(words) < 4:
         return False
     if bool(_NEGATION.search(short)) != bool(_NEGATION.search(full)):
         return False
     if not _codes(short) <= _codes(full):
         return False
-    alone = words - _content_words(full)
-    named = _content_words(
-        " ".join(re.findall(r"\b[A-Z]\w*|\w*\d\w*", _MARKER.sub("", short)))
+    if bool(re.search(r"\bby\b", short, re.I)) != bool(re.search(r"\bby\b", full, re.I)):
+        return False
+    alone = words - set(full_told)
+    rest = iter(full_told)
+    if not all(word in rest for word in told if word not in alone):
+        return False
+    named = set(
+        _content_words(" ".join(re.findall(r"\b[A-Z]\w*|\w*\d\w*", _MARKER.sub("", short))))
     )
     return len(alone) * 5 <= len(words) * 2 and not alone & (
-        named | _content_words(" ".join(quotes))
+        named | set(_content_words(" ".join(quotes)))
     )
 
 
@@ -1274,7 +1283,13 @@ def _verify_support_inner(
     )
     before_cut = False  # the sentence before this one, in its paragraph, was left out
     for index, (sentence, separator) in enumerate(slices):
-        orphan = before_cut and index not in calc_ok and _POINTS_BACK.match(sentence)
+        # One that fails its own check is left out below, and counted there.
+        orphan = (
+            before_cut
+            and index not in calc_ok
+            and (index in adopted or verdicts.get(index) == "supported")
+            and _POINTS_BACK.match(sentence)
+        )
         count = len(pieces)
         if index in repeats or orphan:
             if pieces and "\n" in separator:
