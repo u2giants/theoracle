@@ -1667,6 +1667,46 @@ def _due(db: Any) -> bool:
     )
 
 
+def test_bulk_walk_leaves_rare_spellings_for_matching(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    entity = _admin_entity(db, "System", "ClickUp")
+    _alias(db, entity, "System", "clickup")
+    mail = _mail(db, "Click Up", "rare-spacing")
+    mention = _mention(db, mail, "System", "Click Up", None)
+    resolve_mod._link_known_names(
+        resolve_mod.load_corrections(db), resolve_mod.get_entity_vector_cache(), {}
+    )
+    run_resolve()
+    assert _entity_of(db, mention) == entity
+
+
+@pytest.mark.parametrize("exact_alias", [False, True])
+def test_merge_releases_a_waiting_name_for_ordinary_matching(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None,
+    exact_alias: bool,
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    mail = _mail(db, "Task board", "rare-correction")
+    mention = _mention(db, mail, "System", "Task board", None)
+    assert run_resolve()["names_waiting"] == 1
+    entity = _admin_entity(db, "System", "ClickUp")
+    _alias(db, entity, "System", "clickup")
+    if exact_alias:
+        other = _admin_entity(db, "System", "Old board")
+        _alias(db, other, "System", "task board")
+    record_correction(
+        db, target_kind="entity", target_key=entity_key("Task board", "System"),
+        action="merge", payload={"pair": entity_key("ClickUp", "System")},
+    )
+    db.commit()
+    assert run_resolve()["names_waiting"] == 0
+    assert _entity_of(db, mention) == entity
+
+
 @pytest.mark.parametrize("last_origin", ["email", "clickup", "teams_chat", None])
 def test_a_rare_name_from_email_waits_until_it_matters(
     monkeypatch: pytest.MonkeyPatch,
@@ -1843,15 +1883,21 @@ def test_descriptions_wait_while_known_names_are_linked(
     source = _seed_text(db, "artwork log three times", "describe-later")
     for index in range(3):
         _mention(db, source, "System", "artwork log", _unit("x"), quote=f"q {index}")
-    assert run_resolve()["described"] == 0
+    stats = run_resolve()
+    assert stats["described"] == 0
+    assert stats["more_pending"] == 1
     # A text marked for rewriting does not wait (#1921).
     db.execute("UPDATE cmap.entity SET described_at_count = 0")
     db.commit()
     assert run_resolve()["described"] == 1
     db.execute("UPDATE cmap.entity SET described_at_count = NULL")
     db.commit()
-    resolve_mod._known_after.clear()
-    assert run_resolve()["described"] == 1
+    # A retry that starts with an empty batch still finishes the walk.
+    monkeypatch.setattr(
+        resolve_mod, "_link_known_names", lambda *_args: resolve_mod._known_after.clear()
+    )
+    stats = run_resolve(walk_first=False)
+    assert stats["described"] == 1 and stats["more_pending"] == 0
     assert len(fake.describe_prompts) == 2
 
 
