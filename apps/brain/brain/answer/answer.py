@@ -647,14 +647,21 @@ def _render_support(template: str, sentence: str, quotes: list[str]) -> str:
     )
 
 
-def _with_source(cite: dict[str, Any], *, titled: bool = True) -> str:
+def _with_source(
+    cite: dict[str, Any], *, titled: bool = True, authority: bool = True
+) -> str:
     """A cited quote under its source's title and rule status.
 
     Without them the check cannot see whose rule it is or whether it is approved.
+    A rule's authority can be a whole story, which the rewrite step would retell:
+    it gets the status alone.
     """
+    locator = cite.get("locator")
+    if not authority and isinstance(locator, dict):
+        locator = {**locator, "authority": None, "effective_date": None}
     title = " ".join(str(cite.get("title") or "").split()) if titled else ""
     label = " ".join(
-        part for part in (title and f"[Source: {title}]", rule_tag(cite.get("locator"))) if part
+        part for part in (title and f"[Source: {title}]", rule_tag(locator)) if part
     )
     return f"{label}\n{cite['quote']}" if label else str(cite["quote"])
 
@@ -1280,7 +1287,9 @@ def _verify_support_inner(
         planned.append((index, sentence, [_with_source(cite) for cite in cited]))
         quotes_of[index] = [str(cite["quote"]) for cite in cited]
         rewrite_from[index] = [
-            _with_source(cite, titled=str(cite.get("source_id")) in open_sources)
+            _with_source(
+                cite, titled=str(cite.get("source_id")) in open_sources, authority=False
+            )
             for cite in cited
         ]
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
