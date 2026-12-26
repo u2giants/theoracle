@@ -76,7 +76,7 @@ def test_a_few_remarks_and_one_real_no_leave_the_answer_standing(
 @pytest.mark.parametrize(
     "rest",
     [
-        "Orders ship on Monday. Samples ship on Tuesday.",  # claims without a source
+        "\n\nOrders ship on Monday. Samples ship on Tuesday.",  # claims without a source
         "The robot signs it. [1] The robot stamps it. [1]",  # real noes
     ],
 )
