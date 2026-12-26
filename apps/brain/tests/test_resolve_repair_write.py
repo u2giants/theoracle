@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from psycopg.types.json import Json
 
+from brain import worker
 from brain.resolve import repair, repair_write
 from brain.resolve.resolve import handle_resolve
 from brain.visibility import _set_visibility
@@ -302,7 +303,7 @@ def test_what_is_kept_to_undo_goes_when_accepted_or_old(
         )
     db.commit()
     monkeypatch.setattr(repair_write, "_last_forget", float("-inf"))
-    assert repair_write.forget_old_repairs() == 2
+    worker._run_main_schedules()  # the main worker does this by itself
     assert _kept(db) == {joined}
     db.execute("UPDATE cmap.entity_repair SET at = now() - interval '15 days'")
     db.commit()

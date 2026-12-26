@@ -88,6 +88,7 @@ from brain.read.state import SKIPPED_SUPERSEDED, lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
 from brain.resolve.parties import handle_party_sync, maybe_queue_party_sync
+from brain.resolve.repair_write import forget_old_repairs
 from brain.resolve.resolve import handle_resolve
 
 logger = logging.getLogger(__name__)
@@ -924,6 +925,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("usage learning scheduling", maybe_queue_curate_learnings),
         ("teams intake sweep", close_stale_threads),
         ("interview conversation sweep", conversation_mod.sweep_conversations),
+        ("name repair undo expiry", forget_old_repairs),
         ("passage signature caching", keep_signatures_cached),
     )
     for label, fn in steps:
