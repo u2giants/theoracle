@@ -55,7 +55,7 @@ _MARKER = re.compile(r"\*\*Status:\*{0,2}\s*" + _WORD, re.IGNORECASE)
 # also "**Settled - Albert Hazan, 2026-12-17.**", "**Settled by …**" and "**Settled 2026-11-24 (…).**"
 _LEAD = re.compile(
     r"^\*\*" + _WORD + r"(?:(?:[,.:]\s*|\s+(?=\()"
-    r"|(?<=settled)(?:\s+[-–—]\s+|\s+by\s+|\s+(?=\d{4}-\d{2}-\d{2})))([^*]*))?\*\*",
+    r"|(?:\s+[-–—]\s+|\s+by\s+|\s+(?=\d{4}-\d{2}-\d{2})))([^*]*))?\*\*",
     re.IGNORECASE,
 )
 _LONG_DATE = re.compile(r"([A-Z][a-z]+ \d{1,2}, \d{4})")

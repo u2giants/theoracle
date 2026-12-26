@@ -259,10 +259,10 @@ def test_a_settled_section_on_a_proposed_page_is_settled(lead, authority, effect
         ("**Unknown:**", "Unknown"),
         ("**Unknown, measured 2026-09-07.**", "Unknown"),
         ("**Proposed (not yet approved):**", "Proposed"),
+        ("**Superseded 2026-08-31; checked again 2026-09-17.**", "Historical"),
+        ("**Unknown — two causes.**", "Unknown"),
         # These settle nothing: the page's own status stays.
-        ("**Superseded 2026-08-31; checked again 2026-09-17.**", "Proposed"),
         ("**Historical formula question, resolved 2026-10-09.**", "Proposed"),
-        ("**Unknown — two causes.**", "Proposed"),
         ("**Settled later (A. Person, 2026-11-25):**", "Proposed"),
         ("**Settled for some pack variants — A. Person.**", "Proposed"),
         (
@@ -277,6 +277,25 @@ def test_a_settled_section_on_a_proposed_page_is_settled(lead, authority, effect
 )
 def test_each_form_of_opening_gives_the_right_status(opening, status):
     md = f"# T\n\n**Status:** Proposed\n\n## Packs\n\n{opening} Text.\n"
+    assert _by_heading(br.parse_topic("t.md", md))["Packs"].status == status
+
+
+# A replaced or open rule on a settled page must never be told to staff as valid.
+@pytest.mark.parametrize(
+    "rest", ["- A. Person", "— A. Person", "by A. Person", "2026-12-17"]
+)
+@pytest.mark.parametrize(
+    ("word", "status"),
+    [
+        ("Proposed", "Proposed"),
+        ("Unknown", "Unknown"),
+        ("Historical", "Historical"),
+        ("Superseded", "Historical"),
+        ("Retired", "Historical"),
+    ],
+)
+def test_an_open_or_replaced_section_lowers_a_settled_page(word, status, rest):
+    md = f"# T\n\n**Status:** Settled\n\n## Packs\n\n**{word} {rest}.** Text.\n"
     assert _by_heading(br.parse_topic("t.md", md))["Packs"].status == status
 
 
