@@ -58,6 +58,11 @@ def question_connections() -> AbstractContextManager[None]:
     return _connections_for("questions")
 
 
+def for_question() -> bool:
+    """True inside ``question_connections``: a person waits for this work."""
+    return _USED_BY.get() == "questions"
+
+
 def page_connections() -> AbstractContextManager[None]:
     """Take connections from the API requests' own pool inside this block."""
     return _connections_for("pages")

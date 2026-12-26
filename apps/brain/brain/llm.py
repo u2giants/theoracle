@@ -1192,8 +1192,11 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     If supplied, ``before_send`` receives each provider-translated request body
     just before dispatch. It can raise to block the request.
     """
+    from brain.db import for_question  # noqa: PLC0415
+
     model = str(payload.get("model") or "")
     chain = provider_chain(model, settings)
+    asked = for_question()
 
     def _resolve_second_best() -> str | None:
         if not _allow_model_fallback:
@@ -1216,8 +1219,11 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
         # A credit-only backup cannot take over for a rate-limited route.
         last_for_rate_limits = is_last or credit_only_backup
         muse_stand_in = base_url == OPENROUTER_BASE_URL and "muse-" in model.lower()
-        if muse_stand_in and (
-            ai_cost.muse_openrouter_today() >= settings.brain_muse_openrouter_daily_stop_usd
+        # A person's question goes on: the stop is for queued work (#1922).
+        if (
+            muse_stand_in
+            and not asked
+            and ai_cost.muse_openrouter_today() >= settings.brain_muse_openrouter_daily_stop_usd
         ):
             stop = error_cls(
                 f"{label} call not sent: today's stop of "
@@ -1316,7 +1322,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     _CALL_STAGE.reset(token)
                 _credit_probe_answered(account)
                 route_guard.billing_recovered(provider_name(base_url))
-                if muse_stand_in:
+                if muse_stand_in and not asked:
                     route_guard.billing_recovered(route_guard.MUSE_DAILY_STOP)
                 return body
 
