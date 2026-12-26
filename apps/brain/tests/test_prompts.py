@@ -87,6 +87,15 @@ def test_contradiction_prompt_contract() -> None:
     assert "one and the same act in both statements" in text  # nor are two different acts
 
 
+def test_partial_compliance_is_a_policy_gap() -> None:
+    text = (PROMPTS_DIR / "contradiction_compare.md").read_text(encoding="utf-8")
+    assert "gives a looser version" not in text
+    assert (
+        "If two approvals are required but staff routinely obtain only one, "
+        "classify policy-vs-practice gap."
+    ) in text
+
+
 def test_full_question_prompt_contract() -> None:
     text = (PROMPTS_DIR / "full_question.md").read_text(encoding="utf-8")
     assert "{{history}}" in text and "{{question}}" in text
