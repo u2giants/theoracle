@@ -250,6 +250,13 @@ def _system(
     return None
 
 
+def pin_batch_rights() -> None:
+    """Retrying one question cannot refresh the other replies in a batch."""
+    request = _REQUEST.get()
+    if request is not None:
+        request["batch"] = True
+
+
 def again_if_rights_moved[T](produce: Callable[[], T]) -> T:
     """``produce``, and once more if rights moved while it ran.
 
@@ -263,7 +270,9 @@ def again_if_rights_moved[T](produce: Callable[[], T]) -> T:
     started = time.monotonic()
     result = produce()
     request = _REQUEST.get()
-    if request is None or time.monotonic() - started > ASK_AGAIN_WITHIN_S:
+    if request is None or request.get("batch"):
+        return result
+    if time.monotonic() - started > ASK_AGAIN_WITHIN_S:
         return result
     try:
         with question_connections(), get_pool().connection() as conn:
