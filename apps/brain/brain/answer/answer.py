@@ -1313,12 +1313,12 @@ def _verify_support_inner(
     for index, (sentence, _separator) in enumerate(slices):
         if not _has_factual_content(sentence) or index in calc_failed:
             continue
-        found = [int(value) for value in _MARKER.findall(sentence)]
-        cited = [
-            citations[value - 1]
-            for value in found
+        found = [
+            value
+            for value in map(int, _MARKER.findall(sentence))
             if 1 <= value <= len(citations) and citations[value - 1].get("quote")
         ]
+        cited = [citations[value - 1] for value in found]
         if not cited:
             continue
         planned.append((index, sentence, [_with_source(cite) for cite in cited]))

@@ -27,6 +27,7 @@ def _answer(
         return ("supported" if good else "partly"), 1
 
     cites = [{"source_id": f"s{n}", "title": f"T{n}", "quote": f"quote {n}"} for n in (1, 2, 3)]
+    cites.append({"source_id": "s4", "title": "T4", "quote": ""})
     monkeypatch.setattr(answer_mod, "_support_verdict", check)
     monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_: (None, 0))
     monkeypatch.setattr(answer_mod, "_read_texts", lambda *_: ((), ()))
@@ -99,6 +100,15 @@ def test_one_that_points_at_a_removed_sentence_goes_too(monkeypatch: pytest.Monk
         {("This is a proposal.", "quote 2"), (DUTY, "quote 2")},
     )
     assert out["answer_md"] == f"{DUTY} [1]"
+
+
+def test_only_numbers_with_a_quote_are_taken_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    good = {(WHO, "quote 2"), (DUTY, "quote 2")}
+    out, asked = _answer(monkeypatch, f"{WHO} (uncited) {DUTY} [0] [2] [4] [9]", good)
+    assert f"{WHO} [2]" in asked
+    assert out["answer_md"].startswith(f"{WHO} [1] {DUTY}")
+    _out, asked = _answer(monkeypatch, f"{WHO} (uncited) {DUTY} [0] [4] [9]", good)
+    assert asked == []
 
 
 def test_the_number_of_extra_checks_is_fixed(monkeypatch: pytest.MonkeyPatch) -> None:
