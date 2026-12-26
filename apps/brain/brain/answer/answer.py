@@ -3146,23 +3146,38 @@ def _linked_rows(
     When every batch finishes, the result is what one statement would return.
     All batches together get one statement's time; what finished is kept.
     """
-    stop = min(deadline, time.monotonic() + SEARCH_QUERY_TIMEOUT_MS / 1000)
+    started = time.monotonic()
+    stop = min(deadline, started + SEARCH_QUERY_TIMEOUT_MS / 1000)
     sources = params[1]
     rows: list[Any] = []
+    read = 0
     for start in range(0, len(sources), LINKED_BATCH_SOURCES):
         late = time.monotonic() >= stop
+        batch = sources[start : start + LINKED_BATCH_SOURCES]
+        timed_out: list[str] = []
         rows.extend(
             _bounded_rows(
                 conn,
                 "passages_linked",
                 sql,
-                [params[0], sources[start : start + LINKED_BATCH_SOURCES], *params[2:]],
+                [params[0], batch, *params[2:]],
                 deadline=stop,
-                strategies=strategies,
+                strategies=timed_out,
             )
         )
-        if late or (strategies and "skipped_passages_linked_timeout" in strategies):
+        if not timed_out:
+            read += len(batch)
+        elif strategies is not None:
+            strategies.extend(note for note in timed_out if note not in strategies)
+        if late or timed_out:
             break
+    # Counts only: how far the time limit reaches into the linked documents.
+    logger.info(
+        "linked search read %d of %d documents in %.1fs",
+        read,
+        len(sources),
+        time.monotonic() - started,
+    )
     return sorted(rows, key=lambda row: (row[13], row[0]))[:CHUNKS_RESTRICTED]
 
 
