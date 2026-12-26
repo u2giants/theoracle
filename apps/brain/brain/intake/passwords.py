@@ -45,8 +45,9 @@ _WORD = re.compile(
     re.IGNORECASE,
 )
 _CODE_WORD = re.compile(r"\bcodes?\b", re.IGNORECASE)
-_CODE_ALONE = re.compile(r"\W*\d{4,8}\W*")
-_SHORT_WITH_CODE = re.compile(r"(?=.{4,40}$).*(?<!\S)\d{4,8}(?!\S)")  # "448210 thanks"
+_NUMERIC_CODE = r"(?:\d{4,8}|\d{3}-\d{3})"
+_CODE_ALONE = re.compile(rf"\W*{_NUMERIC_CODE}\W*")
+_SHORT_WITH_CODE = re.compile(rf"(?=.{{4,40}}$).*(?<!\S){_NUMERIC_CODE}(?!\S)")  # "448210 thanks"
 # Letters, digits and a symbol run together: a password with no word near it.
 # The name of a picture inside an email ("[cid:image001.png@01AB...]") is none.
 _SHAPE = re.compile(
@@ -78,10 +79,10 @@ _SYMBOL_SHAPE = re.compile(r"(?=\S*[A-Za-z])(?=\S*\d)(?=\S*[!@$%^&*])\S+")
 _MIXED_SHAPE = re.compile(r"(?=\S*[a-z])(?=\S*[A-Z])(?=\S*\d)[A-Za-z0-9]{8,}")
 # One word with a digit, a dash or a symbol, and no address, link or price.
 _LONE = re.compile(r"(?!\S*(://|www\.|\.com|\.net|cid:))(?![$#+(])(?=\S*[A-Za-z])(?=\S*[\d!@$%^&*_-])\S{6,40}")
-SHORT_CODE = 8  # a login code is no longer than this, and has no dash
+SHORT_CODE = 8
 _ADDRESS_LAST = re.compile(r"\S@\S+$")
 _LABELLED = re.compile(
-    r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|\bpass(?=\s*[:=：])|密码|口令|contrase[nñ]a)\s*"
+    r"(?:pass\s?word|pass\s?code|passwd|\bpwd?\b|\b(?:pass|wi-?fi)(?=\s*[:=：])|密码|口令|contrase[nñ]a)\s*"
     r"(?:[:=：]|\bis\b(?!\s+(?:incorrect|wrong|invalid|expired|missing|not working)[.!?]*\s*$))"
     r"\s*(\S.*)",
     re.IGNORECASE,
@@ -183,7 +184,11 @@ def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool
             _SYMBOL_SHAPE.fullmatch(word) or _MIXED_SHAPE.fullmatch(word.strip(".,;:()"))
             for word in value.split()
         )
-        or (_CODE_WORD.search(near) and len(value) <= SHORT_CODE and "-" not in value)
+        or (
+            _CODE_WORD.search(near)
+            and len(value) <= SHORT_CODE
+            and ("-" not in value or re.fullmatch(_NUMERIC_CODE, value))
+        )
     )
 
 

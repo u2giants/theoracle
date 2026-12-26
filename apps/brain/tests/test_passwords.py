@@ -39,7 +39,7 @@ def asked(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         found = [
             {"line": int(n), "value": value}
             for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
-            for value in (PW, CODE, "sunflower")
+            for value in (PW, CODE, "123-456", "sunflower")
             if value in line
         ]
         return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
@@ -471,6 +471,19 @@ def test_without_an_answer_a_labelled_word_goes_too(
     ]
 
 
+def test_unusable_reply_removes_wifi_password(asked: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "?"}}]})
+    rows = _rows("Wi-Fi: Summer2026")
+    assert strip_passwords(rows)[:2] == (1, True)
+    assert rows[0]["body_text"] == f"Wi-Fi: {PASSWORD_REMOVED}"
+
+
+def test_code_alone_supports_a_grouped_login_code(asked: list[str]) -> None:
+    rows = _rows("Your code is 123-456")
+    assert strip_passwords(rows).values == 1
+    assert rows[0]["body_text"] == f"Your code is {PASSWORD_REMOVED}"
+
+
 ITEM, PRICE_CODE, ORDER = "QQQ2XYZQRS01", "QQ1X234-5678", "7000123"
 
 
@@ -550,9 +563,9 @@ def test_in_an_email_only_its_own_text_and_the_one_before_count(marks_codes: Non
 
 @pytest.mark.parametrize(
     ("value", "goes"),
-    [("448210", True), ("44821099", True), ("448210990", False), ("QQ1-448", False)],
+    [("448210", True), ("44821099", True), ("448210990", False), ("QQ1-448", False), ("123-456", True)],
 )
-def test_only_a_short_value_without_a_dash_is_a_code(value: str, goes: bool) -> None:
+def test_short_codes_exclude_dashed_business_numbers(value: str, goes: bool) -> None:
     line = f"I received two DHL codes: {value}"
     assert passwords._goes(value, line, "", line, alone=False) is goes
 
