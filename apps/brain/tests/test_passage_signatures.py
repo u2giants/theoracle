@@ -73,6 +73,7 @@ def _search(
         scoped=functions is not None,
         floor=A.SIMILARITY_FLOOR,
         limit=A.CHUNKS_UNRESTRICTED,
+        listing_where=where.replace(A._CURRENT_CHUNK, ""),
     )
     db.rollback()
     return {str(r[1]): {o["source_id"] for o in also.get(str(r[0]), [])} for r in rows}
@@ -541,3 +542,57 @@ def test_a_failed_signature_lookup_loses_only_its_own_arm(
     found = {c["source_id"]: c["arms"] for c in chunks}
     assert other in found
     assert "lexical" in found[coded]
+
+
+def test_retracted_facts_are_tested_on_the_picked_texts_not_the_whole_listing(db: Any) -> None:
+    """#1920: the listing skips that test, and no retracted passage comes back."""
+    small = next(iter(_seed_functions(db).values()))
+    current = _passage(db, "Deposit rule still in force.", "fact-now", 0.6)
+    ended = [
+        _passage(db, f"Deposit rule {n} since withdrawn.", f"fact-gone-{n}", 0.0) for n in range(12)
+    ]
+    for source_id in [current, *ended]:
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight) VALUES (%s, %s, 0.9)",
+            (_chunk(db, source_id), small),
+        )
+    for source_id in ended:
+        mention = db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
+            "quote) VALUES (%s, 'Step', 'deposit', 'deposit', 'Deposit') RETURNING id",
+            (_chunk(db, source_id),),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+            "description, stance, confidence, quote, retracted_at) "
+            "VALUES (%s, %s, %s, 'DEPENDS_ON', '', 'practice', 0.9, 'Deposit', now())",
+            (_chunk(db, source_id), mention, mention),
+        )
+    db.commit()
+    superseded, where, params = A._retrieval_filters(False, [small])
+    vector = _direction(0.0)
+    ran: list[str] = []
+
+    def run(sql: str, values: list[Any]) -> list[Any]:
+        ran.append(sql)
+        return db.execute(sql, values).fetchall()
+
+    rows, _ = passage_index.search(
+        run,
+        vector,
+        vec=vector_literal(vector),
+        columns=A._CHUNK_COLUMNS.format(superseded=superseded).replace(
+            " FROM cmap.chunk c", ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c", 1
+        ),
+        where=where,
+        where_params=params,
+        scoped=True,
+        floor=A.SIMILARITY_FLOOR,
+        # Fewer places than there are withdrawn texts nearer than the current one.
+        limit=1,
+        listing_where=where.replace(A._CURRENT_CHUNK, ""),
+    )
+    db.rollback()
+
+    assert [str(row[1]) for row in rows] == [current]
+    assert "relation inactive" not in ran[0] and "relation inactive" in ran[1]

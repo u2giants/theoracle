@@ -200,6 +200,7 @@ def matching(
     scoped: bool,
     limit: int,
     held: list[str] | None = None,
+    listing_where: str | None = None,
 ) -> tuple[str, list[Any]]:
     """One permitted passage per distinct text holding the words, nearest first.
 
@@ -208,7 +209,8 @@ def matching(
     ``scoped`` they are the closest among the texts ``where`` permits: a
     function may hold 1% of the texts, so the closest of all would miss it.
     ``held`` is that list when this question's ``search`` already built it; the
-    passage returned is still tested against ``where``.
+    passage returned is still tested against ``where``. ``listing_where`` is
+    what the listing tests, as in ``search``.
     """
     closest, params = _CLOSEST_SQL, _closest_params(vector, vec)
     if held:
@@ -220,7 +222,8 @@ def matching(
         params = [vec, held]
     elif scoped:
         closest = (
-            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{where}), "
+            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}"
+            f"{where if listing_where is None else listing_where}), "
             "picked AS MATERIALIZED (SELECT g.key FROM cmap.passage_signature g "
             "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
             "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s) "
@@ -253,6 +256,7 @@ def search(
     floor: float,
     limit: int,
     held: list[str] | None = None,
+    listing_where: str | None = None,
 ) -> tuple[list[Any], dict[str, list[dict[str, str]]]]:
     """The closest permitted passages, one per distinct text.
 
@@ -261,14 +265,19 @@ def search(
     Returns the rows and, per passage id, the other sources holding the same
     text that the person may see. With ``scoped``, ``held`` receives the closest
     permitted texts, for ``matching`` in the same question.
+
+    ``listing_where`` is ``where`` without the tests too costly to run on every
+    text a function holds (#1920). It takes no other parameters. What it lets
+    through is tested against ``where`` before a passage is picked or returned.
     """
     bits = "".join("1" if value > 0 else "0" for value in vector)
     if scoped:
         # A function may hold very few texts: find them all, then rank them.
         # IS TRUE keeps the test a hashed filter on one pass over the table;
         # as a join the planner looked up each held text by key (1 s of 2.2 s).
+        listing = where if listing_where is None else listing_where
         candidates = run(
-            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{where}) "
+            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{listing}) "
             "SELECT g.key FROM cmap.passage_signature g "
             "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
             "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s",
@@ -289,11 +298,25 @@ def search(
         )
     if not candidates:
         return [], {}
-    closest = run(
-        "SELECT key FROM cmap.passage_vector WHERE key = ANY(%s::uuid[]) "
-        "ORDER BY embedding <=> %s::halfvec(1024), key LIMIT %s",
-        [[row[0] for row in candidates], vec, limit + 10],
-    )
+    keys = [row[0] for row in candidates]
+    if scoped and listing_where is not None and listing_where != where:
+        # Nearest first, until enough pass the whole test; it is looked up for
+        # those few texts only.
+        closest = run(
+            "WITH ranked AS MATERIALIZED (SELECT key, embedding <=> %s::halfvec(1024) "
+            "AS distance FROM cmap.passage_vector WHERE key = ANY(%s::uuid[]) "
+            "ORDER BY distance, key) "
+            "SELECT r.key FROM ranked r CROSS JOIN LATERAL "
+            f"(SELECT 1 FROM {_COPIES}{where} AND c.key = r.key LIMIT 1) seen "
+            "LIMIT %s",
+            [vec, keys, *where_params, limit + 10],
+        )
+    else:
+        closest = run(
+            "SELECT key FROM cmap.passage_vector WHERE key = ANY(%s::uuid[]) "
+            "ORDER BY embedding <=> %s::halfvec(1024), key LIMIT %s",
+            [keys, vec, limit + 10],
+        )
     if not closest:
         return [], {}
     rows = run(

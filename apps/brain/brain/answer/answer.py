@@ -3073,6 +3073,7 @@ def _ids_by_text(
         scoped=scoped,
         limit=LEXICAL_CANDIDATE_POOL,
         held=held,
+        listing_where=where.replace(_CURRENT_CHUNK, ""),
     )
     found = _bounded_rows(
         conn,
@@ -3662,6 +3663,7 @@ def _select_chunks(
                     floor=SIMILARITY_FLOOR,
                     limit=CHUNKS_UNRESTRICTED,
                     held=held,
+                    listing_where=where.replace(_CURRENT_CHUNK, ""),
                 )
                 also_in.update(others)
             elif name == "passages_linked":
