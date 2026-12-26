@@ -27,6 +27,7 @@ from brain.graph_ms import GRAPH, get_retry, graph_pages, graph_token
 from brain.llm import message_content
 from brain.meetings.clean import clean_pending
 from brain.meetings.commitments import follow_pending
+from brain.meetings.pending import pending_order
 from brain.meetings.private import read_pending
 from brain.read.transcript import TranscriptError, parse_turns
 from brain.seats import stage_model
@@ -34,7 +35,7 @@ from brain.stage_chat import stage_chat
 
 logger = logging.getLogger(__name__)
 
-# Measured from the end of a run, so a call that failed waits at most 30 minutes.
+# Count processing time toward the interval. Running sweeps never overlap.
 SWEEP_INTERVAL_SECONDS = 1500
 MAX_NEW_PER_RUN = 200
 MAX_SUMMARIES_PER_RUN = 40
@@ -320,9 +321,8 @@ def summarize_pending(cfg: Settings) -> dict[str, int]:
             "(SELECT string_agg(c.text, E'\\n' ORDER BY c.ordinal) AS text "
             " FROM cmap.chunk c WHERE c.source_id = t.source_id) kept "
             "WHERE t.summary IS NULL AND t.state = 'ingested' AND kept.text IS NOT NULL "
-            # One that failed is tried again at the next sweep, after the untried ones.
-            "ORDER BY summarized_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
-            (MAX_SUMMARIES_PER_RUN,),
+            + pending_order("summarized_at"),
+            (MAX_SUMMARIES_PER_RUN // 2, MAX_SUMMARIES_PER_RUN),
         ).fetchall()
     for row_id, text in rows:
         try:
@@ -346,7 +346,7 @@ def handle_meeting_sweep(job: dict[str, Any]) -> None:
 
 
 def maybe_queue_meeting_sweep(settings: Settings | None = None) -> bool:
-    """Queue one ``meeting_sweep`` when Graph is configured and none is running or just done."""
+    """Queue one ``meeting_sweep`` when Graph is configured and none is active or recently started."""
     if not graph_configured():
         return False
     cfg = settings if settings is not None else get_settings()
@@ -355,7 +355,7 @@ def maybe_queue_meeting_sweep(settings: Settings | None = None) -> bool:
             "INSERT INTO cmap.job (kind, payload) SELECT 'meeting_sweep', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'meeting_sweep' "
             "AND (state IN ('queued', 'running') "
-            "OR finished_at > now() - make_interval(secs => %s))) RETURNING id",
+            "OR COALESCE(started_at, finished_at) > now() - make_interval(secs => %s))) RETURNING id",
             (SWEEP_INTERVAL_SECONDS,),
         ).fetchone()
         conn.commit()

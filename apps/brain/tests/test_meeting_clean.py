@@ -120,6 +120,16 @@ def test_clean_pending_keeps_raw_text_and_survives_a_bad_row(
     }
     # Only the bad row is tried again, at the next sweep.
     assert clean.clean_pending(get_settings()) == {"cleaned": 0, "clean_failed": 1}
+    # Even enough new calls to fill the batch cannot crowd out the retry.
+    monkeypatch.setattr(clean, "MAX_CLEANED_PER_RUN", 2)
+    for ref in ("next", "another"):
+        db.execute(
+            "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, raw_text, state) "
+            "VALUES (%s, 'graph', %s, 'new')",
+            (ref, RAW),
+        )
+    db.commit()
+    assert clean.clean_pending(get_settings()) == {"cleaned": 1, "clean_failed": 1}
     db.execute("DELETE FROM cmap.transcript_candidate")
     db.commit()
 
