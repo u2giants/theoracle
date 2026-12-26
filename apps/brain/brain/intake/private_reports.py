@@ -5,7 +5,9 @@ A report that used one is not thrown away at once: ``hold`` takes it off view an
 job ``check_held_reports`` asks whether it says or implies any removed line. Only
 a clear "no" puts it back, citing the cut version and marked for rewriting. A
 "yes", an unsure or unusable answer or a failed check leaves it blank, as any
-other withdrawal does.
+other withdrawal does. So does a file closed after the report began to wait: its
+text must not be shown again. A run that leaves a report blank queues one build,
+which writes from what everyone may read.
 
 The removed lines are every line of the withdrawn versions that the cut version
 does not hold, read from the stored files for the one question. Neither they nor
@@ -18,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -527,8 +530,23 @@ def handle_check_held_reports(job: dict[str, Any]) -> None:
                 "held_at, community_id"
             ).fetchall()
         ]
-    with ThreadPoolExecutor(THREADS) as pool:
-        outcomes = Counter(pool.map(lambda c: _check(cfg, c), waiting))
+    blanked = threading.Event()
+
+    def check(community_id: str) -> str:
+        outcome = _check(cfg, community_id)
+        if outcome == "blank":
+            blanked.set()
+        return outcome
+
+    try:
+        with ThreadPoolExecutor(THREADS) as pool:
+            outcomes = Counter(pool.map(check, waiting))
+    finally:
+        # Also when the run stops part way: a blank report's waiting text is gone.
+        if blanked.is_set():
+            from brain.graph.project import _enqueue_communities  # noqa: PLC0415
+
+            _enqueue_communities()
     with get_pool().connection() as conn:
         if outcomes["again"]:
             insert_job(conn, KIND, {})

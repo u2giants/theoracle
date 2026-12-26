@@ -283,6 +283,52 @@ def test_a_cut_version_replaced_by_a_copy_is_followed_too(
     assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
 
 
+def _builds(db: Any) -> int:
+    return db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'communities' AND state = 'queued'"
+    ).fetchone()[0]
+
+
+@pytest.mark.parametrize("text", [ORDINARY, f"{ORDINARY} {PRIVATE}"])
+def test_a_file_closed_while_a_report_waits_stays_out_and_is_written_again(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str],  # noqa: F811
+    text: str,
+) -> None:
+    key, _ = chat
+    report, _old, new = _stored_then_cut(db, key, text, 0)
+    other = _copy_of(db, new)
+    db.execute(
+        "UPDATE cmap.held_report SET source_ids = source_ids || %s::uuid", (other,)
+    )
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false, "
+        "quarantine_reason = 'private_paper' WHERE id = %s",
+        (other,),
+    )
+    db.execute("DELETE FROM cmap.job WHERE kind = 'communities'")
+    db.commit()
+    _run(db)
+    # A clean answer about the other lines does not show text that used the file.
+    assert _shown(db, report)[0] is None and _waiting(db) == 0
+    held = db.execute(
+        "SELECT count(*) FROM cmap.community WHERE report_md LIKE %s", (f"%{PRIVATE}%",)
+    ).fetchone()[0]
+    assert held == 0 and _builds(db) == 1
+
+
+@pytest.mark.parametrize("text,builds", [(ORDINARY, 0), (RETOLD, 1)])
+def test_only_a_report_left_blank_queues_a_build(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str],  # noqa: F811
+    text: str, builds: int,
+) -> None:
+    key, _ = chat
+    _stored_then_cut(db, key, text, 0)
+    db.execute("DELETE FROM cmap.job WHERE kind = 'communities'")
+    db.commit()
+    _run(db)
+    assert _builds(db) == builds
+
+
 def _cut_again(db: Any, key: str, old: str, report_text: str) -> None:
     """The cut again path for a version already stored: it is live and uncut once more."""
     db.execute("UPDATE cmap.source SET retracted_at = NULL WHERE id = %s", (old,))
