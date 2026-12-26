@@ -12,10 +12,20 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from brain import function_assign, process_pass
-from brain.intake import ingest, passwords, private_talk
+from brain.intake import (
+    clickup,
+    clickup_replies,
+    clickup_restore,
+    ingest,
+    passwords,
+    private_talk,
+    sizing,
+)
+from brain.intake import collect as intake_collect
 
 
 class _Conn:
@@ -408,4 +418,182 @@ def test_private_talk_and_passwords_release_pool_on_error(
     assert seen == [(0, False), (0, False)]
     assert pool.open == 0
     assert not any(q[0].startswith("INSERT INTO cmap.private_check") for q in pool.queries)
+
+
+class _ClickUpConn:
+    def __init__(self, pool: _ClickUpPool) -> None:
+        self.pool = pool
+
+    def commit(self) -> None:
+        pass
+
+    def execute(self, sql: str, params: Any = None) -> Any:
+        self.pool.queries.append((sql, params))
+        if "WITH comments AS" in sql:
+            if "ANY(%s::text[])" in sql:
+                excluded = set(params[0])
+                return SimpleNamespace(
+                    fetchall=lambda: [
+                        r for r in self.pool.missing_rows if r[0] not in excluded
+                    ]
+                )
+            return SimpleNamespace(fetchall=lambda: list(self.pool.missing_rows))
+        if "FROM cmap.intake_item i" in sql:
+            return SimpleNamespace(fetchall=lambda: list(self.pool.restore_rows))
+        if "task:t_ok:header" in str(params):
+            return SimpleNamespace(
+                fetchone=lambda: ({"id": "t_ok", "date_created": "1790000000000"},)
+            )
+        return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+
+class _ClickUpPool:
+    def __init__(
+        self,
+        missing_rows: list[tuple[str]] | None = None,
+        restore_rows: list[tuple[str]] | None = None,
+    ) -> None:
+        self.open = 0
+        self.checkouts = 0
+        self.queries: list[tuple[str, Any]] = []
+        self.missing_rows = missing_rows or []
+        self.restore_rows = restore_rows or []
+
+    @contextmanager
+    def connection(self):
+        self.open += 1
+        self.checkouts += 1
+        try:
+            yield _ClickUpConn(self)
+        finally:
+            self.open -= 1
+
+
+def test_clickup_replies_releases_connection_during_http_and_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _ClickUpPool(missing_rows=[("t_404",), ("t_ok",)])
+    seen_sleep: list[tuple[int, float]] = []
+    seen_comments: list[tuple[str, int]] = []
+    seen_replies: list[int] = []
+    seen_store: list[int] = []
+    seen_ingest: list[int] = []
+
+    monkeypatch.setattr(clickup_replies, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(
+        clickup_replies.time,
+        "sleep",
+        lambda secs: seen_sleep.append((pool.open, secs)),
+    )
+
+    def fake_task_comments(_client: Any, task_id: str) -> list[dict[str, Any]]:
+        seen_comments.append((task_id, pool.open))
+        if task_id == "t_404":
+            req = httpx.Request("GET", "https://api.clickup.com/api/v2/task/t_404/comment")
+            raise httpx.HTTPStatusError(
+                "not found",
+                request=req,
+                response=httpx.Response(404, request=req),
+            )
+        return [{"id": "1", "reply_count": "1", "date": "1790000100000"}]
+
+    def fake_with_replies(_client: Any, comments: list[dict[str, Any]], _counts: Any) -> list[dict[str, Any]]:
+        seen_replies.append(pool.open)
+        return [
+            *comments,
+            {"id": "2", "parent_comment_id": "1", "date": "1790000200000"},
+        ]
+
+    monkeypatch.setattr(sizing, "task_comments", fake_task_comments)
+    monkeypatch.setattr(clickup, "with_replies", fake_with_replies)
+    monkeypatch.setattr(
+        clickup,
+        "store_task",
+        lambda _conn, _task, _items: seen_store.append(pool.open),
+    )
+    monkeypatch.setattr(clickup, "gone_comments", lambda *a, **k: [])
+    monkeypatch.setattr(
+        intake_collect,
+        "_queue_unscoped_ingest",
+        lambda _conn: seen_ingest.append(pool.open),
+    )
+
+    settings = SimpleNamespace(
+        clickup_api_token="synthetic",
+        brain_intake_enabled=True,
+        brain_intake_max_usd=10.0,
+    )
+    report = clickup_replies.run(
+        settings, limit=2, client=SimpleNamespace(close=lambda: None)
+    )
+
+    assert report == {
+        "tasks": 1,
+        "replies": 1,
+        "removed": 0,
+        "skipped": 1,
+        "comment_errors": 0,
+    }
+    assert seen_sleep == [
+        (0, clickup_replies.PAUSE_SECONDS),
+        (0, clickup_replies.PAUSE_SECONDS),
+    ]
+    assert seen_comments == [("t_404", 0), ("t_ok", 0)]
+    assert seen_replies == [0]
+    assert seen_store == [1]
+    assert seen_ingest == [1]
+    assert pool.open == 0
+    # 1st _MISSING, 0 for t_404, 1 for t_ok persist, 2nd _MISSING refill, 1 for ingest
+    assert pool.checkouts == 4
+    missing_sql, missing_params = pool.queries[0]
+    assert "LIMIT %s" in missing_sql
+    assert missing_params == (2,)
+    assert "raw->>'parent_comment_id' IS NOT NULL" in missing_sql
+    refill_sql, refill_params = pool.queries[2]
+    assert "NOT (c.thread_key = ANY(%s::text[]))" in refill_sql
+    assert "LIMIT %s" in refill_sql
+    assert refill_params == (["t_404", "t_ok"], 1)
+
+
+def test_clickup_restore_releases_connection_during_http_and_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _ClickUpPool(restore_rows=[("t_deleted",), ("t_kept",)])
+    seen_sleep: list[tuple[int, float]] = []
+    seen_exists: list[tuple[str, int]] = []
+    seen_restore: list[tuple[str, int]] = []
+
+    monkeypatch.setattr(clickup_restore, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(
+        clickup_restore.time,
+        "sleep",
+        lambda secs: seen_sleep.append((pool.open, secs)),
+    )
+
+    def fake_exists(_client: Any, task_id: str) -> bool:
+        seen_exists.append((task_id, pool.open))
+        return task_id == "t_kept"
+
+    def fake_restore(_conn: Any, task_id: str) -> int:
+        seen_restore.append((task_id, pool.open))
+        return 3
+
+    monkeypatch.setattr(clickup_restore, "task_exists", fake_exists)
+    monkeypatch.setattr(clickup_restore, "restore_task", fake_restore)
+
+    settings = SimpleNamespace(clickup_api_token="synthetic")
+    report = clickup_restore.run(
+        settings, limit=5, client=SimpleNamespace(close=lambda: None)
+    )
+
+    assert report == {"tasks": 1, "items": 3, "deleted_in_clickup": 1, "left": 0}
+    assert seen_sleep == [
+        (0, clickup_restore.PAUSE_SECONDS),
+        (0, clickup_restore.PAUSE_SECONDS),
+    ]
+    assert seen_exists == [("t_deleted", 0), ("t_kept", 0)]
+    assert seen_restore == [("t_kept", 1)]
+    assert pool.open == 0
+    # 1 checkout for _CANDIDATES, 0 for t_deleted, 1 for t_kept
+    assert pool.checkouts == 2
 
