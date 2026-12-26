@@ -678,7 +678,7 @@ def _says_the_same(short: str, full: str, quotes: list[str]) -> bool:
     name, a number or a negation is a fact ``full`` does not state.
     """
     marks, words = set(_MARKER.findall(short)), _content_words(short)
-    if not marks or not quotes or not marks <= set(_MARKER.findall(full)) or len(words) < 3:
+    if not marks or not quotes or not marks <= set(_MARKER.findall(full)) or len(words) < 4:
         return False
     if bool(_NEGATION.search(short)) != bool(_NEGATION.search(full)):
         return False
