@@ -468,3 +468,12 @@ Code: `drop_private`, `check_stored`, `apps/brain/brain/intake/private_talk.py`,
 - The passage searches that need only the question start on a second connection while the graph step runs, and only the linked search and the steps after it wait for the graph (`_SearchBeside` in `brain/answer/answer.py`). Rows are merged by search, not by finishing order, so the passages and their order match a run one after another; do not merge them as they arrive. With no connection to spare they run after the graph step: never make an answer wait for one (#1920).
 - `cmap.entity_vector` repeats each entity's vector in half precision, kept in the row (`sql/158`, `brain/entity_vector.py`): scoring entities by id on `cmap.entity` read about ten pages each, the copy one. A trigger keeps it, touching only the copy row of the entity being written, and readers use it only once the one-time fill has checked every entity. Do not store names, permissions or state in it: what may be shown is decided on `cmap.entity`. The fill locks with `SKIP LOCKED` so it can never deadlock with a writer (#1920).
 - A report being written is refused only when a source it read is now withdrawn or closed to the company (`require_current_map_report_inputs`, #1921). A mail change that moves the version of a source still open does not refuse it. A closed source a department was allowed to read after the private-line check is refused once it changes again.
+
+## Privacy check caches only non-source UUIDs (#2663, 2026-12-26)
+
+Code: `apps/brain/brain/mail_privacy.py`, `_WithheldCache`, `clear_withheld_cache`, `withheld_ids`
+
+- Graph and list responses carry thousands of entity and edge UUIDs under `"id"`, so `withheld_ids` keeps a bounded LRU (`_CACHE_MAXSIZE = 100_000`) of UUIDs proven absent from `cmap.source`, stamped with `(rights_version, clickup_spaces_key)`. Any change to either clears it atomically.
+- Never negative-cache existing `cmap.source` rows (even open or retracted ones), never replace the stamp check with a time-based TTL, and never stop scanning `"id"` in `_walk`: `visibility.upsert_provider_source`, `visibility.release_provider`, and ClickUp parent links can turn an existing source withheld without bumping `rights_version` or `clickup_spaces`.
+- `MailPrivacyMiddleware._screened` returns the original UTF-8 response bytes without calling `json.dumps` when `redact_mail` returns the parsed object unchanged and `result_publishable` passes.
+- `clear_withheld_cache()` runs in `conftest.py` between tests so databases never share cache state.
