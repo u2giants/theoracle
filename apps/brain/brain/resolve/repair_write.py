@@ -8,11 +8,14 @@ report, a few per run, and leaves out what the job names. Queued by hand as a
 - ``"step": "move", "report": <count job>, "after": <name>``: a first name goes
   to the person its document names in full;
 - ``"step": "undo", "of": <job>``: puts back what that job changed. Undo the
-  newest job first.
+  newest job first;
+- ``"step": "accept", "of": <job>``: someone read the result, so what is kept to
+  undo that job is removed.
 
 ``"limit"`` is the number of pairs (default 5), ``"leave_out"`` and ``"only"`` are
-entity ids. ``cmap.entity_repair`` keeps what each job changed. A stopped job may
-run again: it goes on where it was.
+entity ids. ``cmap.entity_repair`` keeps what each job changed, accepted or not at most
+``KEEP_DAYS`` days: a source withdrawn since must not live on there. A stopped
+job may run again: it goes on where it was.
 
 A mention keeps its document, so who may read it does not change. A description
 may rest on any mention its entry had, and a withdrawal finds it through those
@@ -36,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LIMIT = 5
 BATCH = 500
+KEEP_DAYS = 14
+FORGET_EVERY_SECONDS = 3600.0
+_last_forget = float("-inf")
 # How a row of each table is found again; the others have an ``id``.
 KEYS = {
     "entity_alias": ("entity_type", "normalized_name"),
@@ -246,6 +252,51 @@ def _put_rows_back(conn: Any, table: str, rows: list[Any]) -> None:
         )
 
 
+def _undo_assignments(
+    conn: Any, table: str, column: str, old: str, new: str, kept: list[Any]
+) -> None:
+    """Give both entries their functions or role back, as they were before the join.
+
+    A row that is worked out again by itself (a new weight or role) goes back
+    too. Only what an administrator set or removed since then stays.
+    """
+    def said(row: Any) -> tuple[Any, ...] | None:
+        return row and (row["origin"], row.get("weight"), row.get("role_entity_id"))
+
+    def by_function(rows: list[Any]) -> dict[Any, Any]:
+        return {row.get("function_id"): row for row in rows}
+
+    source = by_function([row for row in kept if row[column] == old])
+    _put_rows_back(conn, table, list(source.values()))
+    if not conn.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (new,)).fetchone():
+        return  # deleted since then
+    before = by_function([row for row in kept if row[column] == new])
+    now = by_function([
+        row[0]
+        for row in conn.execute(
+            f"SELECT to_jsonb(t) FROM cmap.{table} t WHERE {column} = %s", (new,)  # noqa: S608
+        ).fetchall()
+    ])
+    rank = ("auto", "extracted", "directory", "admin")
+    restore = []
+    for function in source.keys() | before.keys():
+        joined, own = source.get(function), before.get(function)
+        if own and (not joined or rank.index(own["origin"]) >= rank.index(joined["origin"])):
+            joined = own
+        here = now.get(function)
+        by_admin = "admin" in {row["origin"] for row in (joined, here) if row}
+        if by_admin and said(here) != said(joined):
+            continue
+        conn.execute(
+            f"DELETE FROM cmap.{table} WHERE {column} = %s"  # noqa: S608
+            + (" AND function_id = %s" if function else ""),
+            (new, function) if function else (new,),
+        )
+        if own:
+            restore.append(own)
+    _put_rows_back(conn, table, restore)
+
+
 def _undo_join(conn: Any, job_id: str, old: str, new: str) -> None:
     """Bring a joined entry back, with everything but its mentions."""
     kept: dict[str, list[Any]] = {}
@@ -260,32 +311,14 @@ def _undo_join(conn: Any, job_id: str, old: str, new: str) -> None:
         # The describer writes the description again.
         row["described_at_count"] = 0 if row["described_at_count"] is not None else None
     _put_rows_back(conn, "entity", entity)
-    # A winning assignment is the source row with just the person id changed.
-    # Only restore a displaced row if that exact replacement is still present.
     for table, column in (
         ("entity_function", "entity_id"), ("person_role_map", "person_entity_id"),
     ):
-        rows = kept.pop(table, [])
-        source = [r for r in rows if r[column] == old]
-        previous = {r.get("function_id"): r for r in rows if r[column] == new}
-        priority = ("auto", "extracted", "directory", "admin")
-        restore = source.copy()
-        for row in source:
-            before = previous.get(row.get("function_id"))
-            if before and priority.index(before["origin"]) >= priority.index(row["origin"]):
-                continue
-            removed = conn.execute(
-                f"DELETE FROM cmap.{table} t WHERE t.{column} = %s "  # noqa: S608
-                "AND to_jsonb(t) = %s::jsonb",
-                (new, Json({**row, column: new})),
-            ).rowcount
-            if removed and before:
-                restore.append(before)
-        if restore:
-            _put_rows_back(conn, table, restore)
+        _undo_assignments(conn, table, column, old, new, kept.pop(table, []))
     for table, rows in kept.items():
         _put_rows_back(conn, table, rows)
     invalidate_function_counts(conn, old)
+    invalidate_function_counts(conn, new)
     for log_id, table, column, key, value in conn.execute(
         "SELECT id, table_name, column_name, row_key, old_row FROM cmap.entity_repair "
         "WHERE job_id = %s AND from_id = %s AND to_id = %s AND old_row IS NOT NULL",
@@ -423,6 +456,40 @@ def _wanted_holder(holder: str, payload: dict[str, Any]) -> bool:
     return holder not in set(payload.get("leave_out") or ())
 
 
+def _check_complete(step: str, report: Any) -> None:
+    """Stop when the report lists fewer pairs than it counted: its lists are cut."""
+    if step == "join":
+        same = report["same_name"]
+        listed = sum(len(group["entries"]) - 1 for group in same["sample"])
+        counted = same["entries_to_fold_in"]
+    else:
+        first = report["first_name"]
+        listed = sum(p["mentions"] for name in first["sample"] for p in name["to"])
+        counted = first["moves"]
+    if listed != counted:
+        raise ValueError(f"the count report lists {listed} of {counted}; count again in parts")
+
+
+def forget_old_repairs() -> int:
+    """Remove what is kept to undo jobs that began more than ``KEEP_DAYS`` days ago.
+
+    Whole jobs only, so no job is left half undoable. Looks once an hour.
+    """
+    global _last_forget
+    now = time.monotonic()
+    if now - _last_forget < FORGET_EVERY_SECONDS:
+        return 0
+    with get_pool().connection() as conn:
+        gone = conn.execute(
+            "DELETE FROM cmap.entity_repair WHERE job_id IN (SELECT job_id "
+            "FROM cmap.entity_repair WHERE at < now() - make_interval(days => %s))",
+            (KEEP_DAYS,),
+        ).rowcount
+        conn.commit()
+    _last_forget = now
+    return gone
+
+
 def handle_step(job: dict[str, Any]) -> None:
     """Carry out one step and keep what it did with the job."""
     payload = job["payload"]
@@ -430,6 +497,12 @@ def handle_step(job: dict[str, Any]) -> None:
     with get_pool().connection() as conn:
         if step == "undo":
             result: dict[str, Any] = {"put_back": undo(conn, str(payload["of"]))}
+        elif step == "accept":
+            result = {
+                "forgotten": conn.execute(
+                    "DELETE FROM cmap.entity_repair WHERE job_id = %s", (payload["of"],)
+                ).rowcount
+            }
         elif step in ("join", "move"):
             row = conn.execute(
                 "SELECT payload->'report' FROM cmap.job WHERE id = %s", (payload["report"],)
@@ -437,6 +510,7 @@ def handle_step(job: dict[str, Any]) -> None:
             conn.commit()
             if row is None or not row[0]:
                 raise ValueError("the named count job has no report")
+            _check_complete(step, row[0])
             run = _join_step if step == "join" else _move_step
             result = run(conn, job_id, payload, row[0])
         else:
@@ -447,7 +521,8 @@ def handle_step(job: dict[str, Any]) -> None:
             (Json(result), job_id),
         )
         conn.commit()
-    from brain.api.entities import _enqueue_project
+    if step != "accept":
+        from brain.api.entities import _enqueue_project
 
-    _enqueue_project()
+        _enqueue_project()
     logger.info("name repair step %s done", step)

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from psycopg.types.json import Json
 
+from brain import worker
 from brain.resolve import repair, repair_write
 from brain.resolve.resolve import handle_resolve
 from brain.visibility import _set_visibility
@@ -276,3 +277,128 @@ def test_a_misspelled_last_name_needs_the_same_conversations(db: Any) -> None:
         _named(db, row[0], "Ann", sure)
     assert [len(g["entries"]) for g in repair.same_name_groups(db)[0]] == [2]
     assert repair.only_misspelled("Ann Stone", ["ann stone", "ann jones"]) is False
+
+
+def _kept(db: Any) -> set[str]:
+    rows = db.execute("SELECT DISTINCT job_id::text FROM cmap.entity_repair").fetchall()
+    db.commit()
+    return {row[0] for row in rows}
+
+
+def test_what_is_kept_to_undo_goes_when_accepted_or_old(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _twins(db)
+    count = _job(db)
+    _run(db, count)
+    joined = _job(db, step="join", report=count)
+    _run(db, joined)
+    kept = db.execute("SELECT count(*) FROM cmap.entity_repair").fetchone()[0]
+    other = _job(db)
+    for days in (15, 13):  # a job that went on for days goes as a whole
+        db.execute(
+            "INSERT INTO cmap.entity_repair (job_id, table_name, from_id, to_id, at) VALUES "
+            "(%s, 'mention', %s, %s, now() - make_interval(days => %s))",
+            (other, other, other, days),
+        )
+    db.commit()
+    monkeypatch.setattr(repair_write, "_last_forget", float("-inf"))
+    worker._run_main_schedules()  # the main worker does this by itself
+    assert _kept(db) == {joined}
+    db.execute("UPDATE cmap.entity_repair SET at = now() - interval '15 days'")
+    db.commit()
+    assert repair_write.forget_old_repairs() == 0  # looked less than an hour ago
+
+    state = _state(db)
+    assert _run(db, _job(db, step="accept", of=joined)) == {"forgotten": kept}
+    assert _kept(db) == set()
+    assert _state(db) == state
+    assert _run(db, _job(db, step="undo", of=joined)) == {"put_back": 0}
+
+
+@pytest.mark.parametrize("step", ["join", "move"])
+def test_a_cut_report_is_refused(db: Any, monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    _twins(db)
+    holder, chen = _person(db, "Amy Frank"), _person(db, "Amy Chen")
+    for entity_id, name in ((holder, "amy"), (chen, "amy chen")):
+        _alias(db, entity_id, name)
+    source = _seed_text(db, "Amy wrote. Amy Chen", "one")
+    _named(db, source, "Amy Chen", chen)
+    _named(db, source, "Amy", holder)
+    monkeypatch.setattr(repair, "SAMPLE", 0)
+    count = _job(db)
+    _run(db, count)
+    before = _state(db)
+    with pytest.raises(ValueError, match="lists 0 of 1"):
+        _run(db, _job(db, step=step, report=count))
+    assert _state(db) == before
+
+
+def test_an_undo_survives_a_recount_but_keeps_what_an_admin_set(db: Any) -> None:
+    keep, twin = _person(db, "Nora Stone"), _person(db, "Nora Stone (Buyer)")
+    _alias(db, keep, "nora stone")
+    _alias(db, twin, "nora")
+    source = _seed_text(db, "Nora Stone wrote.", "recount")
+    for name, entity_id in (("Nora Stone", keep), ("Nora Stone", keep), ("Nora", twin)):
+        _named(db, source, name, entity_id)
+    db.execute("UPDATE cmap.entity SET mention_count = 2 WHERE id = %s", (keep,))
+    ids = {
+        key: db.execute(
+            "INSERT INTO cmap.function (key, name) VALUES (%s, %s) RETURNING id::text", (key, key)
+        ).fetchone()[0]
+        for key in ("both", "twins", "keeps", "admins", "set", "removed")
+    }
+    for entity_id, key, weight, origin in (
+        (keep, "both", 0.2, "auto"), (twin, "both", 0.4, "auto"),
+        (twin, "twins", 0.4, "auto"), (keep, "keeps", 0.3, "auto"),
+        (keep, "admins", 0.2, "auto"), (twin, "admins", 1, "admin"),
+        (keep, "set", 0.2, "auto"), (keep, "removed", 1, "admin"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.entity_function VALUES (%s, %s, %s, %s)",
+            (entity_id, ids[key], weight, origin),
+        )
+    roles = [_admin_entity(db, "Role", name, _unit(name)) for name in ("Buyer", "Planner")]
+    for entity_id, role, origin in ((keep, roles[0], "extracted"), (twin, roles[1], "directory")):
+        db.execute(
+            "INSERT INTO cmap.person_role_map (person_entity_id, role_entity_id, origin) "
+            "VALUES (%s, %s, %s)",
+            (entity_id, role, origin),
+        )
+    db.commit()
+
+    def rows() -> set[tuple[Any, ...]]:
+        found = db.execute(
+            "SELECT entity_id::text, f.key, round(weight::numeric, 2)::float, origin "
+            "FROM cmap.entity_function JOIN cmap.function f ON f.id = function_id"
+        ).fetchall()
+        found += db.execute(
+            "SELECT person_entity_id::text, role_entity_id::text, origin FROM cmap.person_role_map"
+        ).fetchall()
+        db.commit()
+        return set(found)
+
+    before = rows()
+    count = _job(db)
+    _run(db, count)
+    joined = _job(db, step="join", report=count)
+    assert _run(db, joined)["joined"] == 1
+    # The roll-up works the machine's rows out again; "keeps" loses its evidence.
+    db.execute("UPDATE cmap.entity_function SET weight = 0.9 WHERE origin = 'auto'")
+    db.execute("DELETE FROM cmap.entity_function WHERE function_id = %s", (ids["keeps"],))
+    db.execute(
+        "UPDATE cmap.person_role_map SET role_entity_id = %s, updated_at = now() "
+        "+ interval '1 day' WHERE person_entity_id = %s",
+        (roles[0], keep),
+    )
+    # An administrator changed two.
+    db.execute(
+        "UPDATE cmap.entity_function SET weight = 1, origin = 'admin' WHERE function_id = %s",
+        (ids["set"],),
+    )
+    db.execute("DELETE FROM cmap.entity_function WHERE function_id = %s", (ids["removed"],))
+    db.commit()
+    _run(db, _job(db, step="undo", of=joined))
+    assert rows() == before - {(keep, "set", 0.2, "auto"), (keep, "removed", 1.0, "admin")} | {
+        (keep, "set", 1.0, "admin")
+    }
