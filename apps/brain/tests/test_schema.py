@@ -464,8 +464,12 @@ def test_title_and_merge_fk_indexes_exist_and_are_used() -> None:
                 "'subject' "
                 "FROM generate_series(1, 3000) AS g"
             )
+            conn.commit()
+            # Flush the GIN pending list and refresh stats (mirrors live
+            # CREATE INDEX CONCURRENTLY, which builds without pending pages).
+            conn.autocommit = True
             conn.execute(
-                "ANALYZE cmap.source, cmap.process_event, "
+                "VACUUM ANALYZE cmap.source, cmap.process_event, "
                 "cmap.decision_record, cmap.process_event_object"
             )
             target_ent = "00000000-0000-4000-9000-000000000001"
@@ -508,10 +512,29 @@ def test_title_and_merge_fk_indexes_exist_and_are_used() -> None:
                     (dest_ent, target_ent),
                 ),
             )
+            failures: list[str] = []
             for idx_name, sql, params in checks:
                 plan = conn.execute(sql, params).fetchone()[0][0]["Plan"]
                 node_types, used_indexes = _plan_walk(plan)
-                assert idx_name in used_indexes, f"{idx_name} not used: {plan}"
-                assert "Seq Scan" not in node_types, f"Seq Scan used for {idx_name}: {plan}"
+                if idx_name not in used_indexes or "Seq Scan" in node_types:
+                    failures.append(f"{idx_name}: {plan}")
+            assert not failures, "\n".join(failures)
         finally:
             conn.rollback()
+            conn.autocommit = True
+            conn.execute(
+                "DELETE FROM cmap.process_event_object WHERE scope_key = 'idx-plan'"
+            )
+            conn.execute(
+                "DELETE FROM cmap.process_object WHERE scope_key = 'idx-plan'"
+            )
+            conn.execute(
+                "DELETE FROM cmap.source "
+                "WHERE id >= '00000000-0000-4000-b000-000000000000'::uuid "
+                "AND id <= '00000000-0000-4000-b000-ffffffffffff'::uuid"
+            )
+            conn.execute(
+                "DELETE FROM cmap.entity "
+                "WHERE id >= '00000000-0000-4000-9000-000000000000'::uuid "
+                "AND id <= '00000000-0000-4000-9000-ffffffffffff'::uuid"
+            )

@@ -470,8 +470,9 @@ def test_function_detail_only_loads_department_flows(
             )
         chunk_id = db.execute(
             "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
-            "VALUES (%s, 99, '{}', 'step', 1) RETURNING id",
-            (src_id,),
+            "SELECT %s, COALESCE(max(ordinal), 0) + 1, '{}', 'step', 1 "
+            "FROM cmap.chunk WHERE source_id = %s RETURNING id",
+            (src_id, src_id),
         ).fetchone()[0]
         mention_id = str(
             db.execute(
