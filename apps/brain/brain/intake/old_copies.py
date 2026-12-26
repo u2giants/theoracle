@@ -173,6 +173,13 @@ def _withdraw(conn: Any, source_id: str) -> str:
     new = covering(conn, [(source_id, origin)])
     if not new:  # the current conversation has changed since; the next check asks about it
         return "no_longer_covered"
+    # Some copies are recorded as the newer version of the conversation that covers
+    # them; it would stay hidden behind a withdrawn source.
+    conn.execute(
+        "DELETE FROM cmap.source_version "
+        "WHERE supersedes_source_id = %s AND origin = 'intake_update'",
+        (new[source_id],),
+    )
     retract_or_delete_source_data(conn, [source_id], replaced_by=new)
     return "withdrawn"
 

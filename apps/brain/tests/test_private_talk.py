@@ -751,6 +751,11 @@ def test_old_copies_are_withdrawn_when_covered_and_cut_when_not(
         copy({**business, "speaker": "Somebody else"}),
     ]
     never_read = copy(business, business, read=False)
+    db.execute(  # as if the copy had replaced the conversation
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now())",
+        (covered, current),
+    )
     copies = [covered, changed, mixed, *others, never_read, current]
     insert = "INSERT INTO cmap.job (kind, payload, state) VALUES (%s, '{}', 'running') RETURNING id"
     checked, job = (
@@ -792,6 +797,8 @@ def test_old_copies_are_withdrawn_when_covered_and_cut_when_not(
         replaced = "SELECT replaced_by::text FROM cmap.source WHERE id = %s"
         assert db.execute(replaced, (covered,)).fetchone()[0] == current
         assert open_ids(key) == {current}
+        newer = "SELECT count(*) FROM cmap.source_version WHERE supersedes_source_id = %s"
+        assert db.execute(newer, (current,)).fetchone()[0] == 0
         left = open_ids(f"old-{key}")
         assert left >= {changed, *others, never_read} and not left & {covered, mixed}
         assert len(left) == 5  # with the clean version
