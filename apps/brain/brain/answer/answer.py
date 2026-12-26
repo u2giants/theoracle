@@ -3490,14 +3490,17 @@ def _search_deadline(graph: Future[_GraphPart] | None, started: float) -> float:
 
 
 def _open_statements(
-    conn: Any, deadline: Callable[[], float], strategies: list[str] | None
+    conn: Any,
+    deadline: Callable[[], float],
+    strategies: list[str] | None,
+    name: str = "passages_open",
 ) -> Callable[[str, list[Any]], list[Any]]:
     """How the signature search runs each of its statements."""
 
     def run(sql: str, params: list[Any]) -> list[Any]:
         return _bounded_rows(
             conn,
-            "passages_open",
+            name,
             sql,
             params,
             deadline=deadline(),
@@ -3694,6 +3697,33 @@ def _select_chunks(
                     listing_where=where.replace(_CURRENT_CHUNK, ""),
                 )
                 also_in.update(others)
+            elif name == "passages_linked" and by_text:
+                # #1920: reading every linked document took 5-17 s. The ranking
+                # the open search uses, held to those documents by the same
+                # filter, finds the same texts in about a second.
+                started = time.monotonic()
+                stop = min(limit, started + SEARCH_QUERY_TIMEOUT_MS / 1000)
+                linked_where = where + " AND c.source_id = ANY(%s::uuid[])"
+                arm_rows[name], others = passage_index.search(
+                    _open_statements(conn, lambda: stop, strategies, name),
+                    vector,
+                    vec=vec,
+                    columns=columns,
+                    where=linked_where,
+                    where_params=[*function_params, params[1]],
+                    scoped=True,
+                    floor=SIMILARITY_FLOOR,
+                    limit=CHUNKS_RESTRICTED,
+                    listing_where=linked_where.replace(_CURRENT_CHUNK, ""),
+                )
+                # The open search lists copies from every permitted document.
+                for chunk_id, copies in others.items():
+                    also_in.setdefault(chunk_id, copies)
+                logger.info(
+                    "linked search ranked %d documents in %.1fs",
+                    len(params[1]),
+                    time.monotonic() - started,
+                )
             elif name == "passages_linked":
                 arm_rows[name] = _linked_rows(
                     conn, sql, params, deadline=limit, strategies=strategies

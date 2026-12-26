@@ -596,3 +596,39 @@ def test_retracted_facts_are_tested_on_the_picked_texts_not_the_whole_listing(db
 
     assert [str(row[1]) for row in rows] == [current]
     assert "relation inactive" not in ran[0] and "relation inactive" in ran[1]
+
+
+def test_the_linked_search_uses_the_ranking_and_keeps_closed_documents_out(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: being linked gives no document a way past the filter."""
+    open_ = _passage(db, SHARED, "linked-open")
+    private = _passage(
+        db, "Private deposit terms.", "linked-private",
+        visibility_scope="restricted", allowed_employee_ids=[ALICE],
+    )
+    hidden = _passage(db, "Held deposit note.", "linked-held", visibility_scope="quarantined")
+    gone = _passage(db, "Withdrawn deposit note.", "linked-gone")
+    elsewhere = _passage(db, OTHER, "linked-unlinked")
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (gone,))
+    db.commit()
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+    searched: list[tuple[Any, set[str]]] = []
+    real = passage_index.search
+
+    def seen(*args: Any, **kwargs: Any) -> Any:
+        rows, also = real(*args, **kwargs)
+        if kwargs["limit"] == A.CHUNKS_RESTRICTED:
+            searched.append((kwargs["where_params"][-1], {str(row[1]) for row in rows}))
+        return rows, also
+
+    monkeypatch.setattr(passage_index, "search", seen)
+    monkeypatch.setattr(A, "_linked_rows", lambda *a, **k: pytest.fail("read every document"))
+    linked = [open_, private, hidden, gone]
+    strategies: list[str] = []
+
+    A._select_chunks(_direction(0.0), linked, False, None, "deposit", strategies)
+
+    assert searched == [(linked, {open_})]
+    assert elsewhere not in searched[0][1]
+    assert not [note for note in strategies if note.startswith("skipped_")]
