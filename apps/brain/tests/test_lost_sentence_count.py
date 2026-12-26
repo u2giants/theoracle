@@ -279,3 +279,32 @@ def test_a_finding_copied_without_its_tail_still_counts() -> None:
     assert answer_mod._shown_finding("2. Design and artwork is done by the factory alone", [whole]) == ""
     assert answer_mod._shown_finding(head, [whole, whole + " y"]) == ""
     assert answer_mod._shown_finding("  ", ["  "]) == ""
+
+
+@pytest.mark.parametrize("head", ["- **1. Idea → Design:**", "**Step 1. Idea:**", "* **2) Idea:**"])
+def test_a_numbered_heading_in_a_bullet_stays_whole(
+    monkeypatch: pytest.MonkeyPatch, head: str
+) -> None:
+    draft = f"{head} {FACT}\n{head} The invoice follows the delivery. [1]"
+    result = _check(monkeypatch, draft)
+    assert result["answer_md"] == draft
+    assert result["unknowns"] == []
+
+
+@pytest.mark.parametrize("draft", [f"{FACT}.", f"{FACT}.\n\nThe robot signs it. [1]"])
+def test_no_stop_is_left_alone(monkeypatch: pytest.MonkeyPatch, draft: str) -> None:
+    assert _check(monkeypatch, draft)["answer_md"] == FACT
+
+
+@pytest.mark.parametrize(
+    ("original", "rewritten", "fitted"),
+    [
+        ("- Billing is per line. [1]", "Lines are billed apart. [1]", "- Lines are billed apart. [1]"),
+        ("3. Billing. [1]", "3. Lines are billed. [1]", "3. Lines are billed. [1]"),
+        ("Billing. [1]", "Lines are billed. [1]", "Lines are billed. [1]"),
+        ("Orders ship; [1]", "It bills when an order ships; [1].", "It bills when an order ships. [1]"),
+        ("**Rule:** Billing. [1]", "Rule:** Lines are billed. [1]", "Rule: Lines are billed. [1]"),
+    ],
+)
+def test_a_rewrite_keeps_its_place(original: str, rewritten: str, fitted: str) -> None:
+    assert answer_mod._fit_rewrite(original, rewritten) == fitted
