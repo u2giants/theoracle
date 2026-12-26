@@ -87,6 +87,11 @@ _AMOUNT = re.compile(r"\d[.,]\d|[$¥€]\s?\d|\d{3}")
 _MONEY = re.compile(
     r"[-($¥€ ]*\d[\d,]{2,}(?:\.\d+)?\)?|[-($¥€ ]*\d+\.\d+\)?|[-(]*[$¥€] *\d+\)?"
 )
+# The cells of a table: any figure, with or without a unit, and any words without a digit.
+_FIGURE = re.compile(
+    r"[^A-Za-z]*\d[^A-Za-z]*(?:/? ?(?:hr|hour|h|day|week|month|usd|each|ea)\.?)?", re.IGNORECASE
+)
+_WORDS = re.compile(r"(?=.*[^\W\d_])\D{2,60}", re.DOTALL)
 PAY_WINDOW = 300
 PAY_BLOCK = 3500
 MAX_PAY_BLOCKS = 40  # a raw export can repeat such a word thousands of times
@@ -132,6 +137,15 @@ PAY_CRITERIA = {
         "brand, or between the company's own accounts, even when a contact's name follows, "
         "sales, orders, items or quotes listed by salesperson, buyer or customer, a list of "
         "contacts, a payroll provider's invoice, or the word stands there without anybody's amount."
+    ),
+}
+# For a few rows out of a long sheet. A yes holds the file until a person has looked at it.
+NAMES_CRITERIA = {
+    **PAY_CRITERIA,
+    PAY: (
+        f"{PAY_CRITERIA[PAY]} Also yes: what a freelancer or a one-person company charges, "
+        "per hour, month, artwork or project, or amounts beside people's names, first names "
+        "too, when you cannot tell what the amounts are for."
     ),
 }
 CRITERIA: dict[str, str] = {
@@ -403,40 +417,74 @@ def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[st
     return list(papers.values())
 
 
-def staff_lines(texts: list[str], names: set[str]) -> list[str]:
-    """The different rows of a long sheet with a staff member's name beside an amount."""
-    if sum(map(len, texts)) <= PART_CHARS:
-        return []  # the model saw all of it
-    found = []
-    lines = (line for text in texts for line in text.split("\n") if line.startswith("|"))
-    for line in dict.fromkeys(lines):
-        cells = [cell.strip() for cell in line.strip("| ").split("|")]
-        if any(c.casefold() in names for c in cells) and any(_MONEY.fullmatch(c) for c in cells):
-            found.append(line)
-    return found
-
-
 def staff_rows(papers: list[list[str]], names: set[str]) -> int:
-    """How many such rows a file has.
+    """Rows of long sheets where a cell is a staff member's name beside an amount.
 
     The model sees only some places of a long sheet, so pay without a pay word can stand
     unseen between them. Sales sheets have such rows too: they are listed, not refused.
     """
-    return sum(len(staff_lines(texts, names)) for texts in papers)
-
-
-def staff_pay(papers: list[list[str]], names: set[str], name: str = "") -> bool:
-    """Whether any such row states pay: the model is shown all of them, under the headings."""
+    rows = 0
     for texts in papers:
-        head = f"FILE NAME: {name.replace('_', ' ')}\n{texts[0][: PAY_WINDOW * 2]}\n[...]\n"
+        if sum(map(len, texts)) <= PART_CHARS:
+            continue
+        lines = {line for text in texts for line in text.split("\n") if line.startswith("|")}
+        for line in lines:
+            cells = [cell.strip() for cell in line.strip("| ").split("|")]
+            rows += any(c.casefold() in names for c in cells) and any(
+                _MONEY.fullmatch(c) for c in cells
+            )
+    return rows
+
+
+def named_amounts(texts: list[str]) -> list[str]:
+    """The rows of a long sheet that show every different name beside a figure.
+
+    Whoever is named: a first name, a freelancer, a customer. Each table gives its headings
+    and first rows, and then one row for every new name, wherever it stands in the sheet.
+    """
+    if sum(map(len, texts)) <= PART_CHARS:
+        return []  # the model saw all of it
+    rows: list[str] = []
+    heads: list[str] = []
+    seen: set[tuple[Any, ...]] = set()
+    in_table, first, last = False, 0, None
+    for line in (row for text in texts for row in re.split(r"\n(?=\|)", text)):
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        words = {(c.casefold(), n) for n, c in enumerate(cells) if _WORDS.fullmatch(c)}
+        if not any(_FIGURE.fullmatch(c) for c in cells):
+            if words:
+                heads = [*([] if in_table else heads[-2:]), line]
+                in_table = False
+            continue
+        in_table = True
+        head = tuple(heads)
+        if head not in seen:
+            seen.add(head)
+            first = 3
+        new = {(head, *word) for word in words} - seen
+        if first or new:
+            first = max(0, first - 1)
+            seen |= new
+            rows += [] if head == last else heads
+            last = head
+            rows.append(line)
+    return rows
+
+
+def may_hide_pay(papers: list[list[str]], name: str = "") -> bool:
+    """Whether the names and figures of any long sheet are, or could be, somebody's pay."""
+    blocks: list[str] = []
+    for texts in papers:
         block = ""
-        for line in [*staff_lines(texts, names), ""]:
-            if block and (not line or len(block) + len(line) > PAY_BLOCK):
-                if _ask(head + block, PAY_CRITERIA, PAY_QUESTION) == PAY:
-                    return True
+        for row in [*named_amounts(texts), ""]:
+            if block and (not row or len(block) + len(row) > PAY_BLOCK):
+                blocks.append(block)
                 block = ""
-            block += line and f"{line}\n"
-    return False
+            block += row and f"{row}\n"
+    if len(blocks) > MAX_PARTS:
+        return True  # nobody saw the rest
+    title = f"FILE NAME: {name.replace('_', ' ')}\n"
+    return any(_ask(title + b, NAMES_CRITERIA, PAY_QUESTION) == PAY for b in blocks)
 
 
 def verdict_on(papers: list[list[str]], name: str = "") -> str:

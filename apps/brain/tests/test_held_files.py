@@ -79,7 +79,7 @@ def test_a_very_long_old_file_is_held_and_no_later_job_maps_it(
     flat.handle_classify_extract(job)
     db.commit()
     assert _state(db, sid) == ("read", held_files.HELD)
-    assert held_files.held(db) == [(sid, 601)]
+    assert held_files.held(db) == [(sid, 601, held_files.HELD)]
     db.commit()
 
     run_ensure_chain()  # the hourly catch-up
@@ -122,43 +122,92 @@ def test_one_file_can_be_released_and_stays_released(db: Any) -> None:
     assert not held_files.release(sid)
 
 
+FIRST_NAMES = ["| Name | Week | Total |", "| Jane | 7/5 | 1,250.00 |", "| Omar | 7/5 | 980 |"]
+FREELANCERS = ["| Artist | Artwork | Fee |", "| Sample Studio | Snowman mug | $75 |"]
+ACROSS = ["| | Jane | Omar |", "| 3/1 - 3/14 | 2,398.58 | 1,100.00 |"]
+SALES = [
+    ["| Salesperson | Customer | Sales |", "| Jane Sample | Example Stores | 1,250.00 |"],
+    ["| Customer | Buyer | Units | Amount |", "| Example Stores | Jane | 1200 | 5,400.00 |"],
+    ["| Licensor | Handled by | Royalty |", "| Example Brand | Omar | 310.55 |"],
+]
+
+
+def _long_sheet(rows: list[str]) -> list[Chunk]:
+    """600 rows of a business sheet with ``rows`` deep inside it."""
+    lines = [f"| M{n} | Blue mug | {n}.50 |" for n in range(600)]
+    lines[440:440] = rows
+    chunks = [Chunk({"sheet": "A"}, line, 5) for line in lines]
+    return [Chunk({"sheet": "A"}, "| Item | Name | Price |", 5), *chunks]
+
+
 @pytest.mark.parametrize(
-    ("sent", "row", "stored"),
+    ("sent", "rows", "stored"),
     [
-        (OLD, "| Jane Sample | 7/5 | 1,250.00 |", False),
-        (OLD, "| Jane Sample | sold mugs | 1,250.00 |", True),
-        (OLD, "| Blue mug | 7/5 | 1,250.00 |", True),
-        (NEW, "| Jane Sample | 7/5 | 1,250.00 |", True),
+        *((OLD, rows, False) for rows in (FIRST_NAMES, FREELANCERS, ACROSS)),
+        *((OLD, rows, True) for rows in SALES),
+        (NEW, FIRST_NAMES, True),
     ],
 )
-def test_every_row_is_searched_for_staff_pay_before_the_file_is_stored(
-    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, sent: datetime, row: str, stored: bool
+def test_names_beside_amounts_deep_in_a_long_sheet_are_judged(
+    db: Any,
+    storage: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    sent: datetime,
+    rows: list[str],
+    stored: bool,
 ) -> None:
-    """A row deep in a long sheet, which the first check does not show to the model."""
+    """The first check does not show these rows to the model; the second one does."""
+    shown: list[str] = []
 
-    def ask(text: str, *_: Any) -> str:
-        return private_papers.PAY if "| Jane Sample | 7/5 |" in text else private_papers.BUSINESS
+    def ask(text: str, criteria: dict[str, str], *_: Any) -> str:
+        if criteria is private_papers.NAMES_CRITERIA:
+            shown.append(text)
+        pay = any("\n".join(r) in text for r in (FIRST_NAMES, FREELANCERS, ACROSS))
+        return private_papers.PAY if pay else private_papers.BUSINESS
 
     monkeypatch.setattr(private_papers, "_ask", ask)
     monkeypatch.setattr(pipeline, "embed_and_store", lambda *a, **k: None)
     monkeypatch.setattr(
         pipeline.function_assign_mod, "assign_sources_functions", lambda *a, **k: None
     )
-    chunks = [Chunk({"sheet": "A"}, f"| Mug number {n} | blue and white |", 5) for n in range(601)]
-    chunks[333] = Chunk({"sheet": "A"}, row, 5)
+    chunks = _long_sheet(rows)
+    assert rows[-1] not in private_papers.excerpt([c.text for c in chunks])
     monkeypatch.setattr(pipeline, "read_chunks", lambda *a, **k: chunks)
-    db.execute(
-        "INSERT INTO cmap.intake_roster (employee_id, email, display_name, origins, active) "
-        "VALUES (gen_random_uuid(), 'jane@example.com', 'Jane Sample', '{email}', true)"
-    )
     storage.upload("s/long.txt", b"x", "text/plain")
     sid = _file(db, 0, sent, kind="text", storage_path="s/long.txt", original_filename="a.txt")
+    db.execute("UPDATE cmap.source SET file_check = NULL WHERE id = %s::uuid", (sid,))
+    db.commit()
 
     pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
     db.commit()
 
-    count = db.execute(
+    assert _passages(db, sid) == (len(chunks) if stored else 0)
+    assert _map_jobs(db, sid) == int(stored)
+    if sent == OLD:  # with the headings, and without the 600 ordinary rows
+        assert len(shown) == 1 and "\n".join(rows) in shown[0] and len(shown[0]) < 1000
+    if stored:
+        return
+    # Held and listed, not refused: a person looks at it and it is read after all.
+    assert _state(db, sid) == ("skipped", held_files.MAY_BE_PAY)
+    assert held_files.held(db) == [(sid, 0, held_files.MAY_BE_PAY)]
+    db.commit()
+    assert not held_files.release(sid)
+    assert held_files.pass_by_hand(sid)
+    pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
+    db.commit()
+    assert _passages(db, sid) == len(chunks)
+
+
+def _passages(db: Any, sid: str) -> int:
+    return db.execute(
         "SELECT count(*) FROM cmap.chunk WHERE source_id = %s::uuid", (sid,)
     ).fetchone()[0]
-    assert count == (601 if stored else 0)
-    assert _map_jobs(db, sid) == int(stored)
+
+
+def test_a_sheet_with_too_many_names_is_held_without_asking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(private_papers, "MAX_PARTS", 1)
+    monkeypatch.setattr(private_papers, "_ask", lambda *a: pytest.fail("asked"))
+    rows = [f"| {chr(97 + n % 26)}{chr(97 + n // 26)} sample | 1.50 |" for n in range(600)]
+    assert private_papers.may_hide_pay([rows])

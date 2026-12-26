@@ -10,6 +10,10 @@ Run inside the brain container:
 
     python -m brain.intake.held_files                 the number of held files and their ids
     python -m brain.intake.held_files --release ID    lets one file go on to the map step
+    python -m brain.intake.held_files --pass ID       a person found no pay in it: read it
+
+A second hold comes earlier: rows deep in such a file with names beside amounts that are, or
+could be, pay. That file is not searchable until a person has looked at it (Q126, Q157).
 """
 
 from __future__ import annotations
@@ -18,12 +22,12 @@ import argparse
 from typing import Any
 
 from brain.db import MAIN_LANE, get_pool, insert_job
-from brain.intake.check_stored_files import staff_names
-from brain.intake.private_papers import BY_HAND, staff_pay
+from brain.intake.private_papers import BY_HAND, PASSED, may_hide_pay
 
 MAX_PASSAGES = 600
 SENT_FROM, SENT_BEFORE = "2026-10-24T04:00:00Z", "2026-11-24T05:00:00Z"
 HELD = "held: too long for the map step, waiting for a release"  # cmap.source.read_error
+MAY_BE_PAY = "held: names beside amounts that may be pay, waiting for a person"
 RELEASED = "map_released"  # kept on the file's links to its emails
 
 # Every live carrier is an email of that month, and nobody released the file.
@@ -44,12 +48,11 @@ def too_long(conn: Any, source_id: str, passages: int) -> bool:
     return bool(conn.execute(_OLD_MAIL_SQL, (source_id,)).fetchone()[0])
 
 
-def hides_staff_pay(source_id: str, papers: list[list[str]], passages: int) -> bool:
-    """Whether such a file states a staff member's pay in any of its rows.
+def hold_for_pay(source_id: str, papers: list[list[str]], passages: int) -> bool:
+    """Hold such a file before it is searchable if any of its rows may state pay.
 
-    The first check shows the model only some places of a long sheet. Here every row is
-    searched before the file is searchable, and all rows with a staff member's name beside
-    an amount are judged. A sales sheet with a salesperson's name passes (Q111).
+    The first check shows the model only some places of a long sheet. Passages from an
+    earlier reading go; Oracle's copy of the file stays.
     """
     with get_pool().connection() as conn:
         if not too_long(conn, source_id, passages):
@@ -58,10 +61,16 @@ def hides_staff_pay(source_id: str, papers: list[list[str]], passages: int) -> b
             "SELECT original_filename, file_check_version FROM cmap.source WHERE id = %s::uuid",
             (source_id,),
         ).fetchone()
-        staff = staff_names(conn)
-    if row is None or row[1] == BY_HAND:
+    if row is None or row[1] == BY_HAND or not may_hide_pay(papers, row[0] or ""):
         return False
-    return staff_pay(papers, staff, row[0] or "")
+    with get_pool().connection() as conn:
+        conn.execute("DELETE FROM cmap.chunk WHERE source_id = %s::uuid", (source_id,))
+        conn.execute(
+            "UPDATE cmap.source SET read_state = 'skipped', read_error = %s WHERE id = %s::uuid",
+            (MAY_BE_PAY, source_id),
+        )
+        conn.commit()
+    return True
 
 
 def hold(source_id: str) -> bool:
@@ -80,13 +89,13 @@ def hold(source_id: str) -> bool:
     return True
 
 
-def held(conn: Any) -> list[tuple[str, int]]:
-    """Every held file with its number of passages, the longest first."""
+def held(conn: Any) -> list[tuple[str, int, str]]:
+    """Every held file with its number of passages and the reason, the longest first."""
     return conn.execute(
-        "SELECT s.id::text, (SELECT count(*) FROM cmap.chunk c WHERE c.source_id = s.id) AS n "
-        "FROM cmap.source s WHERE s.read_error = %s AND s.retracted_at IS NULL "
-        "ORDER BY n DESC, s.id",
-        (HELD,),
+        "SELECT s.id::text, (SELECT count(*) FROM cmap.chunk c WHERE c.source_id = s.id) AS n, "
+        "s.read_error FROM cmap.source s WHERE s.read_error = ANY(%s) "
+        "AND s.retracted_at IS NULL ORDER BY n DESC, s.id",
+        ([HELD, MAY_BE_PAY],),
     ).fetchall()
 
 
@@ -110,18 +119,36 @@ def release(source_id: str) -> bool:
     return True
 
 
+def pass_by_hand(source_id: str) -> bool:
+    """Read a file held for pay after a person found none; no later check judges it again."""
+    with get_pool().connection() as conn:
+        found = conn.execute(
+            "UPDATE cmap.source SET read_state = 'queued', read_error = NULL, file_check = %s, "
+            "file_check_version = %s, file_check_at = now() WHERE id = %s::uuid "
+            "AND read_error = %s AND retracted_at IS NULL RETURNING id",
+            (PASSED, BY_HAND, source_id, MAY_BE_PAY),
+        ).fetchone()
+        if found is None:
+            return False
+        insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
+        conn.commit()
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--release", metavar="ID")
+    parser.add_argument("--pass", dest="passed", metavar="ID")
     args = parser.parse_args()
-    if args.release:
-        print("released" if release(args.release) else "not a held file")
+    if args.release or args.passed:
+        done = release(args.release) if args.release else pass_by_hand(args.passed)
+        print("done" if done else "not a file held for this")
         return
     with get_pool().connection() as conn:
         rows = held(conn)
     print(f"{len(rows)} held")
-    for source_id, passages in rows:
-        print(f"{source_id} {passages} passages")
+    for source_id, passages, why in rows:
+        print(f"{source_id} {passages} passages, {why}")
 
 
 if __name__ == "__main__":

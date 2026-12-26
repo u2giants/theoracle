@@ -31,7 +31,6 @@ from brain.intake.passwords import clean_passages
 from brain.intake.private_papers import (
     CHECKED_ORIGINS,
     KEPT,
-    PAY,
     PrivatePaperError,
     check_new_text,
     record_check,
@@ -354,8 +353,9 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             if is_checked_file and chunks:
                 papers = split_papers((c.text, c.locator) for c in chunks)
                 checked = check_new_text(source_id, papers)
-                if checked in KEPT and held_files.hides_staff_pay(source_id, papers, len(chunks)):
-                    checked = PAY
+                if checked in KEPT and held_files.hold_for_pay(source_id, papers, len(chunks)):
+                    record_job_usage(job.get("id"), usage)
+                    return
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)
             _record_read_notes(source_id, notes)
