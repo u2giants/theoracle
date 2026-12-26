@@ -739,7 +739,7 @@ def test_a_refused_file_stays_out_until_an_email_allows_it(db: Any) -> None:
 WITHOUT_RULE = {
     "answer/answer.py": {
         "_lexical_arms", "_named_document_hits", "_select_chunks", "_select_operational",
-        "_quotes_for",  # these five take the rule from _retrieval_filters
+        "_quotes_for", "_indexed_rules",  # these six take the rule from _retrieval_filters
         "_origin_passage_ids",  # ids only; the search on them applies the rule
         "_load_reports",  # which department reports exist; reports stay visible
         "_write_trace",  # keeps a record of an answer
