@@ -31,6 +31,7 @@ from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from psycopg.errors import DeadlockDetected
 from psycopg.types.json import Json
 
 from brain import storage as storage_mod
@@ -1008,7 +1009,8 @@ def run(
             except Exception as exc:
                 # One thread that always fails must not be first in every run.
                 conn.rollback()
-                if not is_billing_refusal(exc):  # that is not the thread's fault
+                # Money and a clash with another job are not the thread's fault.
+                if not (is_billing_refusal(exc) or isinstance(exc, DeadlockDetected)):
                     conn.execute(_MARK_INGESTED, (th_origin, key))
                     conn.commit()
                 raise
