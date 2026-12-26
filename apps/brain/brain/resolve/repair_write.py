@@ -8,11 +8,14 @@ report, a few per run, and leaves out what the job names. Queued by hand as a
 - ``"step": "move", "report": <count job>, "after": <name>``: a first name goes
   to the person its document names in full;
 - ``"step": "undo", "of": <job>``: puts back what that job changed. Undo the
-  newest job first.
+  newest job first;
+- ``"step": "accept", "of": <job>``: someone read the result, so what is kept to
+  undo that job is removed.
 
 ``"limit"`` is the number of pairs (default 5), ``"leave_out"`` and ``"only"`` are
-entity ids. ``cmap.entity_repair`` keeps what each job changed. A stopped job may
-run again: it goes on where it was.
+entity ids. ``cmap.entity_repair`` keeps what each job changed, accepted or not at most
+``KEEP_DAYS`` days: a source withdrawn since must not live on there. A stopped
+job may run again: it goes on where it was.
 
 A mention keeps its document, so who may read it does not change. A description
 may rest on any mention its entry had, and a withdrawal finds it through those
@@ -36,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LIMIT = 5
 BATCH = 500
+KEEP_DAYS = 14
+FORGET_EVERY_SECONDS = 3600.0
+_last_forget = float("-inf")
 # How a row of each table is found again; the others have an ``id``.
 KEYS = {
     "entity_alias": ("entity_type", "normalized_name"),
@@ -399,6 +405,40 @@ def _wanted_holder(holder: str, payload: dict[str, Any]) -> bool:
     return holder not in set(payload.get("leave_out") or ())
 
 
+def _check_complete(step: str, report: Any) -> None:
+    """Stop when the report lists fewer pairs than it counted: its lists are cut."""
+    if step == "join":
+        same = report["same_name"]
+        listed = sum(len(group["entries"]) - 1 for group in same["sample"])
+        counted = same["entries_to_fold_in"]
+    else:
+        first = report["first_name"]
+        listed = sum(p["mentions"] for name in first["sample"] for p in name["to"])
+        counted = first["moves"]
+    if listed != counted:
+        raise ValueError(f"the count report lists {listed} of {counted}; count again in parts")
+
+
+def forget_old_repairs() -> int:
+    """Remove what is kept to undo jobs that began more than ``KEEP_DAYS`` days ago.
+
+    Whole jobs only, so no job is left half undoable. Looks once an hour.
+    """
+    global _last_forget
+    now = time.monotonic()
+    if now - _last_forget < FORGET_EVERY_SECONDS:
+        return 0
+    with get_pool().connection() as conn:
+        gone = conn.execute(
+            "DELETE FROM cmap.entity_repair WHERE job_id IN (SELECT job_id "
+            "FROM cmap.entity_repair WHERE at < now() - make_interval(days => %s))",
+            (KEEP_DAYS,),
+        ).rowcount
+        conn.commit()
+    _last_forget = now
+    return gone
+
+
 def handle_step(job: dict[str, Any]) -> None:
     """Carry out one step and keep what it did with the job."""
     payload = job["payload"]
@@ -406,6 +446,12 @@ def handle_step(job: dict[str, Any]) -> None:
     with get_pool().connection() as conn:
         if step == "undo":
             result: dict[str, Any] = {"put_back": undo(conn, str(payload["of"]))}
+        elif step == "accept":
+            result = {
+                "forgotten": conn.execute(
+                    "DELETE FROM cmap.entity_repair WHERE job_id = %s", (payload["of"],)
+                ).rowcount
+            }
         elif step in ("join", "move"):
             row = conn.execute(
                 "SELECT payload->'report' FROM cmap.job WHERE id = %s", (payload["report"],)
@@ -413,6 +459,7 @@ def handle_step(job: dict[str, Any]) -> None:
             conn.commit()
             if row is None or not row[0]:
                 raise ValueError("the named count job has no report")
+            _check_complete(step, row[0])
             run = _join_step if step == "join" else _move_step
             result = run(conn, job_id, payload, row[0])
         else:
@@ -423,7 +470,8 @@ def handle_step(job: dict[str, Any]) -> None:
             (Json(result), job_id),
         )
         conn.commit()
-    from brain.api.entities import _enqueue_project
+    if step != "accept":
+        from brain.api.entities import _enqueue_project
 
-    _enqueue_project()
+        _enqueue_project()
     logger.info("name repair step %s done", step)

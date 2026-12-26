@@ -276,3 +276,58 @@ def test_a_misspelled_last_name_needs_the_same_conversations(db: Any) -> None:
         _named(db, row[0], "Ann", sure)
     assert [len(g["entries"]) for g in repair.same_name_groups(db)[0]] == [2]
     assert repair.only_misspelled("Ann Stone", ["ann stone", "ann jones"]) is False
+
+
+def _kept(db: Any) -> set[str]:
+    rows = db.execute("SELECT DISTINCT job_id::text FROM cmap.entity_repair").fetchall()
+    db.commit()
+    return {row[0] for row in rows}
+
+
+def test_what_is_kept_to_undo_goes_when_accepted_or_old(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _twins(db)
+    count = _job(db)
+    _run(db, count)
+    joined = _job(db, step="join", report=count)
+    _run(db, joined)
+    kept = db.execute("SELECT count(*) FROM cmap.entity_repair").fetchone()[0]
+    other = _job(db)
+    for days in (15, 13):  # a job that went on for days goes as a whole
+        db.execute(
+            "INSERT INTO cmap.entity_repair (job_id, table_name, from_id, to_id, at) VALUES "
+            "(%s, 'mention', %s, %s, now() - make_interval(days => %s))",
+            (other, other, other, days),
+        )
+    db.commit()
+    monkeypatch.setattr(repair_write, "_last_forget", float("-inf"))
+    assert repair_write.forget_old_repairs() == 2
+    assert _kept(db) == {joined}
+    db.execute("UPDATE cmap.entity_repair SET at = now() - interval '15 days'")
+    db.commit()
+    assert repair_write.forget_old_repairs() == 0  # looked less than an hour ago
+
+    state = _state(db)
+    assert _run(db, _job(db, step="accept", of=joined)) == {"forgotten": kept}
+    assert _kept(db) == set()
+    assert _state(db) == state
+    assert _run(db, _job(db, step="undo", of=joined)) == {"put_back": 0}
+
+
+@pytest.mark.parametrize("step", ["join", "move"])
+def test_a_cut_report_is_refused(db: Any, monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    _twins(db)
+    holder, chen = _person(db, "Amy Frank"), _person(db, "Amy Chen")
+    for entity_id, name in ((holder, "amy"), (chen, "amy chen")):
+        _alias(db, entity_id, name)
+    source = _seed_text(db, "Amy wrote. Amy Chen", "one")
+    _named(db, source, "Amy Chen", chen)
+    _named(db, source, "Amy", holder)
+    monkeypatch.setattr(repair, "SAMPLE", 0)
+    count = _job(db)
+    _run(db, count)
+    before = _state(db)
+    with pytest.raises(ValueError, match="lists 0 of 1"):
+        _run(db, _job(db, step=step, report=count))
+    assert _state(db) == before
