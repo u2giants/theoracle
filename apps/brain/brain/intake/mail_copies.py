@@ -492,7 +492,9 @@ def keep_replaced_reports(
 
     They cite the new copy, so withdrawing it blanks them, and remember the old
     one, so erasing that still does. A report with unknown lineage is blanked.
-    ``only`` limits this to one report.
+    A report waiting for the private-line check follows too: naming a withdrawn
+    source, it could never come back (#520). ``only`` limits this to one report
+    on the map.
     """
     if not replaced_by:
         return
@@ -508,6 +510,25 @@ def keep_replaced_reports(
             "OR %(old)s::uuid = ANY(rewrite_sources)) "
             "AND (%(only)s::uuid IS NULL OR id = %(only)s::uuid)",
             {"old": old, "new": new, "old_id": old, "new_id": new, "only": only},
+        )
+        if only is not None:
+            continue
+        # An old copy that was itself the cut version hands that on to the new one.
+        # One already listed as cut keeps its place, so its lines are still asked about.
+        conn.execute(
+            "UPDATE cmap.held_report SET "
+            "source_ids = array_append(array_remove(array_remove("
+            "source_ids, %(new)s::uuid), %(old)s::uuid), %(new)s::uuid), "
+            "rewrite_sources = ARRAY(SELECT DISTINCT x FROM unnest("
+            "COALESCE(rewrite_sources, '{}') || ARRAY[%(old)s, %(new)s]::uuid[]) x), "
+            "findings = replace(findings::text, %(old_id)s, %(new_id)s)::jsonb, "
+            "replaced = CASE WHEN %(old_id)s IN (SELECT value FROM jsonb_each_text(replaced)) "
+            "THEN replaced || jsonb_build_object(%(old_id)s::text, %(new_id)s::text) "
+            "ELSE replaced END "
+            "WHERE NOT jsonb_exists(replaced, %(old_id)s) AND (%(old)s::uuid = ANY(source_ids) "
+            "OR %(old)s::uuid = ANY(rewrite_sources) "
+            "OR %(old_id)s IN (SELECT value FROM jsonb_each_text(replaced)))",
+            {"old": old, "new": new, "old_id": old, "new_id": new},
         )
     if _clear_reports(conn, " AND source_ids IS NULL"):
         _refill_reports(conn, list(replaced_by))
