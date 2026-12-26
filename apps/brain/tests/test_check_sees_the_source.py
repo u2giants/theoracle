@@ -78,6 +78,15 @@ def test_both_see_whether_a_rule_is_approved(
         assert f"{label}\nA factory may send two quotes." in prompt
 
 
+def test_the_rewrite_is_not_told_who_settled_a_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    cite = _rule("Settled")
+    cite["locator"]["authority"] = "A. Owner, asked which cancel date counts when two lists disagree"
+    check, rewrite = _prompts(monkeypatch, "Two quotes are fine. [1]", cite)
+    assert "cancel date" in check
+    assert "cancel date" not in rewrite
+    assert "[POP RULE — SETTLED]\nA factory" in rewrite
+
+
 def test_a_quote_without_a_title_stays_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     check, _rewrite = _prompts(monkeypatch, "They use it. [1]", {"source_id": MAIL, "quote": QUOTE})
     assert "[Source" not in check
