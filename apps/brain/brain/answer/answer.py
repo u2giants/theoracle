@@ -67,7 +67,11 @@ from brain import entity_vector, passage_index
 from brain.answer import calc, lexical
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
-from brain.answer.numbers import offered_sentences, stored_number_items
+from brain.answer.numbers import (
+    late_sample_items,
+    offered_sentences,
+    stored_number_items,
+)
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
@@ -1282,7 +1286,7 @@ def _build_calculation_references(
 
 
 def _measured_items(question: str) -> tuple[list[str], list[None]]:
-    """Numbers an answer may state as measured: ClickUp timings and stored metrics."""
+    """Numbers an answer may state as measured: ClickUp timings, metrics, late samples."""
     timing, timing_evidence = clickup_duration_items(question)
     try:
         stored, stored_evidence = stored_number_items(question)
@@ -1290,7 +1294,12 @@ def _measured_items(question: str) -> tuple[list[str], list[None]]:
         # Numbers missing is a gap in the answer; the ClickUp timings still stand.
         logger.warning("stored numbers could not be read", exc_info=True)
         stored, stored_evidence = [], []
-    return timing + stored, timing_evidence + stored_evidence
+    try:
+        late, late_evidence = late_sample_items(question, _EMPLOYEE_ID.get())
+    except PostgresError:
+        logger.warning("late sample counts could not be read", exc_info=True)
+        late, late_evidence = [], []
+    return timing + stored + late, timing_evidence + stored_evidence + late_evidence
 
 
 # ------------------------------------------------------------------- routing
