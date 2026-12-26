@@ -118,7 +118,7 @@ def _health_graph_client(url: str) -> FalkorDB:
         url,
         socket_timeout=2.0,
         socket_connect_timeout=2.0,
-        max_connections=2,
+        max_connections=8,
     )
     with _health_graph_clients_lock:
         _health_graph_clients[url] = client
@@ -151,13 +151,10 @@ def _close_health_graph_clients() -> None:
 def check_graph(settings: Settings | None = None) -> bool:
     """Return True when FalkorDB answers a ping within a bounded timeout."""
     cfg = settings if settings is not None else get_settings()
-    client: FalkorDB | None = None
     try:
         client = _health_graph_client(cfg.falkordb_url)
         client.execute_command("PING")
     except Exception:
-        if client is not None:
-            _close_health_graph_clients()
         return False
     return True
 
