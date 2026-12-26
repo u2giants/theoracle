@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from brain import function_assign, process_pass
+from brain.intake import ingest, passwords, private_talk
 
 
 class _Conn:
@@ -211,4 +213,199 @@ def test_pending_read_failure_is_not_replaced_by_an_aborted_transaction() -> Non
 
     with pytest.raises(TimeoutError):
         _pending_chunks(_Failing(), "h")
+
+
+class _IntakeConn:
+    def __init__(self, pool: _IntakePool) -> None:
+        self.pool = pool
+        self.queries: list[tuple[str, Any]] = []
+
+    def commit(self) -> None:
+        self.pool.lock_held = False
+
+    def rollback(self) -> None:
+        self.pool.lock_held = False
+
+    def execute(self, sql: str, params: Any = None) -> Any:
+        self.queries.append((sql, params))
+        self.pool.queries.append((sql, params))
+        if "pg_advisory_xact_lock" in sql:
+            self.pool.lock_held = True
+            return SimpleNamespace(fetchone=lambda: (None,), fetchall=lambda: [])
+        if "COALESCE(sum(usd), 0)" in sql:
+            return SimpleNamespace(fetchone=lambda: (0.0,), fetchall=lambda: [])
+        if "FROM cmap.private_check" in sql and sql.startswith("SELECT"):
+            return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+        if "private_talk_since" in sql:
+            return SimpleNamespace(fetchone=lambda: (True,), fetchall=lambda: [])
+        if "FROM cmap.intake_thread" in sql and sql.startswith("SELECT verdict, source_id"):
+            return SimpleNamespace(fetchone=lambda: ("kept", None), fetchall=lambda: [])
+        if "mandatory_erasure" in sql:
+            return SimpleNamespace(fetchone=lambda: (False,), fetchall=lambda: [])
+        if "FROM cmap.source WHERE sha256" in sql:
+            return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+        return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+
+class _IntakePool:
+    def __init__(self) -> None:
+        self.open = 0
+        self.lock_held = False
+        self.queries: list[tuple[str, Any]] = []
+
+    @contextmanager
+    def connection(self):
+        self.open += 1
+        conn = _IntakeConn(self)
+        try:
+            yield conn
+        finally:
+            self.lock_held = False
+            self.open -= 1
+
+
+def test_private_talk_releases_connection_before_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = _IntakePool()
+    seen: list[tuple[int, bool]] = []
+    monkeypatch.setattr(private_talk, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(private_talk, "stage_model", lambda *a, **k: "test-model")
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 30.0)
+
+    def fake_chat(*_a: Any, **_k: Any) -> dict[str, Any]:
+        seen.append((pool.open, pool.lock_held))
+        return {
+            "choices": [{"message": {"content": '{"private": [{"first": 0, "last": 0, "kind": "health"}]}'}}],
+            "usage": {"cost": 0.001},
+        }
+
+    monkeypatch.setattr(private_talk, "stage_chat", fake_chat)
+    turns = [
+        {"speaker": "Kim", "text": "Out for knee surgery.", "timestamp": "2026-12-25T10:00:00+00:00"},
+        {"speaker": "Kim", "text": "PO 4471 ships Friday.", "timestamp": "2026-12-25T10:01:00+00:00"},
+    ]
+    res = private_talk.drop_private(None, turns, "email")
+    assert res is not None and res.lines == 1
+    assert [t["text"] for t in res.turns] == ["PO 4471 ships Friday."]
+
+    page = private_talk.business_of_page(None, ["Out for knee surgery.", "Steps: pack box"])
+    assert page == {1: "Steps: pack box"}
+
+    assert seen == [(0, False), (0, False)]
+    assert pool.open == 0
+    inserts = [q for q in pool.queries if q[0].startswith("INSERT INTO cmap.private_check")]
+    assert len(inserts) == 2
+
+
+def test_passwords_releases_connection_before_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = _IntakePool()
+    seen: list[tuple[int, bool]] = []
+    secret = "Kite" + "!2041x"
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(passwords, "stage_model", lambda *a, **k: "test-model")
+
+    def fake_chat(*_a: Any, **_k: Any) -> dict[str, Any]:
+        seen.append((pool.open, pool.lock_held))
+        return {
+            "choices": [
+                {"message": {"content": f'{{"secrets": [{{"line": 1, "value": "{secret}"}}]}}'}}
+            ]
+        }
+
+    monkeypatch.setattr(passwords, "stage_chat", fake_chat)
+    rows = [{"body_text": "NAS password?", "raw": {}}, {"body_text": secret, "raw": {}}]
+    removed = passwords.strip_passwords(rows, use_pool=True)
+    assert removed.values == 1 and not removed.guessed
+    assert rows[1]["body_text"] == passwords.PASSWORD_REMOVED
+    assert seen == [(0, False)]
+    assert pool.open == 0
+    assert any(q[0].startswith("INSERT INTO cmap.private_check") for q in pool.queries)
+
+
+def test_ingest_thread_releases_lock_and_connection_before_private_talk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _IntakePool()
+    seen: list[tuple[str, int, bool]] = []
+    t0 = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    item_reads = 0
+    uploaded: list[bytes] = []
+
+    class _Store:
+        def upload(self, _path: str, data: bytes, _ctype: str) -> None:
+            uploaded.append(data)
+
+    def fake_items(_conn: Any, _origin: str, _key: str) -> list[dict[str, Any]]:
+        nonlocal item_reads
+        item_reads += 1
+        # Simulate a message arriving between pre-check (read 1) and lock (read 2).
+        text = "PO 4471 ships Friday." if item_reads == 1 else "PO 4471 ships Monday."
+        return [
+            {
+                "id": "m1",
+                "author_ref": "a",
+                "sent_at": t0,
+                "body_text": text,
+                "raw": {},
+                "drop_reason": None,
+                "collected_at": t0,
+                "files": None,
+            }
+        ]
+
+    def fake_chat(*_a: Any, **_k: Any) -> dict[str, Any]:
+        seen.append(("private_talk", pool.open, pool.lock_held))
+        return {"choices": [{"message": {"content": '{"private": []}'}}], "usage": {"cost": 0.001}}
+
+    monkeypatch.setattr(ingest, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(private_talk, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(passwords, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(private_talk, "stage_model", lambda *a, **k: "test-model")
+    monkeypatch.setattr(private_talk, "stage_chat", fake_chat)
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 30.0)
+    monkeypatch.setattr(ingest, "_items", fake_items)
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", _Store)
+
+    outcome, _ = ingest.ingest_thread(None, "teams_chat", "k1", "t", t0)
+    assert outcome == "created"
+    assert len(seen) == 2
+    assert all((op, held) == (0, False) for _, op, held in seen)
+    assert pool.open == 0 and not pool.lock_held
+    assert uploaded and b"Monday" in uploaded[-1]
+
+
+def test_private_talk_and_passwords_release_pool_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _IntakePool()
+    seen: list[tuple[int, bool]] = []
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(private_talk, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(passwords, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(private_talk, "stage_model", lambda *a, **k: "test-model")
+    monkeypatch.setattr(passwords, "stage_model", lambda *a, **k: "test-model")
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 30.0)
+
+    def fail_private(*_a: Any, **_k: Any) -> dict[str, Any]:
+        seen.append((pool.open, pool.lock_held))
+        raise private_talk.PrivateTalkError("HTTP 500 timeout")
+
+    def fail_passwords(*_a: Any, **_k: Any) -> dict[str, Any]:
+        seen.append((pool.open, pool.lock_held))
+        raise passwords.PasswordCheckError("HTTP 500 timeout")
+
+    monkeypatch.setattr(private_talk, "stage_chat", fail_private)
+    monkeypatch.setattr(passwords, "stage_chat", fail_passwords)
+
+    turns = [{"speaker": "Kim", "text": "PO 4471 ships.", "timestamp": "2026-12-25T10:00:00+00:00"}]
+    with pytest.raises(private_talk.PrivateTalkError, match="HTTP 500"):
+        private_talk.drop_private(None, turns, "email")
+    assert pool.open == 0
+
+    rows = [{"body_text": "NAS password?", "raw": {}}, {"body_text": "Kite!2041x", "raw": {}}]
+    with pytest.raises(passwords.PasswordCheckError, match="HTTP 500"):
+        passwords.strip_passwords(rows, use_pool=True)
+    assert seen == [(0, False), (0, False)]
+    assert pool.open == 0
+    assert not any(q[0].startswith("INSERT INTO cmap.private_check") for q in pool.queries)
 
