@@ -1348,7 +1348,8 @@ def _verify_support_inner(
         before_cut = (
             len(pieces) == count and index not in repeats and "\n" not in separator
         )
-    verified_md = "".join(pieces).strip()
+    # A sentence cut without a space gets one back.
+    verified_md = re.sub(r"(\[\d+\])(?=[A-Za-z0-9])", r"\1 ", "".join(pieces)).strip()
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
@@ -1586,13 +1587,22 @@ def _support_slices(text: str) -> list[tuple[str, str]]:
     return [(sentence, separator) for sentence, separator in out]
 
 
+# The stop in 'states "invoice upon shipping;" [3], which differs': the sentence goes on
+# after its source, with a comma, semicolon, bracket or joining word.
+_STOP_INSIDE = re.compile(
+    r"""[.;]+(?=["”’')*_]*(?:[ \t]*\[\d+\])+[ \t]*(?:[,;:](?![ \t]*\[\d)|\([a-z]|"""
+    r"(?:and|or|nor|but|yet|so|which|who|whose|while|whereas|although|though|because)\b))"
+)
+
+
 def _space_citations(text: str) -> str:
-    """Part "text.[1]" into "text. [1]".
+    """Part "text.[1]" into "text. [1]", and drop a stop inside a sentence.
 
     Without the space the stop ends no sentence: the next sentences join this one,
     their markers move to the end, and all but the last are kept unchecked.
+    A stop inside a sentence would check its second half alone, against the wrong source.
     """
-    return re.sub(r"(?<=[.!?])(?=\[\d+\])", " ", text)
+    return re.sub(r"(?<=[.!?])(?=\[\d+\])", " ", _STOP_INSIDE.sub("", text))
 
 
 def _renumber(
