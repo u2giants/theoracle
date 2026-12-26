@@ -41,10 +41,10 @@ WITH a AS (
 SELECT a.id::text AS wrong_id, a.answer, a.asked_at, a.answered_at,
        a.answer_source_id::text AS source_id, a.target_employee_id::text AS employee_id,
        r.id::text AS right_id, r.question AS right_question, r.state AS right_state,
-       s.title, s.effective_date, s.date_origin
+       r.sent_at AS right_asked_at, s.title, s.effective_date, s.date_origin
 FROM a JOIN cmap.source s ON s.id = a.answer_source_id AND s.retracted_at IS NULL
 LEFT JOIN LATERAL (
-  SELECT o.id, o.question, o.state, o.answer
+  SELECT o.id, o.question, o.state, o.answer, t.at AS sent_at
   FROM (SELECT id, asked_at FROM cmap.open_question
         WHERE target_employee_id = a.target_employee_id
         UNION ALL
@@ -55,6 +55,12 @@ LEFT JOIN LATERAL (
   ORDER BY t.at DESC LIMIT 1
 ) r ON true
 WHERE a.asked_at NOT BETWEEN a.sent - interval '3 seconds' AND a.sent + interval '1 second'
+  -- A later resend can replace asked_at. Give the original send the same tolerance.
+  AND NOT EXISTS (
+    SELECT 1 FROM cmap.interview_send h
+    WHERE h.question_id = a.id AND h.employee_id = a.target_employee_id
+      AND h.sent_at BETWEEN a.sent - interval '3 seconds' AND a.sent + interval '1 second'
+  )
   -- Match first. An occupied question must not expose an earlier neighbour.
   AND r.answer IS NULL AND r.state IS DISTINCT FROM 'answered'
 ORDER BY a.answered_at
@@ -101,8 +107,9 @@ def refile(row: dict[str, Any]) -> str | None:
         )
         conn.execute(
             "UPDATE cmap.open_question SET state = 'answered', answer = %s, answered_at = %s, "
-            "answer_source_id = %s WHERE id = %s",
-            (answer, row["answered_at"], source["id"], row["right_id"]),
+            "answer_source_id = %s, target_employee_id = %s, asked_at = %s WHERE id = %s",
+            (answer, row["answered_at"], source["id"], row["employee_id"],
+             row["right_asked_at"], row["right_id"]),
         )
         # Nobody has answered this one yet. Its documents may not be known: then it
         # is hidden, not shown to everyone (#2342).
