@@ -81,7 +81,8 @@ def _matching_copy(
 
 
 def _checked(
-    pool: Any, item_id: str, key: str, message: dict[str, Any], raw: dict[str, Any]
+    pool: Any, item_id: str, key: str, message: dict[str, Any], stored: str,
+    raw: dict[str, Any],
 ) -> tuple[str, dict[str, Any]] | str:
     """The email's text and record after the password check, or why it has none."""
     text = str((message.get("uniqueBody") or {}).get("content") or "")
@@ -99,6 +100,8 @@ def _checked(
         mine |= {"body_text": text, "raw": new_raw}
         removed = strip_passwords(rows, conn)
         conn.commit()
+    if any(secret in str((stored, raw)) for secret in removed.secrets):
+        return "takes_more_out"  # a value that is still there today
     return "no_answer" if removed.guessed else (mine["body_text"], mine["raw"])
 
 
@@ -126,7 +129,7 @@ def put_numbers_back(
         message, why = _matching_copy(client, folders, copies, raw, sender, remaining)
         if message is None:
             return sorted(why), "", no_change
-        checked = _checked(pool, item_id, key, message, raw)
+        checked = _checked(pool, item_id, key, message, text, raw)
         if isinstance(checked, str):
             return [checked], "", no_change
         new_text, new_raw = checked
