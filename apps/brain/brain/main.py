@@ -44,7 +44,7 @@ from brain.api.sources import router as sources_router
 from brain.api.structured import router as structured_router
 from brain.api.worker import router as worker_router
 from brain.config import Settings, get_settings
-from brain.db import check_database
+from brain.db import check_database, page_connections
 from brain.intake.private_talk import money_stop
 from brain.mail_privacy import MailPrivacyMiddleware
 from brain.provider_registry import flush_observations, observation_stats
@@ -55,7 +55,9 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
     # Not after uvicorn.run: uvicorn raises the stop signal again as it returns.
     await asyncio.to_thread(flush_observations)
-    await asyncio.to_thread(ai_cost.flush)
+    # Not the jobs' connections: a stopping process gives them no new work.
+    with page_connections():
+        await asyncio.to_thread(ai_cost.flush)
 
 
 _docs = get_settings().brain_api_docs

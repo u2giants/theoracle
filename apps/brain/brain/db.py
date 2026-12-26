@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -121,6 +122,66 @@ def _restore_session(conn: psycopg.Connection) -> None:
 
 _held = threading.local()
 
+# A stopping process ends its jobs' statements. The database finishes a statement
+# whose client has gone: two 60 s reads a stopped app left behind took the disk
+# from the first question after a release (#1920).
+STOP_CANCEL_S = 3.0
+_stopping = threading.Event()
+# Each held connection with the mark of the job that took it.
+_job_conns: dict[psycopg.Connection, threading.Event | None] = {}
+_job_conns_lock = threading.Lock()
+_job_mark: ContextVar[threading.Event | None] = ContextVar("job_cut_mark", default=None)
+_unmarked_cut = threading.Event()  # cut on a thread that carries no job's mark
+
+
+class Stopping(Exception):
+    """This process is stopping: its jobs start nothing more."""
+
+
+def stopping() -> bool:
+    return _stopping.is_set()
+
+
+def _mark_cut(mark: threading.Event | None) -> None:
+    (mark or _unmarked_cut).set()
+
+
+@contextmanager
+def job_run() -> Iterator[Callable[[], bool]]:
+    """Around one job: yields whether the stop has cut anything the job did.
+
+    A job can catch a cut and return as if done, so its return does not tell.
+    """
+    mark = threading.Event()
+    token = _job_mark.set(mark)
+    try:
+        yield lambda: mark.is_set() or _unmarked_cut.is_set()
+    finally:
+        _job_mark.reset(token)
+
+
+def end_job_reads(wait_s: float = STOP_CANCEL_S) -> None:
+    """Cancel what this process's jobs are running, and let them start no more.
+
+    Only connections this process's job pool handed out are touched.
+    """
+    _stopping.set()
+    until = time.monotonic() + wait_s
+    while True:
+        with _job_conns_lock:
+            held = list(_job_conns.items())
+        if not held or time.monotonic() >= until:
+            return
+        for conn, mark in held:
+            if conn.closed or conn.info.transaction_status != psycopg.pq.TransactionStatus.ACTIVE:
+                continue
+            _mark_cut(mark)
+            try:
+                conn.cancel_safe(timeout=1.0)
+            except Exception as exc:  # noqa: BLE001 - the stop goes on
+                logger.warning("could not cancel a job's statement: %s", type(exc).__name__)
+        time.sleep(0.1)
+
 
 class _SharedPool(ConnectionPool):
     """The pool jobs share: a job waits here while a question runs (#1920).
@@ -135,12 +196,19 @@ class _SharedPool(ConnectionPool):
         depth = getattr(_held, "depth", 0)
         if not depth:
             pause_job_thread()
+        if stopping():
+            _mark_cut(_job_mark.get())
+            raise Stopping("the brain is stopping")
         with super().connection(timeout) as conn:
             _held.depth = depth + 1
+            with _job_conns_lock:
+                _job_conns[conn] = _job_mark.get()
             try:
                 yield conn
             finally:
                 _held.depth = depth
+                with _job_conns_lock:
+                    _job_conns.pop(conn, None)
 
 
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
