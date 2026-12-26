@@ -177,15 +177,27 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
     return bool(captured)
 
 
-def same_text(a: str | None, b: str | None) -> bool:
-    """True when two copies read the same, whatever address each link leads to.
+def _destination(match: re.Match[str]) -> str:
+    """Ignore only known campaign tags, preserving opaque paths, tokens and fragments."""
+    url = match.group()
+    base, fragment, anchor = url.partition("#")
+    path, sep, query = base.partition("?")
+    if not sep:
+        return url
+    fields = [
+        field for field in query.split("&")
+        if not re.fullmatch(r"utm_(?:source|medium|campaign|term|content)=[\w.%-]+", field)
+    ]
+    return path + ("?" + "&".join(fields) if fields else "") + fragment + anchor
 
-    Bulk senders give every recipient their own tracking address for one link
-    (#2271). A link that only one copy has is still a difference. A password
-    already removed from one copy is not; one run of characters may stand for it.
+
+def same_text(a: str | None, b: str | None) -> bool:
+    """Allow spacing and tracking tags (#2271), but keep distinct destinations held.
+
+    A password already removed from one copy may stand for one run of characters.
     """
     first, second = (
-        " ".join(re.sub(r"https?://[^\s<>\"]+", "<link>", text or "", flags=re.I).split())
+        " ".join(re.sub(r"https?://[^\s<>\"]+", _destination, text or "", flags=re.I).split())
         for text in (a, b)
     )
     return first == second or any(

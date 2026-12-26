@@ -49,14 +49,19 @@ def test_the_mildest_difference_is_named(a: str, b: str, kind: str) -> None:
 @pytest.mark.parametrize(
     ("a", "b", "same"),
     [
-        ("see <https://t1.co/abc> now", "see  <HTTP://t2.co/xyz?u=9>\r\nnow", True),
+        ("see <https://t1.co/abc> now", "see  <HTTP://t2.co/xyz?u=9>\r\nnow", False),
         ("see <https://t.co/a>now", "see <https://t.co/b>never", False),
         ("see https://t.co/a", "see", False),
+        ("invoice https://t.co/a", "invoice https://t.co/b", False),
+        ("pay https://t.co/?to=a", "pay https://t.co/?to=b", False),
+        ("doc https://t.co/d#a", "doc https://t.co/d#b", False),
+        ("see https://t.co/a?utm_source=x&id=1", "see https://t.co/a?id=1", True),
+        ("see https://t.co/a?utm_source=x&id=1", "see https://t.co/a?id=2", False),
         ("pay 100", "pay 900", False),
         ("Pay", "pay", False),
     ],
 )
-def test_only_a_link_address_may_differ(a: str, b: str, same: bool) -> None:
+def test_only_tracking_tags_and_spacing_may_differ(a: str, b: str, same: bool) -> None:
     assert mail_copies.same_text(a, b) is mail_copies.same_text(b, a) is same
 
 
@@ -87,9 +92,11 @@ def _copy(db: Any, name: str, box: str, text: str, history: str | None = None) -
 @pytest.mark.parametrize(
     ("text", "history", "held"),
     [
-        ("zebra https://t2.co/b", "all https://t2.co/b", False),
-        ("zebra changed https://t2.co/b", "all https://t2.co/b", True),
-        ("zebra https://t2.co/b", "all changed https://t2.co/b", True),
+        ("zebra https://t1.co/b", "all https://t1.co/a", True),
+        ("zebra https://t1.co/a", "all https://t1.co/b", True),
+        ("zebra https://t1.co/a?utm_source=b", "all https://t1.co/a?utm_source=b", False),
+        ("zebra changed https://t1.co/a?utm_source=b", "all https://t1.co/a?utm_source=b", True),
+        ("zebra https://t1.co/a?utm_source=b", "all changed https://t1.co/a?utm_source=b", True),
     ],
 )
 def test_a_copy_with_its_own_tracking_links_is_not_a_conflict(
@@ -156,10 +163,12 @@ def boxes(
             raise httpx.ConnectError("secret-host box-broken@example.test")
         if "box-hook@" in path and world.get("hook"):
             world["hook"]()
-        text = "zebra <https://t9.co/z>" if "othersite" in path else "zebra <https://t1.co/z>"
+        text = (
+            "zebra <https://t9.co/z>" if "othersite" in path else "zebra <https://t1.co/a?utm_source=z>"
+        )
         if "words" in path:
-            text = "zebra changed <https://t1.co/z>"
-        full = "zebra other" if "longer" in path else "zebra <https://t1.co/z> history"
+            text = "zebra changed <https://t1.co/a?utm_source=z>"
+        full = "zebra other" if "longer" in path else "zebra <https://t1.co/a?utm_source=z> history"
         if "othertail" in path:
             full = "zebra <https://t9.co/z> history"
         if "plain" in path:
@@ -260,10 +269,10 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         _held(db, "nomark", ["a", "unmarked"]): ["mark_unknown"],
         _held(db, "histories", ["a", "longer"]): ["full:copies_words_50"],
         _held(db, "unsent", ["a", "draft"]): ["draft"],
-        _held(db, "site", ["a", "othersite"]): ["links_other_site"],
-        _held(db, "tails", ["a", "othertail"]): ["links_other_site"],
+        _held(db, "site", ["a", "othersite"]): ["links_other_site", "text:links"],
+        _held(db, "tails", ["a", "othertail"]): ["full:copies_links"],
         _held(db, "tail", ["a", "othertail"], "zebra <https://t1.co/a> history"): [
-            "links_other_site"
+            "full:links", "links_other_site"
         ],
     }
     withdrawn = _held(db, "withdrawn", ["a"])
