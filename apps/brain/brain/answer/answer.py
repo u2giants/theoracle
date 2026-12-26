@@ -700,7 +700,7 @@ _LIMITS = tuple(
          r"only|solely|alone|exclusively|just|sole|nobody|no one|other than|(?:aside|apart) from"
          r"|unless|itself|(?:not|cannot) .*\b(?:until|before)"),
         (r"until|before|prior to",
-         r"until|till|before\w*|prior|ahead|advance|earlier|pending|unless|without|first"),
+         r"until|till|before\w*|prior|ahead|advance|earlier|pending|wait\w* (?:on|for)|unless|without|first"),
         (r"after", r"after\w*|once|following|upon|when|later|since|then"),
         (_NEGATION.pattern,
          _NEGATION.pattern + r"|unable|barred?|bars|prohibit\w*|forbid\w*|absent|lacks?|ended"
