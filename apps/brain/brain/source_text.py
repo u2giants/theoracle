@@ -184,7 +184,8 @@ REGISTER: dict[str, Rule] = {
                 "entity_signature", "entity_signature_backfill",
             ),
             "Names and links in the shared map; readers check their evidence.": (
-                "entity_alias", "entity_function", "entity_recount", "party_alias",
+                "entity_alias", "entity_function", "entity_recount", "entity_repair",
+                "party_alias",
                 "person_role_map", "relation_cardinality", "relation_fact",
                 "relation_fact_dirty", "resolve_decision",
             ),

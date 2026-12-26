@@ -1,0 +1,429 @@
+"""Join double names and move first names, from a count someone has read (#520 G3).
+
+Never decides by itself: it carries out pairs of a finished ``count_repairs``
+report, a few per run, and leaves out what the job names. Queued by hand as a
+``resolve`` job, ``{"mode": "count_repairs", ...}`` with:
+
+- ``"step": "join", "report": <count job>``: double entries become one;
+- ``"step": "move", "report": <count job>, "after": <name>``: a first name goes
+  to the person its document names in full;
+- ``"step": "undo", "of": <job>``: puts back what that job changed. Undo the
+  newest job first.
+
+``"limit"`` is the number of pairs (default 5), ``"leave_out"`` and ``"only"`` are
+entity ids. ``cmap.entity_repair`` keeps what each job changed. A stopped job may
+run again: it goes on where it was.
+
+A mention keeps its document, so who may read it does not change. A description
+may rest on any mention its entry had, and a withdrawal finds it through those
+mentions; so whoever loses mentions loses the description too, and it is
+written again.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+
+from fastapi import HTTPException
+from psycopg.types.json import Json
+
+from brain.corrections import invalidate_function_counts, load_corrections
+from brain.db import get_pool, lock_entity_writes
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_LIMIT = 5
+BATCH = 500
+# How a row of each table is found again; the others have an ``id``.
+KEYS = {
+    "entity_alias": ("entity_type", "normalized_name"),
+    "party": ("identity_key",),
+    "person_role_map": ("person_entity_id",),
+    "process_event_object": (
+        "event_id", "scope_key", "object_type", "object_key", "qualifier",
+    ),
+}
+UUID_KEYS = {"id", "event_id", "person_entity_id"}
+# Rows that name a person and the one document they come from.
+BY_DOCUMENT = (
+    ("decision_record", "decider_person_entity_id"),
+    ("process_event", "actor_person_entity_id"),
+    ("commitment", "owner_entity_id"),
+)
+# References the admin's merge does not move.
+MORE_REFERENCES = (
+    ("commitment", "owner_entity_id"),
+    ("metric_def", "entity_id"),
+    ("party", "person_entity_id"),
+)
+LISTS = (("flow_step", "observed_person_entity_ids"), ("open_question", "entity_ids"))
+
+
+def _key_sql(table: str) -> str:
+    keys = KEYS.get(table, ("id",))
+    return "jsonb_build_object(" + ", ".join(f"'{k}', t.{k}" for k in keys) + ")"
+
+
+def _move(
+    conn: Any, job_id: str, table: str, column: str, old: str, new: str,
+    where: str = "", params: tuple[Any, ...] = (),
+) -> int:
+    """Point rows from one entry to another, and keep which ones."""
+    return conn.execute(
+        f"WITH moved AS (UPDATE cmap.{table} t SET {column} = %s "  # noqa: S608
+        f"WHERE t.{column} = %s {where} RETURNING {_key_sql(table)} AS k) "
+        "INSERT INTO cmap.entity_repair "
+        "(job_id, table_name, column_name, row_key, from_id, to_id) "
+        "SELECT %s, %s, %s, k, %s, %s FROM moved",
+        (new, old, *params, job_id, table, column, old, new),
+    ).rowcount
+
+
+def _keep(conn: Any, job_id: str, table: str, column: str, of: str, old: str, new: str) -> None:
+    """Keep the rows of ``of`` as they are now."""
+    conn.execute(
+        "INSERT INTO cmap.entity_repair (job_id, table_name, from_id, to_id, old_row) "
+        f"SELECT %s, %s, %s, %s, to_jsonb(t) FROM cmap.{table} t WHERE t.{column} = %s",  # noqa: S608
+        (job_id, table, old, new, of),
+    )
+
+
+def _forget_description(conn: Any, entity_id: str) -> None:
+    conn.execute(
+        "UPDATE cmap.entity SET description = NULL, described_at_count = 0, "
+        "rewrite_sources = NULL WHERE id = %s AND (description IS NOT NULL "
+        "OR described_at_count > 0 OR rewrite_sources IS NOT NULL)",
+        (entity_id,),
+    )
+    conn.execute(
+        "DELETE FROM cmap.translation WHERE kind = 'entity' AND ref_id = %s", (entity_id,)
+    )
+
+
+def _close_if_empty(conn: Any, entity_id: str) -> None:
+    """An entry without mentions counts none and waits for no description."""
+    conn.execute(
+        "UPDATE cmap.entity e SET mention_count = 0, source_count = 0, "
+        "described_at_count = NULL WHERE e.id = %s "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id)",
+        (entity_id,),
+    )
+
+
+def join(conn: Any, job_id: str, old: str, new: str) -> str | None:
+    """Make ``old`` part of ``new``. Returns why not, if it may not be done."""
+    from brain.api.entities import (
+        _ENTITY_REF_COLUMNS,
+        _check_merge_references,
+        _repoint_references,
+    )
+    from brain.resolve.repair import _apart
+    from brain.resolve.resolve import mark_for_recount
+
+    types = conn.execute(
+        "SELECT entity_type FROM cmap.entity WHERE id = ANY(%s::uuid[])", ([old, new],)
+    ).fetchall()
+    if len(types) < 2 or types[0] != types[1]:
+        return "gone_or_changed"
+    reason = _apart(conn, load_corrections(conn), [old, new])
+    if reason:
+        return reason
+    try:
+        _check_merge_references(conn, old, new, True)
+    except HTTPException:
+        return "two_process_flows"
+    conn.commit()
+    batch = (
+        "AND t.id IN (SELECT id FROM cmap.mention WHERE entity_id = %s LIMIT %s)"
+    )
+    while True:
+        lock_entity_writes(conn)
+        moved = _move(conn, job_id, "mention", "entity_id", old, new, batch, (old, BATCH))
+        if moved < BATCH:
+            break  # the rest goes in the same transaction, so nothing new comes in between
+        mark_for_recount(conn, {old, new})
+        conn.commit()
+    _move(conn, job_id, "entity_alias", "entity_id", old, new)
+    for table, column in MORE_REFERENCES:
+        _move(conn, job_id, table, column, old, new)
+    for table, column in _ENTITY_REF_COLUMNS:
+        conn.execute(
+            "INSERT INTO cmap.entity_repair "
+            "(job_id, table_name, column_name, row_key, from_id, to_id) "
+            f"SELECT %s, %s, %s, {_key_sql(table)}, %s, %s "  # noqa: S608
+            f"FROM cmap.{table} t WHERE t.{column} = %s",
+            (job_id, table, column, old, new, old),
+        )
+    for table, column in LISTS:
+        conn.execute(
+            "INSERT INTO cmap.entity_repair "
+            "(job_id, table_name, column_name, row_key, from_id, to_id, old_row) "
+            f"SELECT %s, %s, %s, {_key_sql(table)}, %s, %s, to_jsonb(t.{column}) "  # noqa: S608
+            f"FROM cmap.{table} t WHERE %s::uuid = ANY(t.{column})",
+            (job_id, table, column, old, new, old),
+        )
+    for table, column in (
+        ("entity_function", "entity_id"), ("person_role_map", "person_entity_id"),
+    ):
+        for of in (old, new):
+            _keep(conn, job_id, table, column, of, old, new)
+    _keep(conn, job_id, "resolve_decision", "candidate_entity_id", old, old, new)
+    conn.execute(
+        "INSERT INTO cmap.entity_repair (job_id, table_name, from_id, to_id, old_row) "
+        "SELECT %s, 'entity', %s, %s, to_jsonb(t) - 'description' - 'rewrite_sources' "
+        "- 'fts_simple' FROM cmap.entity t WHERE t.id = %s",
+        (job_id, old, new, old),
+    )
+    _repoint_references(conn, old, new)
+    invalidate_function_counts(conn, old)
+    conn.execute("DELETE FROM cmap.translation WHERE kind = 'entity' AND ref_id = %s", (old,))
+    conn.execute("DELETE FROM cmap.entity WHERE id = %s", (old,))
+    mark_for_recount(conn, {new})
+    conn.commit()
+    return None
+
+
+def move_first_name(
+    conn: Any, job_id: str, owner: str, person: str, moved: list[tuple[str, str]]
+) -> int:
+    """Give one person the mentions of their first name that ``owner`` held."""
+    from brain.resolve.resolve import mark_for_recount
+
+    done = 0
+    for start in range(0, len(moved), BATCH):
+        part = moved[start : start + BATCH]
+        lock_entity_writes(conn)
+        done += _move(
+            conn, job_id, "mention", "entity_id", owner, person,
+            "AND t.id = ANY(%s::uuid[])", ([mention for mention, _ in part],),
+        )
+        for table, column in BY_DOCUMENT:
+            _move(
+                conn, job_id, table, column, owner, person,
+                "AND t.source_id = ANY(%s::uuid[])", (sorted({doc for _, doc in part}),),
+            )
+        _forget_description(conn, owner)
+        mark_for_recount(conn, {owner, person})
+        conn.commit()
+    _close_if_empty(conn, owner)
+    conn.commit()
+    return done
+
+
+def _put_rows_back(conn: Any, table: str, rows: list[Any]) -> None:
+    columns = ", ".join(
+        row[0]
+        for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'cmap' "
+            "AND table_name = %s AND is_generated = 'NEVER' ORDER BY ordinal_position",
+            (table,),
+        ).fetchall()
+    )
+    # A mention deleted since then takes its decision with it.
+    still = (
+        " WHERE EXISTS (SELECT 1 FROM cmap.mention m WHERE m.id = r.mention_id)"
+        if table == "resolve_decision"
+        else ""
+    )
+    for start in range(0, len(rows), BATCH):
+        conn.execute(
+            f"INSERT INTO cmap.{table} ({columns}) SELECT {columns} "  # noqa: S608
+            f"FROM jsonb_populate_recordset(NULL::cmap.{table}, %s::jsonb) r{still} "
+            "ON CONFLICT DO NOTHING",
+            (Json(rows[start : start + BATCH]),),
+        )
+
+
+def _undo_join(conn: Any, job_id: str, old: str, new: str) -> None:
+    """Bring a joined entry back, with everything but its mentions."""
+    kept: dict[str, list[Any]] = {}
+    for table, row in conn.execute(
+        "DELETE FROM cmap.entity_repair WHERE job_id = %s AND from_id = %s AND to_id = %s "
+        "AND column_name = '' RETURNING table_name, old_row",
+        (job_id, old, new),
+    ).fetchall():
+        kept.setdefault(table, []).append(row)
+    entity = kept.pop("entity")
+    for row in entity:
+        # The describer writes the description again.
+        row["described_at_count"] = 0 if row["described_at_count"] else None
+    _put_rows_back(conn, "entity", entity)
+    if conn.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (new,)).fetchone():
+        for table, column in (
+            ("entity_function", "entity_id"), ("person_role_map", "person_entity_id"),
+        ):
+            conn.execute(f"DELETE FROM cmap.{table} WHERE {column} = %s", (new,))  # noqa: S608
+    else:  # deleted since then
+        for table, column in (
+            ("entity_function", "entity_id"), ("person_role_map", "person_entity_id"),
+        ):
+            kept[table] = [r for r in kept.get(table, []) if r[column] != new]
+    for table, rows in kept.items():
+        _put_rows_back(conn, table, rows)
+    invalidate_function_counts(conn, old)
+    for log_id, table, column, key, value in conn.execute(
+        "SELECT id, table_name, column_name, row_key->>'id', old_row FROM cmap.entity_repair "
+        "WHERE job_id = %s AND from_id = %s AND to_id = %s AND old_row IS NOT NULL",
+        (job_id, old, new),
+    ).fetchall():
+        conn.execute(
+            f"UPDATE cmap.{table} SET {column} = %s::uuid[] WHERE id = %s",  # noqa: S608
+            (value, key),
+        )
+        conn.execute("DELETE FROM cmap.entity_repair WHERE id = %s", (log_id,))
+
+
+def undo(conn: Any, of: str) -> int:
+    """Put back what job ``of`` changed, unless it was changed again since."""
+    from brain.resolve.resolve import mark_for_recount
+
+    lock_entity_writes(conn)
+    for old, new in conn.execute(
+        "SELECT from_id::text, to_id::text FROM cmap.entity_repair "
+        "WHERE job_id = %s AND table_name = 'entity' ORDER BY id DESC",
+        (of,),
+    ).fetchall():
+        _undo_join(conn, of, old, new)
+    conn.commit()
+    back = 0
+    while True:
+        lock_entity_writes(conn)
+        rows = conn.execute(
+            "SELECT id, table_name, column_name, from_id::text, to_id::text "
+            "FROM cmap.entity_repair WHERE job_id = %s ORDER BY id DESC LIMIT %s",
+            (of, BATCH),
+        ).fetchall()
+        if not rows:
+            break
+        ids = [row[0] for row in rows]
+        for table, column in {(row[1], row[2]) for row in rows}:
+            match = " AND ".join(
+                f"t.{k} = (l.row_key->>'{k}')" + ("::uuid" if k in UUID_KEYS else "")
+                for k in KEYS.get(table, ("id",))
+            )
+            done = conn.execute(
+                f"UPDATE cmap.{table} t SET {column} = l.from_id "  # noqa: S608
+                "FROM cmap.entity_repair l WHERE l.id = ANY(%s) AND l.table_name = %s "
+                f"AND l.column_name = %s AND {match} AND t.{column} = l.to_id "
+                "AND EXISTS (SELECT 1 FROM cmap.entity e WHERE e.id = l.from_id)",
+                (ids, table, column),
+            ).rowcount
+            back += done if table == "mention" else 0
+        for person in {row[4] for row in rows}:
+            _forget_description(conn, person)
+        touched = {row[3] for row in rows} | {row[4] for row in rows}
+        mark_for_recount(conn, touched)
+        conn.execute("DELETE FROM cmap.entity_repair WHERE id = ANY(%s)", (ids,))
+        conn.commit()
+    conn.commit()
+    return back
+
+
+def _wanted(ids: set[str], payload: dict[str, Any]) -> bool:
+    only = set(payload.get("only") or ())
+    return not ids & set(payload.get("leave_out") or ()) and (not only or bool(ids & only))
+
+
+def _join_step(conn: Any, job_id: str, payload: dict[str, Any], report: Any) -> dict[str, Any]:
+    pairs = [
+        (entry["id"], group["entries"][0]["id"])
+        for group in report["same_name"]["sample"]
+        for entry in group["entries"][1:]
+    ]
+    pairs = [pair for pair in pairs if _wanted(set(pair), payload)]
+    here = {
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT from_id::text FROM cmap.entity_repair WHERE job_id = %s", (job_id,)
+        ).fetchall()
+    }
+    there = {
+        row[0]
+        for row in conn.execute(
+            "SELECT id::text FROM cmap.entity WHERE id = ANY(%s::uuid[])",
+            ([old for old, _ in pairs],),
+        ).fetchall()
+    }
+    conn.commit()
+    todo = [pair for pair in pairs if pair[0] in here | there]
+    limit = int(payload.get("limit") or DEFAULT_LIMIT)
+    refused: dict[str, str] = {}
+    for old, new in todo[:limit]:
+        if old not in there:
+            continue  # joined before this job was stopped
+        reason = join(conn, job_id, old, new)
+        if reason:
+            refused[old] = reason
+    return {"joined": len(todo[:limit]) - len(refused), "refused": refused,
+            "left": len(todo[limit:])}
+
+
+def _move_step(conn: Any, job_id: str, payload: dict[str, Any], report: Any) -> dict[str, Any]:
+    from brain.resolve.repair import MAX_SECONDS, first_name_moves
+
+    # A person left out stays in the names, so a document naming two is still unclear.
+    approved = {
+        (m["name"], person["id"])
+        for m in report["first_name"]["sample"]
+        for person in m["to"]
+        if _wanted({person["id"]}, payload) and _wanted_holder(m["held_by_id"], payload)
+    }
+    names = sorted({name for name, _ in approved if name > (payload.get("after") or "")})
+    limit = int(payload.get("limit") or DEFAULT_LIMIT)
+    same = {
+        entry["id"]: group["entries"][0]["id"]
+        for group in report["same_name"]["sample"]
+        for entry in group["entries"][1:]
+    }
+    deadline = time.monotonic() + MAX_SECONDS
+    done: dict[str, int] = {}
+    last = payload.get("after") or ""
+    for name in names[:limit]:
+        if time.monotonic() > deadline:
+            break
+        found, stats = first_name_moves(conn, same, deadline, only=name)
+        if stats["names_checked"] == 0:
+            logger.warning("a first name could not be read again and stays as it is")
+        for one in found:
+            for person, moved in one["moved"].items():
+                if (name, person) in approved:
+                    count = move_first_name(conn, job_id, one["held_by"], person, moved)
+                    done[person] = done.get(person, 0) + count
+        last = name
+    return {"moved": done, "last_name": last, "left": len([n for n in names if n > last])}
+
+
+def _wanted_holder(holder: str, payload: dict[str, Any]) -> bool:
+    return holder not in set(payload.get("leave_out") or ())
+
+
+def handle_step(job: dict[str, Any]) -> None:
+    """Carry out one step and keep what it did with the job."""
+    payload = job["payload"]
+    job_id, step = str(job["id"]), payload["step"]
+    with get_pool().connection() as conn:
+        if step == "undo":
+            result: dict[str, Any] = {"put_back": undo(conn, str(payload["of"]))}
+        elif step in ("join", "move"):
+            row = conn.execute(
+                "SELECT payload->'report' FROM cmap.job WHERE id = %s", (payload["report"],)
+            ).fetchone()
+            conn.commit()
+            if row is None or not row[0]:
+                raise ValueError("the named count job has no report")
+            run = _join_step if step == "join" else _move_step
+            result = run(conn, job_id, payload, row[0])
+        else:
+            raise ValueError(f"unknown repair step {step!r}")
+        conn.execute(
+            "UPDATE cmap.job SET payload = jsonb_set(payload, '{result}', %s::jsonb) "
+            "WHERE id = %s",
+            (Json(result), job_id),
+        )
+        conn.commit()
+    from brain.api.entities import _enqueue_project
+
+    _enqueue_project()
+    logger.info("name repair step %s done", step)
