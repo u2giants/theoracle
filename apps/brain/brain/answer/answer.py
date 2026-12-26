@@ -656,12 +656,15 @@ def _with_source(
 
     Without them the check cannot see whose rule it is or whether it is approved.
     A rule's authority can be a whole story, which the rewrite step would retell:
-    it gets the status alone.
+    it gets the status alone. The rule's section heading names what a short quote
+    such as "me or sales decides" is about.
     """
     locator = cite.get("locator")
     if not authority and isinstance(locator, dict):
         locator = {**locator, "authority": None, "effective_date": None}
     title = " ".join(str(cite.get("title") or "").split()) if titled else ""
+    if title and isinstance(locator, dict) and rule_tag(locator):
+        title = " › ".join([title, *map(str, (locator.get("heading_path") or [])[1:])])
     label = " ".join(
         part for part in (title and f"[Source: {title}]", rule_tag(locator)) if part
     )
