@@ -526,3 +526,45 @@ def test_moved_stage_uses_the_backup_pop_admin_names(monkeypatch: pytest.MonkeyP
     assert llm.message_content(call()) == "ok"
     assert asked == ["muse-ember-1.1", "claude-haiku-5-5"]
     assert "resolve" not in route_guard.stopped_stages("meta", settings)
+
+
+def test_moved_stage_waits_when_meta_refuses_and_no_private_host_exists(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import seats
+
+    _moved_resolve(monkeypatch)
+    monkeypatch.setattr(seats, "_shared_stage_fallbacks", {})
+    monkeypatch.setattr(seats, "shared_model_routes", lambda _: {"muse-ember-1.1": "meta-direct"})
+    monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _: {"muse-ember-1.1": "openrouter"})
+    monkeypatch.setattr(route_guard, "report_billing_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(llm.ai_cost, "muse_openrouter_today", lambda: 0)
+    monkeypatch.setattr(llm, "log_openrouter_call", lambda **_kw: None)
+    monkeypatch.setattr("brain.provider_registry.zero_retention_models", frozenset)
+    monkeypatch.setattr("brain.provider_registry.shared_provider_rules", lambda _: [])
+    sent: list[str] = []
+
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        sent.append(url.removesuffix("/chat/completions"))
+        if url.startswith(llm.META_BASE_URL):
+            return httpx.Response(402, json={"error": {"message": "Billing refused"}})
+        return httpx.Response(404, json={"error": {"message": "No endpoints found matching your data policy"}})
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    for _ in range(2):  # also while Meta's billing refusal is cached
+        with pytest.raises(RuntimeError) as refused:
+            llm.post_chat_with_rescue(
+                {"model": LUNA, "messages": []}, settings=_settings(openrouter_api_key="router-key"),
+                timeout=1, error_cls=RuntimeError, label="t", stage="resolve",
+            )
+        assert llm.is_billing_refusal(refused.value)
+        assert not llm.is_non_retryable_exception(refused.value)
+    assert sent == [llm.META_BASE_URL, llm.OPENROUTER_BASE_URL, llm.OPENROUTER_BASE_URL]
+
+
+def test_billing_alert_excludes_guarded_backup_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from brain import seats
+
+    _moved_resolve(monkeypatch)
+    monkeypatch.setattr(seats, "STAGES", ("flat",))
+    monkeypatch.setattr(seats, "stage_fallback_model", lambda *_a, **_kw: LUNA)
+    monkeypatch.setattr(route_guard, "active_guard", lambda *_a: {"stage": "*"})
+    assert route_guard.stopped_stages("meta", _settings()) == ["flat"]
