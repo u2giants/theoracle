@@ -85,7 +85,7 @@ from brain.corrections import (
     entity_key_sets,
     load_corrections,
 )
-from brain.db import get_pool
+from brain.db import get_pool, page_connections
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.feedback import disputed_statements, same_statement
@@ -5909,7 +5909,8 @@ def _trace_item(chunk: dict[str, Any]) -> dict[str, Any]:
 def _write_trace(row: dict[str, Any]) -> None:
     """Insert one ``cmap.answer_trace`` row; failures are logged, never raised."""
     try:
-        with get_pool().connection() as conn:
+        # Not the jobs' connections: a stopping process gives them no new work.
+        with page_connections(), get_pool().connection() as conn:
             ids = row["source_ids"]
             # Withdrawn ones are locked too: an erasure may be under way (#2437).
             live = {

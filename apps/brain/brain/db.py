@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -121,6 +122,44 @@ def _restore_session(conn: psycopg.Connection) -> None:
 
 _held = threading.local()
 
+# A stopping process ends its jobs' statements. The database finishes a statement
+# whose client has gone: two 60 s reads a stopped app left behind took the disk
+# from the first question after a release (#1920).
+STOP_CANCEL_S = 3.0
+_stopping = threading.Event()
+_job_conns: set[psycopg.Connection] = set()
+_job_conns_lock = threading.Lock()
+
+
+class Stopping(Exception):
+    """This process is stopping: its jobs start nothing more."""
+
+
+def stopping() -> bool:
+    return _stopping.is_set()
+
+
+def end_job_reads(wait_s: float = STOP_CANCEL_S) -> None:
+    """Cancel what this process's jobs are running, and let them start no more.
+
+    Only connections this process's job pool handed out are touched.
+    """
+    _stopping.set()
+    until = time.monotonic() + wait_s
+    while True:
+        with _job_conns_lock:
+            held = list(_job_conns)
+        if not held or time.monotonic() >= until:
+            return
+        for conn in held:
+            if conn.closed or conn.info.transaction_status != psycopg.pq.TransactionStatus.ACTIVE:
+                continue
+            try:
+                conn.cancel_safe(timeout=1.0)
+            except Exception as exc:  # noqa: BLE001 - the stop goes on
+                logger.warning("could not cancel a job's statement: %s", type(exc).__name__)
+        time.sleep(0.1)
+
 
 class _SharedPool(ConnectionPool):
     """The pool jobs share: a job waits here while a question runs (#1920).
@@ -135,12 +174,18 @@ class _SharedPool(ConnectionPool):
         depth = getattr(_held, "depth", 0)
         if not depth:
             pause_job_thread()
+        if stopping():
+            raise Stopping("the brain is stopping")
         with super().connection(timeout) as conn:
             _held.depth = depth + 1
+            with _job_conns_lock:
+                _job_conns.add(conn)
             try:
                 yield conn
             finally:
                 _held.depth = depth
+                with _job_conns_lock:
+                    _job_conns.discard(conn)
 
 
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
