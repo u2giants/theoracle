@@ -453,14 +453,16 @@ def _check(cfg: Settings, community_id: str) -> str:
                     (sorted(targets),),
                 ).fetchall()
             }
-            for target in sorted(targets):
-                old_ids = sorted(
-                    old for old, new in final.items() if new == target and old != target
-                )
-                if old_ids:
-                    lines.update(dict.fromkeys(removed_lines(conn, old_ids, target)))
-                if target in closed:
-                    lines.update(dict.fromkeys(_private_lines(conn, target)))
+            # Compare each cut before following the citation to a later copy,
+            # which may contain a line the cut removed.
+            comparisons: dict[str, list[str]] = {}
+            for old, new in replaced.items():
+                if final[old] in targets and old != new:
+                    comparisons.setdefault(new, []).append(old)
+            for new, old_ids in sorted(comparisons.items()):
+                lines.update(dict.fromkeys(removed_lines(conn, sorted(old_ids), new)))
+            for target in sorted(closed):
+                lines.update(dict.fromkeys(_private_lines(conn, target)))
             report = _text(conn, community_id)
         # No connection is held while the model answers: the job pool is shared.
         clean = bool(targets) and _clean(cfg, report, list(lines), stored)
