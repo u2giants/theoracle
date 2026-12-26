@@ -647,6 +647,18 @@ def _render_support(template: str, sentence: str, quotes: list[str]) -> str:
     )
 
 
+def _with_source(cite: dict[str, Any], *, titled: bool = True) -> str:
+    """A cited quote under its source's title and rule status.
+
+    Without them the check cannot see whose rule it is or whether it is approved.
+    """
+    title = " ".join(str(cite.get("title") or "").split()) if titled else ""
+    label = " ".join(
+        part for part in (title and f"[Source: {title}]", rule_tag(cite.get("locator"))) if part
+    )
+    return f"{label}\n{cite['quote']}" if label else str(cite["quote"])
+
+
 # A rewrite that talks about its evidence tells the reader nothing about the work.
 _ABOUT_EVIDENCE = re.compile(
     r"\b(?:cited|quoted|quotation|evidence|excerpt|passage|fragment|sentence|question"
@@ -975,6 +987,8 @@ def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tupl
         return (), ()
     with get_pool().connection() as conn:
         withheld, hidden = withheld_texts(conn, ids, passages)
+    # The rewrite step may only name a source whose title readers may see.
+    result["_open_sources"] = ids - hidden
     shown = [
         str(c.get("quote") or "") for c in citations if str(c.get("source_id")) not in hidden
     ]
@@ -1118,6 +1132,7 @@ def _fit_rewrite(original: str, rewritten: str) -> str:
 
 def _check_and_rewrite(
     planned: list[tuple[int, str, list[str]]],
+    rewrite_from: dict[int, list[str]],
     copied: set[int],
     calc_ok: set[int],
     withheld: Texts,
@@ -1130,6 +1145,7 @@ def _check_and_rewrite(
 
     Returns the first verdicts, the adopted rewrites, the tokens used, the
     sentences sent to rewrite and the rewrites sent to a second check.
+    ``rewrite_from`` is the evidence as the rewrite step may see it.
     """
     quotes_by_index = {index: quotes for index, _sentence, quotes in planned}
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
@@ -1162,7 +1178,7 @@ def _check_and_rewrite(
         if not needs_rewrite(index, verdict):
             return
         quotes = quotes_by_index[index]
-        answer = _rewrite_sentence(sentence_by_index[index], quotes, settings)
+        answer = _rewrite_sentence(sentence_by_index[index], rewrite_from[index], settings)
         # A call the deadline stopped is left to its wave below, which records that.
         if answer[0] is None and _time_left() <= 0:
             return
@@ -1199,7 +1215,7 @@ def _check_and_rewrite(
         tokens += sum(early_rewrites[i][1] for i in rewrites)
         more, more_tokens = _check_wave(
             [
-                (i, sentence_by_index[i], quotes_by_index[i])
+                (i, sentence_by_index[i], rewrite_from[i])
                 for i in failed
                 if i not in rewrites
             ],
@@ -1239,6 +1255,7 @@ def _verify_support_inner(
     ]
     slices = _support_slices(answer_md)
     withheld, shown = _read_texts(result, citations)
+    open_sources = result.pop("_open_sources", set())
     copied = {
         index
         for index, (sentence, _separator) in enumerate(slices)
@@ -1247,21 +1264,28 @@ def _verify_support_inner(
     calc_ok, calc_failed = _check_calculations(slices, usage)
     verified_at = datetime.now(UTC).isoformat()
     planned: list[tuple[int, str, list[str]]] = []
+    quotes_of: dict[int, list[str]] = {}
+    rewrite_from: dict[int, list[str]] = {}
     for index, (sentence, _separator) in enumerate(slices):
         if not _has_factual_content(sentence) or index in calc_failed:
             continue
         found = [int(value) for value in _MARKER.findall(sentence)]
-        quotes = [
-            str(citations[value - 1]["quote"])
+        cited = [
+            citations[value - 1]
             for value in found
             if 1 <= value <= len(citations) and citations[value - 1].get("quote")
         ]
-        if not quotes:
+        if not cited:
             continue
-        planned.append((index, sentence, quotes))
+        planned.append((index, sentence, [_with_source(cite) for cite in cited]))
+        quotes_of[index] = [str(cite["quote"]) for cite in cited]
+        rewrite_from[index] = [
+            _with_source(cite, titled=str(cite.get("source_id")) in open_sources)
+            for cite in cited
+        ]
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
     verdicts, adopted, tokens, failed, rechecks = _check_and_rewrite(
-        planned, copied, calc_ok, withheld, shown, settings
+        planned, rewrite_from, copied, calc_ok, withheld, shown, settings
     )
     pieces: list[str] = []
     lost = uncited = 0
@@ -1295,7 +1319,7 @@ def _verify_support_inner(
             if index in adopted
             or (verdicts.get(index) == "supported" and index not in copied | calc_ok)
         },
-        {index: quotes for index, _sentence, quotes in planned},
+        quotes_of,
         set(adopted),
     )
     before_cut = False  # the sentence before this one, in its paragraph, was left out
@@ -1356,7 +1380,13 @@ def _verify_support_inner(
     # nor did one made mostly of statements without a source. The two are counted
     # apart: a few remarks must not tip an answer that lost little.
     kept = sum(1 for p in pieces if _has_factual_content(p))
-    _log_checks(planned, verdicts, copied, adopted, {i: text for i, text, _ in rechecks})
+    _log_checks(
+        [(i, text, quotes_of[i]) for i, text, _ in planned],
+        verdicts,
+        copied,
+        adopted,
+        {i: text for i, text, _ in rechecks},
+    )
     logger.info(
         "sentence checks: kept=%d lost=%d uncited=%d calculations_failed=%d writer_abstained=%s",
         kept, lost, uncited, len(calc_failed), abstained,
