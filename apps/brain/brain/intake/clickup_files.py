@@ -727,6 +727,7 @@ def reconcile_file_links(
     task_id: str | None = None,
     doc_id: str | None = None,
     denied_reason: str | None = None,
+    preclear_only: bool = False,
 ) -> int:
     """Drop the file links of one scanned task or Doc that are gone from it.
 
@@ -735,6 +736,9 @@ def reconcile_file_links(
     go and a file nothing else carries is quarantined instead of retracted.
     A file something else usable carries stays: another ClickUp parent, under
     that parent's permission, a live message or an upload by hand.
+
+    With preclear_only, prepare large files before page withdrawals take locks.
+    The normal pass checks the links again before changing them.
     """
     from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
 
@@ -775,6 +779,8 @@ def reconcile_file_links(
             ).fetchall()
         ],
     )
+    if preclear_only:
+        return 0
     dropped = 0
     for link_id, source_id, _surface, _parent_id, provider_id in rows:
         conn.execute(
