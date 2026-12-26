@@ -57,6 +57,8 @@ _HAS_DIGIT = re.compile(r"\S*\d\S*")
 # On the value's own line. "First pass: ok" must not make a whole chat one about signing in.
 _LABEL = re.compile(r"\b(?:pass|wi-?fi)\s*[:=：]\s*(?=\S)", re.IGNORECASE)
 _SYMBOL_SHAPE = re.compile(r"(?=\S*[A-Za-z])(?=\S*\d)(?=\S*[!@$%^&*])\S+")
+# "Garden2041x": item, order and submission numbers have no small letters, a date has dashes.
+_MIXED_SHAPE = re.compile(r"(?=\S*[a-z])(?=\S*[A-Z])(?=\S*\d)[A-Za-z0-9]{8,}")
 SHORT_CODE = 8  # a login code is no longer than this, and has no dash
 _ADDRESS_LAST = re.compile(r"\S@\S+$")
 _LABELLED = re.compile(
@@ -121,8 +123,9 @@ def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool
 
     The model takes item and order numbers for passwords, so something else has to
     speak for one too: a sign-in word in ``near``, a label on the line, an email
-    address right before it, a chat message that holds nothing else, a symbol among
-    letters and digits, or the word "code" with a short value. When in doubt it goes.
+    address right before it, a chat message that holds nothing else, the look of a
+    password (a symbol, or small and capital letters, with a digit), or the word "code"
+    with a short value. One of them is enough; with none of them the value stays.
     """
     lead = line[: line.find(value)].strip()
     return bool(
@@ -130,7 +133,10 @@ def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool
         or _WORD.search(near)
         or _LABEL.search(line)
         or _ADDRESS_LAST.search(lead or before)
-        or any(_SYMBOL_SHAPE.fullmatch(word) for word in value.split())
+        or any(
+            _SYMBOL_SHAPE.fullmatch(word) or _MIXED_SHAPE.fullmatch(word.strip(".,;:()"))
+            for word in value.split()
+        )
         or (_CODE_WORD.search(near) and len(value) <= SHORT_CODE and "-" not in value)
     )
 

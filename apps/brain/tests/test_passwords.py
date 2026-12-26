@@ -534,6 +534,23 @@ def test_only_a_short_value_without_a_dash_is_a_code(value: str, goes: bool) -> 
     assert passwords._goes(value, line, "", line, alone=False) is goes
 
 
+@pytest.mark.parametrize(
+    ("value", "goes"),
+    [
+        ("Garden2041x", True),
+        ("(Garden2041x)", True),
+        (ITEM, False),
+        ("garden2041", False),
+        ("Gate20x", False),
+        ("12-Dec-2026", False),
+        ("Garden_2041x.jpg", False),
+    ],
+)
+def test_small_and_capital_letters_with_a_digit_look_like_a_password(value: str, goes: bool) -> None:
+    line = f"Use {value} please"
+    assert passwords._goes(value, line, "", line, alone=False) is goes
+
+
 def test_a_picture_inside_an_email_costs_no_question(asked: list[str]) -> None:
     rows = _rows(f"These are the SKUs:\n{ITEM}\n[cid:image001.png@01AB2CD3.4E5F6A70]")
     assert strip_passwords(rows)[:2] == (0, False) and not asked
