@@ -26,6 +26,7 @@ _question_pool: ConnectionPool | None = None
 # Every other API request waited the same way behind the jobs. They get a pool of
 # their own too, so a slow page cannot use up the questions' connections.
 _page_pool: ConnectionPool | None = None
+_pool_lock = threading.Lock()
 _USED_BY: ContextVar[str] = ContextVar("connections_used_by", default="jobs")
 logger = logging.getLogger(__name__)
 
@@ -207,12 +208,25 @@ class _SharedPool(ConnectionPool):
                     _job_conns.pop(conn, None)
 
 
+def _slot_pool(used_by: str) -> ConnectionPool | None:
+    if used_by == "questions":
+        return _question_pool
+    if used_by == "pages":
+        return _page_pool
+    return _pool
+
+
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
     """Return the caller's process-wide connection pool, creating it on first use."""
     global _pool, _question_pool, _page_pool
     used_by = _USED_BY.get()
-    pool = {"questions": _question_pool, "pages": _page_pool, "jobs": _pool}[used_by]
-    if pool is None:
+    pool = _slot_pool(used_by)
+    if pool is not None:
+        return pool
+    with _pool_lock:
+        pool = _slot_pool(used_by)
+        if pool is not None:
+            return pool
         cfg = settings if settings is not None else get_settings()
         if cfg.database_url is None:
             raise RuntimeError("DATABASE_URL is not set")
@@ -235,7 +249,20 @@ def get_pool(settings: Settings | None = None) -> ConnectionPool:
             _page_pool = pool
         else:
             _pool = pool
-    return pool
+        return pool
+
+
+def close_pools() -> None:
+    """Close and clear all process-wide connection pools."""
+    global _pool, _question_pool, _page_pool
+    with _pool_lock:
+        pools = (_pool, _question_pool, _page_pool)
+        _pool = None
+        _question_pool = None
+        _page_pool = None
+        for pool in pools:
+            if pool is not None:
+                pool.close()
 
 
 def check_database(settings: Settings | None = None) -> bool:
