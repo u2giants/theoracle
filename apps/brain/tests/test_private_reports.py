@@ -250,7 +250,7 @@ def test_a_waiting_report_follows_a_replaced_copy_and_comes_back(
     findings = db.execute(
         "SELECT findings::text FROM cmap.community WHERE id = %s", (report,)
     ).fetchone()[0]
-    assert cover in findings and copy not in findings
+    assert copy in findings and cover not in findings
     # Erasing the old copy later still takes the report away.
     retract_or_delete_source_data(db, [copy], hard_delete=True)
     db.commit()

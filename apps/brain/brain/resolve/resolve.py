@@ -1528,6 +1528,12 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                         upsert_translation(
                             "entity", eid_s, "description", "zh-CN", desc, conn=wconn
                         )
+                    elif canon_desc:
+                        wconn.execute(
+                            "DELETE FROM cmap.translation WHERE kind = 'entity' "
+                            "AND ref_id = %s AND field = 'description' AND lang = 'zh-CN'",
+                            (eid_s,),
+                        )
                 wconn.commit()
 
             if vec_cache is not None and updated_rows:
