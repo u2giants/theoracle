@@ -1,11 +1,13 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ForceGraphMethods, NodeObject, LinkObject } from 'react-force-graph-2d';
 import type { GraphPayload } from './brain';
 
 const ForceGraph2D = dynamic(() => import('react-force-graph-2d'), { ssr: false });
+
+const LIST_PAGE_SIZE = 200;
 
 // Node colour by entity type (plan step 10).
 const TYPE_COLOURS: Record<string, string> = {
@@ -45,6 +47,92 @@ function linkEndId(value: string | number | NodeObject | undefined): string {
   return String(value ?? '');
 }
 
+function getNodeLabel(raw: NodeObject): string {
+  const node = raw as Node;
+  return `${node.name} (${node.type})`;
+}
+
+function getNodeColor(raw: NodeObject): string {
+  const node = raw as Node;
+  return TYPE_COLOURS[node.type] ?? '#334155';
+}
+
+function getNodeVal(raw: NodeObject): number {
+  const node = raw as Node;
+  return 1 + Math.min(node.source_count, 6);
+}
+
+function getLinkWidth(raw: LinkObject): number {
+  return Math.min(1 + (raw as Link).weight, 8);
+}
+
+function getLinkColor(): string {
+  return 'rgba(100,116,139,0.5)';
+}
+
+function getLinkLabel(raw: LinkObject): string {
+  return (raw as Link).rel_type;
+}
+
+function LazyDisclosureList<T>({
+  summary,
+  items,
+  testId,
+  renderItem,
+}: {
+  summary: string;
+  items: readonly T[];
+  testId?: string;
+  renderItem: (item: T) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState(LIST_PAGE_SIZE);
+
+  const visibleItems = useMemo(
+    () => (open ? items.slice(0, limit) : []),
+    [open, items, limit],
+  );
+
+  const remaining = items.length - visibleItems.length;
+
+  return (
+    <details
+      className="text-sm"
+      data-testid={testId}
+      onToggle={(e) => {
+        const isOpen = e.currentTarget.open;
+        setOpen(isOpen);
+        if (!isOpen) setLimit(LIST_PAGE_SIZE);
+      }}
+    >
+      <summary className="cursor-pointer text-muted-foreground">{summary}</summary>
+      {open && (
+        <>
+          <ul className="mt-2 flex flex-wrap gap-1">{visibleItems.map(renderItem)}</ul>
+          {remaining > 0 && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="rounded border px-2 py-0.5 text-xs text-muted-foreground hover:bg-muted"
+                onClick={() => setLimit((prev) => prev + LIST_PAGE_SIZE)}
+              >
+                Show more ({Math.min(LIST_PAGE_SIZE, remaining)} of {remaining} remaining)
+              </button>
+              <button
+                type="button"
+                className="rounded border px-2 py-0.5 text-xs text-muted-foreground hover:bg-muted"
+                onClick={() => setLimit(items.length)}
+              >
+                Show all ({items.length})
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </details>
+  );
+}
+
 export function CommunityGraph({
   graph,
   onSelect,
@@ -56,7 +144,9 @@ export function CommunityGraph({
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const fgRef = useRef<ForceGraphMethods<Node, Link> | undefined>(undefined);
+  const rafRef = useRef<number | null>(null);
   const [width, setWidth] = useState(640);
+  const prevWidthRef = useRef(width);
   const height = 460;
 
   const data = useMemo(
@@ -69,24 +159,12 @@ export function CommunityGraph({
 
   const names = useMemo(
     () => Object.fromEntries(graph.nodes.map((node) => [String(node.id), node.name])),
-    [graph],
+    [graph.nodes],
   );
 
-  useEffect(() => {
-    const element = wrapRef.current;
-    if (!element) return;
-    const observer = new ResizeObserver((entries) => {
-      const next = Math.floor(entries[0]?.contentRect.width ?? 640);
-      if (next > 0) setWidth(next);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  // Publish node screen positions after every painted frame so the browser
-  // test (and assistive tooling) can find a node on the canvas. The attribute
-  // is written straight to the DOM: it must track the painted canvas exactly,
-  // and publishing on every frame must not re-render the node list.
+  // Publish node screen positions on settled layout/interaction events so the
+  // browser test (and assistive tooling) can find a node on the canvas without
+  // serializing every node on every animation frame.
   const publishPositions = useCallback(() => {
     const fg = fgRef.current;
     const wrap = wrapRef.current;
@@ -100,7 +178,91 @@ export function CommunityGraph({
     wrap.setAttribute('data-node-positions', JSON.stringify(out));
   }, [data]);
 
+  const schedulePublishPositions = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+    }
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      publishPositions();
+    });
+  }, [publishPositions]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const element = wrapRef.current;
+    if (!element) return;
+    const observer = new ResizeObserver((entries) => {
+      const next = Math.floor(entries[0]?.contentRect.width ?? 640);
+      if (next > 0) {
+        setWidth((prev) => (prev === next ? prev : next));
+      }
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (prevWidthRef.current === width) return;
+    prevWidthRef.current = width;
+    schedulePublishPositions();
+  }, [width, schedulePublishPositions]);
+
   const large = graph.nodes.length > 500;
+
+  const handleEngineStop = useCallback(() => {
+    const fg = fgRef.current;
+    fg?.zoomToFit(0, 40);
+    if (fg && fg.zoom() > 3) fg.zoom(3, 0);
+    schedulePublishPositions();
+  }, [schedulePublishPositions]);
+
+  const nodeCanvasObjectMode = useCallback(
+    () => (large ? undefined : 'after'),
+    [large],
+  );
+
+  const nodeCanvasObject = useCallback(
+    (raw: NodeObject, ctx: CanvasRenderingContext2D, scale: number) => {
+      const node = raw as Node;
+      if (large || node.x === undefined || node.y === undefined) return;
+      const size = 11 / scale;
+      ctx.font = `${size}px sans-serif`;
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'center';
+      ctx.fillText(node.name, node.x, node.y + 8 + size);
+    },
+    [large],
+  );
+
+  const handleNodeClick = useCallback(
+    (raw: NodeObject) => {
+      const node = raw as Node;
+      return onSelect(String(node.id));
+    },
+    [onSelect],
+  );
+
+  const handleLinkClick = useCallback(
+    (raw: LinkObject) => {
+      const link = raw as Link;
+      onSelectRelation?.({
+        source: linkEndId(link.source),
+        target: linkEndId(link.target),
+        rel_type: link.rel_type,
+        weight: Number(link.weight ?? 0),
+      });
+    },
+    [onSelectRelation],
+  );
 
   return (
     <div className="space-y-2">
@@ -122,96 +284,58 @@ export function CommunityGraph({
           width={width}
           height={height}
           nodeId="id"
-          nodeLabel={(raw: NodeObject) => {
-            const node = raw as Node;
-            return `${node.name} (${node.type})`;
-          }}
-          nodeColor={(raw: NodeObject) => {
-            const node = raw as Node;
-            return TYPE_COLOURS[node.type] ?? '#334155';
-          }}
-          nodeVal={(raw: NodeObject) => {
-            const node = raw as Node;
-            return 1 + Math.min(node.source_count, 6);
-          }}
-          linkWidth={(raw: LinkObject) => Math.min(1 + (raw as Link).weight, 8)}
-          linkColor={() => 'rgba(100,116,139,0.5)'}
-          linkLabel={(raw: LinkObject) => (raw as Link).rel_type}
+          nodeLabel={getNodeLabel}
+          nodeColor={getNodeColor}
+          nodeVal={getNodeVal}
+          linkWidth={getLinkWidth}
+          linkColor={getLinkColor}
+          linkLabel={getLinkLabel}
           cooldownTicks={large ? 60 : 150}
           warmupTicks={large ? 20 : 0}
-          onEngineStop={() => {
-            const fg = fgRef.current;
-            fg?.zoomToFit(0, 40);
-            if (fg && fg.zoom() > 3) fg.zoom(3, 0);
-            publishPositions();
-          }}
+          onEngineStop={handleEngineStop}
           onZoomEnd={publishPositions}
-          onRenderFramePost={publishPositions}
-          nodeCanvasObjectMode={() => (large ? undefined : 'after')}
-          nodeCanvasObject={(raw: NodeObject, ctx: CanvasRenderingContext2D, scale: number) => {
-            const node = raw as Node;
-            if (large || node.x === undefined || node.y === undefined) return;
-            const size = 11 / scale;
-            ctx.font = `${size}px sans-serif`;
-            ctx.fillStyle = '#0f172a';
-            ctx.textAlign = 'center';
-            ctx.fillText(node.name, node.x, node.y + 8 + size);
-          }}
-          onNodeClick={(raw: NodeObject) => {
-            const node = raw as Node;
-            return onSelect(String(node.id));
-          }}
-          onLinkClick={(raw: LinkObject) => {
-            const link = raw as Link;
-            onSelectRelation?.({
-              source: linkEndId(link.source),
-              target: linkEndId(link.target),
-              rel_type: link.rel_type,
-              weight: Number(link.weight ?? 0),
-            });
-          }}
+          onNodeDragEnd={publishPositions}
+          nodeCanvasObjectMode={nodeCanvasObjectMode}
+          nodeCanvasObject={nodeCanvasObject}
+          onNodeClick={handleNodeClick}
+          onLinkClick={handleLinkClick}
         />
       </div>
-      <details className="text-sm">
-        <summary className="cursor-pointer text-muted-foreground">
-          List of the {graph.nodes.length} things in this graph
-        </summary>
-        <ul className="mt-2 flex flex-wrap gap-1">
-          {graph.nodes.map((node) => (
-            <li key={node.id}>
+      <LazyDisclosureList
+        summary={`List of the ${graph.nodes.length} things in this graph`}
+        items={graph.nodes}
+        renderItem={(node) => (
+          <li key={node.id}>
+            <button
+              type="button"
+              className="rounded border px-2 py-0.5 text-xs hover:bg-muted"
+              onClick={() => onSelect(node.id)}
+            >
+              {node.name}
+            </button>
+          </li>
+        )}
+      />
+      {onSelectRelation && graph.edges.length > 0 && (
+        <LazyDisclosureList
+          testId="graph-links"
+          summary={`List of the ${graph.edges.length} links in this graph`}
+          items={graph.edges}
+          renderItem={(edge) => (
+            <li key={`${edge.source}-${edge.target}-${edge.rel_type}`}>
               <button
                 type="button"
+                data-testid="graph-link"
+                data-rel-type={edge.rel_type}
                 className="rounded border px-2 py-0.5 text-xs hover:bg-muted"
-                onClick={() => onSelect(node.id)}
+                onClick={() => onSelectRelation(edge)}
               >
-                {node.name}
+                {names[edge.source] ?? edge.source} —{edge.rel_type}→{' '}
+                {names[edge.target] ?? edge.target}
               </button>
             </li>
-          ))}
-        </ul>
-      </details>
-      {onSelectRelation && graph.edges.length > 0 && (
-        <details className="text-sm" data-testid="graph-links">
-          <summary className="cursor-pointer text-muted-foreground">
-            List of the {graph.edges.length} links in this graph
-          </summary>
-          <ul className="mt-2 flex flex-wrap gap-1">
-            {graph.edges.map((edge) => (
-              <li key={`${edge.source}-${edge.target}-${edge.rel_type}`}>
-                <button
-                  type="button"
-                  data-testid="graph-link"
-                  data-rel-type={edge.rel_type}
-                  className="rounded border px-2 py-0.5 text-xs hover:bg-muted"
-                  onClick={() => onSelectRelation(edge)}
-                >
-                  {names[edge.source] ?? edge.source} —{edge.rel_type}→{' '}
-                  {names[edge.target] ?? edge.target}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </details>
+          )}
+        />
       )}
     </div>
   );
