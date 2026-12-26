@@ -688,6 +688,85 @@ _ABOUT_MATERIAL = re.compile(
     r"|\bI\s+(?:can(?:not|['’]t)|could(?:\s+not|n['’]t))\b",
     re.I,
 )
+# What narrows a sentence, and the words a rewrite may say it with instead.
+_LIMITS = tuple(
+    (re.compile(rf"\b(?:{said})\b", re.I), re.compile(rf"\b(?:{kept})\b", re.I))
+    for said, kept in (
+        (r"if|when(?:ever)?|once|provided that|as long as",
+         r"if|unless|provided|when\w*|once|as long as|after|following|upon"),
+        (r"unless|except(?:ions?)?|excluding|(?:aside|apart) from|other than",
+         r"unless|except\w*|exclud\w*|(?:aside|apart) from|other than|only|solely|alone|without|until|if"),
+        (r"only|solely|alone|exclusively",
+         r"only|solely|alone|exclusively|just|sole|nobody|no one|other than|(?:aside|apart) from"
+         r"|unless|itself|(?:not|cannot) .*\b(?:until|before)"),
+        (r"until|before|prior to",
+         r"until|till|before\w*|prior|ahead|advance|earlier|pending|wait\w* (?:on|for)|unless|without|first"),
+        (r"after", r"after\w*|once|following|upon|when|later|since|then"),
+        (_NEGATION.pattern,
+         _NEGATION.pattern + r"|unable|barred?|bars|prohibit\w*|forbid\w*|absent|lacks?|ended"
+         r"|expired|instead|rather|un[a-z]{5,}"),
+    )
+)
+_PROPOSED = re.compile(r"\b(?:propos\w*|(?:not|un)(?: yet)?[ -]?approved)\b", re.I)
+_SAYS = r"(?:said|says|wrote|writes|asked|answered|replied|told|describe[sd]|confirmed)"
+_SPEAKER = re.compile(
+    rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
+)
+_NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
+_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?(?:(?:\*\*[^*]+\*\*:?|[A-Z][\w -]{1,30}:)\s*)?")
+
+
+def _loses_a_limit(
+    original: str, rewritten: str, quotes: list[str], supported: bool = False
+) -> bool:
+    """Whether a rewrite says more than the sentence did, by leaving something out.
+
+    A condition, exception, name, number, date or speaker counts as lost when the
+    rewrite has no word for it. When the quote itself has it, the check has seen
+    it and judges the rewrite; what only the sentence says, nobody else misses.
+    A lost "proposed" always counts, as does a name that only the title gives.
+    Codes of up to three capitals (PO, FOB) are not taken for names.
+    A ``supported`` sentence is rewritten only for its wording: its quotes hold all
+    it says, so the second check misses nothing, and only a lost "proposed" counts.
+    """
+    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1)
+    after = _MARKER.sub("", rewritten)
+    if _PROPOSED.search(original) and not _PROPOSED.search(after):
+        return True
+    if supported:
+        return False
+    titles = " ".join(q.partition("\n")[0] for q in quotes if q.startswith("["))
+    seen = "\n".join(q.partition("\n")[2] if q.startswith("[") else q for q in quotes)
+    speaker = _SPEAKER.search(before)
+    if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
+        return True
+    # A closing contrast ("not the whole order") only stresses what was said.
+    before = re.sub(r",(?: and)? (?:not|rather than)\b[^,;]*$", "", before.rstrip())
+    if any(
+        said.search(before) and not kept.search(after) and not kept.search(seen)
+        for said, kept in _LIMITS
+    ):
+        return True
+    numbers = [set(re.findall(r"\d+(?:[.,]\d+)*", text)) for text in (before, after, seen)]
+    if numbers[0] - numbers[1] - numbers[2]:
+        return True
+    # A capital that opens a sentence or a quotation need not be a name.
+    names = [
+        name[0].removeprefix("A ")
+        for name in _NAMES.finditer(before)
+        if name[0].startswith("A ") or not re.search(r"(?:^|[.!?:\"“])\s*$", before[: name.start()])
+    ]
+    first = re.match(r"[A-Z]\w+", before)
+    if first and re.search(rf"[\w:]\s{first[0]}\b", f"{titles}\n{seen}"):
+        names.append(first[0])
+    known = f"{after}\n{seen}".casefold()
+    return any(
+        words and not any(word in known for word in words)
+        for name in names
+        if (words := re.findall(r"\w{2,}", re.sub(r"\b(?:[A-Z]{1,3}|DATA)\b", "", name).casefold()))
+    )
+
+
 # Opens by pointing at the sentence before it.
 _POINTS_BACK = re.compile(r"\s*(?:That|This|These|Those|They|It|The same)\b")
 _FILLER = frozenset(
@@ -1204,6 +1283,8 @@ def _check_and_rewrite(
         if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
             return False
         if _copied(rewritten, withheld, shown):
+            return False
+        if _loses_a_limit(original, rewritten, quotes_by_index[index], verdict == "supported"):
             return False
         if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
             return False
