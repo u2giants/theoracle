@@ -174,3 +174,38 @@ def test_long_items_are_split_into_questions() -> None:
     groups = pd._groups(items)
     assert [len(group) for group in groups] == [2, 2, 1, 1]
     assert [item for group in groups for item in group] == items
+
+
+def test_paid_repair_and_bad_reply_both_count(
+    db: Any, items: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failed(*_a: Any, **_k: Any) -> None:
+        observe = pd.reply_observer.get()
+        assert observe is not None
+        for cost in (0.25, 0.5):
+            observe({"usage": {"cost": cost}}, "test-model")
+        raise pd.PrivateCountError("bad repair")
+
+    monkeypatch.setattr(pd, "stage_chat", failed)
+    report = _run(db, {})
+    assert (report["failed"], report["usd"], report["stopped"]) == (3, 0.75, "failures")
+
+
+def test_missing_price_stops_before_another_group(
+    db: Any, items: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pd, "THREADS", 1)
+    monkeypatch.setattr(pd, "GROUP_CHARS", 1)
+    monkeypatch.setattr(pd, "stage_chat", lambda *_a, **_k: {"usage": {}})
+    report = _run(db, {"judged": 100})
+    assert (report["stopped"], report["after"]) == ("unknown_price", pd.FIRST)
+
+
+def test_money_stops_within_a_page(
+    db: Any, items: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pd, "THREADS", 2)
+    monkeypatch.setattr(pd, "GROUP_CHARS", 1)
+    report = _run(db, {"max_usd": 1})
+    assert (report["judged"], report["usd"], report["stopped"]) == (2, 1, "money")
+    assert report["after"] == sorted(items[k] for k in ("sick", "tax", "work"))[1]

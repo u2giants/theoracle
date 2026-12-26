@@ -760,6 +760,12 @@ def _known_provider(value: Any) -> str | None:
 _CALL_STAGE: ContextVar[str | None] = ContextVar("call_stage", default=None)
 
 
+# A job with its own budget needs every reply, including failed and retried ones.
+reply_observer: ContextVar[Callable[[dict[str, Any], str], None] | None] = ContextVar(
+    "reply_observer", default=None
+)
+
+
 def _empty_reply_facts(data: Any) -> dict[str, Any]:
     """Why a reply may be empty (#2324): how it stopped and what its tokens went on."""
 
@@ -800,6 +806,8 @@ def log_openrouter_call(
     """
     http_status = _safe_http_status(response)
     if isinstance(data, dict):
+        if observer := reply_observer.get():
+            observer(data, model)
         # An answered call is billed even when its reply is empty or refused.
         ai_cost.record(
             stage=_CALL_STAGE.get() or caller,
