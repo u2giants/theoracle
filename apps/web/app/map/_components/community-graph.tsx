@@ -145,6 +145,7 @@ export function CommunityGraph({
   const wrapRef = useRef<HTMLDivElement>(null);
   const fgRef = useRef<ForceGraphMethods<Node, Link> | undefined>(undefined);
   const rafRef = useRef<number | null>(null);
+  const engineStoppedRef = useRef(false);
   const [width, setWidth] = useState(640);
   const prevWidthRef = useRef(width);
   const height = 460;
@@ -162,10 +163,16 @@ export function CommunityGraph({
     [graph.nodes],
   );
 
+  useEffect(() => {
+    engineStoppedRef.current = false;
+    wrapRef.current?.setAttribute('data-node-positions', '{}');
+  }, [data]);
+
   // Publish node screen positions on settled layout/interaction events so the
   // browser test (and assistive tooling) can find a node on the canvas without
   // serializing every node on every animation frame.
   const publishPositions = useCallback(() => {
+    if (!engineStoppedRef.current) return;
     const fg = fgRef.current;
     const wrap = wrapRef.current;
     if (!fg || !wrap) return;
@@ -213,7 +220,9 @@ export function CommunityGraph({
   useEffect(() => {
     if (prevWidthRef.current === width) return;
     prevWidthRef.current = width;
-    schedulePublishPositions();
+    if (engineStoppedRef.current) {
+      schedulePublishPositions();
+    }
   }, [width, schedulePublishPositions]);
 
   const large = graph.nodes.length > 500;
@@ -222,6 +231,7 @@ export function CommunityGraph({
     const fg = fgRef.current;
     fg?.zoomToFit(0, 40);
     if (fg && fg.zoom() > 3) fg.zoom(3, 0);
+    engineStoppedRef.current = true;
     schedulePublishPositions();
   }, [schedulePublishPositions]);
 
