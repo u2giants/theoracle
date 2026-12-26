@@ -3084,13 +3084,18 @@ def _ids_by_text(
         setup=("SET LOCAL work_mem = '64MB'",),
     )
     if len(found) < LEXICAL_CANDIDATE_POOL:
+        # Keep one permitted copy per text before limiting the exact matches.
         exact = _bounded_rows(
             conn,
             "lexical_en",
-            "SELECT m.near_id::text FROM (SELECT c.id AS near_id, "
+            "SELECT m.near_id::text FROM (SELECT DISTINCT ON (cmap.passage_key(c.text)) "
+            "c.id AS near_id, "
             "c.embedding <=> %s::vector AS distance "
             + matched
-            + " OFFSET 0) m ORDER BY m.distance LIMIT %s",
+            + " ORDER BY cmap.passage_key(c.text), "
+            "(s.authority_tier = 'authoritative') DESC NULLS LAST, "
+            "s.effective_date DESC NULLS LAST, c.id "
+            "OFFSET 0) m ORDER BY m.distance, m.near_id LIMIT %s",
             [vec, *query_params, *params, LEXICAL_CANDIDATE_POOL],
             deadline=deadline,
             strategies=strategies,
