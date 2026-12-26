@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from brain.intake import business_rules as br
 
 PAGE = """---
@@ -189,6 +191,48 @@ def test_lead_status_sentence_is_recognized():
         "owner statement, Albert Hazan, chat",
         "2026-12-13",
     )
+
+
+@pytest.mark.parametrize(
+    ("lead", "authority", "effective"),
+    [
+        ("Settled - Albert Hazan, 2026-12-17.", "Albert Hazan, 2026-12-17", None),
+        (
+            "Settled — owner ruling by Albert Hazan, 2026-09-06:",
+            "owner ruling by Albert Hazan, 2026-09-06",
+            None,
+        ),
+        ("Settled by Albert Hazan, 2026-12-24 (chat):", "Albert Hazan, 2026-12-24", None),
+        (
+            "Settled 2026-11-24 (Albert, confirmed by ColdLion).",
+            "Albert, confirmed by ColdLion",
+            "2026-11-24",
+        ),
+    ],
+)
+def test_a_settled_section_on_a_proposed_page_is_settled(lead, authority, effective):
+    md = (
+        f"# T\n\n**Status:** Proposed\n\n## Late samples\n\n**{lead}** Text.\n\n"
+        "## Other\n\nText.\n"
+    )
+    sections = _by_heading(br.parse_topic("t.md", md))
+    late = sections["Late samples"]
+    assert (late.status, late.authority, late.effective_date) == ("Settled", authority, effective)
+    assert sections["Other"].status == "Proposed"
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "Settled later (Albert):",
+        "Settled for some pack variants",
+        "Settled-looking rules",
+        "Unknown — two causes.",
+    ],
+)
+def test_a_bold_opening_that_limits_the_status_changes_nothing(lead):
+    md = f"# T\n\n**Status:** Proposed\n\n## Packs\n\n**{lead}** Text.\n"
+    assert _by_heading(br.parse_topic("t.md", md))["Packs"].status == "Proposed"
 
 
 def test_passage_text_is_plain_and_quotable():
