@@ -1533,9 +1533,12 @@ def _context_l0_lines(
     lines = []
     if function_name:
         lines.append(f"FUNCTION: {function_name}")
-    lines.append("ENTITIES:")
+    lines.append(
+        "ENTITIES: Cite only quotes or sourced descriptions that support the specific "
+        "finding. A mention alone is insufficient. Omit unsupported findings."
+    )
     for member in members:
-        source_id = _member_source((quotes_by_entity or {}).get(member["id"], ()))
+        source_id = _member_source(member, (quotes_by_entity or {}).get(member["id"], ()))
         cited = f" (source_ids: {source_id})" if source_id else ""
         lines.append(
             f"- [{member['type']}] {member['name']}: "
@@ -1587,7 +1590,7 @@ def _context_l0_lines(
         quotes = _quote_rows(conn, [member["id"] for member in members])
     from brain.scoring import format_source_tag
 
-    lines.append("SOURCES (cite these ids, or the one beside the entity a finding rests on):")
+    lines.append("SOURCES (each id supports only its own quote or sourced description):")
     seen: dict[str, str] = {}
     for item in quotes:
         tag = format_source_tag(
@@ -2720,17 +2723,30 @@ def _shown_quote_sources(
 ) -> set[str]:
     """The documents a topic's prompt shows, picked as ``_context_l0_lines`` does."""
     rows = [q for eid in cluster["member_ids"] for q in quotes_by_entity.get(eid, ())]
-    beside = {_member_source(quotes_by_entity.get(eid, ())) for eid in cluster["member_ids"]}
+    beside = {
+        _member_source(member, quotes_by_entity.get(member["id"], ()))
+        for member in cluster["members"]
+    }
     return {item["source_id"] for item in _pick_quotes_from_rows(rows)} | (beside - {None})
 
 
-def _member_source(rows: Sequence[tuple[Any, ...]]) -> str | None:
-    """One document that mentions this entity, for its line in the prompt (#2448).
+def _member_source(
+    member: dict[str, Any], rows: Sequence[tuple[Any, ...]]
+) -> str | None:
+    """Attach a source only when its quote states the whole description (#2448).
 
-    A topic's few quotes rarely reach the documents a description was written
-    from, so the writer cited whatever it was shown.
+    Descriptions can combine several documents. Leave paraphrases to the writer
+    to substantiate from the separate quotes, never infer support from recency.
     """
-    picked = _pick_quotes_from_rows(rows)
+    def normalized(text: Any) -> str:
+        return " ".join(str(text or "").casefold().split()).removesuffix(".")
+
+    description = normalized(member["description"])
+    if not description:
+        return None
+    name = normalized(member["name"])
+    statements = {description, f"{name}: {description}", f"{name} {description}"}
+    picked = _pick_quotes_from_rows([row for row in rows if normalized(row[0]) in statements])
     return picked[0]["source_id"] if picked else None
 
 

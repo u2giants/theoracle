@@ -2634,7 +2634,7 @@ def test_the_pool_takes_the_long_limit_back(db: Any) -> None:
 def test_an_entity_line_names_a_document_that_mentions_it() -> None:
     """#2448: the entity's document was not among the quotes, so the writer borrowed one."""
     own = "11111111-0000-0000-0000-000000000000"
-    row = ("q", "t", own, "observed_practice", "standard", date(2026, 1, 1))
+    row = ("Order 7: Counted twice.", "t", own, "observed_practice", "standard", date(2026, 1, 1))
     others = [
         (f"q{i}", "t", f"22222222-0000-0000-0000-{i:012d}", "observed_practice", "standard",
          date(2026, 6, 1))
@@ -2656,7 +2656,7 @@ def test_an_entity_line_names_a_document_that_mentions_it() -> None:
     assert "22222222" not in line  # another entity's document would be a wrong one
     assert sum(own in other for other in lines) == 1  # the quotes never showed it
     shown = communities_mod._shown_quote_sources(
-        {"member_ids": ["a", "b"]}, {"a": [row], "b": others}
+        {"member_ids": ["a", "b"], "members": members}, {"a": [row], "b": others}
     )
     assert own in shown  # so a question written from it is hidden with it (#2342)
 
