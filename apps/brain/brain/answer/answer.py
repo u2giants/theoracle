@@ -2944,7 +2944,7 @@ NAMED_DOC_SOURCES = 10
 # #768 C1-BR: business-rule passages always offered to the answer.
 POLICY_CHUNKS = 4
 # #1920: rules taken from their small index before the filters are applied.
-RULE_CANDIDATES = 40
+RULE_CANDIDATES = 16
 NAMED_DOC_CHUNKS_PER_SOURCE = 3
 _TITLE_TSV = "to_tsvector('english', regexp_replace(s.title, '[_.-]+', ' ', 'g'))"
 
@@ -3751,7 +3751,8 @@ def _indexed_rules(
         "passages_rules",
         "WITH near AS MATERIALIZED (SELECT c.id FROM cmap.chunk c "
         "WHERE c.locator->>'origin' = 'business_rules' AND c.embedding IS NOT NULL "
-        "ORDER BY c.embedding <=> %s::vector LIMIT %s), mine AS MATERIALIZED ("
+        "ORDER BY c.embedding::halfvec(1024) <=> %s::halfvec(1024) LIMIT %s), "
+        "mine AS MATERIALIZED ("
         + columns
         + "WHERE c.id = ANY(ARRAY(SELECT id FROM near)) AND s.origin = 'business_rules'"
         + where
