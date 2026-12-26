@@ -1358,7 +1358,7 @@ def _check_and_rewrite(
             if worth_rechecking(index, verdicts.get(index), rewrites.get(index))
         ]
         wider = sum(
-            _loses_a_limit(sentence_by_index[i], text, quotes_by_index[i])
+            _loses_a_limit(sentence_by_index[i], text, quotes_by_index[i], verdicts.get(i) == "supported")
             for i, text in rewrites.items()
             if text is not None
         )
