@@ -423,10 +423,10 @@ def test_ungrounded_step_dropped(monkeypatch: pytest.MonkeyPatch, db: Any) -> No
     assert len(_flow_rows(db)) == 1
 
 
-def test_two_sources_merged_with_conflict_recorded(
+def test_same_stated_order_despite_reversed_model_list(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
-    """Gate: two sources' flows for one process merge; order clash → D3 contradiction."""
+    """Both documents say approve before release, regardless of model ordinals."""
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
     get_settings.cache_clear()
     process_name = "Sample review"
@@ -475,17 +475,12 @@ def test_two_sources_merged_with_conflict_recorded(
     rows = _flow_rows(db)
     assert [_norm(str(name)) for _o, name, _b in rows] == [
         _norm(name) for name in step_names
-    ], "the merged order keeps the stored account; the clash is recorded"
+    ], "the merged order keeps the stored account"
 
     conflicts = db.execute(
         "SELECT kind, summary, status FROM cmap.contradiction", ()
     ).fetchall()
-    assert conflicts, "the order disagreement is recorded as a D3 contradiction"
-    kind, summary, status = conflicts[0]
-    assert str(kind) == "true_contradiction"
-    assert str(status) == "open"
-    assert "step order" in str(summary)
-    assert "Approve artwork" in str(summary) or "Release artwork" in str(summary)
+    assert conflicts == []
 
 
 def test_flowchart_image_yields_flow(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
@@ -621,7 +616,7 @@ def test_only_a_statement_about_it_can_disagree() -> None:
     """Two documents that merely mention the same steps do not disagree on their order."""
     row = {"ordinal": 1, "step_entity_id": "s1", "system_entity_id": "x", "performer_entity_id": "p"}
     stored = [
-        {**row, "evidence_relation_ids": ["about", "order-a", "uses-a"]},
+        {**row, "evidence_relation_ids": ["about", "order-a", "uses-a", "does-a"]},
         {"ordinal": 2, "step_entity_id": "s2", "evidence_relation_ids": ["about", "order-a"]},
     ]
     empty = {"input": "", "output": "", "decision": "", "branch_of": None, "typical_duration": ""}
@@ -632,19 +627,43 @@ def test_only_a_statement_about_it_can_disagree() -> None:
         ),
         process_pass_mod.FlowStepDraft(
             ordinal=2, model_ordinal=2, step_entity_id="s1", performer_entity_id="q",
-            system_entity_id="y", evidence_ids=["order-b", "uses-b"], **empty,
+            system_entity_id="y", evidence_ids=["order-b", "uses-b", "does-b"], **empty,
         ),
     ]
     says = {
-        "about": "APPLIES_TO", "order-a": "PRECEDES", "order-b": "HANDS_OFF_TO",
-        "uses-a": "USES", "uses-b": "USES",
+        "about": ("APPLIES_TO", "s1", "s2"),
+        "order-a": ("PRECEDES", "s1", "s2"),
+        "order-b": ("HANDS_OFF_TO", "s2", "s1"),
+        "uses-a": ("USES", "s1", "x"),
+        "uses-b": ("USES", "s1", "y"),
+        "does-a": ("PERFORMS", "p", "s1"),
+        "does-b": ("PERFORMS", "q", "s1"),
     }
+    _, found = process_pass_mod._merge_steps(stored, new, {}, says)
+    assert [(c.relation_a, c.relation_b) for c in found] == [
+        ("order-a", "order-b"), ("does-a", "does-b"), ("uses-a", "uses-b"),
+    ]
+    for order, performer, system in (
+        (("s1", "s2"), ("p", "s1"), ("s1", "x")),  # same claims
+        (("s2", "s3"), ("q", "s3"), ("s3", "y")),  # different steps
+        (("s3", "s1"), ("s1", "q"), ("y", "s1")),  # wrong endpoints
+    ):
+        other = {
+            **says,
+            "order-b": ("PRECEDES", *order),
+            "does-b": ("PERFORMS", *performer),
+            "uses-b": ("USES", *system),
+        }
+        assert process_pass_mod._merge_steps(stored, new, {}, other)[1] == []
+    unrelated = {key: ("APPLIES_TO", a, b) for key, (_, a, b) in says.items()}
+    assert process_pass_mod._merge_steps(stored, new, {}, unrelated)[1] == []
+
+    stored[0]["performer_role_entity_id"] = "reviewer"
+    new[1].performer_role_entity_id = "reviewer"
     _, found = process_pass_mod._merge_steps(stored, new, {}, says)
     assert [(c.relation_a, c.relation_b) for c in found] == [
         ("order-a", "order-b"), ("uses-a", "uses-b"),
     ]
-    _, found = process_pass_mod._merge_steps(stored, new, {}, dict.fromkeys(says, "APPLIES_TO"))
-    assert found == []
 
 
 # ----------------------------------------- contradiction FK guard (#752)
@@ -663,7 +682,7 @@ def test_merge_conflict_prefers_relation_over_leading_mention(
         db,
         "fk-b",
         process_name,
-        step_names,
+        step_names[::-1],
         entity_ids=first["entity_ids"],
     )
 
@@ -740,7 +759,7 @@ def test_merge_conflict_skips_mention_only_and_missing_relation(
         db,
         "fk-only-m-b",
         process_name,
-        step_names,
+        step_names[::-1],
         entity_ids=first["entity_ids"],
     )
 
