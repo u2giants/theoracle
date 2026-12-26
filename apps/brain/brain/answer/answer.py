@@ -649,7 +649,9 @@ def _render_support(template: str, sentence: str, quotes: list[str]) -> str:
 
 # A rewrite that talks about its evidence tells the reader nothing about the work.
 _ABOUT_EVIDENCE = re.compile(
-    r"\b(?:cited|quoted?|quotation|evidence|excerpt|passage|fragment|sentence|question)\b", re.I
+    r"\b(?:cited|quoted|quotation|evidence|excerpt|passage|fragment|sentence|question"
+    r"|inquiry|the speaker)\b",
+    re.I,
 )
 # A draft sentence saying the material lacks something: a gap, not a failed claim.
 _GAP = re.compile(
@@ -720,7 +722,7 @@ def _repeats(
             continue
         for short, full in ((second, first), (first, second)):
             text = texts[short]
-            if _LIST_PREFIX.match(text) or "**" in text:
+            if re.match(r"\s*\d+[.)]", text) or "**" in text:
                 continue
             if _says_the_same(text, texts[full], quotes[short]):
                 gone.add(short)
@@ -754,8 +756,12 @@ def _rewrite_sentence(
 
 _LIST_MARKER = r"[ \t]*(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|(?=\r?$))"
 _LIST_PREFIX = re.compile(_LIST_MARKER, re.MULTILINE)
-# "**1. Title**" and "## 1. Title": the stop after the number ends no sentence.
-_HEADING_NUMBER = r"[ \t]*(?:#{1,6}[ \t]+(?:\*\*)?|\*\*)[0-9]{1,9}[.)][ \t]+"
+# "**1. Title**", "## 1. Title", "- **1. Title**" and "**Step 1. Title**": the stop
+# after the number ends no sentence.
+_HEADING_NUMBER = (
+    r"[ \t]*(?:[-+*][ \t]+)?(?:#{1,6}[ \t]+(?:\*\*)?|\*\*)"
+    r"(?:[^\W\d_]+[ \t]+)?[0-9]{1,9}[.)][ \t]+"
+)
 _BLOCK_PREFIX = re.compile(rf"{_HEADING_NUMBER}|{_LIST_MARKER}", re.MULTILINE)
 _MARKDOWN_BOUNDARY = re.compile(
     rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_HEADING_NUMBER}|{_LIST_MARKER}))",
@@ -1099,6 +1105,17 @@ def _log_checks(
         )
 
 
+def _fit_rewrite(original: str, rewritten: str) -> str:
+    """A rewrite in its original's place: same bullet or number, whole bold, one stop."""
+    if rewritten.count("**") % 2:
+        rewritten = rewritten.replace("**", "")
+    rewritten = re.sub(r"\s*[;,:]((?:\s*\[\d+\])+)\.?\s*$", r".\1", rewritten)
+    marker = _LIST_PREFIX.match(original)
+    if marker and not _LIST_PREFIX.match(rewritten):
+        rewritten = marker[0] + rewritten.lstrip()
+    return rewritten
+
+
 def _check_and_rewrite(
     planned: list[tuple[int, str, list[str]]],
     copied: set[int],
@@ -1208,7 +1225,7 @@ def _check_and_rewrite(
             tokens += more_tokens
             for index, rewritten, _quotes in rechecks:
                 if recheck_verdicts.get(index) == "supported":
-                    adopted[index] = rewritten
+                    adopted[index] = _fit_rewrite(sentence_by_index[index], rewritten)
     return verdicts, adopted, tokens, failed, rechecks
 
 
@@ -1315,6 +1332,10 @@ def _verify_support_inner(
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
                 unknowns.append(_unknown_line(topic))
+            if pieces and "\n" in separator:
+                pieces[-1] = pieces[-1].rstrip() + separator
+        elif re.fullmatch(r"[\s.,;:!?]+", sentence):
+            # The stop after a citation that closed its sentence already.
             if pieces and "\n" in separator:
                 pieces[-1] = pieces[-1].rstrip() + separator
         elif index in calc_ok:
@@ -3084,13 +3105,18 @@ def _ids_by_text(
         setup=("SET LOCAL work_mem = '64MB'",),
     )
     if len(found) < LEXICAL_CANDIDATE_POOL:
+        # Keep one permitted copy per text before limiting the exact matches.
         exact = _bounded_rows(
             conn,
             "lexical_en",
-            "SELECT m.near_id::text FROM (SELECT c.id AS near_id, "
+            "SELECT m.near_id::text FROM (SELECT DISTINCT ON (cmap.passage_key(c.text)) "
+            "c.id AS near_id, "
             "c.embedding <=> %s::vector AS distance "
             + matched
-            + " OFFSET 0) m ORDER BY m.distance LIMIT %s",
+            + " ORDER BY cmap.passage_key(c.text), "
+            "(s.authority_tier = 'authoritative') DESC NULLS LAST, "
+            "s.effective_date DESC NULLS LAST, c.id "
+            "OFFSET 0) m ORDER BY m.distance, m.near_id LIMIT %s",
             [vec, *query_params, *params, LEXICAL_CANDIDATE_POOL],
             deadline=deadline,
             strategies=strategies,
