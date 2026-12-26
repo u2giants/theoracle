@@ -59,6 +59,7 @@ from brain.visibility import (
     refresh_linked_visibility,
     restrict_skipped_provider,
     shared_source,
+    upsert_parent_link,
     upsert_provider_source,
 )
 
@@ -1078,13 +1079,14 @@ def ingest_attachment_candidate(
 
     # Text copies stored before #2044 carry the digest of the PDF they came from.
     # Relabel this one, or it counts as the stored PDF and is never replaced (#1108).
-    conn.execute(
-        "UPDATE cmap.source SET sha256 = %s WHERE sha256 = %s "
-        "AND retracted_at IS NULL AND right(storage_path, %s) = %s",
-        (f"extracted:{sha}", sha, len(EXTRACTED_PDF_SUFFIX), EXTRACTED_PDF_SUFFIX),
-    )
+    legacy = conn.execute(
+        "SELECT id::text, visibility_scope, allowed_employee_ids::text[], quarantine_reason "
+        "FROM cmap.source WHERE sha256 = %s AND retracted_at IS NULL "
+        "AND right(storage_path, %s) = %s FOR UPDATE",
+        (sha, len(EXTRACTED_PDF_SUFFIX), EXTRACTED_PDF_SUFFIX),
+    ).fetchone()
     too_large = len(raw_bytes) > MAX_RAW_STORAGE_BYTES
-    if not too_large and not _stored(sha):
+    if not too_large and (legacy or not _stored(sha)):
         try:
             storage_mod.get_storage().upload(storage_path, upload_bytes, upload_ct)
         except storage_mod.StoragePayloadTooLargeError:
@@ -1125,6 +1127,23 @@ def ingest_attachment_candidate(
             except storage_mod.StoragePayloadTooLargeError:
                 return _skip("skipped_oversized", "storage_size_limit_exceeded", sha)
 
+    # This is another representation of the same PDF. Save every other live
+    # ClickUp parent before versioning can detach it, including the task ids
+    # that keep private-space files out of raw replies (#2053, #2368).
+    parents = []
+    if legacy:
+        conn.execute(
+            "UPDATE cmap.source SET sha256 = %s WHERE id = %s::uuid",
+            (f"extracted:{sha}", legacy[0]),
+        )
+        parents = conn.execute(
+            "SELECT workspace_id, parent_type, parent_id, surface, locator "
+            "FROM cmap.source_parent_link WHERE source_id = %s::uuid "
+            "AND origin = 'clickup' AND retracted_at IS NULL "
+            "AND (workspace_id, parent_type, parent_id, surface) <> (%s, %s, %s, %s)",
+            (legacy[0], cand.workspace_id, parent_type, parent_id, cand.surface),
+        ).fetchall()
+
     outcome, source_id = upsert_provider_source(
         conn,
         origin="clickup",
@@ -1147,6 +1166,39 @@ def ingest_attachment_candidate(
         surface=cand.surface,
         locator=locator,
     )
+    if legacy and parents:
+        from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
+
+        old_id, scope, ids, reason = legacy
+        for workspace, ptype, pid, surface, meta in parents:
+            # A link predating per-parent permissions inherits the old audience.
+            if not meta.get("acl"):
+                meta["acl"] = {"scope": scope, "allowed": ids, "reason": reason}
+            upsert_parent_link(
+                conn,
+                source_id=source_id,
+                origin="clickup",
+                workspace_id=workspace,
+                parent_type=ptype,
+                parent_id=pid,
+                surface=surface,
+                locator=meta,
+            )
+        refresh_linked_visibility(conn, source_id)
+        conn.execute(
+            "UPDATE cmap.clickup_content_item SET source_id = %s::uuid, updated_at = now() "
+            "WHERE source_id = %s::uuid AND item_type = 'attachment' AND status <> 'retracted'",
+            (source_id, old_id),
+        )
+        moved = conn.execute(
+            "UPDATE cmap.source_parent_link SET retracted_at = now() "
+            "WHERE source_id = %s::uuid AND origin = 'clickup' AND retracted_at IS NULL",
+            (old_id,),
+        )
+        if moved.rowcount and not has_usable_carrier(conn, old_id):
+            retract_or_delete_source_data(
+                conn, [old_id], replaced_by={old_id: source_id}
+            )
     _record_content_item(
         conn,
         cand,

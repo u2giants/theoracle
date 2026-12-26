@@ -520,8 +520,9 @@ def test_storage_refusal_keeps_a_pdfs_text_with_its_pages(
 
 
 @pytest.mark.parametrize("refused", [True, False])
+@pytest.mark.parametrize("shared", [True, False])
 def test_text_copy_under_the_pdfs_own_digest_is_replaced(
-    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, refused: bool
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, refused: bool, shared: bool
 ) -> None:
     """#1108: a copy stored before #2044 is not taken for the PDF itself."""
     data = _text_pdf(2)
@@ -534,6 +535,14 @@ def test_text_copy_under_the_pdfs_own_digest_is_replaced(
 
     monkeypatch.setattr(storage, "upload", refuse_pdf)
     old = _ingest(db, _candidate("a1"), data)
+    if shared:
+        private = _candidate(
+            "a2", "T2", visibility_scope="restricted", allowed_employee_ids=[ADMIN]
+        )
+        assert _ingest(db, private, data)["source_id"] == old["source_id"]
+        # OPS-12 (#2053): even a workspace-readable private-space task must
+        # stay linked so its raw file can be withheld from everyone.
+        assert _ingest(db, _candidate("a3", "T3"), data)["source_id"] == old["source_id"]
     db.execute(
         "UPDATE cmap.source SET sha256 = %s WHERE id = %s::uuid",
         (hashlib.sha256(data).hexdigest(), old["source_id"]),
@@ -548,6 +557,20 @@ def test_text_copy_under_the_pdfs_own_digest_is_replaced(
     ).fetchall() == [("text", False), ("text" if refused else "pdf", True)]
     # The replacement is stable: the same bytes change nothing the next time.
     assert _ingest(db, _candidate("a1"), data)["status"] == "unchanged"
+    if shared:
+        sid = new["source_id"]
+        assert _source(db, sid) == ("restricted", [ADMIN], True)
+        assert db.execute(
+            "SELECT locator->>'task_id' FROM cmap.source_parent_link "
+            "WHERE source_id = %s::uuid AND retracted_at IS NULL ORDER BY parent_id",
+            (sid,),
+        ).fetchall() == [("T1",), ("T2",), ("T3",)]
+        assert db.execute(
+            "SELECT count(*) FROM cmap.clickup_content_item WHERE source_id = %s::uuid",
+            (sid,),
+        ).fetchone() == (3,)
+        assert clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T2") == 1
+        assert _source(db, sid) == ("workspace", [], True)
 
 
 # --- Discovery --------------------------------------------------------------
