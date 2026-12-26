@@ -369,10 +369,10 @@ def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[st
             text = f"SHEET NAME: {sheet}\n{text}"
         member = locator.get("archive_member")
         title = str(member or "").replace("_", " ")
-        if PAY_CUE.search(title):
-            text = f"FILE NAME: {title}\n{text}"
         if not sheet and "range" in locator:
             sheet = "table"  # a CSV file is one sheet without a name
+        if title and (sheet or PAY_CUE.search(title)):
+            text = f"FILE NAME: {title}\n{text}"  # it can say whose payments a table lists
         number, length = stretch.get(member, (0, 0))
         if not sheet and length + len(text) > PART_CHARS:
             number, length = number + 1, 0
