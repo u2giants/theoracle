@@ -31,6 +31,7 @@ from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from psycopg.errors import DeadlockDetected
 from psycopg.types.json import Json
 
 from brain import storage as storage_mod
@@ -1008,7 +1009,8 @@ def run(
             except Exception as exc:
                 # One thread that always fails must not be first in every run.
                 conn.rollback()
-                if not is_billing_refusal(exc):  # that is not the thread's fault
+                # Money and a clash with another job are not the thread's fault.
+                if not (is_billing_refusal(exc) or isinstance(exc, DeadlockDetected)):
                     conn.execute(_MARK_INGESTED, (th_origin, key))
                     conn.commit()
                 raise
@@ -1057,11 +1059,20 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
 
     Payload: ``{"from_job": <its id>}``. Each run takes the next ``CUT_PER_JOB``
     conversations and queues the run after it. After a check of old copies
-    (``brain.intake.old_copies``) it settles those instead.
+    (``brain.intake.old_copies``) it settles those instead. ``{"bring_back": [ids]}``
+    undoes that for withdrawn copies.
     """
     from brain.intake import old_copies  # noqa: PLC0415  (it imports this module)
 
     payload = job.get("payload") or {}
+    if payload.get("bring_back"):
+        with get_pool().connection() as conn:
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
+                (Json({"report": old_copies.undo(conn, payload["bring_back"])}), job["id"]),
+            )
+            conn.commit()
+        return
     start = int(payload.get("start") or 0)
     now = datetime.now(UTC)
     counts: dict[str, int] = {}

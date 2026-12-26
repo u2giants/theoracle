@@ -134,6 +134,7 @@ def test_unrouted_chunk_selection_applies_authority_rules(
     )
     results = iter(
         [
+            Mock(**{"fetchone.return_value": None}),  # no rules index yet (#1920)
             Mock(**{"fetchall.return_value": []}),
             Mock(**{"fetchall.return_value": []}),  # #768 C1-BR business-rules arm
             Mock(**{"fetchall.return_value": rows}),

@@ -163,6 +163,15 @@ class Corrections:
             for pair, corr in self.pairs.items()
         )
 
+    def merge_partners(self, name_key: str) -> set[str]:
+        """The counterpart keys of every merge pair holding ``name_key``."""
+        return {
+            key
+            for pair, corr in self.pairs.items()
+            if corr.action == "merge" and name_key in pair
+            for key in pair - {name_key}
+        }
+
     def merge_partner(self, name_key: str) -> str | None:
         """The counterpart key of a merge pair holding ``name_key``, if any."""
         for pair, corr in self.pairs.items():
