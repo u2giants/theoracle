@@ -1352,6 +1352,25 @@ def run_process_pass(
     return stats
 
 
+def queue_next_sweep(conn: Any, payload: dict[str, Any], stats: dict[str, int]) -> bool:
+    """Continue a clean sweep immediately or when the daily budget opens again."""
+    if payload.get("source_id") or payload.get("limit"):
+        return False
+    if not stats.get("left") or stats.get("failed"):
+        return False
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.process_pass.next'))")
+    runs, waiting = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE state = 'queued') FROM cmap.job "
+        "WHERE kind = 'process_pass' AND NOT payload ? 'source_id' "
+        "AND created_at > now() - interval '1 day'"
+    ).fetchone()
+    per_day = payload.get("runs_per_day")
+    if runs < int(per_day or MAX_RUNS_PER_DAY) and not waiting:
+        insert_job(conn, "process_pass", {"runs_per_day": per_day} if per_day else {})
+        return True
+    return False
+
+
 def handle_process_pass(job: dict[str, Any]) -> None:
     """Job ``process_pass``: one source (``source_id``) or the whole sweep.
 
@@ -1373,20 +1392,6 @@ def handle_process_pass(job: dict[str, Any]) -> None:
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
                 (Json(stats), job_id),
             )
-            one_off = source_id or payload.get("limit")
-            if stats["left"] and not stats["failed"] and not one_off:
-                conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('cmap.process_pass.next'))"
-                )
-                runs, waiting = conn.execute(
-                    "SELECT count(*), count(*) FILTER (WHERE state = 'queued') FROM cmap.job "
-                    "WHERE kind = 'process_pass' AND NOT payload ? 'source_id' "
-                    "AND created_at > now() - interval '1 day'"
-                ).fetchone()
-                per_day = payload.get("runs_per_day")
-                if runs < int(per_day or MAX_RUNS_PER_DAY) and not waiting:
-                    insert_job(
-                        conn, "process_pass", {"runs_per_day": per_day} if per_day else {}
-                    )
+            queue_next_sweep(conn, payload, stats)
             conn.commit()
     logger.info("process_pass job=%s stats=%s", job_id, stats)
