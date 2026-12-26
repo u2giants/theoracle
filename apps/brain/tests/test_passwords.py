@@ -460,7 +460,7 @@ def marks_codes(monkeypatch: pytest.MonkeyPatch) -> None:
         found = [
             {"line": int(n), "value": value}
             for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
-            for value in (ITEM, PRICE_CODE, ORDER, PW)
+            for value in (ITEM, PRICE_CODE, ORDER, PW, "SUMMER1-2026")
             if value in line
         ]
         return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
@@ -468,6 +468,14 @@ def marks_codes(monkeypatch: pytest.MonkeyPatch) -> None:
     passwords._ask.cache_clear()
     monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
     monkeypatch.setattr(passwords, "stage_chat", chat)
+
+
+@pytest.mark.parametrize("label", ["Wi-Fi:", "Try this:", "RFQ:", "RFQ:\n"])
+def test_rfq_shape_needs_business_context(marks_codes: None, label: str) -> None:
+    rows = _rows(f"{label} SUMMER1-2026", "Door code: 1234")
+    strip_passwords(rows)
+    expected = "SUMMER1-2026" if label.startswith("RFQ:") else PASSWORD_REMOVED
+    assert rows[0]["body_text"] == f"{label} {expected}"
 
 
 def test_an_item_number_or_price_code_stays(marks_codes: None) -> None:

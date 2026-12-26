@@ -59,9 +59,10 @@ _HAS_DIGIT = re.compile(r"\S*\d\S*")
 # submission number (ABCDEF-12345AB-20260102-123456).
 _ITEM_CODE = re.compile(
     r"[A-Z]{2}[A-Z0-9]{6,8}\d{2}[A-Z]?(-[A-Z]{2})?"
-    r"|(?=[A-Z]*\d)(?=\d*[A-Z])[A-Z0-9]{4,10}-\d{3,14}(-[A-Z]{2,6}(-[A-Z])?)?"
     r"|[A-Z]{3,10}-\d{5}[A-Z]{2}-\d{8}-\d{6}"
 )
+_RFQ_CODE = re.compile(r"(?=[A-Z]*\d)(?=\d*[A-Z])[A-Z0-9]{4,10}-\d{3,14}(-[A-Z]{2,6}(-[A-Z])?)?")
+_RFQ_CONTEXT = re.compile(r"\b(?:designflow|rfqs?|quotes?|prices?|pricing|costs?|skus?|items?|styles?)\b", re.I)
 # Order numbers and barcodes; a login code can look the same.
 _ORDER_NUMBER = re.compile(r"\d{7}|\d{12}|\d[A-Z]{2}[A-Z0-9]{3}")
 _ADDRESS_LAST = re.compile(r"\S@\S+$")
@@ -125,9 +126,13 @@ def _is_business_code(value: str, line: str, before: str, conversation: str) -> 
     lead = line[: line.find(value)].strip() or before
     if _WORD.search(conversation) or _ADDRESS_LAST.search(lead):
         return False
+    # A password can look like an RFQ code. Use the surrounding label, never
+    # the candidate itself. A standalone code can follow its label.
+    context = line.replace(value, "").strip(" \t.,;:()") or before
     words = [word.strip(".,;:()") for word in value.split()]
     return all(
         _ITEM_CODE.fullmatch(word)
+        or (_RFQ_CODE.fullmatch(word) and _RFQ_CONTEXT.search(context))
         or (_ORDER_NUMBER.fullmatch(word) and not _CODE_WORD.search(conversation))
         for word in words
     )
