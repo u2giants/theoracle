@@ -518,6 +518,31 @@ def _ranked_sources(conn: psycopg.Connection) -> list[tuple[int, str]]:
 KNOWN_LINK_BATCH = 500
 
 
+def _merged_elsewhere(corrections: Corrections, linked: dict[str, str]) -> set[str]:
+    """The names among ``linked`` (name key -> entity) that a merge correction
+    speaks about, unless every name it merges them with leads to that same entity."""
+    partners = {key: corrections.merge_partners(key) for key in linked}
+    wanted = [key.rpartition("|") for key in sorted(set().union(*partners.values()))]
+    if not wanted:
+        return set()
+    with get_pool().connection() as conn:
+        entity_of = {
+            mention_key(str(name), str(etype)): str(eid)
+            for etype, name, eid in conn.execute(
+                "SELECT a.entity_type, a.normalized_name, a.entity_id::text "
+                "FROM unnest(%s::text[], %s::text[]) AS q(name, entity_type) "
+                "JOIN cmap.entity_alias a ON a.entity_type = q.entity_type "
+                "AND a.normalized_name = q.name",
+                ([w[0] for w in wanted], [w[2] for w in wanted]),
+            ).fetchall()
+        }
+    return {
+        key
+        for key, others in partners.items()
+        if any(entity_of.get(other) != linked[key] for other in others)
+    }
+
+
 def _commit_known(
     rows: list[Any],
     corrections: Corrections,
@@ -527,13 +552,18 @@ def _commit_known(
     """Link (mention id, type, surface, name, entity) rows, ``KNOWN_LINK_BATCH``
     per commit.
 
-    Names a correction speaks about are left to the batch.
+    Names a correction speaks about are left to the batch, except merged names
+    that already lead to one entity: the batch would link them the same way.
     """
+    elsewhere = _merged_elsewhere(
+        corrections,
+        {mention_key(name, etype): eid for _, etype, _, name, eid in rows if name},
+    )
     known = [
         (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
         for mid, etype, surface, name, eid in rows
         if name
-        and corrections.merge_partner(key := mention_key(name, etype)) is None
+        and (key := mention_key(name, etype)) not in elsewhere
         and not corrections.has_blocking_pair(key)
     ]
     index = ResolveIndex()  # only collects what is linked here
@@ -573,8 +603,8 @@ def _link_known_names(
 
     On 2026-12-25 that was 70% of 6.6 million waiting mentions. It is the rule a
     batch applies first (``alias``), without a model call or an entity index, so
-    they need not wait for 5,000 at a time. Names a correction speaks about are
-    left to the batch.
+    they need not wait for 5,000 at a time. ``_commit_known`` says which names a
+    correction speaks about are left to the batch.
     """
     with get_pool().connection() as conn:
         sources = _ranked_sources(conn)

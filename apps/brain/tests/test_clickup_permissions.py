@@ -689,6 +689,46 @@ def test_files_follow_a_page_that_becomes_protected(db: Any, storage: Any) -> No
     assert _source(db, sid)[0] == "quarantined"
 
 
+def test_refused_doc_preclears_large_file_before_withdrawing_pages(
+    db: Any, storage: Any
+) -> None:
+    page = {**PAGE, "content": f"Synthetic ![pic]({CDN}/doc1.pdf)"}
+    docs = _Docs([page, {**PAGE, "id": "P2"}])
+    (cand,) = clickup_files.candidates_from_doc_media(
+        "W1", docs.sync(db)["media_links"]
+    )
+    with _client({"/doc1.pdf": (200, PDF)}) as cli:
+        sid = clickup_files.ingest_attachment_candidate(
+            db, cli, cand, resolver=_public_dns, enqueue_reads=False
+        )["source_id"]
+    db.execute(
+        "WITH chunk AS ("
+        " INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count)"
+        " VALUES (%s, 0, '{}', 'Synthetic file', 2) RETURNING id"
+        "), entities AS ("
+        " INSERT INTO cmap.entity (entity_type, canonical_name, mention_count, description)"
+        " SELECT 'System', 'system ' || n, 1, 'old' FROM generate_series(1, 101) n"
+        " RETURNING id, canonical_name"
+        ") INSERT INTO cmap.mention"
+        " (chunk_id, entity_type, surface_name, normalized_name, quote, entity_id)"
+        " SELECT c.id, 'System', e.canonical_name, e.canonical_name, 'Synthetic file', e.id"
+        " FROM chunk c CROSS JOIN entities e",
+        (sid,),
+    )
+    db.commit()
+
+    clickup_docs._quarantine_doc(db, "W1", "D1", "http_403_denied")
+    assert _live_pages(db) == {}
+    assert _source(db, sid)[0] == "quarantined"
+    db.rollback()
+    # Only the advance cleanup commits independently of the withdrawal.
+    assert len(_live_pages(db)) == 2
+    assert _source(db, sid) == ("workspace", [], True)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.entity WHERE description IS NULL"
+    ).fetchone() == (101,)
+
+
 def test_refused_or_cleared_doc_withdraws_its_pages(db: Any, storage: Any) -> None:
     base = "/api/v3/workspaces/W1/docs/D1"
     docs = _Docs([PAGE])

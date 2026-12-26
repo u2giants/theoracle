@@ -76,7 +76,7 @@ def test_a_few_remarks_and_one_real_no_leave_the_answer_standing(
 @pytest.mark.parametrize(
     "rest",
     [
-        "Orders ship on Monday. Samples ship on Tuesday.",  # claims without a source
+        "\n\nOrders ship on Monday. Samples ship on Tuesday.",  # claims without a source
         "The robot signs it. [1] The robot stamps it. [1]",  # real noes
     ],
 )
@@ -264,7 +264,7 @@ def test_a_rewrite_about_its_evidence_is_not_used(monkeypatch: pytest.MonkeyPatc
     ):
         monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_, r=rewrite: (r, 1))
         _verdicts, adopted, *_rest = answer_mod._check_and_rewrite(
-            [(0, "The robot sets the terms. [1]", [QUOTE])], set(), set(), (), (),
+            [(0, "The robot sets the terms. [1]", [QUOTE])], {0: [QUOTE]}, set(), set(), (), (),
             SimpleNamespace(),  # type: ignore[arg-type]
         )
         assert bool(adopted) is used

@@ -75,13 +75,22 @@ def test_find_person_returns_both_duplicate_names(db: Any, jens: None) -> None:
     assert find_person(db, "") == []
 
 
+@pytest.mark.parametrize("at_limit", [False, True])
 def test_agent_looks_up_then_refers(
+    at_limit: bool,
     db: Any, enabled: None, jens: None, sent: list[dict[str, Any]],
     model: list[dict[str, Any]], no_ingest: list[dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ids = _open(db, sent)
     _kind(monkeypatch, "answer")
+    if at_limit:
+        db.execute(
+            "UPDATE cmap.open_question SET skipped_by = ARRAY[gen_random_uuid(), "
+            "gen_random_uuid()] WHERE id = %s",
+            (ids[0],),
+        )
+        db.commit()
     _say("Ask Jen, she handles that.")
     model.extend([
         {"tool": "find_person", "query": "Jen"},
@@ -90,8 +99,13 @@ def test_agent_looks_up_then_refers(
     ])
     _finish_chain(db)
     result = run_interview_reply(_conv(db)[0])
-    assert result["action"] == "refer"
     target, skipped, why = _target(db, ids[0])
+    if at_limit:
+        assert target is None and len(set(skipped)) == 3 and EMPLOYEE_ID in skipped
+        assert _states(db)[ids[0]] == "open"
+        assert result["action"] == "next_question" and "Jen" not in sent[-1]["text"]
+        return
+    assert result["action"] == "refer"
     assert target == JEN_B and EMPLOYEE_ID in skipped and "[referred by" in why
     assert _states(db)[ids[0]] == "open"
     assert sent[-1]["text"] == (

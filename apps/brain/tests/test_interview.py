@@ -1010,6 +1010,13 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
         return qid, source
 
     wrong, source = answered("Who checks the mailbox?", "2026-11-10 23:48:41.2+00")
+    # Two replies quote the same question. Only the first may fill it. On retry
+    # the nearby earlier question must not inherit the other reply.
+    later, later_source = answered("Who handles revisions?", "2026-11-10 23:48:41.2+00")
+    db.execute(
+        "UPDATE cmap.open_question SET answered_at = '2026-11-13 15:01+00' WHERE id = %s",
+        (later,),
+    )
     unknown, unknown_source = answered("Who files the samples?", "2026-11-04 15:52:41+00")
     resent, resent_source = answered("Who checks the tech pack?", "2026-11-05 13:01:02.7+00")
     # Put back since, so only the send log still knows when it went out.
@@ -1035,7 +1042,7 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
     before = _states(db)
     listed = run()
     assert _states(db) == before
-    assert (listed["misfiled"], listed["with_match"], listed["refiled"]) == (3, 2, [])
+    assert (listed["misfiled"], listed["with_match"], listed["refiled"]) == (4, 3, [])
     caplog.set_level("INFO")
     applied = run(apply=True)
     moved = {r["wrong_id"]: r["source_id"] for r in applied["refiled"]}
@@ -1060,7 +1067,8 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
         db.execute("SELECT id::text, retracted_at IS NOT NULL FROM cmap.source").fetchall()
     )
     old = (source, unknown_source, resent_source)
-    assert withdrawn == dict.fromkeys(old, True) | dict.fromkeys(moved.values(), False)
+    active = [*moved.values(), later_source]
+    assert withdrawn == dict.fromkeys(old, True) | dict.fromkeys(active, False)
     assert moved[wrong] == new_source
     kept = b"".join(storage.objects.values()).decode()
     assert "question this answers was not kept" in kept and "Who files the samples?" not in kept
