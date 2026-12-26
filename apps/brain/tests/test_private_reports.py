@@ -16,6 +16,7 @@ from brain.db import get_pool, insert_job
 from brain.intake import ingest, private_reports
 from brain.intake.private_talk import PrivateTalkError
 from brain.intake.retract import retract_or_delete_source_data
+from brain.visibility import close_private_paper
 from tests.conftest import reseed
 from tests.test_intake_screen import T0
 from tests.test_private_talk import PRIVATE, _since, asked, chat  # noqa: F401  (fixtures)
@@ -283,6 +284,34 @@ def test_a_cut_version_replaced_by_a_copy_is_followed_too(
     assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
 
 
+@pytest.mark.parametrize("text", [ORDINARY, f"{ORDINARY} {PRIVATE}"])
+def test_a_file_closed_while_a_report_waits_stays_out_and_is_written_again(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str],  # noqa: F811
+    text: str,
+) -> None:
+    key, _ = chat
+    report, _old, new = _stored_then_cut(db, key, text, 0)
+    other = _copy_of(db, new)
+    db.execute(
+        "UPDATE cmap.held_report SET source_ids = source_ids || %s::uuid", (other,)
+    )
+    db.execute("DELETE FROM cmap.job WHERE kind = 'project'")
+    close_private_paper(db, other)
+    db.commit()
+    # Closing the file queues the rebuild itself: the check need not.
+    queued = db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'project' AND state = 'queued'"
+    ).fetchone()[0]
+    assert queued == 1 and _waiting(db) == 1
+    _run(db)
+    # A clean answer about the other lines does not show text that used the file.
+    assert _shown(db, report)[0] is None and _waiting(db) == 0
+    held = db.execute(
+        "SELECT count(*) FROM cmap.community WHERE report_md LIKE %s", (f"%{PRIVATE}%",)
+    ).fetchone()[0]
+    assert held == 0
+
+
 def _cut_again(db: Any, key: str, old: str, report_text: str) -> None:
     """The cut again path for a version already stored: it is live and uncut once more."""
     db.execute("UPDATE cmap.source SET retracted_at = NULL WHERE id = %s", (old,))
@@ -455,6 +484,11 @@ def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
         return
     # It keeps the closed source in its list, and is not asked about it twice.
     assert (shown, cleared) == (text, [source]) and _shown(db, report)[1] == [source]
+    # Marked, so the next build writes it again from what everyone may read.
+    marked = db.execute(
+        "SELECT rewrite_sources::text[] FROM cmap.community WHERE id = %s", (report,)
+    ).fetchone()[0]
+    assert marked == [source]
     assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == 1
 
 
