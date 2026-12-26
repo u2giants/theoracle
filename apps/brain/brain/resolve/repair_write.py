@@ -149,6 +149,7 @@ def join(conn: Any, job_id: str, old: str, new: str) -> str | None:
         moved = _move(conn, job_id, "mention", "entity_id", old, new, batch, (old, BATCH))
         if moved < BATCH:
             break  # the rest goes in the same transaction, so nothing new comes in between
+        _forget_description(conn, old)
         mark_for_recount(conn, {old, new})
         conn.commit()
     _move(conn, job_id, "entity_alias", "entity_id", old, new)
@@ -183,6 +184,15 @@ def join(conn: Any, job_id: str, old: str, new: str) -> str | None:
         (job_id, old, new, old),
     )
     _repoint_references(conn, old, new)
+    # DISTINCT can reorder a flow's people. Keep the exact list the join wrote.
+    for table, column in LISTS:
+        conn.execute(
+            "UPDATE cmap.entity_repair l SET row_key = l.row_key || "
+            f"jsonb_build_object('after', t.{column}) FROM cmap.{table} t "  # noqa: S608
+            "WHERE l.job_id = %s AND l.from_id = %s AND l.to_id = %s "
+            "AND l.table_name = %s AND l.column_name = %s AND t.id = (l.row_key->>'id')::uuid",
+            (job_id, old, new, table, column),
+        )
     invalidate_function_counts(conn, old)
     conn.execute("DELETE FROM cmap.translation WHERE kind = 'entity' AND ref_id = %s", (old,))
     conn.execute("DELETE FROM cmap.entity WHERE id = %s", (old,))
@@ -254,29 +264,43 @@ def _undo_join(conn: Any, job_id: str, old: str, new: str) -> None:
     entity = kept.pop("entity")
     for row in entity:
         # The describer writes the description again.
-        row["described_at_count"] = 0 if row["described_at_count"] else None
+        row["described_at_count"] = 0 if row["described_at_count"] is not None else None
     _put_rows_back(conn, "entity", entity)
-    if conn.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (new,)).fetchone():
-        for table, column in (
-            ("entity_function", "entity_id"), ("person_role_map", "person_entity_id"),
-        ):
-            conn.execute(f"DELETE FROM cmap.{table} WHERE {column} = %s", (new,))  # noqa: S608
-    else:  # deleted since then
-        for table, column in (
-            ("entity_function", "entity_id"), ("person_role_map", "person_entity_id"),
-        ):
-            kept[table] = [r for r in kept.get(table, []) if r[column] != new]
+    # A winning assignment is the source row with just the person id changed.
+    # Only restore a displaced row if that exact replacement is still present.
+    for table, column in (
+        ("entity_function", "entity_id"), ("person_role_map", "person_entity_id"),
+    ):
+        rows = kept.pop(table, [])
+        source = [r for r in rows if r[column] == old]
+        previous = {r.get("function_id"): r for r in rows if r[column] == new}
+        priority = ("auto", "extracted", "directory", "admin")
+        restore = source.copy()
+        for row in source:
+            before = previous.get(row.get("function_id"))
+            if before and priority.index(before["origin"]) >= priority.index(row["origin"]):
+                continue
+            removed = conn.execute(
+                f"DELETE FROM cmap.{table} t WHERE t.{column} = %s "  # noqa: S608
+                "AND to_jsonb(t) = %s::jsonb",
+                (new, Json({**row, column: new})),
+            ).rowcount
+            if removed and before:
+                restore.append(before)
+        if restore:
+            _put_rows_back(conn, table, restore)
     for table, rows in kept.items():
         _put_rows_back(conn, table, rows)
     invalidate_function_counts(conn, old)
     for log_id, table, column, key, value in conn.execute(
-        "SELECT id, table_name, column_name, row_key->>'id', old_row FROM cmap.entity_repair "
+        "SELECT id, table_name, column_name, row_key, old_row FROM cmap.entity_repair "
         "WHERE job_id = %s AND from_id = %s AND to_id = %s AND old_row IS NOT NULL",
         (job_id, old, new),
     ).fetchall():
         conn.execute(
-            f"UPDATE cmap.{table} SET {column} = %s::uuid[] WHERE id = %s",  # noqa: S608
-            (value, key),
+            f"UPDATE cmap.{table} SET {column} = %s::uuid[] WHERE id = %s "  # noqa: S608
+            f"AND to_jsonb({column}) = %s::jsonb",
+            (value, key["id"], Json(key.get("after"))),
         )
         conn.execute("DELETE FROM cmap.entity_repair WHERE id = %s", (log_id,))
 
@@ -371,12 +395,12 @@ def _move_step(conn: Any, job_id: str, payload: dict[str, Any], report: Any) -> 
 
     # A person left out stays in the names, so a document naming two is still unclear.
     approved = {
-        (m["name"], person["id"])
+        (m["name"], m["held_by_id"], person["id"])
         for m in report["first_name"]["sample"]
         for person in m["to"]
         if _wanted({person["id"]}, payload) and _wanted_holder(m["held_by_id"], payload)
     }
-    names = sorted({name for name, _ in approved if name > (payload.get("after") or "")})
+    names = sorted({name for name, _, _ in approved if name > (payload.get("after") or "")})
     limit = int(payload.get("limit") or DEFAULT_LIMIT)
     same = {
         entry["id"]: group["entries"][0]["id"]
@@ -394,7 +418,7 @@ def _move_step(conn: Any, job_id: str, payload: dict[str, Any], report: Any) -> 
             logger.warning("a first name could not be read again and stays as it is")
         for one in found:
             for person, moved in one["moved"].items():
-                if (name, person) in approved:
+                if (name, one["held_by"], person) in approved:
                     count = move_first_name(conn, job_id, one["held_by"], person, moved)
                     done[person] = done.get(person, 0) + count
         last = name
