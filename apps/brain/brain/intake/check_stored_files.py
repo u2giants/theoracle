@@ -45,7 +45,7 @@ TABLES = r" AND s.original_filename ~* '\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods|zip|tx
 WHICH = {None: UNCHECKED, "all": OLDER, "tables": OLDER + TABLES}
 
 
-def _staff(conn: Any) -> set[str]:
+def staff_names(conn: Any) -> set[str]:
     # The roster holds the people whose mail is collected; the others are known from mail.
     rows = conn.execute(
         "SELECT display_name FROM cmap.intake_roster UNION SELECT display_name "
@@ -93,7 +93,7 @@ def run(
     with get_pool().connection() as conn:
         pending = PENDING_SQL.format(which=WHICH[again])
         rows = conn.execute(pending, (origins, limit)).fetchall()
-        staff = _staff(conn) if again else set()
+        staff = staff_names(conn) if again else set()
     with ThreadPoolExecutor(THREADS) as pool:
         return Counter(pool.map(lambda row: _check(row[0], write, look, staff), rows))
 

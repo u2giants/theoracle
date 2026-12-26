@@ -21,7 +21,7 @@ from brain import versions as versions_mod
 from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.embed import embed_and_store
-from brain.intake import email_files
+from brain.intake import email_files, held_files
 from brain.intake.message_files import (
     secret_in_chunks,
     withhold_private_paper,
@@ -351,10 +351,10 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 all_private = not chunks
             checked = None
             if is_checked_file and chunks:
-                checked = check_new_text(
-                    source_id,
-                    split_papers((c.text, c.locator) for c in chunks),
-                )
+                papers = split_papers((c.text, c.locator) for c in chunks)
+                checked = check_new_text(source_id, papers)
+                if checked in KEPT and held_files.names_staff(source_id, papers, len(chunks)):
+                    checked = held_files.STAFF_ROWS
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)
             _record_read_notes(source_id, notes)

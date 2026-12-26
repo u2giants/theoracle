@@ -355,6 +355,12 @@ only 7 did by their first page. `python -m brain.intake.judge_email_files ID ...
 refused files again and keeps only a yes. With `--by-hand` it allows a file a person looked at; that mark
 (`email_file_by_hand` beside the answer) outlives later judging.
 
+- Email files sent October 24 to November 23, 2026 with over 600 passages stop before the paid map step (owner
+  ruling Q151: at most $25 for that month). They are stored, checked and searchable, `read` with a `held:` note in
+  `read_error`. Every start of `classify_extract` meets the hold (`apps/brain/brain/intake/held_files.py`), so do not
+  add a way around it. `python -m brain.intake.held_files` lists them, `--release ID` sends one on. Before such a file is
+  searchable every row is also searched for a staff member's full name beside an amount; one such row refuses it as
+  `private_paper:staff_rows`, sales sheets too.
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.
