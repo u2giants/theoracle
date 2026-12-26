@@ -520,8 +520,13 @@ def test_storage_refusal_keeps_a_pdfs_text_with_its_pages(
 
 
 @pytest.mark.parametrize("refused", [True, False])
+@pytest.mark.parametrize("shared_scope", [None, "workspace", "restricted"])
 def test_text_copy_under_the_pdfs_own_digest_is_replaced(
-    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, refused: bool
+    db: Any,
+    storage: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: bool,
+    shared_scope: str | None,
 ) -> None:
     """#1108: a copy stored before #2044 is not taken for the PDF itself."""
     data = _text_pdf(2)
@@ -534,6 +539,11 @@ def test_text_copy_under_the_pdfs_own_digest_is_replaced(
 
     monkeypatch.setattr(storage, "upload", refuse_pdf)
     old = _ingest(db, _candidate("a1"), data)
+    if shared_scope:
+        other = _candidate(
+            "a2", "T2", visibility_scope=shared_scope, allowed_employee_ids=[ADMIN]
+        )
+        assert _ingest(db, other, data)["source_id"] == old["source_id"]
     db.execute(
         "UPDATE cmap.source SET sha256 = %s WHERE id = %s::uuid",
         (hashlib.sha256(data).hexdigest(), old["source_id"]),
@@ -546,8 +556,40 @@ def test_text_copy_under_the_pdfs_own_digest_is_replaced(
     assert db.execute(
         "SELECT kind, retracted_at IS NULL FROM cmap.source ORDER BY created_at"
     ).fetchall() == [("text", False), ("text" if refused else "pdf", True)]
-    # The replacement is stable: the same bytes change nothing the next time.
+    # #2368: replaying the open task must keep the other task's restrictions.
+    expected = (
+        shared_scope or "workspace",
+        [ADMIN] if shared_scope == "restricted" else [],
+        True,
+    )
+    sid = new["source_id"]
+    assert _source(db, sid) == expected
     assert _ingest(db, _candidate("a1"), data)["status"] == "unchanged"
+    assert _source(db, sid) == expected
+    if shared_scope:
+        assert db.execute(
+            "SELECT source_id::text FROM cmap.clickup_content_item WHERE provider_id = 'a2'"
+        ).fetchone() == (sid,)
+        # Q51: both tasks may inform answers, but T2 keeps the raw file hidden.
+        from brain.mail_privacy import withheld_ids
+
+        db.execute(
+            "INSERT INTO cmap.connector_state (origin, status, cursor) "
+            "VALUES ('clickup', 'healthy', %s::jsonb) ON CONFLICT (origin) DO UPDATE "
+            "SET cursor = EXCLUDED.cursor",
+            (json.dumps({"clickup_spaces": {"OPEN": False, "PRIV": True}}),),
+        )
+        for task, space in (("T1", "OPEN"), ("T2", "PRIV")):
+            db.execute(
+                "INSERT INTO cmap.intake_item (origin, thread_key, external_id, author_ref, "
+                "body_text, raw, content_hash) VALUES ('clickup', %s, %s, 'ClickUp', 'h', "
+                "%s::jsonb, %s)",
+                (task, f"task:{task}:header", json.dumps({"space": {"id": space}}), task),
+            )
+        assert sid in withheld_ids(db, {sid}, set())[0]
+        clickup_files.reconcile_file_links(db, "W1", seen=set(), task_id="T2")
+        assert sid not in withheld_ids(db, {sid}, set())[0]
+        assert _source(db, sid) == ("workspace", [], True)
 
 
 # --- Discovery --------------------------------------------------------------

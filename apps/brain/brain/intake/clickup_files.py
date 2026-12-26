@@ -1143,6 +1143,7 @@ def ingest_attachment_candidate(
         original_filename=safe_name,
         storage_path=storage_path,
         sha256=source_sha,
+        equivalent_sha=f"extracted:{sha}" if kind == "pdf" else None,
         size_bytes=len(upload_bytes),
         map_eligible=(vis == "workspace"),
         visibility_scope=vis,

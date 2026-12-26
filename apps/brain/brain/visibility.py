@@ -484,6 +484,7 @@ def upsert_provider_source(
     storage_path: str,
     sha256: str,
     size_bytes: int,
+    equivalent_sha: str | None = None,
     effective_date: Any = None,
     date_origin: str | None = None,
     ingest_tier: str = "full",
@@ -546,7 +547,26 @@ def upsert_provider_source(
                 locator=locator,
             )
 
-    if active is not None:
+    # A legacy extract and its replacement represent the same PDF (#2368).
+    # All parents move together, unlike a provider uploading different bytes.
+    shared = (
+        shared_source(conn, workspace_id, item_type, provider_id)
+        if per_parent and active is None
+        else None
+    )
+    prior = active or shared
+    equivalent_id = (
+        prior[0] if prior and equivalent_sha and prior[1] == equivalent_sha else None
+    )
+    if equivalent_id:
+        replaced = equivalent_id
+        scope, allowed, reason = _linked_visibility(
+            conn, replaced, (scope, allowed, reason), parent=parent
+        )
+        if is_private_paper(conn, replaced):
+            scope, allowed, reason = "restricted", [], PRIVATE_PAPER
+        effective_map = enforce_map_eligibility(scope, map_eligible)
+    elif active is not None:
         active_id, active_sha, active_ver = active
         if active_sha == sha256 and per_parent:
             scope, allowed, reason = _linked_visibility(
@@ -583,21 +603,18 @@ def upsert_provider_source(
             active = None
         else:
             replaced = active_id
-    elif per_parent:
-        # Its old bytes may be stored under another attachment's id.
-        shared = shared_source(conn, workspace_id, item_type, provider_id)
-        if (
-            shared is not None
-            and shared[1] != sha256
-            and not leave_shared_source(
-                conn,
-                shared[0],
-                workspace_id=workspace_id,
-                item_type=item_type,
-                provider_id=provider_id,
-            )
-        ):
-            replaced = shared[0]
+    elif (
+        shared
+        and shared[1] != sha256
+        and not leave_shared_source(
+            conn,
+            shared[0],
+            workspace_id=workspace_id,
+            item_type=item_type,
+            provider_id=provider_id,
+        )
+    ):
+        replaced = shared[0]
     if replaced:
         # Frees the provider key; the rest of the withdrawal runs once the new
         # copy's id and audience are known (#1921).
@@ -607,6 +624,22 @@ def upsert_provider_source(
         )
 
     def _give_way(new_id: str) -> None:
+        if equivalent_id:
+            conn.execute(
+                "INSERT INTO cmap.source_parent_link "
+                "(source_id, origin, workspace_id, parent_type, parent_id, surface, locator) "
+                "SELECT %s::uuid, origin, workspace_id, parent_type, parent_id, surface, locator "
+                "FROM cmap.source_parent_link WHERE source_id = %s::uuid "
+                "AND origin = 'clickup' AND retracted_at IS NULL "
+                "ON CONFLICT (source_id, origin, workspace_id, parent_type, parent_id, surface) "
+                "DO UPDATE SET locator = EXCLUDED.locator, retracted_at = NULL",
+                (new_id, replaced),
+            )
+            conn.execute(
+                "UPDATE cmap.clickup_content_item SET source_id = %s::uuid, updated_at = now() "
+                "WHERE source_id = %s::uuid AND status <> 'retracted'",
+                (new_id, replaced),
+            )
         if replaced:
             retract_or_delete_source_data(conn, [replaced], replaced_by={replaced: new_id})
 
