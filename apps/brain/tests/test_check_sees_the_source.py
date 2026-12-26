@@ -78,6 +78,15 @@ def test_both_see_whether_a_rule_is_approved(
         assert f"{label}\nA factory may send two quotes." in prompt
 
 
+def test_both_see_which_part_of_a_rule_is_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    cite = _rule("Settled")
+    cite["quote"] = "Move forward to the next step, or back to the previous step."
+    cite["locator"]["open_part"] = "Settled for moving forward; Proposed for moving back"
+    for prompt in _prompts(monkeypatch, "Moving back is the rule. [1]", cite):
+        assert "PARTLY SETTLED — Settled for moving forward; Proposed for moving back]\nMove" in prompt
+        assert "[POP RULE — SETTLED" not in prompt
+
+
 def test_the_rewrite_is_not_told_who_settled_a_rule(monkeypatch: pytest.MonkeyPatch) -> None:
     cite = _rule("Settled")
     cite["locator"]["authority"] = "A. Owner, asked which cancel date counts when two lists disagree"

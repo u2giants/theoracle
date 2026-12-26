@@ -59,3 +59,38 @@ The made items are few and written by the same session that built the change. Th
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-26-answer-check-source-title.zip`: 12 files, SHA-256 starts
 `9b187bc5d40c06b2`. Holds company text; kept out of this repository.
+
+## In whole answers, and what it changed
+
+Four questions, two passes, the release `b93cba2b` against the change, 16 answers read blind: right sentences
+lost 5 against 8, wrong ones let through 0 against 3. The drafts differed between the two, so this mixes the
+writer's luck with the check. One wrong sentence came from the change: a rule's authority can be a whole
+story, and the rewrite step retold it. The rewrite step now gets the status alone.
+
+The same 104 drafted sentences were then run through the check-and-rewrite step alone, two passes, read blind:
+
+| Of 208 outcomes each | Quote alone | First version | Status alone for the rewrite |
+| --- | --- | --- | --- |
+| Wrong sentence let through | 4 | 5 | 4 |
+| Right sentence lost or emptied | 14 | 11 | 14 |
+| Proposal stated as a duty | 2 | 0 | 1 |
+| Rule status still stated (of 14) | 5 | 9 | 8 |
+| Customer still named (of 14) | 2 | 10 | 10 |
+
+**Decision: adopt the last version.** It loses no more and lets no more through, and keeps names and status
+more often. One reader, who also built it, so differences of two or three mean nothing.
+
+Evidence: `Dropbox/ai/bake-offs/theoracle/2026-12-26-source-title-in-answers.zip`, 8 files, SHA-256 starts
+`3d4e4261e09019a7`. Holds company text.
+
+## Later the same night: rules settled only in part
+
+Five library sections say in their status line that one part is settled and another is proposed or unknown.
+Four made sentences on two of them, each under the settled label and under `PARTLY SETTLED`, two passes,
+16 calls of the same check. Right calls: 6 of 8 with the settled label, 8 of 8 with the new one. The
+difference is an open part stated as the rule where the quote itself does not say it is open: accepted
+twice before, refused twice now. Settled parts stayed accepted in both. Four sentences written by the
+session that built the label are a check that it works, not a measure of how often.
+
+Evidence: `Dropbox/ai/bake-offs/theoracle/2026-12-26-partly-settled-label.zip`, 2 files, SHA-256 starts
+`5bc96ac9b4e6f847`.
