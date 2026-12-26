@@ -10,6 +10,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from psycopg.types.json import Json
 
 from brain.intake import graph_chats, graph_mail, ingest, passwords
 from brain.intake.mail_copies import same_text
@@ -237,6 +238,27 @@ def test_rereading_an_old_chat_does_not_bring_it_back(
     passwords._ask.cache_clear()
     monkeypatch.setattr(passwords, "stage_chat", _finds_nothing)
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "unchanged"
+    db.rollback()
+
+
+def test_a_stored_email_loses_the_value_when_its_conversation_is_put_together(
+    db: Any, asked: list[str]
+) -> None:
+    key = f"synthetic-{uuid4()}"
+    for n, text in enumerate(("what is the login?", "one moment", "it is sunflower")):
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, "
+            "raw, content_hash) VALUES ('email', %s, %s, %s, %s, %s, 'h')",
+            (f"{key}-{n}", key, T0, text, Json({"uniqueBody": {"content": text}, "body": {"content": text}})),
+        )
+    ingest._strip_stored(db, "email", key, ingest._items(db, "email", key))
+    saved = db.execute(
+        "SELECT body_text, raw::text, content_hash FROM cmap.intake_item WHERE external_id = %s",
+        (f"{key}-2",),
+    ).fetchone()
+    assert saved[0] == f"it is {PASSWORD_REMOVED}" and saved[1].count(PASSWORD_REMOVED) == 2
+    assert "sunflower" not in str(saved) and saved[2] != "h"
+    assert _stored(db, key)[:2] == ["what is the login?", "one moment"]
     db.rollback()
 
 
