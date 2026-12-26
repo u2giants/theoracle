@@ -78,6 +78,19 @@ def test_both_see_whether_a_rule_is_approved(
         assert f"{label}\nA factory may send two quotes." in prompt
 
 
+@pytest.mark.parametrize(
+    "sentence", ["Moving back is the rule. [1]", "Moving forward is only proposed. [1]"]
+)
+def test_both_see_that_a_rule_is_only_partly_settled(
+    monkeypatch: pytest.MonkeyPatch, sentence: str
+) -> None:
+    cite = _rule("Settled")
+    cite["locator"]["partly_settled"] = True
+    for prompt in _prompts(monkeypatch, sentence, cite):
+        assert "PARTLY SETTLED — THE TEXT SAYS WHICH PART IS NOT APPROVED]\nA factory" in prompt
+        assert "[POP RULE — SETTLED" not in prompt
+
+
 def test_a_quote_without_a_title_stays_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     check, _rewrite = _prompts(monkeypatch, "They use it. [1]", {"source_id": MAIL, "quote": QUOTE})
     assert "[Source" not in check
