@@ -59,3 +59,15 @@ The made items are few and written by the same session that built the change. Th
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-26-answer-check-source-title.zip`: 12 files, SHA-256 starts
 `9b187bc5d40c06b2`. Holds company text; kept out of this repository.
+
+## Later the same night: rules settled only in part
+
+Five library sections say in their status line that one part is settled and another is proposed or unknown.
+Four made sentences on two of them, each under the settled label and under `PARTLY SETTLED`, two passes,
+16 calls of the same check. Right calls: 6 of 8 with the settled label, 8 of 8 with the new one. The
+difference is an open part stated as the rule where the quote itself does not say it is open: accepted
+twice before, refused twice now. Settled parts stayed accepted in both. Four sentences written by the
+session that built the label are a check that it works, not a measure of how often.
+
+Evidence: `Dropbox/ai/bake-offs/theoracle/2026-12-26-partly-settled-label.zip`, 2 files, SHA-256 starts
+`5bc96ac9b4e6f847`.
