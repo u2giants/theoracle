@@ -264,7 +264,7 @@ def test_a_rewrite_about_its_evidence_is_not_used(monkeypatch: pytest.MonkeyPatc
     ):
         monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_, r=rewrite: (r, 1))
         _verdicts, adopted, *_rest = answer_mod._check_and_rewrite(
-            [(0, "The robot sets the terms. [1]", [QUOTE])], set(), set(), (), (),
+            [(0, "The robot sets the terms. [1]", [QUOTE])], {0: [QUOTE]}, set(), set(), (), (),
             SimpleNamespace(),  # type: ignore[arg-type]
         )
         assert bool(adopted) is used
