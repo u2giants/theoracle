@@ -1,5 +1,5 @@
 ---
-summary: "Showing the answer's sentence checker the whole cited passage instead of the cited quote made it worse: 22 unsupported sentences accepted against 9, and no fewer true ones refused. Keep the quote."
+summary: "The sentence check keeps the cited quote: the whole passage let 22 unsupported sentences through against 9 and saved no true ones."
 kind: decision
 status: current
 read-when: changing what evidence the answer's sentence check is shown
