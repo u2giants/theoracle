@@ -242,8 +242,9 @@ def test_rereading_an_old_chat_does_not_bring_it_back(
 
 
 def test_a_stored_email_loses_the_value_when_its_conversation_is_put_together(
-    db: Any, asked: list[str]
+    db: Any, asked: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", lambda: None)  # no version yet
     key = f"synthetic-{uuid4()}"
     for n, text in enumerate(("what is the login?", "one moment", "it is sunflower")):
         db.execute(
