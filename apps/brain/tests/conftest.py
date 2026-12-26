@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 from brain import storage as storage_mod
 from brain.config import get_settings
+from brain.intake import report_check
 from brain.seats import clear_cache as clear_seat_cache
 
 TEST_TOKEN = "brain-test-token"
@@ -482,3 +483,12 @@ def _no_embed_backoff(monkeypatch):
     import brain.embed as _embed  # noqa: PLC0415
 
     monkeypatch.setattr(_embed, "EMBED_BACKOFF_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _report_check_passes(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reports pass the private-talk check without a model, except in its own tests."""
+    if request.module.__name__ != "test_report_check":
+        monkeypatch.setattr(report_check, "private_texts", lambda texts, **kw: set())

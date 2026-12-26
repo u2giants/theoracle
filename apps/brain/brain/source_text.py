@@ -181,6 +181,7 @@ REGISTER: dict[str, Rule] = {
                 "chunk_function", "chunk_kind", "chunk_passage", "source_function",
                 "source_version", "colab_lease_item", "passage_backfill", "passage_signature",
                 "passage_vector", "entity_vector", "entity_vector_backfill",
+                "entity_signature", "entity_signature_backfill",
             ),
             "Names and links in the shared map; readers check their evidence.": (
                 "entity_alias", "entity_function", "entity_recount", "party_alias",

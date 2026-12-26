@@ -117,7 +117,8 @@ def _lines(turns: list[Turn]) -> list[tuple[int, int, str]]:
 
 def questions(turns: list[Turn], origin: str) -> list[Question]:
     lines = _lines(turns)
-    template = PROMPT_PATH.read_text(encoding="utf-8").replace("{{what}}", ORIGINS[origin])
+    what = ORIGINS.get(origin, "a report about the company's work")  # reports: report_check
+    template = PROMPT_PATH.read_text(encoding="utf-8").replace("{{what}}", what)
     out = []
     for first in range(0, len(lines), LINES_PER_QUESTION):
         end = min(first + LINES_PER_QUESTION, len(lines))
