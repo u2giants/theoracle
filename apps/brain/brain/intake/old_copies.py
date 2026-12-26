@@ -202,7 +202,7 @@ def _withdraw(conn: Any, source_id: str) -> str:
     if record:
         note |= {"newer_than": new[source_id], "decided_at": record[0]}
     conn.execute(
-        "UPDATE cmap.source SET read_notes = COALESCE(read_notes, '{}') || %s WHERE id = %s",
+        "UPDATE cmap.source SET read_notes = COALESCE(read_notes, '{}') || %s::jsonb WHERE id = %s",
         (Json({NOTE: note}), source_id),
     )
     retract_or_delete_source_data(conn, [source_id], replaced_by=new)
