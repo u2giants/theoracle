@@ -129,7 +129,10 @@ def test_second_first_name_is_found_by_its_document(db: Any) -> None:
         {
             "name": "amy",
             "held_by": "Amy Frank",
-            "to": [{"person": "Amy Chen", "mentions": 1, "example_mention": moved}],
+            "held_by_id": first["sample"][0]["held_by_id"],
+            "to": [
+                {"person": "Amy Chen", "id": chen, "mentions": 1, "example_mention": moved}
+            ],
         }
     ]
 

@@ -14,6 +14,7 @@ from brain.migrate import SQL_DIR
 
 EXPECTED_TABLES = {
     "entity_recount",  # added by #1920 (sql/112_entity_recount.sql)
+    "entity_repair",  # added by #520 G3 (sql/164_entity_repair.sql)
     "schema_file",  # added by #2104 (brain/migrate.py)
     "passage_signature",  # added by #1920 (sql/095_passage_signatures.sql)
     "passage_vector",  # added by #1920 (sql/095_passage_signatures.sql)
