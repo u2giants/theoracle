@@ -672,3 +672,140 @@ def test_a_walk_leaves_a_held_chat_alone_even_when_held_after_it_started(
         db.rollback()
         db.execute("DELETE FROM cmap.intake_thread WHERE starts_with(thread_key, %s)", (prefix,))
         db.commit()
+
+
+def test_a_chat_back_at_an_earlier_version_still_leads_to_the_one_between(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, saved = chat
+    _since(db, "infinity")
+
+    def version() -> tuple[str, str]:
+        outcome, _ = ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+        current = "SELECT source_id::text FROM cmap.intake_thread WHERE thread_key = %s"
+        return outcome, db.execute(current, (key,)).fetchone()[0]
+
+    _, first = version()
+    _more(db, key, "It shipped")
+    outcome, between = version()
+    assert outcome == "versioned" and between != first
+    db.execute(
+        "DELETE FROM cmap.intake_item WHERE thread_key = %s AND body_text = 'It shipped'", (key,)
+    )
+    assert version() == ("unchanged", first)
+    links = db.execute(
+        "SELECT source_id::text, supersedes_source_id::text FROM cmap.source_version "
+        "WHERE source_id = ANY(%s::uuid[])",
+        ([first, between],),
+    ).fetchall()
+    assert links == [(first, between)]
+
+    # So a cut withdraws them both.
+    _since(db, "-infinity")
+    assert version()[0] == "versioned"
+    assert _open_versions(db, key) == 1 and len(saved) == 3
+    db.rollback()
+
+
+def test_old_copies_are_withdrawn_when_covered_and_cut_when_not(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    """Sources that no conversation leads to, as #520 found them."""
+    key, saved = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    current, stored = db.execute(
+        "SELECT id::text, storage_path FROM cmap.source WHERE external_ref = %s", (key,)
+    ).fetchone()
+    turns = json.loads(ingest.storage_mod.get_storage().download(stored))
+    business = next(t for t in turns if PRIVATE not in t["text"])
+    private = next(t for t in turns if PRIVATE in t["text"])
+
+    def copy(*said: dict[str, Any], read: bool = True) -> str:
+        source_id = ingest.store_version(
+            db,
+            json.dumps(said).encode(),
+            origin="teams_chat",
+            key=f"old-{key}",
+            title="t",
+            day=T0.date(),
+            routing=("full", True),
+            audience=("workspace", [], None),
+        )
+        if read:
+            passage(source_id)
+        return source_id
+
+    def passage(source_id: str) -> None:
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, '{}', 'x', 1)",
+            (source_id,),
+        )
+
+    passage(current)
+    covered, changed = copy(business), copy(private, business)
+    mixed = copy({**business, "text": f"PO {key} ships Monday"}, private)
+    others = [
+        copy({**business, "timestamp": "2020-01-01T00:00:00+00:00"}),
+        copy({**business, "speaker": "Somebody else"}),
+    ]
+    never_read = copy(business, business, read=False)
+    copies = [covered, changed, mixed, *others, never_read, current]
+    insert = "INSERT INTO cmap.job (kind, payload, state) VALUES (%s, '{}', 'running') RETURNING id"
+    checked, job = (
+        db.execute(insert, (kind,)).fetchone()[0] for kind in (private_talk.KIND, ingest.CUT_KIND)
+    )
+    db.commit()
+
+    def check(**limits: Any) -> dict[str, Any]:
+        payload = {"max_usd": 1, "old_copies": copies, **limits}
+        private_talk.handle_check_private_messages({"id": checked, "payload": payload})
+        db.rollback()  # to see what the job committed
+        report = "SELECT payload->'report' FROM cmap.job WHERE id = %s"
+        return db.execute(report, (checked,)).fetchone()[0]
+
+    def open_ids(external_ref: str) -> set[str]:
+        rows = db.execute(
+            "SELECT id::text FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL",
+            (external_ref,),
+        ).fetchall()
+        return {row[0] for row in rows}
+
+    try:
+        listed = check(limit=0)
+        assert listed["covered"] == {covered: current, changed: current}
+        assert set(listed["threads"]) == {mixed, *others} and asked == []
+
+        report = check()
+        assert report["cut_threads"] == [mixed] and report["counts"]["conversations"] == 3
+        db.execute("UPDATE cmap.job SET state = 'done' WHERE id = %s", (checked,))
+        db.commit()
+        # One was covered at the time of the check and is not any more.
+        ingest.storage_mod.get_storage().upload(
+            stored, json.dumps([business]).encode(), "application/json"
+        )
+        ingest.handle_cut_private_messages({"id": job, "payload": {"from_job": str(checked)}})
+        done = db.execute("SELECT payload->'report' FROM cmap.job WHERE id = %s", (job,))
+        outcomes = {"withdrawn": 1, "no_longer_covered": 1, "versioned": 1}
+        assert done.fetchone()[0] == {**outcomes, "end": 3, "of": 3}
+        replaced = "SELECT replaced_by::text FROM cmap.source WHERE id = %s"
+        assert db.execute(replaced, (covered,)).fetchone()[0] == current
+        assert open_ids(key) == {current}
+        left = open_ids(f"old-{key}")
+        assert left >= {changed, *others, never_read} and not left & {covered, mixed}
+        assert len(left) == 5  # with the clean version
+        assert PRIVATE.encode() not in saved[-1] and b"ships Monday" in saved[-1]
+    finally:
+        db.rollback()
+        both = ([key, f"old-{key}"],)
+        db.execute("DELETE FROM cmap.job WHERE id = ANY(%s)", ([checked, job],))
+        db.execute(
+            "DELETE FROM cmap.job WHERE payload->>'source_id' IN "
+            "(SELECT id::text FROM cmap.source WHERE external_ref = ANY(%s))",
+            both,
+        )
+        db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.source WHERE external_ref = ANY(%s)", both)
+        db.commit()

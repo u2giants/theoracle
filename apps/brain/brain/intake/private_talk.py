@@ -313,9 +313,12 @@ def _words(turns: list[Turn]) -> int:
 
 
 def check_stored(
-    cfg: Settings, state: dict[str, Any], render: Render, price: Price
+    cfg: Settings, state: dict[str, Any], render: Render, price: Price, listed: str = _STORED_SQL
 ) -> dict[str, Any]:
-    """Ask about stored conversations until time, money, the limit or the list runs out."""
+    """Ask about stored conversations until time, money, the limit or the list runs out.
+
+    ``listed`` is the SQL that gives the next page of them.
+    """
     started = time.monotonic()
     counts = dict.fromkeys(_COUNTS.split(), 0) | (state.get("counts") or {})
     kinds = Counter(state.get("kinds") or {})
@@ -324,6 +327,7 @@ def check_stored(
         "max_usd": float(state["max_usd"]),
         "limit": state.get("limit"),
         "threads": state.get("threads"),
+        **{k: state[k] for k in ("old_copies", "covered") if k in state},
         "usd": state.get("usd") or 0.0,
         "reread_usd": state.get("reread_usd") or 0.0,
         "cut_threads": list(state.get("cut_threads") or []),
@@ -356,7 +360,7 @@ def check_stored(
             at, last = report["after"] or (None, None)
             asking = {"at": at, "id": last, "n": size, "only": report["threads"]}
             with get_pool(cfg).connection() as conn:
-                threads = conn.execute(_STORED_SQL, asking).fetchall()
+                threads = conn.execute(listed, asking).fetchall()
                 if not threads:
                     return finish("done")
                 read = [(t, with_title(render(conn, t[1], t[2]), t[4])) for t in threads]
@@ -402,9 +406,12 @@ def check_stored(
 def handle_check_private_messages(job: dict[str, Any]) -> None:
     """One run. Start it with ``{"max_usd": 5, "limit": 1000}``; no limit reads them all.
 
-    ``threads`` holds intake thread ids, for a run over just those.
+    ``threads`` holds intake thread ids, for a run over just those. ``old_copies``,
+    true or a list of source ids, takes the open sources no conversation leads to
+    instead; with ``"limit": 0`` it only lists which of them need no question.
     """
-    from brain.intake.ingest import reread_price, stored_turns  # noqa: PLC0415  (it imports this module)
+    from brain.intake import old_copies  # noqa: PLC0415  (it imports this module)
+    from brain.intake.ingest import reread_price, stored_turns  # noqa: PLC0415  (the same)
 
     cfg = get_settings()
     payload = job.get("payload") or {}
@@ -413,12 +420,17 @@ def handle_check_private_messages(job: dict[str, Any]) -> None:
     if not payload.get("max_usd"):
         raise ValueError("max_usd is required")
     now = datetime.now(UTC)
+    old = bool(payload.get("old_copies"))
+    if old and "covered" not in payload:
+        with get_pool(cfg).connection() as conn:
+            payload = payload | old_copies.sort_out(conn, payload["old_copies"])
     try:
         report = check_stored(
             cfg,
             payload,
-            lambda conn, o, key: stored_turns(conn, o, key, now),
+            old_copies.render if old else lambda conn, o, key: stored_turns(conn, o, key, now),
             lambda turns, tier: reread_price(cfg, turns, tier),
+            old_copies.LISTED_SQL if old else _STORED_SQL,
         )
     except RefusedError as exc:
         with get_pool(cfg).connection() as conn:

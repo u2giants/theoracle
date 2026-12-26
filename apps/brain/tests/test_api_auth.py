@@ -42,6 +42,48 @@ def test_non_ascii_token_is_401_not_500(client: Any) -> None:
     assert _token_ok(TEST_TOKEN, TEST_TOKEN) is True
 
 
+def test_reread_refuses_what_was_left_out_on_purpose(
+    db: Any, client: Any, admin_headers: dict[str, str]
+) -> None:
+    """A left-out source is never read by a click; a failed one still is."""
+    left_out = _seed_text(db, "A newsletter.", "left-out")
+    empty = _seed_text(db, "Nothing.", "empty")
+    failed = _seed_text(db, "The buyer waits.", "failed")
+    for source_id, state, error in (
+        (left_out, "skipped", "dropped:gate"),
+        (empty, "failed", "all 2 transcript JSON turns contained no text"),
+        (failed, "failed", "timed out"),
+    ):
+        db.execute(
+            "UPDATE cmap.source SET read_state = %s, read_error = %s WHERE id = %s",
+            (state, error, source_id),
+        )
+    db.commit()
+
+    refused = client.post(f"/sources/{left_out}/reread", headers=admin_headers)
+    assert refused.status_code == 409
+    assert "left out on purpose" in refused.json()["detail"]
+    assert client.post(f"/sources/{failed}/reread", headers=admin_headers).json() == {
+        "id": failed,
+        "queued": True,
+    }
+    db.commit()
+    db.execute("DELETE FROM cmap.job")
+    db.execute(
+        "UPDATE cmap.source SET read_state = 'failed', read_error = 'timed out' "
+        "WHERE id = %s",
+        (failed,),
+    )
+    db.commit()
+    assert client.post("/sources/reread-all", headers=admin_headers).json() == {
+        "sources": 1,
+        "queued": 1,
+    }
+    db.commit()
+    states = dict(db.execute("SELECT id::text, read_state FROM cmap.source").fetchall())
+    assert states == {left_out: "skipped", empty: "failed", failed: "queued"}
+
+
 def test_reread_actions_queue_once(
     db: Any, client: Any, admin_headers: dict[str, str]
 ) -> None:
