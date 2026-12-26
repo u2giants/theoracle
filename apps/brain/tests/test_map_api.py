@@ -7,6 +7,7 @@ call them through the proxy.
 
 from __future__ import annotations
 
+from itertools import count
 from typing import Any
 
 import pytest
@@ -457,6 +458,8 @@ def test_function_detail_only_loads_department_flows(
             )
         return eid
 
+    chunk_ordinals = count(99)
+
     def make_flow(proc_id: str, title: str, *, visible: bool) -> str:
         src_id = seeded["transcript_id"]
         if not visible:
@@ -470,8 +473,8 @@ def test_function_detail_only_loads_department_flows(
             )
         chunk_id = db.execute(
             "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
-            "VALUES (%s, 99, '{}', 'step', 1) RETURNING id",
-            (src_id,),
+            "VALUES (%s, %s, '{}', 'step', 1) RETURNING id",
+            (src_id, next(chunk_ordinals)),
         ).fetchone()[0]
         mention_id = str(
             db.execute(
