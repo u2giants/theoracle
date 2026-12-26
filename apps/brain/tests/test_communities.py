@@ -2673,3 +2673,127 @@ def test_a_parent_report_is_shown_which_source_stands_behind_each_finding() -> N
     line = next(line for line in block if "Invoices wait" in line)
     assert invoices in line  # the true citation
     assert samples not in line  # the other finding's source would be a wrong one
+
+
+def _held(db: Any, run_after: str = "now()", state: str = "queued") -> str:
+    """One held topic report and the job that checks it."""
+    row_id = db.execute(
+        "INSERT INTO cmap.community (id, level, entity_ids, graph_version) "
+        "VALUES (gen_random_uuid(), 0, '{}', 1) RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.held_report (community_id, report_md, content_hash, incomplete, "
+        "entity_ids, source_ids, closed, replaced) "
+        "VALUES (%s, 'text', 'h', false, '{}', '{}', '{}', '{}')",
+        (row_id,),
+    )
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, run_after) "
+        f"VALUES ('check_held_reports', '{{}}', %s, {run_after})",
+        (state,),
+    )
+    db.commit()
+    return row_id
+
+
+def _sleeps(monkeypatch: pytest.MonkeyPatch, on_sleep: Callable[[], None]) -> list[float]:
+    """Time that passes only while the build sleeps."""
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        on_sleep()
+
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=sleep)
+    monkeypatch.setattr(communities_mod, "time", clock)
+    return slept
+
+
+def _wait(row_ids: list[str]) -> None:
+    with db_mod.get_pool().connection() as conn:
+        communities_mod._wait_for_held(conn, row_ids)
+
+
+def test_the_build_waits_until_its_held_topic_is_checked(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id = _held(db, state="running")
+
+    def check() -> None:
+        if len(slept) == 3:
+            db.execute("DELETE FROM cmap.held_report")
+            db.commit()
+
+    slept = _sleeps(monkeypatch, check)
+    _wait([row_id])
+    assert len(slept) == 3
+
+
+def test_the_build_does_not_wait_for_a_report_that_is_not_its_own(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _held(db)
+    slept = _sleeps(monkeypatch, lambda: None)
+    _wait(["00000000-0000-0000-0000-000000000000"])
+    assert not slept
+
+
+@pytest.mark.parametrize("why", ["put off", "no money", "no job"])
+def test_the_build_does_not_wait_for_a_stopped_check(
+    monkeypatch: pytest.MonkeyPatch, db: Any, why: str
+) -> None:
+    row_id = _held(db, run_after="now() + interval '30 minutes'" if why == "put off" else "now()")
+    if why == "no job":
+        db.execute("DELETE FROM cmap.job")
+        db.commit()
+    if why == "no money":
+        monkeypatch.setattr(
+            communities_mod,
+            "kinds_waiting_for_money",
+            lambda _: (("check_held_reports",), None),
+        )
+    slept = _sleeps(monkeypatch, lambda: None)
+    _wait([row_id])
+    assert not slept
+
+
+def test_the_wait_for_held_reports_ends_after_thirty_minutes(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id = _held(db)
+    slept = _sleeps(monkeypatch, lambda: None)
+    _wait([row_id])
+    assert sum(slept) == 30 * 60
+
+
+def test_the_wait_for_held_reports_ends_at_once_on_a_drain(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id = _held(db, state="running")
+
+    def drain() -> None:
+        db.execute("UPDATE cmap.worker_setting SET draining = true WHERE id")
+        db.commit()
+
+    slept = _sleeps(monkeypatch, drain)
+    _wait([row_id])
+    assert len(slept) == 1
+
+
+def test_departments_are_written_after_the_wait_for_held_topics(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _fake(monkeypatch)
+    _seed_approval_map(db)
+    seen: list[tuple[set[str], int]] = []
+
+    def wait(conn: Any, row_ids: list[str]) -> None:
+        parents = conn.execute(
+            "SELECT count(*) FROM cmap.community WHERE level > 0"
+        ).fetchone()[0]
+        seen.append((set(row_ids), parents))
+
+    monkeypatch.setattr(communities_mod, "_wait_for_held", wait)
+    run_communities(get_settings())
+    topics = {r[0] for r in db.execute("SELECT id::text FROM cmap.community WHERE level = 0")}
+    assert seen == [(topics, 0)]
