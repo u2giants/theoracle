@@ -202,7 +202,7 @@ def _recipient_hints(name: str, email: str | None) -> set[str]:
 # or changed rows are read again; a restart reads them all once (#1920).
 _SCANNED: dict[str, tuple[str, bytes | None]] = {}
 _SCAN_LOCK = threading.Lock()
-SCAN_BATCH = 1000  # a running batch ends in seconds, then a question goes first (#1920)
+SCAN_BATCH = 100  # a running batch ends in under a second, then a question goes first (#1920)
 _KEPT = "retracted_at IS NULL AND drop_reason IS NULL"
 
 
