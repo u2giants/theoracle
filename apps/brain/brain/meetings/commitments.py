@@ -189,11 +189,11 @@ def follow_pending(cfg: Settings) -> dict[str, int]:
                 "SELECT id::text, text FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
                 (source_id,),
             ).fetchall()
-            checked_at = conn.execute("SELECT now()").fetchone()[0]
+            checked_at = conn.execute("SELECT now()").fetchall()[0][0]
             open_items = _open_before(conn, row_id)
         if not unread and not open_items:
             continue
-        batches = []
+        batches: list[tuple[list[Any], dict[str, Any]]] = []
         try:
             # Start with the newest batch as before. Only that first request can
             # add to-dos. Keep each reply with its own numbered list until all succeed.

@@ -174,12 +174,13 @@ def closest_texts(conn: Any, vector: list[float], *, vec: str, limit: int) -> li
 
     No permission filter: for background work that reads the whole brain.
     """
-    # A withdrawn text keeps its vector but no passage: it must not take a place.
+    # Deleted or replaced texts can keep their signatures. Exclude them before
+    # the candidate limit, or they can crowd out every live text.
     rows = conn.execute(
-        "WITH ranked AS MATERIALIZED (SELECT n.key, n.distance FROM ("
-        + _CLOSEST_SQL
-        + ") n WHERE EXISTS (SELECT 1 FROM cmap.chunk_passage cp WHERE cp.key = n.key) "
-        "ORDER BY n.distance, n.key LIMIT %s) "
+        "WITH picked AS MATERIALIZED (SELECT g.key FROM cmap.passage_signature g "
+        "WHERE EXISTS (SELECT 1 FROM cmap.chunk_passage cp WHERE cp.key = g.key) "
+        "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s), "
+        "ranked AS MATERIALIZED (" + _RERANK_SQL + " LIMIT %s) "
         "SELECT one.text FROM ranked r CROSS JOIN LATERAL "
         "(SELECT c.text FROM cmap.chunk_passage cp JOIN cmap.chunk c ON c.id = cp.chunk_id "
         "WHERE cp.key = r.key LIMIT 1) one ORDER BY r.distance, r.key",
