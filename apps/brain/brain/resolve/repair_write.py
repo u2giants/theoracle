@@ -7,6 +7,8 @@ report, a few per run, and leaves out what the job names. Queued by hand as a
 - ``"step": "join", "report": <count job>``: double entries become one;
 - ``"step": "move", "report": <count job>, "after": <name>``: a first name goes
   to the person its document names in full;
+- ``"step": "numbers"``: short bare numbers leave the entries they joined
+  (``number_cleanup``); a count only, unless ``"apply": true``;
 - ``"step": "undo", "of": <job>``: puts back what that job changed. Undo the
   newest job first;
 - ``"step": "accept", "of": <job>``: someone read the result, so what is kept to
@@ -34,6 +36,7 @@ from psycopg.types.json import Json
 
 from brain.corrections import invalidate_function_counts, load_corrections
 from brain.db import get_pool, lock_entity_writes
+from brain.resolve.number_cleanup import clean_numbers, put_numbers_back
 
 logger = logging.getLogger(__name__)
 
@@ -344,7 +347,7 @@ def undo(conn: Any, of: str) -> int:
     ).fetchall():
         _undo_join(conn, of, old, new)
     conn.commit()
-    back = 0
+    back = put_numbers_back(conn, of)
     while True:
         lock_entity_writes(conn)
         rows = conn.execute(
@@ -503,6 +506,8 @@ def handle_step(job: dict[str, Any]) -> None:
                     "DELETE FROM cmap.entity_repair WHERE job_id = %s", (payload["of"],)
                 ).rowcount
             }
+        elif step == "numbers":
+            result = clean_numbers(conn, job_id, payload)
         elif step in ("join", "move"):
             row = conn.execute(
                 "SELECT payload->'report' FROM cmap.job WHERE id = %s", (payload["report"],)
@@ -521,7 +526,7 @@ def handle_step(job: dict[str, Any]) -> None:
             (Json(result), job_id),
         )
         conn.commit()
-    if step != "accept":
+    if step != "accept" and result.get("applied") is not False:
         from brain.api.entities import _enqueue_project
 
         _enqueue_project()
