@@ -8,10 +8,12 @@ import pytest
 from psycopg.types.json import Json
 
 from brain import worker
-from brain.resolve import repair, repair_write
+from brain.corrections import record_correction
+from brain.extract.normalize import normalize_name
+from brain.resolve import repair, repair_write, waiting
 from brain.resolve.resolve import handle_resolve
 from brain.visibility import _set_visibility
-from tests.test_resolve import _admin_entity, _seed_text, _unit
+from tests.test_resolve import _admin_entity, _mention, _seed_text, _unit
 from tests.test_resolve_repair import _alias, _named, _person
 
 ADMIN_ID = "00000000-0000-4000-8000-0000000000a1"
@@ -402,3 +404,107 @@ def test_an_undo_survives_a_recount_but_keeps_what_an_admin_set(db: Any) -> None
     assert rows() == before - {(keep, "set", 0.2, "auto"), (keep, "removed", 1.0, "admin")} | {
         (keep, "set", 1.0, "admin")
     }
+
+
+def _numbers(db: Any) -> dict[str, Any]:
+    """Entries of short numbers as they were linked before the rule."""
+    source = _seed_text(db, "a sheet with numbers", "old-numbers")
+    made: dict[str, Any] = {"entries": {}, "mentions": {}}
+    order = (("1264", "Listed under PO Number."), ("1264", None), ("$12.64", None),
+             ("PO 1264", None))
+    for key, shown, names in (
+        ("order", "$12.64", order),
+        ("position", "81.", (("81.", None), ("81", None))),
+        ("long", "15133", (("15133", None),)),
+        ("decided", "77", (("77", None),)),
+    ):
+        entity_id = _admin_entity(db, "Artifact", shown, _unit(shown))
+        made["entries"][key] = entity_id
+        for number, (surface, note) in enumerate(names):
+            mention = _mention(db, source, "Artifact", surface, None)
+            db.execute(
+                "UPDATE cmap.mention SET description = %s, entity_id = %s WHERE id = %s",
+                (note, entity_id, mention),
+            )
+            db.execute(
+                "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, "
+                "source) VALUES (%s, 'Artifact', %s, 'en', 'resolve') ON CONFLICT DO NOTHING",
+                (entity_id, normalize_name(surface, "Artifact")),
+            )
+            made["mentions"][f"{key}{number}"] = str(mention)
+        db.execute(
+            "UPDATE cmap.entity SET mention_count = %s WHERE id = %s", (len(names), entity_id)
+        )
+    for about, text in (("order2", "The frame costs $12.64."), ("position1", "81 is a mat.")):
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+            "description, stance, confidence, quote) SELECT chunk_id, id, %s, 'APPLIES_TO', "
+            "%s, 'practice', 0.9, 'q' FROM cmap.mention WHERE id = %s",
+            (made["mentions"]["long0"], text, made["mentions"][about]),
+        )
+    record_correction(
+        db, target_kind="entity", target_key="77|Artifact", action="merge",
+        payload={"pair": "po 77|Artifact"},
+    )
+    db.commit()
+    _describe(db, made["entries"]["order"], made["entries"]["position"])
+    return made
+
+
+@pytest.fixture()
+def numbers_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As on the live database, where start-up has built the two indexes."""
+    monkeypatch.setattr(waiting, "rare_names_may_wait", lambda: True)
+
+
+def test_the_number_cleanup_only_counts_unless_told_to_apply(
+    db: Any, numbers_wait: None
+) -> None:
+    made = _numbers(db)
+    before = _state(db)
+    result = _run(db, _job(db, step="numbers"))
+    assert _state(db) == before
+    assert _described(db, made["entries"]["order"])[0] == "Buys frames."
+    assert db.execute("SELECT count(*) FROM cmap.entity_repair").fetchone() == (0,)
+    db.commit()
+    assert {k: v for k, v in result.items() if k not in ("facts_sample", "last_entry")} == {
+        "applied": False, "entries": 2, "mentions": 4, "facts": 2,
+        "entries_left_empty": 1, "entries_not_checked": 0,
+    }
+    assert sorted(result["facts_sample"]) == ["81 is a mat.", "The frame costs $12.64."]
+    assert _run(db, _job(db, step="numbers", after=result["last_entry"]))["entries"] == 0
+
+
+def test_the_number_cleanup_unlinks_and_is_undone(db: Any, numbers_wait: None) -> None:
+    made = _numbers(db)
+    before = _state(db)
+    job_id = _job(db, step="numbers", apply=True)
+    assert _run(db, job_id)["mentions"] == 4
+
+    linked = dict(db.execute("SELECT id::text, entity_id::text FROM cmap.mention").fetchall())
+    gone = {key for key, mention in made["mentions"].items() if linked[mention] is None}
+    assert gone == {"order1", "order2", "position0", "position1"}
+    names = dict(db.execute("SELECT id::text, canonical_name FROM cmap.entity").fetchall())
+    # The order is no longer shown as the price that left it.
+    assert names[made["entries"]["order"]] == "1264"
+    assert db.execute(
+        "SELECT mention_count, described_at_count FROM cmap.entity WHERE id = %s",
+        (made["entries"]["position"],),
+    ).fetchone() == (0, None)
+    assert _described(db, made["entries"]["order"]) == (None, 0, 0)
+    assert _run(db, _job(db, step="numbers", apply=True))["mentions"] == 0
+
+    # Linked elsewhere since: the undo leaves that one alone.
+    moved, elsewhere = made["mentions"]["position0"], made["entries"]["long"]
+    link = "UPDATE cmap.mention SET entity_id = %s, waits_since = NULL WHERE id = %s"
+    db.execute(link, (elsewhere, moved))
+    db.commit()
+    assert _run(db, _job(db, step="undo", of=job_id))["put_back"] == 3
+    db.execute(link, (made["entries"]["position"], moved))
+    db.commit()
+    assert _state(db) == before
+    assert db.execute("SELECT count(*) FROM cmap.entity_repair").fetchone() == (0,)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.mention WHERE waits_since IS NOT NULL"
+    ).fetchone() == (0,)
+    db.commit()
