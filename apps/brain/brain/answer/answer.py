@@ -716,7 +716,9 @@ _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
 _LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?(?:(?:\*\*[^*]+\*\*:?|[A-Z][\w -]{1,30}:)\s*)?")
 
 
-def _loses_a_limit(original: str, rewritten: str, quotes: list[str]) -> bool:
+def _loses_a_limit(
+    original: str, rewritten: str, quotes: list[str], supported: bool = False
+) -> bool:
     """Whether a rewrite says more than the sentence did, by leaving something out.
 
     A condition, exception, name, number, date or speaker counts as lost when the
@@ -724,11 +726,15 @@ def _loses_a_limit(original: str, rewritten: str, quotes: list[str]) -> bool:
     it and judges the rewrite; what only the sentence says, nobody else misses.
     A lost "proposed" always counts, as does a name that only the title gives.
     Codes of up to three capitals (PO, FOB) are not taken for names.
+    A ``supported`` sentence is rewritten only for its wording: its quotes hold all
+    it says, so the second check misses nothing, and only a lost "proposed" counts.
     """
     before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1)
     after = _MARKER.sub("", rewritten)
     if _PROPOSED.search(original) and not _PROPOSED.search(after):
         return True
+    if supported:
+        return False
     titles = " ".join(q.partition("\n")[0] for q in quotes if q.startswith("["))
     seen = "\n".join(q.partition("\n")[2] if q.startswith("[") else q for q in quotes)
     speaker = _SPEAKER.search(before)
@@ -1278,7 +1284,7 @@ def _check_and_rewrite(
             return False
         if _copied(rewritten, withheld, shown):
             return False
-        if _loses_a_limit(original, rewritten, quotes_by_index[index]):
+        if _loses_a_limit(original, rewritten, quotes_by_index[index], verdict == "supported"):
             return False
         if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
             return False

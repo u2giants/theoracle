@@ -36,6 +36,13 @@ All 274 different accepted rewrites in the drafts of that night (94 sentences, n
 - Only English condition words are compared. In a Chinese sentence only numbers and Latin names are.
 - One reader, who also built it and adjusted it on these same rewrites, so new drafts may do worse.
 
+## A right sentence rewritten only for its wording
+
+A supported sentence is also rewritten when it copies a private source. There a refusal costs a right
+sentence, and its quotes already hold all it says, so the second check can judge the rewrite. For these only
+a lost "proposed" is refused. The drafts above hold 15 such rewrites, of 15 sentences; the full comparison
+would have refused none of them, but it did refuse one in the tests.
+
 ## Evidence archive
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-26-rewrite-keeps-limits.zip`: 4 files, SHA-256 starts `cecc20dac42a19e3`.

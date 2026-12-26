@@ -105,3 +105,13 @@ def test_a_wider_rewrite_goes_without_a_second_check(
     else:
         assert "7 days beyond" not in out["answer_md"]
         assert any("If the goods go" in topic for topic in out["unknowns"])
+
+
+def test_a_supported_sentence_put_in_other_words_is_left_to_the_check() -> None:
+    quotes = [LABEL + "Add some days."]
+    sentence = "Hold the samples until the buyer confirms. [1]"
+    assert answer_mod._loses_a_limit(sentence, "Keep the samples. [1]", quotes)
+    assert not answer_mod._loses_a_limit(sentence, "Keep the samples. [1]", quotes, True)
+    # A proposal never turns into a rule.
+    proposal = "The proposed rule lets sales decide. [1]"
+    assert answer_mod._loses_a_limit(proposal, "Sales decides. [1]", quotes, True)
