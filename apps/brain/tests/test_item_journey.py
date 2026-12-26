@@ -240,7 +240,10 @@ def test_uncited_designflow_stage_records_are_added(monkeypatch):
     assert md.endswith("DesignFlow PLM records: Licensor concept approval [2].")
 
     def check_support(planned, _settings):
-        assert [quotes for _, _, quotes in planned] == [["Design line"], [concept_line]]
+        assert [quotes for _, _, quotes in planned] == [
+            ["[Source: Stored design title]\nDesign line"],
+            [f"[Source: Stored concept title]\n{concept_line}"],
+        ]
         return {planned[0][0]: "supported", planned[1][0]: None}, 0
 
     monkeypatch.setattr(answer_mod, "_run_checks", check_support)
