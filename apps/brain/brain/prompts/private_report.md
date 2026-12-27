@@ -6,7 +6,7 @@ Then find every REPORT LINE that says or implies that private fact. Count it als
 
 For each line you name, copy two short quotes exactly, letter for letter:
 "private": the words of the removed line that state the private fact itself, without the business around it;
-"repeats": the words of the report line that say or imply that same fact.
+"repeats": the words of the report line that say or imply that same fact. Read them on their own: they must tell something of the private fact itself, such as the person being away, or why their work changed hands. Words that only mention the person, their work, their files or something awaited tell nothing of it.
 If you cannot quote both, do not name the line. When in doubt whether the quoted words tell the same private fact, name it.
 
 Return JSON only: {"found": [{"line": 4, "removed": 2, "private": "...", "repeats": "..."}]} or {"found": []}. "line" is the number of a report line, "removed" the number of a removed line.
