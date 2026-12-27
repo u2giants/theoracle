@@ -494,6 +494,59 @@ def test_with_nothing_read_and_no_money_the_department_stays_blank(
     assert _department_md(db, function) is None
 
 
+def test_a_topic_records_what_it_was_written_from_and_a_withdrawal_keeps_it(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_departments(db)
+    recorded, unrecorded = _entity_id(db, "approval step"), None
+    mentioned = [
+        str(row[0])
+        for row in db.execute(
+            "SELECT DISTINCT ch.source_id::text FROM cmap.mention m "
+            "JOIN cmap.chunk ch ON ch.id = m.chunk_id"
+        ).fetchall()
+    ]
+    # A source behind one name's description that names none of the members.
+    elsewhere = _source(db, "behind a description only")
+    db.execute(
+        "UPDATE cmap.entity SET description = 'known', description_sources = %s::uuid[] "
+        "WHERE id = %s",
+        ([elsewhere], recorded),
+    )
+    unrecorded = str(
+        db.execute(
+            "UPDATE cmap.entity SET description = 'old', description_sources = NULL "
+            "WHERE id <> %s RETURNING id::text",
+            (recorded,),
+        ).fetchone()[0]
+    )
+    db.commit()
+    _fake(monkeypatch)
+    run_communities()
+
+    def records() -> list[dict[str, Any]]:
+        return [
+            row[0]
+            for row in db.execute(
+                "SELECT read_record FROM cmap.community WHERE level = 0"
+            ).fetchall()
+        ]
+
+    written = records()
+    assert written and all(record["quotes"] for record in written)
+    assert set().union(*(record["quotes"] for record in written)) <= set(mentioned)
+    assert any(elsewhere in record.get("descriptions", []) for record in written)
+    assert any(unrecorded in record.get("unrecorded", []) for record in written)
+    assert not any(recorded in record.get("unrecorded", []) for record in written)
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level > 0 AND read_record IS NOT NULL"
+    ).fetchone()[0] == 0
+
+    retract_or_delete_source_data(db, [mentioned[0]])
+    db.commit()
+    assert sorted(records(), key=json.dumps) == sorted(written, key=json.dumps)
+
+
 def test_the_newest_text_of_a_department_and_the_company_is_not_pruned(db: Any) -> None:
     """#1921: kept until a newer one has text, and a withdrawal still reaches it."""
     source = _source(db, "old")
