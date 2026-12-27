@@ -232,9 +232,9 @@ All ran on edge-dev4. No session holds a claim or lock in the shared database.
 ### Task 12. Small leftovers (#2016)
 
 - [#2016](https://github.com/u2giants/theoracle/issues/2016): the table `cmap.interview_send_flood_backup_20261110` stays until step 11 of the interview plan (Q61, #518). The scratch container `s6pg` on edge-dev3: look what it holds, and remove it only if it is the test database.
-- GitHub listed 42 library alerts on December 24, mostly build tools. Update what has a fix.
+- **Library alerts:** GitHub lists 42 (1 critical, 26 high). The critical one and two high ones are `cross-spawn`: command injection **on Windows only**, so they concern the computers where we work, not the live site on Vercel. The list also holds `brace-expansion`, `transformers` (only in the Colab training file), `js-yaml`, `postcss`, `domutils`, `nanoid` and `zod`. Update `cross-spawn` to 7.1.1 first, then all that have a fix.
 - Upload one harmless file on the live site: never tried since the library upgrade. Load the relation quality page once: never opened since its repair.
-- **Next action:** start with the live upload and the page; both are quick.
+- **Next action:** `cross-spawn`, then the live upload and the page.
 - **Done when:** each item is ticked or answered on #2016.
 - **Resume:** fresh from main.
 
