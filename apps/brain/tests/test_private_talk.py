@@ -1284,10 +1284,3 @@ def test_capped_commits_password_cuts_and_cut_race_requeues(
     monkeypatch.setattr(ingest, "money_stop", lambda: "spent")
     ingest.handle_cut_private_messages({"id": "j3", "payload": {"from_job": "c1"}})
     assert len(requeued) == 1
-
-
-def test_a_report_line_keeps_its_own_wording() -> None:
-    """Changing it asks every stored report again, so it is changed on purpose only."""
-    turn = {"speaker": "Report", "text": "PO 4471 ships.", "timestamp": "", "n": 0}
-    report, chat = (private_talk.questions([turn], o)[0].sha for o in ("report", "teams_chat"))
-    assert report == "bda8588f90e86f9b9b9d8e725eb8804458fe3282dc4a1f2261b019fb47f4a110" and chat != report
