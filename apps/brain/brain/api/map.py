@@ -940,11 +940,13 @@ def rebuild_map(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' "
-            "AND state IN ('queued','running')) RETURNING id"
+            "AND state IN ('queued','running') "
+            "AND payload->>'mode' IS DISTINCT FROM 'count_repairs') RETURNING id"
         ).fetchone()
         conn.execute(
             "UPDATE cmap.job SET run_after = now() "
-            "WHERE kind = 'resolve' AND state = 'queued'"
+            "WHERE kind = 'resolve' AND state = 'queued' "
+            "AND payload->>'mode' IS DISTINCT FROM 'count_repairs'"
         )
         conn.commit()
     if row is None:

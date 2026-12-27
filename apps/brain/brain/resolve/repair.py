@@ -258,13 +258,18 @@ def _apart(conn: Any, corrections: Any, ids: list[str]) -> str | None:
     ).fetchone()[0]
     if flows > 1:
         return "two_process_flows"
+    return "kept_apart_by_an_admin" if _admin_keeps_apart(conn, corrections, ids) else None
+
+
+def _admin_keeps_apart(conn: Any, corrections: Any, ids: list[str]) -> bool:
+    if not corrections.pairs:
+        return False
     keys = entity_key_sets(conn, ids)
     names = set().union(*keys.values()) if keys else set()
-    refused = any(
+    return any(
         corr.action in {"reject", "split"} and pair <= names
         for pair, corr in corrections.pairs.items()
     )
-    return "kept_apart_by_an_admin" if refused else None
 
 
 def _moves_of(
@@ -324,6 +329,7 @@ def first_name_moves(
     person never count as two people. Only names after ``after`` are looked at, or
     the one name ``only``.
     """
+    corrections = load_corrections(conn)
     holder: dict[str, str] = {}
     full: dict[str, set[str]] = defaultdict(set)
     for name, entity_id in conn.execute(
@@ -354,6 +360,12 @@ def first_name_moves(
             continue
         try:
             found_to, several = _moves_of(conn, name, owner, others, same)
+            # Check after disambiguation so a refused person still counts as named.
+            for person in list(found_to):
+                ids = [owner, person]
+                ids.extend(e for e, target in same.items() if target in (owner, person))
+                if _admin_keeps_apart(conn, corrections, ids):
+                    del found_to[person]
         except psycopg.errors.QueryCanceled:
             conn.rollback()
             stats["names_too_slow"] += 1

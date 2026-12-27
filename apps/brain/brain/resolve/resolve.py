@@ -2751,7 +2751,7 @@ def handle_resolve(job: dict[str, Any]) -> None:
             conn.execute(
                 "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "
                 "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' "
-                "AND state = 'queued')"
+                "AND state = 'queued' AND payload->>'mode' IS DISTINCT FROM 'count_repairs')"
             )
             conn.commit()
     _enqueue_project()
