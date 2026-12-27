@@ -113,7 +113,7 @@ The job was to clear 12 review findings about AI providers and costs. 11 are clo
 4. After one to two weeks of figures the coordinator puts Q170 to the owner. Build only what the answer says.
 
 **D. Free linking of known names during the pause (optional)**
-1. Wait until [#2794](https://github.com/u2giants/theoracle/pull/2794) is merged; it changes the same functions. The release owner must agree first.
+1. Get the release owner's yes. Start from `main` after [#2794](https://github.com/u2giants/theoracle/pull/2794), which changed the same functions and is merged; check open pull requests for others that touch them.
 2. In `run_resolve` ([resolve.py](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/resolve/resolve.py)) run only `_link_known_names` and `_link_waiting_names` during the pause, skip `_resolve_batch` and `_describe`, and make sure the job does not queue itself again all day.
 3. Done when a test shows no model call during the pause and no endless queueing, and links are made live after $20.
 
