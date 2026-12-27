@@ -1346,6 +1346,14 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 logger.warning("%s: %s refuses the first key; trying its second", label, provider_name(base_url))
                 continue
             if not is_billing_refusal(exc):
+                # Q135: after both Meta keys fail, try the configured same-model route.
+                if (
+                    base_url == META_BASE_URL and account != base_url
+                    and not is_last and chain[index + 1][0] == OPENROUTER_BASE_URL
+                    and is_account_or_route_error(exc)
+                ):
+                    trip_credit_breaker(account, model)
+                    continue
                 _credit_probe_answered(account)
             if last_for_rate_limits and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly
