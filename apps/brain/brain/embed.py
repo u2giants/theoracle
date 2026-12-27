@@ -13,7 +13,6 @@ import logging
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from typing import Any
 
 import httpx
@@ -319,49 +318,47 @@ def embed_texts(
     return vectors
 
 
+def store_vectors(
+    conn: Any, chunk_ids: Sequence[str], vectors: Sequence[Sequence[float]]
+) -> None:
+    """Write ``cmap.chunk.embedding`` for each id. The caller commits."""
+    if len(chunk_ids) != len(vectors):
+        raise EmbedError("embedding count does not match chunk count")
+    if len(chunk_ids) == 1:
+        conn.execute(
+            "UPDATE cmap.chunk SET embedding = %s::vector "
+            "WHERE id = %s AND embedding IS DISTINCT FROM %s::vector",
+            (vector_literal(vectors[0]), chunk_ids[0], vector_literal(vectors[0])),
+        )
+        return
+    # UPDATE ... FROM requires one matching vector per chunk.
+    # Assigning again keeps the last vector for a repeated chunk ID.
+    by_id = dict(zip(chunk_ids, vectors, strict=True))
+    pairs = list(by_id.items())
+    for start in range(0, len(pairs), EMBED_BATCH):
+        batch = pairs[start : start + EMBED_BATCH]
+        conn.execute(
+            "UPDATE cmap.chunk AS c SET embedding = v.embedding "
+            "FROM unnest(%s::uuid[], %s::vector[]) AS v(id, embedding) "
+            "WHERE c.id = v.id AND c.embedding IS DISTINCT FROM v.embedding",
+            (
+                [chunk_id for chunk_id, _ in batch],
+                [vector_literal(vector) for _, vector in batch],
+            ),
+        )
+
+
 def embed_and_store(
     chunks: Sequence[tuple[str, str]],
     settings: Settings | None = None,
     usage: dict[str, int] | None = None,
-    *,
-    conn: Any = None,
 ) -> None:
-    """Embed ``(chunk_id, text)`` pairs and write ``cmap.chunk.embedding``.
-
-    Given ``conn``, the vectors join that transaction and the caller commits.
-    """
+    """Embed ``(chunk_id, text)`` pairs and write ``cmap.chunk.embedding``."""
     if not chunks:
         return
     cfg = settings if settings is not None else get_settings()
     vectors = embed_texts([text for _, text in chunks], cfg, usage)
-    if len(chunks) != len(vectors):
-        raise EmbedError("embedding count does not match chunk count")
-
-    with get_pool().connection() if conn is None else nullcontext(conn) as target:
-        if len(chunks) == 1:
-            target.execute(
-                "UPDATE cmap.chunk SET embedding = %s::vector "
-                "WHERE id = %s AND embedding IS DISTINCT FROM %s::vector",
-                (vector_literal(vectors[0]), chunks[0][0], vector_literal(vectors[0])),
-            )
-        else:
-            # UPDATE ... FROM requires one matching vector per chunk.
-            # Assigning again keeps the last vector for a repeated chunk ID.
-            by_id = {
-                chunk_id: vector
-                for (chunk_id, _), vector in zip(chunks, vectors, strict=True)
-            }
-            pairs = list(by_id.items())
-            for start in range(0, len(pairs), EMBED_BATCH):
-                batch = pairs[start : start + EMBED_BATCH]
-                target.execute(
-                    "UPDATE cmap.chunk AS c SET embedding = v.embedding "
-                    "FROM unnest(%s::uuid[], %s::vector[]) AS v(id, embedding) "
-                    "WHERE c.id = v.id AND c.embedding IS DISTINCT FROM v.embedding",
-                    (
-                        [chunk_id for chunk_id, _ in batch],
-                        [vector_literal(vector) for _, vector in batch],
-                    ),
-                )
-        if conn is None:
-            target.commit()
+    pool = get_pool()
+    with pool.connection() as conn:
+        store_vectors(conn, [chunk_id for chunk_id, _ in chunks], vectors)
+        conn.commit()

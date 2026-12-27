@@ -415,10 +415,19 @@ def test_reload_keeps_old_rules_until_the_new_have_vectors(db, monkeypatch):
         return {r[0] for r in rows}
 
     seen: list[set[str]] = []
+    open_writes: list[int] = []
     failing = {"on": False}
 
     def vectors(texts, *args, **kwargs):
         seen.append(findable())
+        # Nothing is left open in the database while the vectors are made.
+        open_writes.append(
+            db.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'"
+            ).fetchone()[0]
+        )
+        db.rollback()
         if failing["on"]:
             raise embed.EmbedError("down")
         return [[0.1] * cfg.brain_embed_dims for _ in texts]
@@ -437,5 +446,6 @@ def test_reload_keeps_old_rules_until_the_new_have_vectors(db, monkeypatch):
     failing["on"] = False
     br.run_business_rules_sync(cfg)
     assert seen[-1] == old
+    assert set(open_writes) == {0}
     new = findable()
     assert len(new) == 1 and new != old
