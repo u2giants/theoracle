@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -476,6 +477,52 @@ def test_a_closed_chat_with_nothing_marked_stays_closed(
         (closed,),
     ).fetchone()
     assert now == ("private_paper", False)
+    db.rollback()
+
+
+def test_only_a_cut_from_the_closed_version_can_reopen_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.side_effect = [(1,), ("t", "old")] * 2
+    store = MagicMock()
+    store.download.return_value = json.dumps(_turns(PRIVATE, "Ship it"))
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", lambda: store)
+    before = ingest._sentences(_turns(PRIVATE, "Ship it", PAPER))
+    new_only = before - ingest._sentences(_turns(PRIVATE, "Ship it"))
+    assert ingest._stays_closed(conn, "old", new_only)
+    assert not ingest._stays_closed(conn, "old", before - ingest._sentences(_turns("Ship it")))
+
+
+def test_an_earlier_cut_is_withdrawn_only_if_it_still_holds_private_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = [("partial", True), ("clean", True)]
+    conn.execute.return_value.fetchone.side_effect = [("t", "partial"), ("t", "clean")]
+    store = MagicMock()
+    store.download.side_effect = [
+        json.dumps({"turns": _turns("Ship it", PRIVATE)}), json.dumps({"turns": _turns("Ship it")})
+    ]
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", lambda: store)
+    monkeypatch.setattr(ingest, "thread_source_ids", lambda *_: ["partial", "clean", "new"])
+    withdraw = MagicMock()
+    monkeypatch.setattr(ingest, "retract_or_delete_source_data", withdraw)
+    ingest._withdraw_uncut(conn, "email", "key", "new", ingest._sentences(_turns(PRIVATE)))
+    withdraw.assert_called_once_with(conn, ["partial"], cut_by={"partial": "new"})
+    ingest._withdraw_uncut(conn, "email", "key", None)
+    withdraw.assert_called_with(conn, ["partial", "clean"], cut_by=None)
+
+
+def test_legacy_checks_force_rechecking_without_proving_a_cut(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
+) -> None:
+    key, saved = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    assert not ingest._must_check(db, "teams_chat", key)
+    db.execute("UPDATE cmap.source SET private_checked = true WHERE external_ref = %s", (key,))
+    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
+    assert asked and PRIVATE.encode() not in saved[-1]
+    assert _open_versions(db, key) == 1
     db.rollback()
 
 
