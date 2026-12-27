@@ -25,7 +25,7 @@ from brain.contradictions import (
     question_shown_sql,
 )
 from brain.db import PASSAGE_KIND_SQL, get_pool
-from brain.flow_understanding import load_main_flows
+from brain.flow_understanding import CURRENT_FLOW_SQL, load_main_flows
 from brain.function_assign import entity_counts
 from brain.gaps import load_coverage
 from brain.graph.communities import _split_report_md
@@ -391,16 +391,25 @@ def _function_entities(
     if with_sources and items:
         sources: dict[str, list[dict[str, str]]] = {item["id"]: [] for item in items}
         for row in conn.execute(
-            "SELECT m.entity_id::text, s.id::text, s.title, count(*) AS hits "
-            "FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-            "JOIN cmap.source s ON s.id = ch.source_id "
-            f"WHERE m.entity_id = ANY(%s::uuid[]) AND {vis_sql} "
-            "GROUP BY 1, 2, 3 ORDER BY 1, 4 DESC, s.title",
-            [[item["id"] for item in items], *vis_params],
+            "WITH grouped AS ("
+            "  SELECT m.entity_id::text AS entity_id, s.id::text AS source_id, "
+            "    s.title AS title, count(*) AS hits "
+            "  FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            "  JOIN cmap.source s ON s.id = ch.source_id "
+            f"  WHERE m.entity_id = ANY(%s::uuid[]) AND {vis_sql} "
+            "  GROUP BY m.entity_id, s.id, s.title"
+            "), ranked AS ("
+            "  SELECT entity_id, source_id, title, "
+            "    ROW_NUMBER() OVER ("
+            "      PARTITION BY entity_id ORDER BY hits DESC, title, source_id"
+            "    ) AS rn "
+            "  FROM grouped"
+            ") "
+            "SELECT entity_id, source_id, title FROM ranked "
+            "WHERE rn <= %s ORDER BY entity_id, rn",
+            [[item["id"] for item in items], *vis_params, FUNCTION_SOURCES_PER_ENTITY],
         ).fetchall():
-            bucket = sources[str(row[0])]
-            if len(bucket) < FUNCTION_SOURCES_PER_ENTITY:
-                bucket.append({"id": str(row[1]), "title": str(row[2])})
+            sources[str(row[0])].append({"id": str(row[1]), "title": str(row[2])})
         for item in items:
             item["sources"] = sources[item["id"]]
     return items
@@ -455,9 +464,24 @@ def get_function_detail(
         processes = _function_entities(
             conn, function["id"], ("Process",), True, user.employee_id
         )
-        flow_ids = {
-            f["process_entity_id"]: f["id"] for f in load_main_flows(conn, user.employee_id)
-        }
+        flow_ids: dict[str, str] = {}
+        if processes:
+            candidate_flow_ids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT f.id::text FROM cmap.process_flow f "
+                    f"WHERE f.scope = 'process' AND {CURRENT_FLOW_SQL} "
+                    "AND f.process_entity_id = ANY(%s::uuid[])",
+                    ([process["id"] for process in processes],),
+                ).fetchall()
+            ]
+            if candidate_flow_ids:
+                flow_ids = {
+                    f["process_entity_id"]: f["id"]
+                    for f in load_main_flows(
+                        conn, user.employee_id, flow_ids=candidate_flow_ids
+                    )
+                }
         for process in processes:
             process["flow_id"] = flow_ids.get(process["id"])
         people = _function_entities(

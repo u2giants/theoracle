@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -44,7 +46,7 @@ from brain.api.sources import router as sources_router
 from brain.api.structured import router as structured_router
 from brain.api.worker import router as worker_router
 from brain.config import Settings, get_settings
-from brain.db import check_database
+from brain.db import check_database, page_connections
 from brain.intake.private_talk import money_stop
 from brain.mail_privacy import MailPrivacyMiddleware
 from brain.provider_registry import flush_observations, observation_stats
@@ -55,7 +57,10 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
     # Not after uvicorn.run: uvicorn raises the stop signal again as it returns.
     await asyncio.to_thread(flush_observations)
-    await asyncio.to_thread(ai_cost.flush)
+    # Not the jobs' connections: a stopping process gives them no new work.
+    with page_connections():
+        await asyncio.to_thread(ai_cost.flush)
+    _close_health_graph_clients()
 
 
 _docs = get_settings().brain_api_docs
@@ -102,15 +107,52 @@ app.include_router(process_reality_router)
 app.include_router(worker_router)
 
 
+_health_graph_clients: dict[str, FalkorDB] = {}
+_health_graph_clients_lock = threading.Lock()
+
+
+@functools.lru_cache(maxsize=4)
+def _health_graph_client(url: str) -> FalkorDB:
+    """Return a cached bounded-timeout FalkorDB client for health probes."""
+    client = FalkorDB.from_url(
+        url,
+        socket_timeout=2.0,
+        socket_connect_timeout=2.0,
+        max_connections=8,
+    )
+    with _health_graph_clients_lock:
+        _health_graph_clients[url] = client
+    return client
+
+
+def _close_graph_client(client: Any) -> None:
+    """Best-effort disconnect of a cached FalkorDB health client's pool."""
+    try:
+        conn = getattr(client, "connection", None)
+        pool = getattr(conn, "connection_pool", None)
+        if pool is not None:
+            pool.disconnect()
+        elif hasattr(client, "close"):
+            client.close()
+    except Exception:
+        pass
+
+
+def _close_health_graph_clients() -> None:
+    """Disconnect cached FalkorDB health clients and clear the cache."""
+    with _health_graph_clients_lock:
+        clients = list(_health_graph_clients.values())
+        _health_graph_clients.clear()
+        _health_graph_client.cache_clear()
+    for client in clients:
+        _close_graph_client(client)
+
+
 def check_graph(settings: Settings | None = None) -> bool:
     """Return True when FalkorDB answers a ping within a bounded timeout."""
     cfg = settings if settings is not None else get_settings()
     try:
-        client = FalkorDB.from_url(
-            cfg.falkordb_url,
-            socket_timeout=2.0,
-            socket_connect_timeout=2.0,
-        )
+        client = _health_graph_client(cfg.falkordb_url)
         client.execute_command("PING")
     except Exception:
         return False

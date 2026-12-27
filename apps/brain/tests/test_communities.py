@@ -24,6 +24,7 @@ from test_project import _entity, _mention, _relation, _seed_approval_map
 from test_resolve import _fake as _fake_resolve
 
 from brain import db as db_mod
+from brain import worker
 from brain.config import get_settings
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
@@ -2673,3 +2674,244 @@ def test_a_parent_report_is_shown_which_source_stands_behind_each_finding() -> N
     line = next(line for line in block if "Invoices wait" in line)
     assert invoices in line  # the true citation
     assert samples not in line  # the other finding's source would be a wrong one
+
+
+def _held(db: Any, run_after: str = "now()", state: str = "queued") -> str:
+    """One held topic report and the job that checks it."""
+    row_id = db.execute(
+        "INSERT INTO cmap.community (id, level, entity_ids, graph_version) "
+        "VALUES (gen_random_uuid(), 0, '{}', 1) RETURNING id::text"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.held_report (community_id, report_md, content_hash, incomplete, "
+        "entity_ids, source_ids, closed, replaced) "
+        "VALUES (%s, 'text', 'h', false, '{}', '{}', '{}', '{}')",
+        (row_id,),
+    )
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, run_after) "
+        f"VALUES ('check_held_reports', '{{}}', %s, {run_after})",
+        (state,),
+    )
+    db.commit()
+    return row_id
+
+
+def _sleeps(monkeypatch: pytest.MonkeyPatch, on_sleep: Callable[[], None]) -> list[float]:
+    """Time that passes only while the build sleeps."""
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        on_sleep()
+
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=sleep)
+    monkeypatch.setattr(communities_mod, "time", clock)
+    return slept
+
+
+def _wait(row_ids: list[str]) -> None:
+    with db_mod.get_pool().connection() as conn:
+        communities_mod._wait_for_held(conn, row_ids)
+
+
+def test_the_build_waits_until_its_held_topic_is_checked(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id = _held(db, state="running")
+
+    def check() -> None:
+        if len(slept) == 3:
+            db.execute("DELETE FROM cmap.held_report")
+            db.commit()
+
+    slept = _sleeps(monkeypatch, check)
+    _wait([row_id])
+    assert len(slept) == 3
+
+
+def test_the_build_does_not_wait_for_a_report_that_is_not_its_own(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _held(db)
+    slept = _sleeps(monkeypatch, lambda: None)
+    _wait(["00000000-0000-0000-0000-000000000000"])
+    assert not slept
+
+
+@pytest.mark.parametrize("why", ["put off", "no money", "no job"])
+def test_the_build_does_not_wait_for_a_stopped_check(
+    monkeypatch: pytest.MonkeyPatch, db: Any, why: str
+) -> None:
+    row_id = _held(db, run_after="now() + interval '30 minutes'" if why == "put off" else "now()")
+    if why == "no job":
+        db.execute("DELETE FROM cmap.job")
+        db.commit()
+    if why == "no money":
+        monkeypatch.setattr(
+            communities_mod,
+            "kinds_waiting_for_money",
+            lambda _: (("check_held_reports",), None),
+        )
+    slept = _sleeps(monkeypatch, lambda: None)
+    _wait([row_id])
+    assert not slept
+
+
+def test_the_wait_for_held_reports_ends_after_thirty_minutes(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id = _held(db)
+    slept = _sleeps(monkeypatch, lambda: None)
+    _wait([row_id])
+    assert sum(slept) == 30 * 60
+
+
+def test_the_wait_for_held_reports_ends_at_once_on_a_drain(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id = _held(db, state="running")
+
+    def drain() -> None:
+        db.execute("UPDATE cmap.worker_setting SET draining = true WHERE id")
+        db.commit()
+
+    slept = _sleeps(monkeypatch, drain)
+    _wait([row_id])
+    assert len(slept) == 1
+
+
+def test_departments_are_written_after_the_wait_for_held_topics(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _fake(monkeypatch)
+    _seed_approval_map(db)
+    seen: list[tuple[set[str], int]] = []
+
+    def wait(conn: Any, row_ids: list[str]) -> None:
+        parents = conn.execute(
+            "SELECT count(*) FROM cmap.community WHERE level > 0"
+        ).fetchone()[0]
+        seen.append((set(row_ids), parents))
+
+    monkeypatch.setattr(communities_mod, "_wait_for_held", wait)
+    run_communities(get_settings())
+    topics = {r[0] for r in db.execute("SELECT id::text FROM cmap.community WHERE level = 0")}
+    assert seen == [(topics, 0)]
+
+
+def _two_topic_map(db: Any) -> None:
+    """Two topics, their one department and the company."""
+    entities = _seed_approval_map(db)
+    licensing = _seed_function(db, "licensing", "Licensing")
+    _seed_second_cluster(db)
+    others = [_entity_id(db, name) for name in ("Acme Factory", "Big Box", "Line 7")]
+    for entity_id in [*entities.values(), *others]:
+        _assign_function(db, entity_id, licensing)
+    run_project()
+
+
+def _written_levels(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    _fake(monkeypatch)
+    ask = communities_mod._ask_with_retry
+    scopes: list[str] = []
+
+    def noted(*args: Any) -> Any:
+        scopes.append(args[1])
+        return ask(*args)
+
+    monkeypatch.setattr(communities_mod, "_ask_with_retry", noted)
+    return scopes
+
+
+def _check_stops_at(monkeypatch: pytest.MonkeyPatch, fail_at: int) -> None:
+    """The check answers until its ``fail_at``th call, then cannot be asked."""
+    lock = threading.Lock()
+    calls: list[int] = []
+
+    def asked(texts: list[str], **kwargs: Any) -> set[int] | None:
+        with lock:
+            calls.append(1)
+            return None if len(calls) >= fail_at else set()
+
+    monkeypatch.setattr(report_check, "private_texts", asked)
+
+
+def _per_level(scopes: list[str]) -> tuple[int, ...]:
+    levels = (communities_mod.SCOPE_L0, communities_mod.SCOPE_L1, communities_mod.SCOPE_L2)
+    return tuple(scopes.count(scope) for scope in levels)
+
+
+def _stored_per_level(db: Any) -> tuple[int, ...]:
+    counts = dict(
+        db.execute(
+            "SELECT level, count(*) FROM cmap.community WHERE report_md IS NOT NULL "
+            "GROUP BY level"
+        ).fetchall()
+    )
+    db.commit()
+    return tuple(counts.get(level, 0) for level in (0, 1, 2))
+
+
+@pytest.mark.parametrize(
+    "fail_at, written, stored",
+    [
+        (1, (0, 0, 0), (0, 0, 0)),  # before the topics
+        (3, (2, 0, 0), (1, 0, 0)),  # inside their batch: what passed is stored
+        (4, (2, 0, 0), (2, 0, 0)),  # before the department
+        (5, (2, 1, 0), (2, 0, 0)),  # on the department
+        (6, (2, 1, 0), (2, 1, 0)),  # before the company
+        (7, (2, 1, 1), (2, 1, 0)),  # on the company
+    ],
+)
+def test_a_build_stops_writing_when_the_check_cannot_be_asked(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+    fail_at: int,
+    written: tuple[int, ...],
+    stored: tuple[int, ...],
+) -> None:
+    """#1921: nothing is shown unchecked, and a retry pays only for what is missing."""
+    _two_topic_map(db)
+    scopes = _written_levels(monkeypatch)
+    _check_stops_at(monkeypatch, fail_at)
+    job = {"id": None, "payload": {}}
+    with pytest.raises(report_check.CheckUnavailableError):
+        communities_mod.handle_communities(job)
+    assert _per_level(scopes) == written
+    assert _stored_per_level(db) == stored
+
+    scopes.clear()
+    monkeypatch.setattr(report_check, "private_texts", lambda texts, **kw: set())
+    stats = run_communities()
+
+    assert _per_level(scopes) == (2 - stored[0], 1 - stored[1], 1)
+    assert stats["reports_not_asked"] == stats["reports_refused_private"] == 0
+    assert _stored_per_level(db) == (2, 1, 1)
+
+
+def test_a_build_waiting_for_the_check_uses_no_try(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_topic_map(db)
+    _fake(monkeypatch)
+    _check_stops_at(monkeypatch, 1)
+    db.execute("DELETE FROM cmap.job")
+    db.execute("INSERT INTO cmap.job (kind, payload) VALUES ('communities', '{}')")
+    db.commit()
+    job = worker.claim_next_job()
+    assert job is not None
+
+    with pytest.raises(report_check.CheckUnavailableError) as stopped:
+        communities_mod.handle_communities(job)
+    worker.record_result(
+        job["id"], str(stopped.value), billing_wait=worker._is_billing_error(stopped.value)
+    )
+
+    state, attempts, wait = db.execute(
+        "SELECT state, attempts, extract(epoch FROM run_after - now())::float "
+        "FROM cmap.job WHERE id = %s",
+        (job["id"],),
+    ).fetchone()
+    assert (state, attempts) == ("queued", 0)
+    assert 0 < wait <= 30 * 60

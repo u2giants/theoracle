@@ -23,8 +23,10 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from typing import Any
 from uuid import UUID
@@ -149,6 +151,93 @@ _KNOWN = (
     "WITH known AS (SELECT cursor->'clickup_spaces' AS spaces "
     "FROM cmap.connector_state WHERE origin = 'clickup') "
 )
+_RIGHTS_AND_SPACES_SQL = (
+    "SELECT r.version, c.cursor->'clickup_spaces' "
+    "FROM cmap.rights_version r "
+    "LEFT JOIN cmap.connector_state c ON c.origin = 'clickup' "
+    "WHERE r.id = 1"
+)
+_SOURCE_CHECK_SQL = (
+    f"{_KNOWN}SELECT s.id::text, s.origin, COALESCE({_WITHHELD}, false) "
+    "FROM cmap.source s WHERE s.id = ANY(%s::uuid[])"
+)
+_CHUNK_CHECK_SQL = (
+    f"{_KNOWN}SELECT c.source_id::text, c.id::text, s.origin "
+    "FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+    f"WHERE c.id = ANY(%s::uuid[]) AND {_WITHHELD}"
+)
+_CACHE_MAXSIZE = 100_000
+
+
+class _WithheldCache:
+    """Thread-safe bounded LRU of UUIDs proven absent from ``cmap.source``.
+
+    Existing sources are never negative-cached because paths such as
+    ``visibility.upsert_provider_source`` and ClickUp parent links can change a
+    source's withholding status without bumping ``rights_version`` or
+    ``clickup_spaces``. Any stamp change clears the cache atomically.
+    """
+
+    def __init__(self, maxsize: int = _CACHE_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._lock = threading.Lock()
+        self._stamp: tuple[int, str] | None = None
+        self._absent: OrderedDict[str, None] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._stamp = None
+            self._absent.clear()
+
+    def partition(self, stamp: tuple[int, str], ids: list[str]) -> list[str]:
+        """Return ``ids`` not yet proven absent at ``stamp``; clear on drift."""
+        with self._lock:
+            if self._stamp != stamp:
+                self._stamp = stamp
+                self._absent.clear()
+                return list(ids)
+            misses: list[str] = []
+            for uid in ids:
+                if uid in self._absent:
+                    self._absent.move_to_end(uid)
+                else:
+                    misses.append(uid)
+            return misses
+
+    def record_absent(self, stamp: tuple[int, str], ids: Iterable[str]) -> None:
+        """Remember ``ids`` proven absent from ``cmap.source`` at ``stamp``."""
+        with self._lock:
+            if self._stamp != stamp:
+                return
+            for uid in ids:
+                if uid in self._absent:
+                    self._absent.move_to_end(uid)
+                else:
+                    self._absent[uid] = None
+                    if len(self._absent) > self._maxsize:
+                        self._absent.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._absent)
+
+
+_withheld_cache = _WithheldCache()
+
+
+def clear_withheld_cache() -> None:
+    """Drop cached non-source UUID lookups (for test isolation)."""
+    _withheld_cache.clear()
+
+
+def _rights_and_spaces_stamp(conn: Any) -> tuple[int, str]:
+    row = conn.execute(_RIGHTS_AND_SPACES_SQL, ()).fetchone()
+    if row is None:
+        raise RuntimeError("rights version missing")
+    spaces_key = json.dumps(row[1], sort_keys=True, separators=(",", ":"))
+    return int(row[0]), spaces_key
+
+
 # For a query on ``cmap.source s`` that matches titles: a hidden title must not
 # be found by guessing it either.
 TITLE_SHOWN_SQL = f"NOT EXISTS ({_KNOWN}SELECT 1 WHERE {_WITHHELD})"
@@ -183,21 +272,34 @@ def withheld_ids(
     chk = [c for c in chunks if _is_uuid(c)]
     if not src and not chk:
         return {}, {}
+    withheld_src: dict[str, str] = {}
+    withheld_chk: dict[str, str] = {}
     # Typed uuid arrays keep both lookups on their primary-key indexes, but only
     # while they are short: from about 2,000 ids the database reads every email,
     # Teams and ClickUp source instead, which took minutes (#2080).
-    rows: list[Any] = []
-    for start in range(0, max(len(src), len(chk)), _ID_BATCH):
-        part = slice(start, start + _ID_BATCH)
-        rows += conn.execute(
-            f"{_KNOWN}SELECT s.id::text, NULL, s.origin FROM cmap.source s "
-            f"WHERE s.id = ANY(%s::uuid[]) AND {_WITHHELD} "
-            "UNION ALL SELECT c.source_id::text, c.id::text, s.origin FROM cmap.chunk c "
-            "JOIN cmap.source s ON s.id = c.source_id WHERE c.id = ANY(%s::uuid[]) "
-            f"AND {_WITHHELD}",
-            (src[part], chk[part]),
-        ).fetchall()
-    return {r[0]: r[2] for r in rows}, {r[1]: r[2] for r in rows if r[1]}
+    if src:
+        stamp = _rights_and_spaces_stamp(conn)
+        src_misses = _withheld_cache.partition(stamp, src)
+        for start in range(0, len(src_misses), _ID_BATCH):
+            batch = src_misses[start : start + _ID_BATCH]
+            seen: set[str] = set()
+            for sid, origin, is_withheld in conn.execute(
+                _SOURCE_CHECK_SQL, (batch,)
+            ).fetchall():
+                seen.add(sid)
+                if is_withheld:
+                    withheld_src[sid] = origin
+            # Cache only UUIDs absent from cmap.source so existing sources that
+            # change visibility without bumping rights_version are rechecked.
+            absent = [uid for uid in batch if str(UUID(uid)) not in seen]
+            if absent:
+                _withheld_cache.record_absent(stamp, absent)
+    for start in range(0, len(chk), _ID_BATCH):
+        batch = chk[start : start + _ID_BATCH]
+        for sid, cid, origin in conn.execute(_CHUNK_CHECK_SQL, (batch,)).fetchall():
+            withheld_src[sid] = origin
+            withheld_chk[cid] = origin
+    return withheld_src, withheld_chk
 
 
 def _redact(node: Any, mail_src: dict[str, str], mail_chunks: dict[str, str]) -> Any:
@@ -403,7 +505,8 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
                     moved_to,
                     say=NOT_SHOWN,
                 )
-            body = json.dumps(payload).encode("utf-8")
+            if payload is not parsed:
+                body = json.dumps(payload).encode("utf-8")
         except Exception as exc:  # noqa: BLE001 - never leak raw mail on a failed check
             return unavailable("the privacy check failed (%s)", type(exc).__name__)
         return Response(body, status_code=response.status_code, headers=headers)

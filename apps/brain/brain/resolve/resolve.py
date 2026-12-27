@@ -57,6 +57,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from brain import embed as embed_mod
+from brain import entity_vector
 from brain.config import Settings, get_settings
 from brain.corrections import (
     Corrections,
@@ -518,6 +519,31 @@ def _ranked_sources(conn: psycopg.Connection) -> list[tuple[int, str]]:
 KNOWN_LINK_BATCH = 500
 
 
+def _merged_elsewhere(corrections: Corrections, linked: dict[str, str]) -> set[str]:
+    """The names among ``linked`` (name key -> entity) that a merge correction
+    speaks about, unless every name it merges them with leads to that same entity."""
+    partners = {key: corrections.merge_partners(key) for key in linked}
+    wanted = [key.rpartition("|") for key in sorted(set().union(*partners.values()))]
+    if not wanted:
+        return set()
+    with get_pool().connection() as conn:
+        entity_of = {
+            mention_key(str(name), str(etype)): str(eid)
+            for etype, name, eid in conn.execute(
+                "SELECT a.entity_type, a.normalized_name, a.entity_id::text "
+                "FROM unnest(%s::text[], %s::text[]) AS q(name, entity_type) "
+                "JOIN cmap.entity_alias a ON a.entity_type = q.entity_type "
+                "AND a.normalized_name = q.name",
+                ([w[0] for w in wanted], [w[2] for w in wanted]),
+            ).fetchall()
+        }
+    return {
+        key
+        for key, others in partners.items()
+        if any(entity_of.get(other) != linked[key] for other in others)
+    }
+
+
 def _commit_known(
     rows: list[Any],
     corrections: Corrections,
@@ -527,22 +553,54 @@ def _commit_known(
     """Link (mention id, type, surface, name, entity) rows, ``KNOWN_LINK_BATCH``
     per commit.
 
-    Names a correction speaks about are left to the batch.
+    Names a correction speaks about are left to the batch, except merged names
+    that already lead to one entity: the batch would link them the same way.
     """
+    elsewhere = _merged_elsewhere(
+        corrections,
+        {mention_key(name, etype): eid for _, etype, _, name, eid in rows if name},
+    )
     known = [
         (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
         for mid, etype, surface, name, eid in rows
         if name
-        and corrections.merge_partner(key := mention_key(name, etype)) is None
+        and (key := mention_key(name, etype)) not in elsewhere
         and not corrections.has_blocking_pair(key)
     ]
-    index = ResolveIndex()  # only collects what is linked here
     for first in range(0, len(known), KNOWN_LINK_BATCH):
         pause_job_thread()  # nothing is locked between commits
         _commit_wave(
             known[first : first + KNOWN_LINK_BATCH], [], [], {},
-            index, vec_cache, corrections, set(), found,
+            ResolveIndex(), vec_cache, corrections, set(), found,
         )
+
+
+def _corrected_names(corrections: Corrections) -> set[tuple[str, str]]:
+    """Both sides of a merge, split or rejection need ordinary matching."""
+    return {
+        (etype, name)
+        for pair in corrections.pairs
+        for key in pair
+        for name, _, etype in [key.rpartition("|")]
+        if name and etype
+    }
+
+
+def _resume_corrected_names(conn: psycopg.Connection, corrections: Corrections) -> None:
+    names = sorted(_corrected_names(corrections))
+    if not names:
+        return
+    resumed = conn.execute(
+        "UPDATE cmap.mention m SET waits_since = NULL "
+        "FROM unnest(%s::text[], %s::text[]) AS q(entity_type, name), "
+        "cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE m.entity_type = q.entity_type AND m.normalized_name = q.name "
+        f"AND m.chunk_id = c.id AND {MENTION_WAITS} AND {SOURCE_OPEN}",
+        ([t for t, _ in names], [n for _, n in names]),
+    )
+    if resumed.rowcount:
+        # A newly due mention may be behind the batch's saved source.
+        _walk_after.clear()
 
 
 def _link_waiting_names(
@@ -573,8 +631,8 @@ def _link_known_names(
 
     On 2026-12-25 that was 70% of 6.6 million waiting mentions. It is the rule a
     batch applies first (``alias``), without a model call or an entity index, so
-    they need not wait for 5,000 at a time. Names a correction speaks about are
-    left to the batch.
+    they need not wait for 5,000 at a time. ``_commit_known`` says which names a
+    correction speaks about are left to the batch.
     """
     with get_pool().connection() as conn:
         sources = _ranked_sources(conn)
@@ -593,16 +651,14 @@ def _link_known_names(
                     "m.normalized_name, a.entity_id::text "
                     "FROM cmap.chunk c JOIN cmap.mention m "
                     f"ON m.chunk_id = c.id AND {MENTION_DUE} "
-                    "LEFT JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
+                    "JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
                     "AND a.normalized_name = m.normalized_name "
                     "WHERE c.source_id = ANY(%s::uuid[])",
                     ([sid for _, sid in page],),
                 ).fetchall()
-            known = [row for row in rows if row[4] is not None]
-            _commit_known(known, corrections, vec_cache, found)
-            unknown = [(row[0], row[1], row[3]) for row in rows if row[4] is None]
-            aside = set_rare_aside(unknown)
-            stats["set_aside"] = stats.get("set_aside", 0) + len(aside)
+            # Only the ordinary batch checks corrections, prior mentions and
+            # spelling variants before deciding which unknown names can wait.
+            _commit_known(rows, corrections, vec_cache, found)
             start += UNRESOLVED_PAGE_SOURCES
             _save_known_after(page[-1])
         if start >= len(sources):
@@ -882,17 +938,49 @@ def _shortlist(
         ).fetchall()
     if not mention.has_embedding:
         return []
-    # The mention's vector is a scalar subquery so the entity embedding index
-    # can order the scan (a joined column cannot); the iterative scan may
-    # return rows slightly out of order, so they are re-sorted.
+    row = conn.execute(
+        "SELECT embedding::text FROM cmap.mention WHERE id = %s",
+        (mention.id,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        return []
+    vec = str(row[0])
+    # Two-stage lookup matching answer._select_entities (#2665): shortlist with
+    # the compact binary-quantized HNSW index (sql/089), then rerank exact
+    # cosine distance via cmap.entity_vector (sql/158) once ready.
+    candidate_limit = max(SHORTLIST_K * 8, 64)
+    conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+    conn.execute(f"SET LOCAL hnsw.ef_search = {candidate_limit}")
+    candidate_ids = [
+        r[0]
+        for r in conn.execute(
+            "SELECT e.id FROM cmap.entity e "
+            "WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
+            "ORDER BY binary_quantize(e.embedding)::bit(1024) "
+            "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
+            (mention.entity_type, vec, candidate_limit),
+        ).fetchall()
+    ]
+    if not candidate_ids:
+        return []
+    if entity_vector.ready(conn):
+        return conn.execute(
+            "WITH near AS MATERIALIZED ("
+            "SELECT ev.entity_id AS id, ev.embedding <=> %s::halfvec(1024) AS distance "
+            "FROM cmap.entity_vector ev WHERE ev.entity_id = ANY(%s::uuid[]) "
+            "ORDER BY distance LIMIT %s"
+            ") SELECT e.id, e.canonical_name, e.description "
+            "FROM near JOIN cmap.entity e ON e.id = near.id ORDER BY near.distance",
+            (vec, candidate_ids, SHORTLIST_K),
+        ).fetchall()
     return conn.execute(
         "WITH near AS MATERIALIZED ("
         "SELECT e.id, e.canonical_name, e.description, "
-        "e.embedding <=> (SELECT embedding FROM cmap.mention WHERE id = %s) AS distance "
-        "FROM cmap.entity e WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
+        "e.embedding <=> %s::vector AS distance "
+        "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
         "ORDER BY distance LIMIT %s"
         ") SELECT id, canonical_name, description FROM near ORDER BY distance",
-        (mention.id, mention.entity_type, SHORTLIST_K),
+        (vec, candidate_ids, SHORTLIST_K),
     ).fetchall()
 
 
@@ -1997,8 +2085,13 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                 stats,
             )
 
+        corrected = _corrected_names(corrections)
         aside = set_rare_aside(
-            [(m.id, m.entity_type, m.normalized_name) for m in remaining]
+            [
+                (m.id, m.entity_type, m.normalized_name)
+                for m in remaining
+                if (m.entity_type, m.normalized_name) not in corrected
+            ]
         )
         stats["set_aside"] = stats.get("set_aside", 0) + len(aside)
         remaining = [m for m in remaining if m.id not in aside]
@@ -2469,6 +2562,7 @@ def run_resolve(
     stats: dict[str, int] = {}
     with get_pool().connection() as conn:
         corrections = load_corrections(conn)
+        _resume_corrected_names(conn, corrections)
     vec_cache = get_entity_vector_cache(cfg)
     walked = dict(_walk_after)
     # A walk a restart cut short goes on first: a batch can take longer than the
@@ -2504,9 +2598,11 @@ def run_resolve(
             _link_known_names(corrections, vec_cache, stats)
             logger.info("resolve: the model failed; stats=%s", stats)
         raise
-    stats["more_pending"] = int(loaded >= RESOLVE_BATCH_MENTIONS)
-    if stats["more_pending"] and not walk_open:
+    full_batch = loaded >= RESOLVE_BATCH_MENTIONS
+    if not walk_open and (full_batch or _known_after):
         _link_known_names(corrections, vec_cache, stats)
+    # Finish a timed-out walk even when the last batch was short.
+    stats["more_pending"] = int(full_batch or bool(_known_after))
     if rare_names_may_wait():
         _link_waiting_names(corrections, vec_cache, stats)
     try:

@@ -81,6 +81,7 @@ from brain.graph.project import (
 )
 from brain.intake import report_check
 from brain.lang import detect_language, looks_english
+from brain.llm import kinds_waiting_for_money
 from brain.mail_privacy import withheld_ids
 from brain.own_words import SourceTexts, Texts, folded, reword
 from brain.questions import pause_job_thread
@@ -119,6 +120,11 @@ REPORT_WORKERS = 32
 # A report whose sources are locked is asked for this often, this far apart.
 LOCK_TRIES = 3
 LOCK_RETRY_SECONDS = 30
+# #1921: a private cut takes a report off view until it is asked about the cut
+# lines. Departments are written after a wait for this build's own, this long
+# at most.
+HELD_WAIT_SECONDS = 30 * 60
+HELD_POLL_SECONDS = 5
 L0_ASK_CHUNK = 64
 # Per-job frontier budget planning. Production showed about six calls per
 # level-0 report (context summaries, the report, retries, question rewrite and
@@ -1954,7 +1960,8 @@ def _kept_out(
 
     A finding or open question that fails is left out. A report whose title or
     summary fails is written once more by ``again``; failing that, it is not
-    stored.
+    stored. One that could not be asked is not stored either, and is counted
+    apart: the caller then ends the build with ``_wait_for_check``.
     """
     with ThreadPoolExecutor(8) as pool:
         stands = list(
@@ -1964,13 +1971,26 @@ def _kept_out(
     for index, (report, stood) in enumerate(zip(reports, stands, strict=True)):
         if report is not None and stood is False:
             report = again(index)
-            stood = None if report is None else report_check.scrub(report)
+            stood = False if report is None else report_check.scrub(report)
             stats["reports_rewritten_private"] += 1
         if reports[index] is not None and stood is not True:
-            stats["reports_refused_private"] += 1
+            stats["reports_not_asked" if stood is None else "reports_refused_private"] += 1
             report = None
         out.append(report)
     return out
+
+
+def _wait_for_check(stats: dict[str, Any]) -> None:
+    """End the build here. The job waits and is claimed again; what is stored
+    stays and is reused (#1921)."""
+    logger.warning(
+        "communities: the report check cannot be asked; %d written reports not stored, "
+        "%d refused, %d stored; the build waits",
+        stats["reports_not_asked"],
+        stats["reports_refused_private"],
+        stats["reports"],
+    )
+    raise report_check.CheckUnavailableError("the report check cannot be asked; the build waits")
 
 
 def _count_texts(
@@ -3286,6 +3306,32 @@ def _repair_reports(conn: psycopg.Connection) -> None:
     compose_fallbacks(conn)
 
 
+def _wait_for_held(conn: psycopg.Connection, row_ids: list[str]) -> None:
+    """Wait while one of these topic reports is held and the check can run.
+
+    Ends at once on a drain, and never starts when the check is stopped: no job
+    that can be claimed now, or no money for it.
+    """
+    started = time.monotonic()
+    while True:
+        money = "check_held_reports" not in kinds_waiting_for_money(get_settings())[0]
+        row = conn.execute(
+            "SELECT count(*) FROM cmap.held_report "
+            "WHERE community_id = ANY(%s::uuid[]) "
+            "AND EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'check_held_reports' "
+            "AND (state = 'running' OR (state = 'queued' AND run_after <= now() AND %s))) "
+            "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false)",
+            (row_ids, money),
+        ).fetchone()
+        conn.commit()  # nothing stays open while asleep
+        waited = time.monotonic() - started
+        if not row[0] or waited >= HELD_WAIT_SECONDS:
+            break
+        time.sleep(HELD_POLL_SECONDS)
+    if waited:
+        logger.info("communities: waited %.0f s for held reports, %d left", waited, row[0])
+
+
 def run_communities(  # noqa: C901 - over the limit before the check existed
     settings: Settings | None = None, *, build_since: str | None = None
 ) -> dict[str, Any]:
@@ -3318,6 +3364,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         "topics_left_closed": 0,
         "reports_rewritten_private": 0,
         "reports_refused_private": 0,
+        "reports_not_asked": 0,
         "open_questions": 0,
         "open_questions_retired": 0,
         "cluster_ids_reused": 0,
@@ -3740,6 +3787,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 break
             before_step()
+            if not report_check.can_ask():
+                _wait_for_check(stats)
             chunk = ask_items[start : start + size]
             chunk_eids = sorted(
                 {eid for cluster in chunk for eid in cluster["member_ids"]}
@@ -3949,12 +3998,15 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 start,
                 total_ask,
             )
+            if stats["reports_not_asked"]:
+                _wait_for_check(stats)
 
         stats["l0_remaining"] = total_ask - stats["l0_completed"]
 
         # Level 1: one report per function; the row id IS the function's id,
         # so it is stable for ever and references survive regeneration.
         function_groups: dict[str, list[dict[str, Any]]] = {}
+        _wait_for_held(conn, [c["row_id"] for c in clusters if c["row_id"]])
         before_step()
         shown = _with_text(conn, [c["row_id"] for c in clusters if c["row_id"]])
         for cluster in clusters:
@@ -4104,6 +4156,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     conn.commit()
                 continue
             l1_aliases: dict[str, str] = {}
+            if not report_check.can_ask():
+                _wait_for_check(stats)
             context, context_incomplete = _context_reports(
                 available,
                 frontier,
@@ -4126,6 +4180,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
 
             report = write("")
             report = _kept_out([report], lambda _: write(NOTHING_PRIVATE), stats)[0]
+            if stats["reports_not_asked"]:
+                _wait_for_check(stats)
             if report is None:
                 stats["reports_failed"] += 1
                 if existing:
@@ -4339,6 +4395,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     conn.commit()
             else:
                 l2_aliases: dict[str, str] = {}
+                if not report_check.can_ask():
+                    _wait_for_check(stats)
                 company_context, context_incomplete = _context_reports(
                     company_inputs,
                     frontier,
@@ -4365,6 +4423,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     lambda _: write_company(f"{COMPANY_EXTRA}\n{NOTHING_PRIVATE}"),
                     stats,
                 )[0]
+                if stats["reports_not_asked"]:
+                    _wait_for_check(stats)
                 if company is not None:
                     company["handoffs"] = matrix_lines
                 def company_fallback(row_id: str | None) -> str | None:

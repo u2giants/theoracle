@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -9,8 +10,9 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from brain import reembed
+from brain import questions, reembed
 from brain.config import get_settings
+from brain.graph import project as project_mod
 from brain.resolve import parties, resolve, vector_files
 from brain.resolve.index import EntityVectorCache, ResolveIndex, get_entity_vector_cache
 from brain.resolve.vector_files import VectorFiles
@@ -82,6 +84,34 @@ def test_an_item_withdrawn_between_the_two_reads_keeps_no_text() -> None:
     db.withdrawn = {"a"}
     assert parties.gather(db) == {}
     assert parties._SCANNED == {}
+
+
+def test_the_scan_and_a_load_finish_while_questions_never_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1920: they step aside for questions, and questions without end cannot starve them."""
+    parties._SCANNED.clear()
+    monkeypatch.setattr(questions, "MAX_HOLD_S", 1.0)
+    monkeypatch.setattr(questions, "PAUSE_STEP_S", 0.05)
+    monkeypatch.setattr(project_mod, "LOAD_MAX_PAUSE_S", 0.5)
+    db = _Items()
+    db.items = {str(n): ("1", "one@x.example", "words") for n in range(3 * parties.SCAN_BATCH)}
+    done: list[float] = []
+
+    def job() -> None:
+        copier = project_mod._Copier(None, 1)  # type: ignore[arg-type]
+        for _ in range(50):
+            copier.pause()
+        assert copier.paused < 1.0  # one load waits its limit once, not per step
+        done.append(parties.gather(db)["email:one@x.example"].sent)
+
+    thread = threading.Thread(target=job, name="brain-worker-test", daemon=True)
+    with questions.answering():
+        thread.start()
+        thread.join(timeout=20)
+
+    assert done == [3 * parties.SCAN_BATCH]
+    parties._SCANNED.clear()
 
 
 class _Vectors:

@@ -133,9 +133,9 @@ def list_recommendations(
             "FROM cmap.recommendation r LEFT JOIN cmap.community c ON c.id = r.community_id "
             f"LEFT JOIN cmap.insight i ON i.id = r.insight_id AND {insight_sql} "
             f"WHERE r.status <> 'rejected' AND {card_sql} "
-            # A merged card stands in while the one that covers it is hidden.
+            # A merged card may stand in for a hidden card unless it was rejected.
             "AND NOT EXISTS (SELECT 1 FROM cmap.recommendation kept "
-            f"WHERE kept.id = r.merged_into AND {kept_sql})",
+            f"WHERE kept.id = r.merged_into AND (kept.status = 'rejected' OR {kept_sql}))",
             [*insight_params, *card_params, *kept_params],
         ).fetchall()
         history, checks = _follow_up(conn)

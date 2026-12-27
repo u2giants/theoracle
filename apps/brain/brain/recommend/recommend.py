@@ -468,6 +468,7 @@ def _link(
     insight_id: str | None,
     source_ids: list[str],
     metric_id: str | None = None,
+    finding: str | None = None,
 ) -> bool:
     """Add a finding's evidence to its card and tie the card to the weak point.
 
@@ -478,14 +479,16 @@ def _link(
     updated = conn.execute(
         "UPDATE cmap.recommendation SET source_ids = ARRAY("
         "SELECT DISTINCT s FROM unnest(source_ids || %s::uuid[]) s ORDER BY s), "
+        "finding_keys = ARRAY(SELECT DISTINCT k FROM unnest(array_append("
+        "finding_keys, cmap.passage_key(lower(btrim(%s))))) k WHERE k IS NOT NULL), "
         "metric_id = COALESCE(metric_id, %s) WHERE id = %s RETURNING merged_into::text",
-        (source_ids, metric_id, rec_id),
+        (source_ids, finding, metric_id, rec_id),
     ).fetchone()
     if updated is None:
         return False
     if updated[0]:
         # A duplicate can match the old wording even after a merge.
-        _link(conn, updated[0], None, source_ids, metric_id)
+        _link(conn, updated[0], None, source_ids, metric_id, finding)
         return False
     if insight_id is None:
         return False
@@ -512,7 +515,7 @@ def _link(
     ).fetchone()
     if merged is None:
         return False
-    _link(conn, holder[0], None, merged[0], metric_id)
+    _link(conn, holder[0], None, merged[0], metric_id, finding)
     return True
 
 
@@ -537,18 +540,18 @@ def _store(
 
 
 def _already_decided(
-    conn: psycopg.Connection, community_id: str, source_ids: list[str]
+    conn: psycopg.Connection, community_id: str, text: str
 ) -> bool:
-    """A hidden card somebody decided on already covers this finding.
-
-    Its words may not be compared, so the area and the sources are: after a
-    withdrawal the same finding comes back from what is left of them.
-    """
+    """Match a hidden decision by stored keys without reading its words."""
+    if not text.strip():
+        return False
     shown_sql, _ = card_shown_sql("r")
     row = conn.execute(
         "SELECT 1 FROM cmap.recommendation r WHERE r.community_id = %s "
-        f"AND r.status <> 'proposed' AND r.source_ids @> %s::uuid[] AND NOT {shown_sql} LIMIT 1",
-        (community_id, source_ids),
+        f"AND r.status <> 'proposed' AND NOT {shown_sql} "
+        "AND cmap.passage_key(lower(btrim(%s))) = ANY(array_append(r.finding_keys, "
+        "r.problem_key)) LIMIT 1",
+        (community_id, text),
     ).fetchone()
     return row is not None
 
@@ -604,23 +607,21 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
     stats["candidates"] = len(candidates)
     existing_vectors = embed_texts(existing_problems, cfg) if existing_problems else []
     for candidate in candidates:
+        finding = str(candidate["finding"].get("text") or "")
         with pool.connection() as conn:
             titles = _titles(conn, candidate["source_ids"])
             if len(titles) != len(candidate["source_ids"]):
                 continue
-            if _already_decided(conn, candidate["community_id"], candidate["source_ids"]):
+            if _already_decided(conn, candidate["community_id"], finding):
                 stats["duplicates"] += 1
                 continue
             quotes = _quotes(conn, candidate)
             insights = _insights(conn, candidate["source_ids"])
-        evidence = [str(candidate["finding"].get("text") or "")]
+        evidence = [finding]
         evidence.extend(item["quote"] for item in quotes)
         try:
             prompt = (
-                template.replace(
-                    "{{framing}}",
-                    framing_block(str(candidate["finding"].get("text") or "")),
-                )
+                template.replace("{{framing}}", framing_block(finding))
                 .replace("{{context}}", _context(candidate, quotes, titles, frontier))
                 .replace("{{existing_problems}}", _existing_block(existing_problems))
                 .replace("{{metrics}}", _existing_block(_metric_lines(metrics)))
@@ -643,7 +644,12 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             stats["duplicates"] += 1
             with pool.connection() as conn:
                 stats["merged"] += _link(
-                    conn, existing_ids[known - 1], insight_id, candidate["source_ids"], metric_id
+                    conn,
+                    existing_ids[known - 1],
+                    insight_id,
+                    candidate["source_ids"],
+                    metric_id,
+                    finding,
                 )
                 conn.commit()
             continue
@@ -668,13 +674,17 @@ def run_recommend(settings: Settings | None = None) -> dict[str, Any]:
             None,
         )
         with pool.connection() as conn:
+            # Legacy cards have no finding key. The generated problem may still match.
+            if same is None and _already_decided(conn, candidate["community_id"], rec["problem"]):
+                stats["duplicates"] += 1
+                continue
             rec_id = (
                 _store(conn, candidate["community_id"], rec, candidate["source_ids"])
                 if same is None
                 else existing_ids[same]
             )
             stats["merged"] += _link(
-                conn, rec_id, insight_id, candidate["source_ids"], metric_id
+                conn, rec_id, insight_id, candidate["source_ids"], metric_id, finding
             )
             conn.commit()
         if same is not None:

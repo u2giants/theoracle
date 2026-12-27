@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any
 from uuid import UUID
@@ -19,7 +20,16 @@ from brain.config import get_settings
 from brain.consultant import handle_consultant_refresh, maybe_queue_consultant_refresh
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
-from brain.db import INTAKE_LANE, MAIN_LANE, current_lane, get_pool, insert_job
+from brain.db import (
+    INTAKE_LANE,
+    MAIN_LANE,
+    current_lane,
+    get_pool,
+    insert_job,
+    job_run,
+    page_connections,
+    stopping,
+)
 from brain.directory_sync import handle_directory_sync, maybe_queue_directory_sync
 from brain.eval.a1_graph_capture import handle_a1_graph_capture
 from brain.eval.audit_questions import handle_audit_question_candidates
@@ -88,6 +98,7 @@ from brain.read.state import SKIPPED_SUPERSEDED, lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
 from brain.resolve.parties import handle_party_sync, maybe_queue_party_sync
+from brain.resolve.repair_write import forget_old_repairs
 from brain.resolve.resolve import handle_resolve
 
 logger = logging.getLogger(__name__)
@@ -924,6 +935,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("usage learning scheduling", maybe_queue_curate_learnings),
         ("teams intake sweep", close_stale_threads),
         ("interview conversation sweep", conversation_mod.sweep_conversations),
+        ("name repair undo expiry", forget_old_repairs),
         ("passage signature caching", keep_signatures_cached),
     )
     for label, fn in steps:
@@ -1080,7 +1092,8 @@ def run_worker(
             progress = None
             token = current_lane.set(lane)
             try:
-                progress = run_handler(job)
+                with job_run() as cut:
+                    progress = run_handler(job)
             except Exception as exc:
                 logger.exception("job %s failed", job["id"])
                 error = str(exc)
@@ -1089,10 +1102,17 @@ def run_worker(
                 billing_wait = _is_billing_error(exc)
             finally:
                 current_lane.reset(token)
-            state = record_result(
-                job["id"], error, progress, non_retryable=non_retryable,
-                pool_wait=pool_wait, billing_wait=billing_wait,
-            )
+            if stopping() and (error is not None or cut()):
+                # Left 'running', as a killed job is: the next start's sweep
+                # puts it back, and no failure is counted (#1920).
+                logger.info("job %s left for the next start", job["id"])
+                continue
+            # A job that finished is recorded, also while stopping (#1920).
+            with page_connections() if stopping() else nullcontext():
+                state = record_result(
+                    job["id"], error, progress, non_retryable=non_retryable,
+                    pool_wait=pool_wait, billing_wait=billing_wait,
+                )
             if error is not None:
                 after_job_failed(job, state)
     finally:

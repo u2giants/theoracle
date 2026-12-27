@@ -107,3 +107,44 @@ def test_timeout_repair_indexes_are_concurrent_and_build(db):
                 "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = %s",
                 (index_name,),
             ).fetchone() == (True,)
+
+
+def test_drop_index_concurrently_runs_autocommit(db, tmp_path):
+    """Multi-statement DROP INDEX CONCURRENTLY runs outside a transaction."""
+    from brain import migrate as migrate_mod
+
+    with get_pool().connection() as conn:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS _test_drop_concurrent_a ON cmap.entity (entity_type)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS _test_drop_concurrent_b ON cmap.entity (canonical_name)"
+        )
+        conn.commit()
+
+    sql = tmp_path / "167_drop_test.sql"
+    sql.write_text(
+        "-- comment; with semicolon\n"
+        "DROP INDEX CONCURRENTLY IF EXISTS cmap._test_drop_concurrent_a;\n"
+        "DROP INDEX CONCURRENTLY IF EXISTS cmap._test_drop_concurrent_b;\n",
+        encoding="utf-8",
+    )
+    assert migrate_mod.is_concurrent_index(sql)
+    assert migrate_mod.is_concurrent_index(
+        migrate_mod.SQL_DIR / "167_retire_redundant_indexes.sql"
+    )
+
+    applied: list[bool] = []
+    run_sql(sql, on_applied=lambda c: applied.append(c.autocommit))
+    assert applied == [True]
+    # Safe to repeat once the indexes are already gone.
+    run_sql(sql)
+
+    with get_pool().connection() as conn:
+        assert conn.autocommit is False
+        rows = conn.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = 'cmap' AND indexname = ANY(%s)",
+            (["_test_drop_concurrent_a", "_test_drop_concurrent_b"],),
+        ).fetchall()
+    assert rows == []

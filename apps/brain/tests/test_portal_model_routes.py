@@ -7,6 +7,7 @@ import pytest
 
 from brain import llm, seats
 from brain.config import Settings
+from brain.db import question_connections
 from brain.llm import (
     ANTHROPIC_BASE_URL,
     OPENAI_BASE_URL,
@@ -322,6 +323,11 @@ def test_muse_through_openrouter_stops_at_the_daily_amount(
     assert reported == [route_guard.MUSE_DAILY_STOP]
     call("openrouter/z-ai/glm-5.3-flash")
     assert sent == ["meta/muse-ember-1.1", "z-ai/glm-5.3-flash"], "other models go on"
+    recovered.clear()
+    with question_connections():
+        call("meta-direct/muse-ember-1.1")
+    assert sent[-1] == "meta/muse-ember-1.1", "a person's question goes on"
+    assert route_guard.MUSE_DAILY_STOP not in recovered, "and does not wake the waiting jobs"
 
 
 @pytest.mark.parametrize("status", [401, 402])

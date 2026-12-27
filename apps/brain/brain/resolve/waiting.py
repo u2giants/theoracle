@@ -23,14 +23,9 @@ from brain.db import get_pool
 MENTION_DUE = "m.entity_id IS NULL AND m.waits_since IS NULL"
 MENTION_WAITS = "m.entity_id IS NULL AND m.waits_since IS NOT NULL"
 
-# Condition on ``cmap.source s``. Names in a source that is withdrawn, quarantined
-# or closed to everyone (a private paper) are not linked and do not count as seen:
-# an entity is shown to all staff. The mention stays, so it is due again once the
-# source is open.
-SOURCE_OPEN = (
-    "s.retracted_at IS NULL AND (s.visibility_scope = 'workspace' OR "
-    "(s.visibility_scope = 'restricted' AND cardinality(s.allowed_employee_ids) > 0))"
-)
+# Entities are shown to all staff. Only shared sources may contribute names
+# or count toward frequency. Other mentions stay due if the source opens.
+SOURCE_OPEN = "s.retracted_at IS NULL AND s.visibility_scope = 'workspace'"
 
 RARE_BELOW = 3
 # A customer mentioned once still matters.

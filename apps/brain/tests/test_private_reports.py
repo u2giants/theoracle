@@ -16,6 +16,7 @@ from brain.db import get_pool, insert_job
 from brain.intake import ingest, private_reports
 from brain.intake.private_talk import PrivateTalkError
 from brain.intake.retract import retract_or_delete_source_data
+from brain.visibility import close_private_paper
 from tests.conftest import reseed
 from tests.test_intake_screen import T0
 from tests.test_private_talk import PRIVATE, _since, asked, chat  # noqa: F401  (fixtures)
@@ -192,18 +193,24 @@ def test_a_source_withdrawn_for_another_reason_is_not_held(
     assert _shown(db, report)[0] is None and _waiting(db) == 0
 
 
+def _copy_of(db: Any, source_id: str) -> str:
+    """The same source under another id."""
+    copy = str(uuid4())
+    db.execute(
+        "INSERT INTO cmap.source SELECT (jsonb_populate_record(s, "
+        "jsonb_build_object('id', %s::text, 'sha256', %s::text))).* "
+        "FROM cmap.source s WHERE s.id = %s",
+        (copy, uuid4().hex, source_id),
+    )
+    return copy
+
+
 def test_a_conversation_cut_twice_is_followed_to_the_last_version(
     db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
 ) -> None:
     key, _ = chat
     report, _old, middle = _stored_then_cut(db, key, ORDINARY, 0)
-    last = str(uuid4())
-    db.execute(
-        "INSERT INTO cmap.source SELECT (jsonb_populate_record(s, "
-        "jsonb_build_object('id', %s::text, 'sha256', %s::text))).* "
-        "FROM cmap.source s WHERE s.id = %s",
-        (last, uuid4().hex, middle),
-    )
+    last = _copy_of(db, middle)
     db.execute(
         "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin) "
         "VALUES (%s, %s, 'intake_update')",
@@ -216,6 +223,93 @@ def test_a_conversation_cut_twice_is_followed_to_the_last_version(
     db.commit()
     _run(db)
     assert _shown(db, report)[:2] == (ORDINARY, [last]) and _waiting(db) == 0
+
+
+def _waits_on_a_replaced_copy(db: Any, key: str) -> tuple[str, str, str, str]:
+    """A waiting report also rests on a copy that then gave way to another one (#520)."""
+    report, _old, new = _stored_then_cut(db, key, ORDINARY, 0)
+    copy, cover = _copy_of(db, new), _copy_of(db, new)
+    db.execute("UPDATE cmap.source SET map_eligible = true WHERE id = %s", (cover,))
+    db.execute(
+        "UPDATE cmap.held_report SET source_ids = source_ids || %s::uuid, "
+        "findings = findings || %s::jsonb",
+        (copy, json.dumps([{"text": "It ships.", "source_ids": [copy]}])),
+    )
+    retract_or_delete_source_data(db, [copy], replaced_by={copy: cover})
+    db.commit()
+    return report, new, copy, cover
+
+
+def test_a_waiting_report_follows_a_replaced_copy_and_comes_back(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, new, copy, cover = _waits_on_a_replaced_copy(db, key)
+    _run(db)
+    text, sources, rewrite, _ = _shown(db, report)
+    assert text == ORDINARY and set(sources) == {new, cover} and rewrite
+    findings = db.execute(
+        "SELECT findings::text FROM cmap.community WHERE id = %s", (report,)
+    ).fetchone()[0]
+    assert cover in findings and copy not in findings
+    # Erasing the old copy later still takes the report away.
+    retract_or_delete_source_data(db, [copy], hard_delete=True)
+    db.commit()
+    assert _shown(db, report)[0] is None
+
+
+def test_erasing_a_replaced_copy_removes_the_report_that_waits(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, _new, copy, _cover = _waits_on_a_replaced_copy(db, key)
+    assert _waiting(db) == 1
+    retract_or_delete_source_data(db, [copy], hard_delete=True)
+    db.commit()
+    assert _waiting(db) == 0 and _shown(db, report)[0] is None
+
+
+def test_a_cut_version_replaced_by_a_copy_is_followed_too(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, _old, new = _stored_then_cut(db, key, ORDINARY, 0)
+    cover = _copy_of(db, new)
+    db.execute("UPDATE cmap.source SET map_eligible = true WHERE id = %s", (cover,))
+    retract_or_delete_source_data(db, [new], replaced_by={new: cover})
+    db.commit()
+    _run(db)
+    assert _shown(db, report)[:2] == (ORDINARY, [cover]) and _waiting(db) == 0
+    # The private line was still asked about.
+    assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
+
+
+@pytest.mark.parametrize("text", [ORDINARY, f"{ORDINARY} {PRIVATE}"])
+def test_a_file_closed_while_a_report_waits_stays_out_and_is_written_again(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str],  # noqa: F811
+    text: str,
+) -> None:
+    key, _ = chat
+    report, _old, new = _stored_then_cut(db, key, text, 0)
+    other = _copy_of(db, new)
+    db.execute(
+        "UPDATE cmap.held_report SET source_ids = source_ids || %s::uuid", (other,)
+    )
+    db.execute("DELETE FROM cmap.job WHERE kind = 'project'")
+    close_private_paper(db, other)
+    db.commit()
+    # Closing the file queues the rebuild itself: the check need not.
+    queued = db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'project' AND state = 'queued'"
+    ).fetchone()[0]
+    assert queued == 1 and _waiting(db) == 1
+    _run(db)
+    # A clean answer about the other lines does not show text that used the file.
+    assert _shown(db, report)[0] is None and _waiting(db) == 0
+    held = db.execute(
+        "SELECT count(*) FROM cmap.community WHERE report_md LIKE %s", (f"%{PRIVATE}%",)
+    ).fetchone()[0]
+    assert held == 0
 
 
 def _cut_again(db: Any, key: str, old: str, report_text: str) -> None:
@@ -390,6 +484,11 @@ def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
         return
     # It keeps the closed source in its list, and is not asked about it twice.
     assert (shown, cleared) == (text, [source]) and _shown(db, report)[1] == [source]
+    # Marked, so the next build writes it again from what everyone may read.
+    marked = db.execute(
+        "SELECT rewrite_sources::text[] FROM cmap.community WHERE id = %s", (report,)
+    ).fetchone()[0]
+    assert marked == [source]
     assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == 1
 
 

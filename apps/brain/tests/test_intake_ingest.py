@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 from conftest import fake_embeddings
+from psycopg.errors import DeadlockDetected
 
 from brain.config import get_settings
 from brain.intake import collect, ingest
@@ -382,6 +383,26 @@ def test_general_run_resumes_and_takes_changed_threads_first(
     # A new thread that always fails is tried first once, then waits its turn.
     assert seen == ["new", "c", "a", "b"]
     assert gate_limits == [ingest.GENERAL_RUN_GATE_THREADS] * 4
+
+
+def test_a_clash_with_another_job_keeps_the_threads_turn(
+    db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2596: after a deadlock a changed thread went behind every other thread."""
+    _seed(db, "changed", ["The vendor needs the final artwork approved first."])
+    before = db.execute("SELECT ingested_at FROM cmap.intake_thread").fetchone()
+    db.commit()
+
+    def clash(*args: Any, **kwargs: Any) -> Any:
+        raise DeadlockDetected("deadlock detected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest, "ingest_thread", clash)
+        with pytest.raises(DeadlockDetected):
+            ingest.run(capped)
+    assert db.execute("SELECT ingested_at FROM cmap.intake_thread").fetchone() == before
+    db.commit()
+    assert ingest.run(capped)["created"] == 1
 
 
 def test_cli_scope_ignores_threads_outside_literal_prefix(

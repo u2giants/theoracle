@@ -177,17 +177,25 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
     return bool(captured)
 
 
-def same_text(a: str | None, b: str | None) -> bool:
-    """True when two copies read the same, whatever address each link leads to.
+def _destination(url: str) -> str:
+    """Ignore only known campaign fields, preserving paths, fragments and opaque values."""
+    base, mark, fragment = url.partition("#")
+    path, _, query = base.partition("?")
+    fields = [
+        field for field in query.split("&")
+        if not re.fullmatch(r"utm_(source|medium|campaign|term|content)=[^;]*", field)
+    ]
+    return path + ("?" + "&".join(fields) if query and fields else "") + mark + fragment
 
-    Bulk senders give every recipient their own tracking address for one link
-    (#2271). A link that only one copy has is still a difference. A password
-    already removed from one copy is not; one run of characters may stand for it.
-    """
-    first, second = (
-        " ".join(re.sub(r"https?://[^\s<>\"]+", "<link>", text or "", flags=re.I).split())
-        for text in (a, b)
-    )
+
+def same_text(a: str | None, b: str | None) -> bool:
+    """Compare destinations separately so a password wildcard cannot hide a link."""
+    links = re.compile(r'https?://[^\s<>"]+', re.I)
+    first, second = (" ".join((text or "").split()) for text in (a, b))
+    destinations = [[_destination(url) for url in links.findall(t)] for t in (first, second)]
+    if destinations[0] != destinations[1]:
+        return False
+    first, second = (links.sub("<link>", text) for text in (first, second))
     return first == second or any(
         PASSWORD_REMOVED in cut
         and re.fullmatch(r"\S{4,200}?".join(map(re.escape, cut.split(PASSWORD_REMOVED))), whole)
@@ -492,7 +500,9 @@ def keep_replaced_reports(
 
     They cite the new copy, so withdrawing it blanks them, and remember the old
     one, so erasing that still does. A report with unknown lineage is blanked.
-    ``only`` limits this to one report.
+    A report waiting for the private-line check follows too: naming a withdrawn
+    source, it could never come back (#520). ``only`` limits this to one report
+    on the map.
     """
     if not replaced_by:
         return
@@ -508,6 +518,25 @@ def keep_replaced_reports(
             "OR %(old)s::uuid = ANY(rewrite_sources)) "
             "AND (%(only)s::uuid IS NULL OR id = %(only)s::uuid)",
             {"old": old, "new": new, "old_id": old, "new_id": new, "only": only},
+        )
+        if only is not None:
+            continue
+        # An old copy that was itself the cut version hands that on to the new one.
+        # One already listed as cut keeps its place, so its lines are still asked about.
+        conn.execute(
+            "UPDATE cmap.held_report SET "
+            "source_ids = array_append(array_remove(array_remove("
+            "source_ids, %(new)s::uuid), %(old)s::uuid), %(new)s::uuid), "
+            "rewrite_sources = ARRAY(SELECT DISTINCT x FROM unnest("
+            "COALESCE(rewrite_sources, '{}') || ARRAY[%(old)s, %(new)s]::uuid[]) x), "
+            "findings = replace(findings::text, %(old_id)s, %(new_id)s)::jsonb, "
+            "replaced = CASE WHEN %(old_id)s IN (SELECT value FROM jsonb_each_text(replaced)) "
+            "THEN replaced || jsonb_build_object(%(old_id)s::text, %(new_id)s::text) "
+            "ELSE replaced END "
+            "WHERE NOT jsonb_exists(replaced, %(old_id)s) AND (%(old)s::uuid = ANY(source_ids) "
+            "OR %(old)s::uuid = ANY(rewrite_sources) "
+            "OR %(old_id)s IN (SELECT value FROM jsonb_each_text(replaced)))",
+            {"old": old, "new": new, "old_id": old, "new_id": new},
         )
     if _clear_reports(conn, " AND source_ids IS NULL"):
         _refill_reports(conn, list(replaced_by))

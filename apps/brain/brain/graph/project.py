@@ -133,9 +133,9 @@ def _drop(graph_client: FalkorDB) -> Graph:
 # a range at a time, pausing for questions between ranges; one snapshot covers
 # the copies and the join, so the rows are those of a single statement.
 # Ranges are table blocks: a range of ids reads a heap at random.
-LOAD_BLOCKS = 16_384  # 128 MB of heap per statement
+LOAD_BLOCKS = 2_048  # 16 MB of heap per statement, so a question waits for little (#1920)
 LOAD_ID_RANGES = 16  # index ranges for the mention read of the node load
-LOAD_MAX_PAUSE_S = 60.0  # per load: an open snapshot holds up vacuum
+LOAD_MAX_PAUSE_S = 180.0  # per load: an open snapshot holds up vacuum
 # The last join is split by a hash of the mention key, so it also leaves room
 # for a question; partitions of temporary tables cost no random reads.
 LOAD_PARTITIONS = 8

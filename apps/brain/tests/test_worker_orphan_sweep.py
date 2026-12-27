@@ -77,7 +77,7 @@ def test_cutoff_is_read_before_any_worker_starts(monkeypatch: Any) -> None:
     monkeypatch.setattr(
         entrypoint, "wait_for_boot_time", lambda _s: events.append("read") or "boot"
     )
-    monkeypatch.setattr(entrypoint.uvicorn, "run", lambda *_a, **_k: None)
+    monkeypatch.setattr(entrypoint, "_serve", lambda _stop: None)
     monkeypatch.setattr(entrypoint.threading, "Thread", _Thread)
     entrypoint.main()
     assert events[:2] == ["read", (worker.MAIN_LANE, None, "boot")]

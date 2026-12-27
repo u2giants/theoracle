@@ -314,6 +314,39 @@ def test_enough_broken_text_is_asked_about_once_more(
         assert "unreadable" not in asked[1][1] and "\x1b" not in asked[1][0]
 
 
+@pytest.mark.parametrize(
+    ("first", "again", "expected"),
+    [
+        ("business", "person_work_bill", "person_work_bill"),
+        ("unreadable", "person_bank", "person_bank"),
+        ("business", "business", "passed"),
+        ("business", "unreadable", "passed"),
+    ],
+)
+def test_broken_lines_do_not_hide_what_the_readable_lines_say(
+    monkeypatch: pytest.MonkeyPatch, first: str, again: str, expected: str
+) -> None:
+    """The page is asked about once more without them; that can close it, never open it."""
+    broken = "!\"#$%&' ()*+,-.( )/0%0/12\n&##. $!$#::*%.!8.:%$62"
+    page = "Payee Jane Sample Architect\nAmount $5,000.00 inv 3\n| ??!! --- ??!!%% | 4 |"
+    asked: list[str] = []
+
+    def ask(text: str, criteria: dict[str, str], instructions: str = "") -> str:
+        if criteria is private_papers.PAY_CRITERIA:
+            return "business"
+        asked.append(text)
+        return again if len(asked) == 2 else first
+
+    monkeypatch.setattr(private_papers, "_ask", ask)
+    assert private_papers.verdict([f"{broken}\n{page}"]) == expected
+    assert len(asked) == 2 and "$%&" in asked[0]
+    assert "$%&" not in asked[1] and page in asked[1]
+    if first == "business":
+        asked.clear()
+        assert private_papers.verdict([page]) == "passed"
+        assert len(asked) == 1
+
+
 # ------------------------------------------------------------- files already stored
 
 
@@ -642,6 +675,18 @@ def test_one_persons_pay_inside_a_business_account_closes_it(
     sheet = "| Example Stores | 40,000.00 | 1,200.00 |"
     assert private_papers.verdict([sheet]) == private_papers.PASSED
     assert private_papers.verdict([sheet], "Sample_Commission_May.xlsx") == private_papers.PAY
+    # The name can also hold just the person, whose payments the table lists.
+    paid = "| Invoice No | Date | Amount |\n| 008 | 2025-01-15 | 1,000.00 |"
+    assert private_papers.verdict([paid], "Factory 2025.xlsx") == private_papers.PASSED
+    assert private_papers.verdict([paid], "Jane_Sample_2025.xlsx") == private_papers.PAY
+    assert asked[-1].startswith("FILE NAME: Jane Sample 2025.xlsx\n|")
+    # Inside a ZIP both names are shown: the ZIP's and the inner file's.
+    inner = {"archive_member": "Paid/Jane_Sample_2025.xlsx", "sheet": "A"}
+    papers = private_papers.split_papers([(paid, inner)])
+    assert private_papers.verdict_on(papers, "Files.zip") == private_papers.PAY
+    assert asked[-1].startswith("FILE NAME: Files.zip\nFILE NAME: Paid/Jane Sample 2025.xlsx\n|")
+    papers = private_papers.split_papers([(paid, inner | {"archive_member": "Factory.xlsx"})])
+    assert private_papers.verdict_on(papers, "Files.zip") == private_papers.PASSED
     # Or the name of the sheet, when it holds only names, dates and amounts.
     rows = "| | Jane Sample | John Example |\n| 3/1 - 3/14 | 2,398.58 | 1,100.00 |"
     papers = private_papers.split_papers([(company, {"sheet": "A"}), (rows, {"sheet": "Employees"})])
@@ -694,7 +739,7 @@ def test_a_refused_file_stays_out_until_an_email_allows_it(db: Any) -> None:
 WITHOUT_RULE = {
     "answer/answer.py": {
         "_lexical_arms", "_named_document_hits", "_select_chunks", "_select_operational",
-        "_quotes_for",  # these five take the rule from _retrieval_filters
+        "_quotes_for", "_indexed_rules",  # these six take the rule from _retrieval_filters
         "_origin_passage_ids",  # ids only; the search on them applies the rule
         "_load_reports",  # which department reports exist; reports stay visible
         "_write_trace",  # keeps a record of an answer

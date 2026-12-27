@@ -859,6 +859,11 @@ def test_old_copies_are_withdrawn_when_covered_and_cut_when_not(
         copy({**business, "speaker": "Somebody else"}),
     ]
     never_read = copy(business, business, read=False)
+    db.execute(  # as if the copy had replaced the conversation; the other is only proposed
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now()), (%s, %s, 'intake_update', NULL)",
+        (covered, current, others[0], current),
+    )
     copies = [covered, changed, mixed, *others, never_read, current]
     insert = "INSERT INTO cmap.job (kind, payload, state) VALUES (%s, '{}', 'running') RETURNING id"
     checked, job = (
@@ -900,6 +905,8 @@ def test_old_copies_are_withdrawn_when_covered_and_cut_when_not(
         replaced = "SELECT replaced_by::text FROM cmap.source WHERE id = %s"
         assert db.execute(replaced, (covered,)).fetchone()[0] == current
         assert open_ids(key) == {current}
+        newer = "SELECT source_id::text FROM cmap.source_version WHERE supersedes_source_id = %s"
+        assert db.execute(newer, (current,)).fetchall() == [(others[0],)]
         left = open_ids(f"old-{key}")
         assert left >= {changed, *others, never_read} and not left & {covered, mixed}
         assert len(left) == 5  # with the clean version
@@ -917,3 +924,355 @@ def test_old_copies_are_withdrawn_when_covered_and_cut_when_not(
         db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
         db.execute("DELETE FROM cmap.source WHERE external_ref = ANY(%s)", both)
         db.commit()
+
+
+def test_ingest_releases_lock_before_rechecking_changed_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    class _Conn:
+        def __init__(self, p: _Pool) -> None:
+            self.p = p
+
+        def commit(self) -> None:
+            self.p.lock_held = False
+
+        def rollback(self) -> None:
+            self.p.lock_held = False
+            self.p.rollbacks += 1
+
+        def execute(self, sql: str, _params: Any = None) -> Any:
+            if "pg_advisory_xact_lock" in sql:
+                self.p.lock_held = True
+                return SimpleNamespace(fetchone=lambda: (None,), fetchall=lambda: [])
+            if "COALESCE(sum(usd), 0)" in sql:
+                return SimpleNamespace(fetchone=lambda: (0.0,), fetchall=lambda: [])
+            if "FROM cmap.private_check" in sql and sql.startswith("SELECT"):
+                return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+            if "private_talk_since" in sql:
+                return SimpleNamespace(fetchone=lambda: (True,), fetchall=lambda: [])
+            if "FROM cmap.intake_thread" in sql and sql.startswith("SELECT verdict, source_id"):
+                return SimpleNamespace(fetchone=lambda: ("kept", None), fetchall=lambda: [])
+            if "mandatory_erasure" in sql:
+                return SimpleNamespace(fetchone=lambda: (False,), fetchall=lambda: [])
+            if "FROM cmap.source WHERE sha256" in sql:
+                return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+            return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+    class _Pool:
+        def __init__(self) -> None:
+            self.open = 0
+            self.lock_held = False
+            self.rollbacks = 0
+
+        @contextmanager
+        def connection(self):
+            self.open += 1
+            try:
+                yield _Conn(self)
+            finally:
+                self.lock_held = False
+                self.open -= 1
+
+    def make_items(text: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "m1",
+                "author_ref": "a",
+                "sent_at": T0,
+                "body_text": text,
+                "raw": {},
+                "drop_reason": None,
+                "collected_at": T0,
+                "files": None,
+            }
+        ]
+
+    pool = _Pool()
+    seen: list[tuple[int, bool, str]] = []
+    uploaded: list[bytes] = []
+    reads = 0
+
+    class _Store:
+        def upload(self, _path: str, data: bytes, _ctype: str) -> None:
+            uploaded.append(data)
+
+    def changing_once(_conn: Any, _origin: str, _key: str) -> list[dict[str, Any]]:
+        nonlocal reads
+        reads += 1
+        return make_items(
+            "PO 4471 ships Friday." if reads == 1 else f"PO 4471 ships Monday.\n{PRIVATE}"
+        )
+
+    def fake_chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        seen.append((pool.open, pool.lock_held, prompt))
+        if WHOLE in prompt:  # the question about the whole conversation
+            return {"choices": [{"message": {"content": '{"answer": "lines"}'}}], "usage": {"cost": 0.001}}
+        found = [
+            {"first": int(n), "last": int(n), "kind": "health"}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", prompt.split("<<<\n")[1], re.M)
+            if PRIVATE in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"private": found})}}], "usage": {"cost": 0.001}}
+
+    monkeypatch.setattr(ingest, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(private_talk, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(private_talk, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(private_talk, "stage_chat", fake_chat)
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 30.0)
+    monkeypatch.setattr(ingest, "_items", changing_once)
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", _Store)
+
+    outcome, _ = ingest.ingest_thread(None, "teams_chat", "k1", "t", T0)
+    assert outcome == "created"
+    assert pool.rollbacks == 1
+    assert len(seen) == 3  # both versions, then the whole conversation
+    assert all(op == 0 and not held for op, held, _ in seen)
+    assert "Monday" in seen[1][2]
+    assert uploaded and PRIVATE.encode() not in uploaded[-1] and b"Monday" in uploaded[-1]
+
+    # When turns keep changing across both attempts, give up cleanly as "waiting".
+    pool2 = _Pool()
+    seen.clear()
+    uploaded.clear()
+    counter = 0
+
+    def always_changing(_conn: Any, _origin: str, _key: str) -> list[dict[str, Any]]:
+        nonlocal counter
+        counter += 1
+        return make_items(f"PO 4471 revision {counter}")
+
+    monkeypatch.setattr(ingest, "get_pool", lambda *a, **k: pool2)
+    monkeypatch.setattr(private_talk, "get_pool", lambda *a, **k: pool2)
+    monkeypatch.setattr(ingest, "_items", always_changing)
+    assert ingest.ingest_thread(None, "teams_chat", "k1", "t", T0) == ("waiting", 0)
+    assert len(seen) == ingest.MAX_RECHECK_ATTEMPTS
+    assert all(op == 0 and not held for op, held, _ in seen)
+    assert pool2.open == 0 and not pool2.lock_held and uploaded == []
+
+
+def test_money_stop_leaves_zero_open_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    class _Conn:
+        def commit(self) -> None:
+            pass
+
+        def rollback(self) -> None:
+            pass
+
+        def execute(self, sql: str, _params: Any = None) -> Any:
+            if "COALESCE(sum(usd), 0)" in sql:
+                return SimpleNamespace(fetchone=lambda: (0.0,), fetchall=lambda: [])
+            if "FROM cmap.private_check" in sql:
+                return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+            if "private_talk_since" in sql:
+                return SimpleNamespace(fetchone=lambda: (True,), fetchall=lambda: [])
+            if "mandatory_erasure" in sql:
+                return SimpleNamespace(fetchone=lambda: (False,), fetchall=lambda: [])
+            return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+    class _Pool:
+        def __init__(self) -> None:
+            self.open = 0
+
+        @contextmanager
+        def connection(self):
+            self.open += 1
+            try:
+                yield _Conn()
+            finally:
+                self.open -= 1
+
+    pool = _Pool()
+    chat_calls: list[int] = []
+    monkeypatch.setattr(private_talk, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(ingest, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(private_talk, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(private_talk, "stage_chat", lambda *_a, **_k: chat_calls.append(1))
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 0.0)
+    monkeypatch.setattr(private_talk, "_stopped_at", None)
+    monkeypatch.setattr(
+        ingest,
+        "_items",
+        lambda *_a: [
+            {
+                "id": "m1",
+                "author_ref": "a",
+                "sent_at": T0,
+                "body_text": "PO 4471 ships.",
+                "raw": {},
+                "drop_reason": None,
+                "collected_at": T0,
+                "files": None,
+            }
+        ],
+    )
+
+    assert private_talk.drop_private(None, _turns("PO 4471 ships."), "email") is None
+    assert pool.open == 0
+    assert private_talk.business_of_page(None, ["PO 4471 ships."]) is None
+    assert pool.open == 0
+    assert ingest.ingest_thread(None, "teams_chat", "k1", "t", T0) == ("waiting", 0)
+    assert pool.open == 0
+    assert chat_calls == []
+    assert private_talk.money_stop()
+
+
+def test_private_talk_caches_prompt_reuses_lines_and_batches_inserts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    inserts: list[tuple[str, Any]] = []
+
+    class _Conn:
+        def commit(self) -> None:
+            pass
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            if sql.startswith("INSERT INTO cmap.private_check"):
+                inserts.append((sql, params))
+            if "COALESCE(sum(usd), 0)" in sql:
+                return SimpleNamespace(fetchone=lambda: (0.0,), fetchall=lambda: [])
+            if "FROM cmap.private_check" in sql and sql.startswith("SELECT"):
+                return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+            if "FROM cmap.intake_thread" in sql:
+                return SimpleNamespace(fetchall=lambda: [("t1", "teams_chat", "k1", T0, "subj", None)])
+            return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+    class _Pool:
+        @contextmanager
+        def connection(self):
+            yield _Conn()
+
+    def fake_chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        if WHOLE in prompt:  # the question about the whole conversation
+            return {"choices": [{"message": {"content": '{"answer": "lines"}'}}], "usage": {"cost": 0.001}}
+        found = [
+            {"first": int(n), "last": int(n), "kind": "health"}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", prompt.split("<<<\n")[1], re.M)
+            if PRIVATE in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"private": found})}}], "usage": {"cost": 0.001}}
+
+    turns = _turns(*[f"Line {n} about PO 4471" for n in range(45)], PRIVATE)
+    private_talk._prompt_template.cache_clear()
+    asked_1 = questions(turns, "email")
+    asked_2 = questions(turns, "email")
+    assert private_talk._prompt_template.cache_info().hits >= 1
+    assert [q.sha for q in asked_1] == [q.sha for q in asked_2]
+    # Verify hash matches uncached PROMPT_PATH read verbatim.
+    raw_template = private_talk.PROMPT_PATH.read_text(encoding="utf-8").replace("{{what}}", private_talk.ORIGINS["email"])
+    assert asked_1[0].sha == hashlib.sha256(asked_1[0].prompt.encode("utf-8")).hexdigest()
+    assert asked_1[0].prompt.startswith(raw_template.split("{{first}}")[0])
+
+    real_lines = private_talk._lines
+    line_calls = 0
+
+    def counted_lines(t: list[dict[str, Any]]) -> list[tuple[int, int, str]]:
+        nonlocal line_calls
+        line_calls += 1
+        return real_lines(t)
+
+    monkeypatch.setattr(private_talk, "_lines", counted_lines)
+    monkeypatch.setattr(private_talk, "get_pool", lambda *a, **k: _Pool())
+    monkeypatch.setattr(private_talk, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(private_talk, "stage_chat", fake_chat)
+    monkeypatch.setattr(private_talk, "MONTHLY_USD", 30.0)
+
+    res = drop_private(None, turns, "email")
+    assert res is not None and res.lines == 1
+    assert line_calls == 1
+    assert len(inserts) == 2  # the lines in one batch, then the whole conversation
+    assert "unnest(" in inserts[0][0]
+    assert len(inserts[0][1][0]) == 2  # 2 questions in 1 batch INSERT
+
+    line_calls = 0
+    inserts.clear()
+    report = private_talk.check_stored(
+        private_talk.get_settings(),
+        {"max_usd": 1, "limit": 1},
+        lambda _c, _o, _k: turns,
+        lambda _t, _tier: (1, 0.0),
+    )
+    assert report["counts"]["conversations"] == 1
+    assert report["counts"]["cut_conversations"] == 1
+    assert line_calls == 1
+    assert len(inserts) == 2  # the lines in one batch, then the whole conversation
+    assert "unnest(" in inserts[0][0]
+    assert len(inserts[0][1][0]) == 2
+
+
+def test_capped_commits_password_cuts_and_cut_race_requeues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    commits = 0
+    rollbacks = 0
+    requeued: list[tuple[str, str]] = []
+
+    class _Conn:
+        def commit(self) -> None:
+            nonlocal commits
+            commits += 1
+
+        def rollback(self) -> None:
+            nonlocal rollbacks
+            rollbacks += 1
+
+        def execute(self, sql: str, _params: Any = None) -> Any:
+            if "FROM cmap.intake_thread" in sql:
+                if "SELECT origin, thread_key" in sql:
+                    return SimpleNamespace(fetchone=lambda: ("teams_chat", "k1", "t", None))
+                return SimpleNamespace(fetchone=lambda: ("kept", None))
+            if "FROM cmap.source WHERE sha256" in sql:
+                return SimpleNamespace(fetchone=lambda: None)
+            return SimpleNamespace(fetchone=lambda: (False,))
+
+    class _Pool:
+        @contextmanager
+        def connection(self):
+            yield _Conn()
+
+    row = {
+        "id": "m1",
+        "author_ref": "a",
+        "sent_at": T0,
+        "body_text": "PO 4471 ships.",
+        "raw": {},
+        "drop_reason": None,
+        "collected_at": T0,
+        "files": None,
+    }
+    monkeypatch.setattr(ingest, "get_pool", lambda *a, **k: _Pool())
+    monkeypatch.setattr(ingest, "_items", lambda *_a: [dict(row)])
+    monkeypatch.setattr(ingest, "applies", lambda *_a: False)
+    monkeypatch.setattr(ingest, "_must_check", lambda *_a: False)
+    monkeypatch.setattr(
+        ingest, "strip_passwords", lambda *_a, **_k: ingest.Removed(0, False)
+    )
+    outcome, _ = ingest.ingest_thread(
+        None, "teams_chat", "k1", "t", T0, can_afford=lambda _n: False
+    )
+    assert outcome == "capped"
+    assert commits == 1 and rollbacks == 0
+
+    monkeypatch.setattr(ingest, "ingest_thread", lambda *_a, **_k: ("waiting", 0))
+    monkeypatch.setattr(ingest, "money_stop", lambda: None)
+    monkeypatch.setattr(
+        ingest,
+        "queue_thread_reassembly",
+        lambda _conn, origin, key: requeued.append((origin, key)) or True,
+    )
+    assert ingest._cut_one_pooled("t1", T0) == "waiting"
+    assert requeued == [("teams_chat", "k1")]

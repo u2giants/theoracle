@@ -543,6 +543,7 @@ def test_invalid_citation_dropped(
     run_project()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"pretends evidence": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The sign-off stalls at the licensor review step [1]. "
@@ -884,6 +885,7 @@ def test_uncited_sentence_omitted(
     run_project()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"A bare claim": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The sign-off stalls at the licensor review step [1]. "
@@ -927,6 +929,7 @@ def test_global_cannot_cite_unseen_source(
     db.commit()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"A side process": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The release stalls at sign-off [1]. A side process hides the truth [2]."
@@ -2615,6 +2618,12 @@ def test_a_number_in_other_words_is_given_as_stored(
     assert not kept["answered"] and kept["answer_md"].startswith(answer_mod.PARTLY_VERIFIED)
     for picked in ("none", "99", None):
         assert ask("It was Oct 2026.", picked)["answer_md"] == answer_mod.NOT_VERIFIED
+    # The offered figures are company-wide. The picker needs the earlier customer limit.
+    history = [{"role": "user", "content": "Only consider orders for Acme."}]
+    draft, pick = "It was Oct 2026.", "none"
+    asked.clear()
+    assert not answer_mod.answer_question(question, history=history)["answered"]
+    assert len(asked) == 1 and answer_mod._render_history(history) in asked[0]
     # The store changed after the numbers were offered: still nothing is stated.
     assert not ask("{exact} ", "4")["answered"] and len(asked) == 1
 

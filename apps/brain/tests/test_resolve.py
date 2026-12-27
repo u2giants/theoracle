@@ -1417,6 +1417,68 @@ def test_known_names_are_linked_without_waiting_for_a_batch(
     assert link() == 0
 
 
+def _walk_two_merged_names(db: Any, stone_entity: str | None, *later: tuple[str, str]) -> list[str]:
+    """Merge "Avery" with "Avery Stone", then ``later`` corrections, then walk one
+    waiting mention of each; returns what they are linked to."""
+    from brain.corrections import load_corrections, record_correction
+    from brain.resolve.index import EntityVectorCache
+
+    source = _seed_text(db, "Avery Stone wrote. Thanks, Avery.", "walk-merged")
+    avery = _admin_entity(db, "Person", "Avery Stone", _unit("avery"))
+    _alias(db, avery, "Person", "avery")
+    if stone_entity is not None:
+        entity = avery if stone_entity == "same" else _admin_entity(
+            db, "Person", stone_entity, _unit("other")
+        )
+        _alias(db, entity, "Person", "avery stone")
+    mentions = [_mention(db, source, "Person", name, None) for name in ("Avery", "Avery Stone")]
+    for action, pair in (("merge", "avery stone|Person"), *later):
+        record_correction(
+            db, target_kind="entity", target_key="avery|Person", action=action,
+            payload={"pair": pair},
+        )
+        db.commit()
+    resolve_mod._link_known_names(load_corrections(db), EntityVectorCache(), {})
+    names = {avery: "avery", "None": "waits"}
+    return [names.get(_entity_of(db, mention), "other") for mention in mentions]
+
+
+def test_the_walk_links_both_names_of_a_merge_that_lead_to_one_entity(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """About 40,000 mentions of one person waited for a batch (2026-12-26)."""
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    assert _walk_two_merged_names(db, "same") == ["avery", "avery"]
+
+
+@pytest.mark.parametrize(
+    ("stone_entity", "later"),
+    [
+        ("Avery Stone Junior", ()),  # the two names lead to two entities
+        (None, ()),  # the other name leads nowhere yet
+        ("same", (("merge", "avery rock|Person"),)),  # a second merge, not known yet
+        ("same", (("split", "avery stone|Person"),)),  # the merge was taken back
+    ],
+)
+def test_the_walk_leaves_an_unclear_merge_to_the_batch(
+    db: Any,
+    frontier_env,
+    monkeypatch: pytest.MonkeyPatch,
+    stone_entity: str | None,
+    later: tuple[tuple[str, str], ...],
+) -> None:
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    assert _walk_two_merged_names(db, stone_entity, *later)[0] == "waits"
+
+
+def test_the_walk_leaves_a_merged_name_that_is_also_kept_apart(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    linked = _walk_two_merged_names(db, "same", ("reject", "avery rock|Person"))
+    assert linked == ["waits", "avery"]
+
+
 def test_known_names_are_linked_when_the_model_refuses(
     db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1605,6 +1667,46 @@ def _due(db: Any) -> bool:
     )
 
 
+def test_bulk_walk_leaves_rare_spellings_for_matching(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    entity = _admin_entity(db, "System", "ClickUp")
+    _alias(db, entity, "System", "clickup")
+    mail = _mail(db, "Click Up", "rare-spacing")
+    mention = _mention(db, mail, "System", "Click Up", None)
+    resolve_mod._link_known_names(
+        resolve_mod.load_corrections(db), resolve_mod.get_entity_vector_cache(), {}
+    )
+    run_resolve()
+    assert _entity_of(db, mention) == entity
+
+
+@pytest.mark.parametrize("exact_alias", [False, True])
+def test_merge_releases_a_waiting_name_for_ordinary_matching(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None,
+    exact_alias: bool,
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    mail = _mail(db, "Task board", "rare-correction")
+    mention = _mention(db, mail, "System", "Task board", None)
+    assert run_resolve()["names_waiting"] == 1
+    entity = _admin_entity(db, "System", "ClickUp")
+    _alias(db, entity, "System", "clickup")
+    if exact_alias:
+        other = _admin_entity(db, "System", "Old board")
+        _alias(db, other, "System", "task board")
+    record_correction(
+        db, target_kind="entity", target_key=entity_key("Task board", "System"),
+        action="merge", payload={"pair": entity_key("ClickUp", "System")},
+    )
+    db.commit()
+    assert run_resolve()["names_waiting"] == 0
+    assert _entity_of(db, mention) == entity
+
+
 @pytest.mark.parametrize("last_origin", ["email", "clickup", "teams_chat", None])
 def test_a_rare_name_from_email_waits_until_it_matters(
     monkeypatch: pytest.MonkeyPatch,
@@ -1650,6 +1752,7 @@ def test_a_rare_name_from_email_waits_until_it_matters(
 CLOSED = [
     "retracted_at = now()",
     "visibility_scope = 'quarantined'",
+    "visibility_scope = 'restricted', allowed_employee_ids = ARRAY[gen_random_uuid()]",
     "visibility_scope = 'restricted', quarantine_reason = 'private_paper'",
 ]
 
@@ -1738,23 +1841,6 @@ def test_a_closed_paper_does_not_make_a_name_frequent(
     assert _entity_of(db, rare) == "None"
 
 
-def test_a_paper_open_to_named_people_is_still_linked(
-    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
-) -> None:
-    _fake(monkeypatch)
-    fake_embeddings(monkeypatch)
-    paper = _seed_text(db, "artwork log", "named-people")
-    db.execute(
-        "UPDATE cmap.source SET visibility_scope = 'restricted', "
-        "allowed_employee_ids = ARRAY[gen_random_uuid()] WHERE id = %s",
-        (paper,),
-    )
-    db.commit()
-    mention = _mention(db, paper, "System", "artwork log", _unit("x"))
-    run_resolve()
-    assert _entity_of(db, mention) != "None"
-
-
 def test_nothing_waits_before_its_indexes_are_built(
     monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
 ) -> None:
@@ -1781,15 +1867,21 @@ def test_descriptions_wait_while_known_names_are_linked(
     source = _seed_text(db, "artwork log three times", "describe-later")
     for index in range(3):
         _mention(db, source, "System", "artwork log", _unit("x"), quote=f"q {index}")
-    assert run_resolve()["described"] == 0
+    stats = run_resolve()
+    assert stats["described"] == 0
+    assert stats["more_pending"] == 1
     # A text marked for rewriting does not wait (#1921).
     db.execute("UPDATE cmap.entity SET described_at_count = 0")
     db.commit()
     assert run_resolve()["described"] == 1
     db.execute("UPDATE cmap.entity SET described_at_count = NULL")
     db.commit()
-    resolve_mod._known_after.clear()
-    assert run_resolve()["described"] == 1
+    # A retry that starts with an empty batch still finishes the walk.
+    monkeypatch.setattr(
+        resolve_mod, "_link_known_names", lambda *_args: resolve_mod._known_after.clear()
+    )
+    stats = run_resolve(walk_first=False)
+    assert stats["described"] == 1 and stats["more_pending"] == 0
     assert len(fake.describe_prompts) == 2
 
 
@@ -2291,3 +2383,85 @@ def test_passage_embeddings_are_cleared_in_slices(
         (sid,),
     ).fetchone() == (0, True)
 
+
+def test_shortlist_uses_binary_hnsw_without_ivfflat(db: Any) -> None:
+    """_shortlist uses entity_embedding_bq_hnsw_idx and ranks closest entities."""
+    near_vec = _unit("shortlist-near")
+    mid_vec = _at_cosine(near_vec, 0.85, "shortlist-mid")
+    far_vec = _at_cosine(near_vec, 0.25, "shortlist-far")
+    near_id = _admin_entity(db, "Product", "Near Item", near_vec)
+    mid_id = _admin_entity(db, "Product", "Mid Item", mid_vec)
+    _admin_entity(db, "Product", "Far Item", far_vec)
+    _admin_entity(db, "Process", "Wrong Type", near_vec)
+    source = _seed_text(db, "Near Item.", "shortlist-bq")
+    mention_id = _mention(db, source, "Product", "Near Item", near_vec)
+    mention = resolve_mod.Mention(
+        id=mention_id,
+        entity_type="Product",
+        surface_name="Near Item",
+        normalized_name="near item",
+        description=None,
+        quote="Near Item.",
+        source_title="shortlist-bq",
+        has_embedding=True,
+    )
+
+    class _RecordingConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.queries: list[tuple[str, Any]] = []
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            self.queries.append((sql, params))
+            return (
+                self._inner.execute(sql)
+                if params is None
+                else self._inner.execute(sql, params)
+            )
+
+    def _has_index(node: dict[str, Any], name: str) -> bool:
+        if node.get("Index Name") == name:
+            return True
+        return any(_has_index(child, name) for child in node.get("Plans", []))
+
+    from brain.db import run_sql
+    from brain.migrate import SQL_DIR
+
+    run_sql(SQL_DIR / "089_entity_embedding_binary_hnsw.sql")
+    db.execute("DROP INDEX IF EXISTS cmap.entity_embedding_ivfflat_idx")
+    db.commit()
+    try:
+        # Exercise both the cmap.entity fallback and the cmap.entity_vector path.
+        for use_entity_vector in (False, True):
+            if use_entity_vector:
+                db.execute(
+                    "UPDATE cmap.entity_vector_backfill SET done_at = now()"
+                )
+            else:
+                db.execute(
+                    "UPDATE cmap.entity_vector_backfill SET done_at = NULL"
+                )
+            rec = _RecordingConn(db)
+            rows = resolve_mod._shortlist(rec, mention, None)
+            ids = [str(row[0]) for row in rows]
+            assert ids[:2] == [near_id, mid_id]
+            assert all(str(row[1]) != "Wrong Type" for row in rows)
+            cand_query, cand_params = next(
+                (q, p) for q, p in rec.queries if "binary_quantize" in q
+            )
+            rerank_hit = any(
+                ("cmap.entity_vector" in q) == use_entity_vector
+                for q, _ in rec.queries
+                if "WITH near AS MATERIALIZED" in q
+            )
+            assert rerank_hit
+            db.execute("SET LOCAL enable_seqscan = off")
+            db.execute("SET LOCAL enable_sort = off")
+            plan = db.execute(
+                "EXPLAIN (FORMAT JSON) " + cand_query, cand_params
+            ).fetchone()[0][0]["Plan"]
+            assert _has_index(plan, "entity_embedding_bq_hnsw_idx")
+            assert not _has_index(plan, "entity_embedding_ivfflat_idx")
+            db.rollback()
+    finally:
+        db.rollback()

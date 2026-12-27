@@ -269,7 +269,7 @@ def check_computed_claim(
         return None
     if calc.kind == "metric":
         pattern = (
-            rf"(?:the )?{label}(?: was | is |: ?)(?P<value>{_NUMBER}) ?{unit} in {population}"
+            rf"(?:the )?{label}(?: was | is |: ?)(?P<value>-?{_NUMBER}) ?{unit} in {population}"
         )
     elif calc.kind == "count":
         pattern = rf"{prefix}(?P<value>{_INTEGER}) {population}"

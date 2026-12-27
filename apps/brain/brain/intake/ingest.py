@@ -19,6 +19,7 @@ once sorting plus the estimated downstream cost reaches it (#768 task 5).
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import logging
@@ -31,6 +32,7 @@ from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from psycopg.errors import DeadlockDetected
 from psycopg.types.json import Json
 
 from brain import storage as storage_mod
@@ -50,11 +52,13 @@ from brain.intake.private_talk import (
     Cut,
     applies,
     drop_private,
+    money_stop,
     split_title,
     with_title,
 )
 from brain.intake.retract import (
     lock_intake_source_changes,
+    queue_thread_reassembly,
     retract_or_delete_source_data,
     thread_source_ids,
 )
@@ -86,6 +90,7 @@ INTAKE_SWEEP_SECONDS = 3600
 GENERAL_RUN_SECONDS = 1200.0
 # Sorting comes before that clock, so a general run also sorts fewer threads.
 GENERAL_RUN_GATE_THREADS = 500
+MAX_RECHECK_ATTEMPTS = 2
 # A date in the future holds a conversation: no walk takes it or changes that date.
 _MARK_INGESTED = (
     "UPDATE cmap.intake_thread SET ingested_at = now() "
@@ -429,6 +434,71 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
             store.upload(path, data, "application/json")
 
 
+def _apply_stripped(
+    conn: Any,
+    origin: str,
+    key: str,
+    fresh_rows: list[dict[str, Any]],
+    pw_rows: list[dict[str, Any]],
+    removed: Removed,
+) -> None:
+    if not removed.values:
+        return
+    if not removed.guessed:
+        _clean_versions(conn, origin, key, removed)
+        for fresh_r, pw_r in zip(fresh_rows, pw_rows, strict=True):
+            old = (fresh_r["body_text"], fresh_r["raw"])
+            new = (pw_r["body_text"], pw_r["raw"])
+            if new != old:
+                conn.execute(
+                    "UPDATE cmap.intake_item SET body_text = %s, raw = %s, content_hash = %s "
+                    "WHERE id = %s",
+                    (
+                        pw_r["body_text"],
+                        Json(pw_r["raw"]),
+                        _sha256(pw_r["body_text"] or ""),
+                        fresh_r["id"],
+                    ),
+                )
+                cuts = str(new).count(PASSWORD_REMOVED) - str(old).count(PASSWORD_REMOVED)
+                logger.info("password check: stored message %s saved with %d cut(s)", fresh_r["id"], cuts)
+    for fresh_r, pw_r in zip(fresh_rows, pw_rows, strict=True):
+        fresh_r["body_text"] = pw_r["body_text"]
+        fresh_r["raw"] = pw_r["raw"]
+
+
+def _rows_erased(conn: Any, origin: str, key: str) -> bool:
+    return origin == "email" and bool(
+        conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.intake_item WHERE origin = 'email' "
+            "AND thread_key = %s AND withdrawal_reason = 'mandatory_erasure')",
+            (key,),
+        ).fetchone()[0]
+    )
+
+
+def _drop_erased_body(rows: list[dict[str, Any]], erased: bool) -> list[dict[str, Any]]:
+    if not erased:
+        return rows
+    return [
+        {**r, "raw": {k: v for k, v in (r["raw"] or {}).items() if k != "body"}}
+        for r in rows
+    ]
+
+
+def _prepare_ahead(
+    conn: Any, origin: str, key: str, force: bool
+) -> tuple[bool, list[dict[str, Any]], bool]:
+    rows = _items(conn, origin, key)
+    check_private = (
+        force
+        or applies(conn, origin, [r["collected_at"] for r in rows])
+        or _must_check(conn, origin, key)
+    )
+    erased = check_private and _rows_erased(conn, origin, key)
+    return check_private, rows, erased
+
+
 def _strip_stored(conn: Any, origin: str, key: str, rows: list[dict[str, Any]]) -> None:
     """Take passwords out of messages stored before collection did it.
 
@@ -645,6 +715,29 @@ def _next_audience(
     return given
 
 
+def _lost_its_text(conn: Any, source_id: str, data: bytes) -> bool:
+    """Whether a value was taken out of a stored version that ``data`` still holds.
+
+    ``_clean_versions`` changes the passages and the file, but the version keeps the
+    hash of its first text. Once a number wrongly taken for a password is put back,
+    the conversation has that hash again (#520).
+    """
+    row = conn.execute(
+        "SELECT storage_path FROM cmap.source s WHERE id = %s AND EXISTS (SELECT 1 "
+        "FROM cmap.chunk c WHERE c.source_id = s.id AND strpos(c.text, %s) > 0)",
+        (source_id, PASSWORD_REMOVED),
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        stored = storage_mod.get_storage().download(row[0])
+    except storage_mod.StorageError as exc:
+        if exc.status == 404:
+            return False
+        raise
+    return json.loads(stored) != json.loads(data)
+
+
 def store_version(
     conn: Any,
     data: bytes,
@@ -706,56 +799,24 @@ def _link_version(
     )
 
 
-def ingest_thread(
+def _write_ingested(
     conn: Any,
     origin: str,
     key: str,
     title: str | None,
     now: datetime,
     *,
-    tier: str | None = None,
-    can_afford: Callable[[int], bool] | None = None,
-    visibility_scope: str = "workspace",
-    allowed_employee_ids: list[str] | None = None,
-    quarantine_reason: str | None = None,
-    force_private_check: bool = False,
+    old_source: Any,
+    rows: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+    check_private: bool,
+    cut_lines: int,
+    tier: str | None,
+    can_afford: Callable[[int], bool] | None,
+    visibility_scope: str,
+    allowed_employee_ids: list[str] | None,
+    quarantine_reason: str | None,
 ) -> tuple[str, int]:
-    """Store one thread as a source. Returns (outcome, estimated passages).
-
-    outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted', 'capped', or
-    'waiting' when this month's money for the private-talk check is gone.
-    """
-    check_private, checked, private = _ask_ahead(
-        conn, origin, key, title, now, force_private_check
-    )
-    if check_private and private is None:
-        return "waiting", 0
-    lock_intake_source_changes(conn)
-    thread = conn.execute(
-        "SELECT verdict, source_id FROM cmap.intake_thread "
-        "WHERE origin = %s AND thread_key = %s",
-        (origin, key),
-    ).fetchone()
-    if thread is None or thread[0] != "kept":
-        return "empty", 0
-    old_source = thread[1]
-    rows = _items(conn, origin, key)
-    if not any(r["drop_reason"] is None for r in rows):
-        return "empty", 0
-    _strip_stored(conn, origin, key, rows)
-    turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
-    cut_lines = 0
-    if check_private:
-        turns = with_title(turns, title)
-        if turns != checked:  # it changed before the lock was taken
-            private = drop_private(conn, turns, origin)
-        if private is None:
-            return "waiting", 0
-        cut_lines = private.lines
-        title, turns = split_title(private.turns)
-        if not turns:
-            _withdraw_uncut(conn, origin, key, None)
-            return "empty", 0
     rendered = json.dumps(turns, ensure_ascii=False, indent=0)
     data = rendered.encode("utf-8")
     if cut_lines:
@@ -780,25 +841,33 @@ def ingest_thread(
             "FROM cmap.source WHERE sha256 = %s",
             (sha,),
         ).fetchone()
-        if existing is None or existing[4] is None:
+        if existing is None:
             break
-        # Item retraction timestamps the item and its source versions in the
-        # same transaction. Only a version in this thread's history that was
-        # retracted by such an operation may give way to a clean reassembly.
-        item_retraction = conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM cmap.intake_item "
-            "WHERE origin = %s AND thread_key = %s AND ("
-            "(suppress_recollect AND retracted_at = %s) OR "
-            "withdrawal_evidence->'restored_retractions' @> jsonb_build_array(%s::timestamptz)))",
-            (origin, key, existing[4], existing[4]),
-        ).fetchone()[0]
-        shared = not item_retraction and _hidden_by_shared_text(
-            conn, origin, key, existing[0], existing[4]
-        )
-        if not (item_retraction or shared) or existing[0] not in thread_source_ids(
-            conn, origin, key
-        ):
-            return "retracted", 0
+        shared = False
+        if existing[4] is None:
+            if origin not in ("email", "teams_chat") or not _lost_its_text(
+                conn, existing[0], data
+            ):
+                break
+        else:
+            # Item retraction timestamps the item and its source versions in the
+            # same transaction. Only a version in this thread's history that was
+            # retracted by such an operation may give way to a clean reassembly.
+            item_retraction = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM cmap.intake_item "
+                "WHERE origin = %s AND thread_key = %s AND ("
+                "(suppress_recollect AND retracted_at = %s) OR "
+                "withdrawal_evidence->'restored_retractions' "
+                "@> jsonb_build_array(%s::timestamptz)))",
+                (origin, key, existing[4], existing[4]),
+            ).fetchone()[0]
+            shared = not item_retraction and _hidden_by_shared_text(
+                conn, origin, key, existing[0], existing[4]
+            )
+            if not (item_retraction or shared) or existing[0] not in thread_source_ids(
+                conn, origin, key
+            ):
+                return "retracted", 0
         # Distinguish the new payload without erasing the previous version or
         # changing any turn. A retry derives the same hash and reuses it.
         data = json.dumps(
@@ -898,6 +967,215 @@ def ingest_thread(
     return outcome, passages
 
 
+def _ingest_thread_pooled(
+    origin: str,
+    key: str,
+    title: str | None,
+    now: datetime,
+    *,
+    tier: str | None,
+    can_afford: Callable[[int], bool] | None,
+    visibility_scope: str,
+    allowed_employee_ids: list[str] | None,
+    quarantine_reason: str | None,
+    force_private_check: bool,
+    mark_ingested: bool,
+    enqueue_read: bool,
+) -> tuple[str, int]:
+    pool = get_pool()
+    for _attempt in range(MAX_RECHECK_ATTEMPTS):
+        with pool.connection() as pre_conn:
+            check_private, raw_rows, erased = _prepare_ahead(
+                pre_conn, origin, key, force_private_check
+            )
+        pw_rows = copy.deepcopy(raw_rows)
+        pw_removed: Removed | None = None
+        checked: list[dict[str, Any]] = []
+        private: Cut | None = None
+        if any(r["drop_reason"] is None for r in raw_rows):
+            if origin in ("email", "teams_chat"):
+                pw_removed = strip_passwords(pw_rows, use_pool=True)
+            if check_private:
+                checked = with_title(
+                    _turns(_drop_erased_body(pw_rows, erased), origin, now), title
+                )
+                private = drop_private(None, checked, origin)
+                if private is None:
+                    return "waiting", 0
+        with pool.connection() as write_conn:
+            lock_intake_source_changes(write_conn)
+            thread = write_conn.execute(
+                "SELECT verdict, source_id FROM cmap.intake_thread "
+                "WHERE origin = %s AND thread_key = %s",
+                (origin, key),
+            ).fetchone()
+            if thread is None or thread[0] != "kept":
+                if mark_ingested:
+                    write_conn.execute(_MARK_INGESTED, (origin, key))
+                write_conn.commit()
+                return "empty", 0
+            old_source = thread[1]
+            fresh_rows = _items(write_conn, origin, key)
+            if not any(r["drop_reason"] is None for r in fresh_rows):
+                if mark_ingested:
+                    write_conn.execute(_MARK_INGESTED, (origin, key))
+                write_conn.commit()
+                return "empty", 0
+            if fresh_rows != raw_rows:
+                # Concurrent message arrived before the lock: release lock and
+                # connection before re-running any AI check.
+                write_conn.rollback()
+                continue
+            if origin in ("email", "teams_chat") and pw_removed is not None:
+                _apply_stripped(write_conn, origin, key, fresh_rows, pw_rows, pw_removed)
+            fresh_turns = _turns(
+                without_erased_quotes(write_conn, origin, key, fresh_rows), origin, now
+            )
+            cut_lines = 0
+            out_title = title
+            out_turns = fresh_turns
+            if check_private:
+                if private is None or with_title(fresh_turns, title) != checked:
+                    write_conn.rollback()
+                    continue
+                cut_lines = private.lines
+                out_title, out_turns = split_title(private.turns)
+                if not out_turns:
+                    _withdraw_uncut(write_conn, origin, key, None)
+                    if mark_ingested:
+                        write_conn.execute(_MARK_INGESTED, (origin, key))
+                    write_conn.commit()
+                    return "empty", 0
+            outcome, passages = _write_ingested(
+                write_conn,
+                origin,
+                key,
+                out_title,
+                now,
+                old_source=old_source,
+                rows=fresh_rows,
+                turns=out_turns,
+                check_private=check_private,
+                cut_lines=cut_lines,
+                tier=tier,
+                can_afford=can_afford,
+                visibility_scope=visibility_scope,
+                allowed_employee_ids=allowed_employee_ids,
+                quarantine_reason=quarantine_reason,
+            )
+            if outcome == "capped":
+                # Commit any password redactions applied before the cap check
+                # (stored files were already cleaned); leave ingested_at unmarked
+                # so the next run retries the thread.
+                write_conn.commit()
+                return outcome, passages
+            if mark_ingested:
+                write_conn.execute(_MARK_INGESTED, (origin, key))
+            if enqueue_read and outcome in ("created", "versioned"):
+                sid = write_conn.execute(
+                    "SELECT source_id::text FROM cmap.intake_thread "
+                    "WHERE origin = %s AND thread_key = %s",
+                    (origin, key),
+                ).fetchone()[0]
+                insert_job(write_conn, "read_source", {"source_id": sid})
+            write_conn.commit()
+            return outcome, passages
+    # Still racing after MAX_RECHECK_ATTEMPTS attempts; let the next tick retry.
+    return "waiting", 0
+
+
+def ingest_thread(
+    conn: Any | None,
+    origin: str,
+    key: str,
+    title: str | None,
+    now: datetime,
+    *,
+    tier: str | None = None,
+    can_afford: Callable[[int], bool] | None = None,
+    visibility_scope: str = "workspace",
+    allowed_employee_ids: list[str] | None = None,
+    quarantine_reason: str | None = None,
+    force_private_check: bool = False,
+    mark_ingested: bool = False,
+    enqueue_read: bool = False,
+) -> tuple[str, int]:
+    """Store one thread as a source. Returns (outcome, estimated passages).
+
+    Pass ``conn=None`` to release connections and the global intake advisory
+    lock before every AI call (retrying up to ``MAX_RECHECK_ATTEMPTS`` if the
+    thread changes concurrently). Passing an explicit ``conn`` preserves the
+    caller's transaction for direct-connection tests and callers.
+
+    outcome: 'created', 'versioned', 'unchanged', 'empty', 'retracted', 'capped', or
+    'waiting' when this month's money for the private-talk check is gone (or a
+    concurrently changing thread exceeded ``MAX_RECHECK_ATTEMPTS``).
+    """
+    if conn is None:
+        return _ingest_thread_pooled(
+            origin,
+            key,
+            title,
+            now,
+            tier=tier,
+            can_afford=can_afford,
+            visibility_scope=visibility_scope,
+            allowed_employee_ids=allowed_employee_ids,
+            quarantine_reason=quarantine_reason,
+            force_private_check=force_private_check,
+            mark_ingested=mark_ingested,
+            enqueue_read=enqueue_read,
+        )
+    check_private, checked, private = _ask_ahead(
+        conn, origin, key, title, now, force_private_check
+    )
+    if check_private and private is None:
+        return "waiting", 0
+    lock_intake_source_changes(conn)
+    thread = conn.execute(
+        "SELECT verdict, source_id FROM cmap.intake_thread "
+        "WHERE origin = %s AND thread_key = %s",
+        (origin, key),
+    ).fetchone()
+    if thread is None or thread[0] != "kept":
+        return "empty", 0
+    old_source = thread[1]
+    rows = _items(conn, origin, key)
+    if not any(r["drop_reason"] is None for r in rows):
+        return "empty", 0
+    _strip_stored(conn, origin, key, rows)
+    turns = _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
+    cut_lines = 0
+    if check_private:
+        turns = with_title(turns, title)
+        if turns != checked:  # it changed before the lock was taken
+            private = drop_private(conn, turns, origin)
+        if private is None:
+            return "waiting", 0
+        cut_lines = private.lines
+        title, turns = split_title(private.turns)
+        if not turns:
+            _withdraw_uncut(conn, origin, key, None)
+            return "empty", 0
+    return _write_ingested(
+        conn,
+        origin,
+        key,
+        title,
+        now,
+        old_source=old_source,
+        rows=rows,
+        turns=turns,
+        check_private=check_private,
+        cut_lines=cut_lines,
+        tier=tier,
+        can_afford=can_afford,
+        visibility_scope=visibility_scope,
+        allowed_employee_ids=allowed_employee_ids,
+        quarantine_reason=quarantine_reason,
+    )
+
+
 def run(
     settings: Settings,
     origin: str | None = None,
@@ -927,13 +1205,14 @@ def run(
             "AND (body_text <> '' OR raw <> '{}'::jsonb)"
         ).rowcount
         conn.commit()
-        if reblanked:
-            counts["secret_reblanked"] = reblanked
-        # The one-time legacy scan is retired from ingest runs (#768): all 330
-        # legacy rows were blanked at 11:03 AM EST 2026-12-13, a batched rescan of
-        # all 133,713 open intake rows found 0, and new rows are screened before
-        # storage. screen_legacy_rows stays for a manual re-run.
-        if run_gate:
+    if reblanked:
+        counts["secret_reblanked"] = reblanked
+    # The one-time legacy scan is retired from ingest runs (#768): all 330
+    # legacy rows were blanked at 11:03 AM EST 2026-12-13, a batched rescan of
+    # all 133,713 open intake rows found 0, and new rows are screened before
+    # storage. screen_legacy_rows stays for a manual re-run.
+    if run_gate:
+        with pool.connection() as conn:
             gate_stats = gate_pending_threads(
                 conn,
                 settings,
@@ -944,67 +1223,62 @@ def run(
                 since=since,
                 budget=budget,
             )
-            if gate_stats["judged"] or gate_stats["errors"]:
-                counts["gate"] = gate_stats
-            if gate_stats.get("left_at_cap"):
-                counts["stopped_at_cap"] = True
-            counts["gate_usd"] = round(budget.spent, 4)
-        # Extraction gets what sorting left of this run's cap.
-        cap = budget.remaining
-        walk_started = time.monotonic()
-        for th_origin, key, title, tier in _threads(
-            conn, origin, limit, thread_prefix, since=since
-        ):
-            if max_seconds is not None and time.monotonic() - walk_started >= max_seconds:
-                counts["stopped_at_time"] = True
-                break
-            if _held(conn, th_origin, key):
-                counts["held"] = counts.get("held", 0) + 1
-                continue
-            per_passage = estimated_usd_per_thread_passage(settings, tier)
-            try:
-                outcome, passages = ingest_thread(
-                    conn,
-                    th_origin,
-                    key,
-                    title,
-                    now,
-                    tier=tier,
-                    can_afford=lambda p, rate=per_passage: (
-                        counts["estimated_usd"] + p * rate <= cap
-                    ),
-                )
-            except Exception as exc:
-                # One thread that always fails must not be first in every run.
-                conn.rollback()
-                if not is_billing_refusal(exc):  # that is not the thread's fault
-                    conn.execute(_MARK_INGESTED, (th_origin, key))
-                    conn.commit()
-                raise
-            if outcome == "waiting":
-                # Only this one waits, for next month's money; the rest go on.
-                conn.commit()
-                counts[outcome] = counts.get(outcome, 0) + 1
-                continue
-            if outcome == "capped":
-                counts["stopped_at_cap"] = True
-                break
-            conn.execute(_MARK_INGESTED, (th_origin, key))
-            cost = passages * per_passage
-            if outcome in ("created", "versioned"):
-                counts["estimated_usd"] += cost
-                sid = conn.execute(
-                    "SELECT source_id::text FROM cmap.intake_thread "
-                    "WHERE origin = %s AND thread_key = %s",
-                    (th_origin, key),
-                ).fetchone()[0]
-                # Queued with the source in one commit: a run killed mid-loop
-                # (every release) left 3,432 sources with no read job (#768).
-                insert_job(conn, "read_source", {"source_id": sid})
-            elif passages > 0:
-                counts["estimated_usd"] += cost
             conn.commit()
+        if gate_stats["judged"] or gate_stats["errors"]:
+            counts["gate"] = gate_stats
+        if gate_stats.get("left_at_cap"):
+            counts["stopped_at_cap"] = True
+        counts["gate_usd"] = round(budget.spent, 4)
+    # Extraction gets what sorting left of this run's cap.
+    cap = budget.remaining
+    with pool.connection() as conn:
+        threads = _threads(conn, origin, limit, thread_prefix, since=since)
+    walk_started = time.monotonic()
+    for th_origin, key, title, tier in threads:
+        if max_seconds is not None and time.monotonic() - walk_started >= max_seconds:
+            counts["stopped_at_time"] = True
+            break
+        with pool.connection() as conn:
+            held = _held(conn, th_origin, key)
+        if held:
+            counts["held"] = counts.get("held", 0) + 1
+            continue
+        per_passage = estimated_usd_per_thread_passage(settings, tier)
+        try:
+            outcome, passages = ingest_thread(
+                None,
+                th_origin,
+                key,
+                title,
+                now,
+                tier=tier,
+                can_afford=lambda p, rate=per_passage: (
+                    counts["estimated_usd"] + p * rate <= cap
+                ),
+                enqueue_read=True,
+            )
+        except Exception as exc:
+            # One thread that always fails must not be first in every run.
+            # Money and a clash with another job are not the thread's fault.
+            if not (is_billing_refusal(exc) or isinstance(exc, DeadlockDetected)):
+                with pool.connection() as err_conn:
+                    err_conn.execute(_MARK_INGESTED, (th_origin, key))
+                    err_conn.commit()
+            raise
+        if outcome == "waiting":
+            # Only this one waits, for next month's money (or a busy race); the rest go on.
             counts[outcome] = counts.get(outcome, 0) + 1
+            continue
+        if outcome == "capped":
+            counts["stopped_at_cap"] = True
+            break
+        with pool.connection() as mark_conn:
+            mark_conn.execute(_MARK_INGESTED, (th_origin, key))
+            mark_conn.commit()
+        cost = passages * per_passage
+        if outcome in ("created", "versioned") or passages > 0:
+            counts["estimated_usd"] += cost
+        counts[outcome] = counts.get(outcome, 0) + 1
     counts["estimated_usd"] = round(counts["estimated_usd"], 4)
     return counts
 
@@ -1026,11 +1300,20 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
 
     Payload: ``{"from_job": <its id>}``. Each run takes the next ``CUT_PER_JOB``
     conversations and queues the run after it. After a check of old copies
-    (``brain.intake.old_copies``) it settles those instead.
+    (``brain.intake.old_copies``) it settles those instead. ``{"bring_back": [ids]}``
+    undoes that for withdrawn copies.
     """
     from brain.intake import old_copies  # noqa: PLC0415  (it imports this module)
 
     payload = job.get("payload") or {}
+    if payload.get("bring_back"):
+        with get_pool().connection() as conn:
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
+                (Json({"report": old_copies.undo(conn, payload["bring_back"])}), job["id"]),
+            )
+            conn.commit()
+        return
     start = int(payload.get("start") or 0)
     now = datetime.now(UTC)
     counts: dict[str, int] = {}
@@ -1042,15 +1325,19 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
         ).fetchone()
         if row is None or row[0] is None:
             raise ValueError("from_job is not a finished check_private_messages job")
-        covered = row[0].get("covered") or {}
-        found = [*covered, *row[0]["cut_threads"]]
-        for one in found[start : start + CUT_PER_JOB]:
-            if row[0].get("old_copies"):
+    report = row[0]
+    covered = report.get("covered") or {}
+    found = [*covered, *report["cut_threads"]]
+    for one in found[start : start + CUT_PER_JOB]:
+        if report.get("old_copies"):
+            with get_pool().connection() as conn:
                 outcome = old_copies.settle(conn, one, covered=one in covered)
-            else:
-                outcome = _cut_one(conn, one, now)
-            counts[outcome] = counts.get(outcome, 0) + 1
-        end = min(start + CUT_PER_JOB, len(found))
+                conn.commit()
+        else:
+            outcome = _cut_one_pooled(one, now)
+        counts[outcome] = counts.get(outcome, 0) + 1
+    end = min(start + CUT_PER_JOB, len(found))
+    with get_pool().connection() as conn:
         if end < len(found):
             insert_job(conn, CUT_KIND, {"from_job": payload["from_job"], "start": end})
         conn.execute(
@@ -1061,31 +1348,29 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
     logger.info("%s: %s", CUT_KIND, counts)
 
 
-def _cut_one(conn: Any, thread_id: str, now: datetime) -> str:
-    thread = conn.execute(
-        "SELECT origin, thread_key, title, tier FROM cmap.intake_thread "
-        "WHERE id = %s AND verdict = 'kept'",
-        (thread_id,),
-    ).fetchone()
+def _cut_one_pooled(thread_id: str, now: datetime) -> str:
+    with get_pool().connection() as conn:
+        thread = conn.execute(
+            "SELECT origin, thread_key, title, tier FROM cmap.intake_thread "
+            "WHERE id = %s AND verdict = 'kept'",
+            (thread_id,),
+        ).fetchone()
     if thread is None:
         return "gone"
     origin, key, title, tier = thread
     try:
         outcome, _ = ingest_thread(
-            conn, origin, key, title, now, tier=tier, force_private_check=True
+            None, origin, key, title, now, tier=tier, force_private_check=True, enqueue_read=True
         )
     except Exception as exc:  # one bad conversation must not stop the rest
-        conn.rollback()
         if is_billing_refusal(exc):  # done ones are unchanged when the job runs again
             raise
         logger.warning("%s: thread %s failed: %s", CUT_KIND, thread_id, type(exc).__name__)
         return "failed"
-    if outcome in ("created", "versioned"):
-        source_id = conn.execute(
-            "SELECT source_id::text FROM cmap.intake_thread WHERE id = %s", (thread_id,)
-        ).fetchone()[0]
-        insert_job(conn, "read_source", {"source_id": source_id})
-    conn.commit()
+    if outcome == "waiting" and money_stop() is None:
+        with get_pool().connection() as conn:
+            queue_thread_reassembly(conn, origin, key)
+            conn.commit()
     return outcome
 
 

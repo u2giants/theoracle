@@ -2143,6 +2143,18 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
                 )
         logger.info("intake_collect: %s", report)
         return
+    if payload.get("mode") == "numbers_back":
+        # #520: nothing queues this by itself, and it only counts unless told to act.
+        from brain.graph_ms import GraphAuth
+        from brain.intake.numbers_back import put_numbers_back
+
+        with httpx.Client(auth=GraphAuth(), timeout=30) as client:
+            report = put_numbers_back(
+                get_pool(get_settings()), client,
+                ids=payload.get("ids") or [], act=payload.get("act") is True,
+            )
+        logger.info("intake_collect: %s", report)
+        return
     if payload.get("mode") == "merge_email_conversations":
         logger.info(
             "intake_collect: %s",

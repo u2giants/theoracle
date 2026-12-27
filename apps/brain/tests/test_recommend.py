@@ -812,9 +812,10 @@ def test_before_after_recorded(
     db.commit()
     assert run_due_checks(datetime(2026, 12, 24, tzinfo=UTC)) == {"checks": 3}
     (card,) = client.get("/recommendations", headers=user_headers).json()["recommendations"]
-    assert [c["verdict"] for c in card["checks"]] == ["better"] * 3
-    assert card["checks"][0]["summary"] == (
-        "Licensor approval time averaged 22 days in Aug 2026 and 12 in Oct 2026, "
+    assert [c["verdict"] for c in card["checks"]] == ["unknown", "better", "better"]
+    assert "no whole month after" in card["checks"][0]["summary"]
+    assert card["checks"][1]["summary"] == (
+        "Licensor approval time averaged 21 days in Jul 2026 to Aug 2026 and 12 in Oct 2026, "
         "according to DesignFlow PLM."
     )
     assert "24 days in Jun 2026 to Aug 2026 and 11 in Oct 2026 to Nov 2026" in (
@@ -826,7 +827,7 @@ def test_before_after_recorded(
     db.commit()
     findings = daily_stream_anomalies(db, Budget(0.0), settings_now())["findings"]
     results = [f for f in findings if f["type"] == "recommendation_result"]
-    assert len(results) == 3 and "Approval waits. After 30 days: better." in results[0]["text"]
+    assert len(results) == 3 and "Approval waits. After 30 days: unknown." in results[0]["text"]
     # The summary is shared, so it forgets a card with a withdrawn source (#2263).
     day = daily_stream_anomalies(db, Budget(0.0), settings_now())
     assert source in day["source_ids"]
@@ -835,7 +836,32 @@ def test_before_after_recorded(
     assert not [f for f in day["findings"] if f["type"] == "recommendation_result"]
 
 
-def test_number_without_a_month_after_falls_back_to_the_evidence() -> None:
+def test_missing_linked_number_cannot_use_document_verdict() -> None:
+    from datetime import UTC, datetime
+    from unittest.mock import MagicMock, patch
+
+    from brain.recommend import follow_up
+
+    changed = datetime(2026, 9, 10, tzinfo=UTC)
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    conn.execute.return_value.fetchall.return_value = [
+        (key, 30, "rec", "implemented", "insight", changed, key, [])
+        for key in ("missing", "incomplete", None)
+    ]
+    conn.execute.return_value.fetchone.return_value = (5, 0)
+    metric = {"id": "incomplete", "name": "Approval time", "values": []}
+    with (
+        patch.object(follow_up, "get_pool", return_value=pool),
+        patch.object(follow_up, "load_metrics", return_value=[metric]),
+    ):
+        follow_up.run_due_checks(datetime(2026, 12, 24, tzinfo=UTC))
+    updates = [args[1] for args, _ in conn.execute.call_args_list if args[0].startswith("UPDATE")]
+    assert [row[1] for row in updates] == ["unknown", "unknown", "better"]
+    assert all("5 in the 30 days before" in row[2] for row in updates)
+
+
+def test_number_only_uses_months_completed_by_the_check() -> None:
     from datetime import UTC, datetime
 
     from brain.recommend.follow_up import _number
@@ -846,9 +872,11 @@ def test_number_without_a_month_after_falls_back_to_the_evidence() -> None:
         "values": [{"period": p, "value": v, "dims": {}} for p, v in (("2026-08", 10), ("2026-10", 5))],
     }
     assert _number(metric, datetime(2026, 11, 2, tzinfo=UTC), 30)[2] == {}
-    assert _number(metric, datetime(2026, 9, 2, tzinfo=UTC), 30)[0] == "worse"
+    changed = datetime(2026, 9, 2, tzinfo=UTC)
+    assert _number(metric, changed, 30)[0] == "unknown"
+    assert _number(metric, changed, 60)[0] == "worse"
     metric["better"] = None
-    assert _number(metric, datetime(2026, 9, 2, tzinfo=UTC), 30)[0] == "unknown"
+    assert _number(metric, changed, 60)[0] == "unknown"
 
 
 # ------------------------------- #2263: text from withdrawn or restricted sources
@@ -996,6 +1024,9 @@ def test_a_hidden_card_does_not_swallow_a_new_one(
     assert rec_mod._link(db, later, insight, [still_open]) is False
     db.commit()
     assert "Later" in problems()
+    db.execute("UPDATE cmap.recommendation SET status = 'rejected' WHERE id = %s", (holder,))
+    db.commit()
+    assert problems() == {"Later"}
 
 
 def test_hidden_words_are_not_sent_to_the_model(
@@ -1050,3 +1081,41 @@ def test_hidden_rejected_recommendation_is_not_written_again(
     stats = run_recommend()
     assert len(fake.prompts) == asked
     assert (stats["recommendations"], stats["duplicates"]) == (asked, 1 - asked)
+
+
+def test_hidden_decision_matches_the_problem_not_shared_documents(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed(db, monkeypatch)
+    sources = _all_sources(db)[:3]
+    community = db.execute("SELECT id::text FROM cmap.community WHERE level = 2").fetchone()[0]
+    card = _card(db, "Artwork waits", sources, community)
+    rec_mod._link(db, card, None, sources, finding="Approvals take too long")
+    db.execute("UPDATE cmap.recommendation SET status = 'rejected' WHERE id = %s", (card,))
+    db.commit()
+    _set(db, sources[0], "retracted_at = now()")
+    assert rec_mod._already_decided(db, community, "Approvals take too long")
+    candidate = {
+        "community_id": community,
+        "level": 2,
+        "entity_ids": [],
+        "finding": {"kind": "complaint", "text": "Invoices are missing"},
+        "source_ids": sources[1:],
+    }
+    monkeypatch.setattr(rec_mod, "_candidates", lambda conn: [candidate])
+    monkeypatch.setattr(resolve_mod, "_post_chat", FakeRecommend(problem="Invoices are missing"))
+    assert run_recommend()["recommendations"] == 1
+
+
+def test_legacy_rejection_survives_unknown_sources(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _seed(db, monkeypatch)
+    community = db.execute("SELECT id::text FROM cmap.community WHERE level = 2").fetchone()[0]
+    card = _card(db, "Artwork waits", _all_sources(db), community)
+    db.execute(
+        "UPDATE cmap.recommendation SET status = 'rejected', source_ids = '{}' WHERE id = %s",
+        (card,),
+    )
+    assert rec_mod._already_decided(db, community, "Artwork waits")
+    assert not rec_mod._already_decided(db, community, "Invoices are missing")
