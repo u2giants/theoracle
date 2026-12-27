@@ -37,6 +37,15 @@ _PAY_OR_BILL = {
     kind: private_papers.PAY_CRITERIA.get(kind) or private_papers.CRITERIA[kind]
     for kind in (private_papers.PAY, "person_work_bill", private_papers.BUSINESS)
 }
+# A report line about a sample or mold fee often names who quoted or collects it.
+_PAY_OR_BILL["person_work_bill"] += (
+    " Not what a factory or supplier charges for a sample, mold or tooling."
+)
+_PAY_OR_BILL[private_papers.BUSINESS] += (
+    " Also no: factory sample fees, mold and tooling costs, invoices, expenses and royalties "
+    "the company pays a factory or supplier, also when a person quotes or collects "
+    "that money."
+)
 
 
 def _speaks_of_money(text: str) -> bool:
