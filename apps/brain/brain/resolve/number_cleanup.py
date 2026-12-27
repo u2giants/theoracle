@@ -62,7 +62,7 @@ def _unclear(conn: Any, entity_id: str, names: list[str]) -> list[str]:
 
 
 _FACTS = (
-    "FROM cmap.relation r JOIN cmap.chunk c ON c.id = r.chunk_id "
+    "SELECT r.id::text, r.description FROM cmap.relation r JOIN cmap.chunk c ON c.id = r.chunk_id "
     "JOIN cmap.source s ON s.id = c.source_id "
     "WHERE (r.from_mention_id = ANY(%s::uuid[]) OR r.to_mention_id = ANY(%s::uuid[])) "
     f"AND r.valid_to IS NULL AND r.retracted_at IS NULL AND {SOURCE_OPEN}"
@@ -84,7 +84,8 @@ def _unlink(conn: Any, job_id: str, entity_id: str, mentions: list[str]) -> int:
     ).rowcount
     shown = conn.execute(
         "SELECT e.entity_type, e.canonical_name, (SELECT m.surface_name FROM cmap.mention m "
-        "WHERE m.entity_id = e.id GROUP BY m.surface_name ORDER BY count(*) DESC, "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+        f"WHERE m.entity_id = e.id AND {SOURCE_OPEN} GROUP BY m.surface_name ORDER BY count(*) DESC, "
         "m.surface_name LIMIT 1) FROM cmap.entity e WHERE e.id = %s",
         (entity_id,),
     ).fetchone()
@@ -113,20 +114,15 @@ def clean_numbers(conn: Any, job_id: str, payload: dict[str, Any]) -> dict[str, 
     deadline = time.monotonic() + MAX_SECONDS
     last = str(payload.get("after") or "")
     entries = _entries(conn, load_corrections(conn), last)
-    changed = mentions = facts = emptied = checked = 0
-    sample: list[tuple[str, str]] = []
+    changed = mentions = emptied = checked = 0
+    facts: dict[str, str] = {}  # by id: one fact can join two of the entries
     for entity_id, names in entries.items():
         if time.monotonic() > deadline:
             break
         unclear = _unclear(conn, entity_id, names)
         if unclear:
             changed += 1
-            facts += conn.execute(f"SELECT count(*) {_FACTS}", (unclear, unclear)).fetchone()[0]
-            sample += conn.execute(
-                f"SELECT md5(r.id::text), r.description {_FACTS} ORDER BY 1 LIMIT %s",
-                (unclear, unclear, SAMPLE),
-            ).fetchall()
-            sample = sorted(sample)[:SAMPLE]
+            facts.update(conn.execute(_FACTS, (unclear, unclear)).fetchall())
             emptied += not conn.execute(
                 "SELECT EXISTS (SELECT 1 FROM cmap.mention WHERE entity_id = %s "
                 "AND id <> ALL(%s::uuid[]))",
@@ -136,9 +132,11 @@ def clean_numbers(conn: Any, job_id: str, payload: dict[str, Any]) -> dict[str, 
             mentions += _unlink(conn, job_id, entity_id, unclear) if apply else len(unclear)
         checked += 1
         last = entity_id
+    # Ids are random, so the first ones are a fair sample, the same on every run.
+    sample = [facts[fact_id] for fact_id in sorted(facts)[:SAMPLE]]
     return {
-        "applied": apply, "entries": changed, "mentions": mentions, "facts": facts,
-        "entries_left_empty": emptied, "facts_sample": [text for _, text in sample],
+        "applied": apply, "entries": changed, "mentions": mentions, "facts": len(facts),
+        "entries_left_empty": emptied, "facts_sample": sample,
         "last_entry": last, "entries_not_checked": len(entries) - checked,
     }
 

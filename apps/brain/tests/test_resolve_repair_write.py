@@ -442,6 +442,25 @@ def _numbers(db: Any) -> dict[str, Any]:
             "%s, 'practice', 0.9, 'q' FROM cmap.mention WHERE id = %s",
             (made["mentions"]["long0"], text, made["mentions"][about]),
         )
+    # Read from both ends, one fact between two of the entries counts once.
+    db.execute(
+        "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+        "description, stance, confidence, quote) SELECT chunk_id, id, %s, 'APPLIES_TO', "
+        "'81 costs 1264.', 'practice', 0.9, 'q' FROM cmap.mention WHERE id = %s",
+        (made["mentions"]["order1"], made["mentions"]["position0"]),
+    )
+    # A name from a private text must not become the shown one, however frequent.
+    private = _seed_text(db, "a private sheet", "private-numbers")
+    for number in range(3):
+        mention = _mention(db, private, "Artifact", "private 1264", None)
+        db.execute(
+            "UPDATE cmap.mention SET entity_id = %s WHERE id = %s",
+            (made["entries"]["order"], mention),
+        )
+        made["mentions"][f"private{number}"] = str(mention)
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (private,)
+    )
     record_correction(
         db, target_kind="entity", target_key="77|Artifact", action="merge",
         payload={"pair": "po 77|Artifact"},
@@ -468,10 +487,10 @@ def test_the_number_cleanup_only_counts_unless_told_to_apply(
     assert db.execute("SELECT count(*) FROM cmap.entity_repair").fetchone() == (0,)
     db.commit()
     assert {k: v for k, v in result.items() if k not in ("facts_sample", "last_entry")} == {
-        "applied": False, "entries": 2, "mentions": 4, "facts": 2,
+        "applied": False, "entries": 2, "mentions": 4, "facts": 3,
         "entries_left_empty": 1, "entries_not_checked": 0,
     }
-    assert sorted(result["facts_sample"]) == ["81 is a mat.", "The frame costs $12.64."]
+    assert sorted(result["facts_sample"]) == ["81 costs 1264.", "81 is a mat.", "The frame costs $12.64."]
     assert _run(db, _job(db, step="numbers", after=result["last_entry"]))["entries"] == 0
 
 
