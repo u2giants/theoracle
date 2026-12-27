@@ -1469,6 +1469,12 @@ def _verify_support_inner(
     passage_of = _passage_texts(citations)
     passages: dict[int, tuple[list[str], list[str]]] = {}
 
+    def in_full(cites: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {**cite, "quote": passage_of.get(str(cite.get("chunk_id")), cite["quote"])}
+            for cite in cites
+        ]
+
     def for_rewrite(cites: list[dict[str, Any]]) -> list[str]:
         return [
             _with_source(
@@ -1492,10 +1498,7 @@ def _verify_support_inner(
         quotes_of[index] = [str(cite["quote"]) for cite in cited]
         numbers[index] = list(dict.fromkeys(found))
         rewrite_from[index] = for_rewrite(cited)
-        full = [
-            {**cite, "quote": passage_of.get(str(cite.get("chunk_id")), cite["quote"])}
-            for cite in cited
-        ]
+        full = in_full(cited)
         if full != cited:
             passages[index] = ([_with_source(cite) for cite in full], for_rewrite(full))
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
@@ -1514,6 +1517,16 @@ def _verify_support_inner(
         planned + extra, rewrite_from, copied, calc_ok | set(beside), withheld, shown, settings,
         passages,
     )
+    # A quote that holds only part of such a sentence: the whole passage decides.
+    second = [
+        (key, text, [_with_source(cite) for cite in full])
+        for key, (_index, text, found) in beside.items()
+        if verdicts.get(key) == "partly"
+        and (full := in_full(cites := [citations[n - 1] for n in found])) != cites
+    ]
+    more, more_tokens = _check_wave(second, settings)
+    verdicts.update({key: verdict for key, verdict in more.items() if verdict == "supported"})
+    tokens += more_tokens
     found_beside: dict[int, str] = {}
     for key, (index, text, found) in beside.items():
         if verdicts.get(key) == "supported" and index not in found_beside:

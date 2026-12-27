@@ -85,3 +85,27 @@ def test_a_copied_sentence_is_only_reworded(monkeypatch: pytest.MonkeyPatch) -> 
 def test_no_second_look_without_a_lost_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     _out, calls = _run(monkeypatch, DRAFT, first="China to NJ is about 35 days. [1]")
     assert all(PASSAGE not in shown for _kind, _sentence, shown in calls)
+
+
+@pytest.mark.parametrize(("first", "kept"), [("partly", True), ("not", False)])
+def test_a_sentence_beside_its_source_gets_the_look_too(
+    monkeypatch: pytest.MonkeyPatch, first: str, kept: bool
+) -> None:
+    """The writer forgot its number, and the quote holds only part of it."""
+    beside = "The trip from China to NJ takes about 35 days port to port. [1]"
+    draft = beside.replace("[1]", "(uncited)") + " The figure is about 35 days. [1]"
+
+    def check(sentence: str, quotes: list[str], _settings: Any) -> tuple[str, int]:
+        if sentence != beside or PASSAGE in quotes[0]:
+            return "supported", 1
+        return first, 1
+
+    monkeypatch.setattr(answer_mod, "_support_verdict", check)
+    monkeypatch.setattr(answer_mod, "_read_texts", lambda *_: ((), ()))
+    monkeypatch.setattr(answer_mod, "_passage_texts", lambda _cites: {CHUNK: PASSAGE})
+    monkeypatch.setattr(answer_mod, "_check_calculations", lambda *_: (set(), set()))
+    cite = {"source_id": CHUNK, "chunk_id": CHUNK, "title": "", "quote": QUOTE, "locator": None}
+    result: dict[str, Any] = {"answer_md": draft, "citations": [cite], "unknowns": []}
+    settings: Any = SimpleNamespace()
+    out = answer_mod._verify_support(result, settings, {})
+    assert (beside in out["answer_md"]) is kept
