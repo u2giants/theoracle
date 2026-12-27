@@ -196,6 +196,65 @@ def test_search_finds_entity_source_and_community(
     }
 
 
+def test_search_scope_entities_skips_source_and_community_queries(
+    seeded: dict[str, Any],
+    client: TestClient,
+    user_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    from brain.api import map as map_api
+
+    real_pool = map_api.get_pool()
+    executed_sql: list[str] = []
+
+    class _SpyConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            executed_sql.append(sql)
+            return self._inner.execute(sql, params)
+
+    class _SpyPool:
+        @contextmanager
+        def connection(self) -> Any:
+            with real_pool.connection() as conn:
+                yield _SpyConn(conn)
+
+    monkeypatch.setattr(map_api, "get_pool", lambda: _SpyPool())
+
+    body = client.get("/search?q=jessica&scope=entities", headers=user_headers).json()
+    assert seeded["jessica_id"] in {item["id"] for item in body["entities"]}
+    assert body["sources"] == []
+    assert body["communities"] == []
+    assert len(executed_sql) == 1
+    assert "cmap.community" not in executed_sql[0]
+    assert "FROM cmap.source" not in executed_sql[0]
+
+    executed_sql.clear()
+    source_hit = client.get(
+        "/search?q=teams-approval&scope=entities", headers=user_headers
+    ).json()
+    assert source_hit["sources"] == []
+    assert source_hit["communities"] == []
+    assert len(executed_sql) == 1
+
+    executed_sql.clear()
+    comm_hit = client.get(
+        "/search?q=licensing&scope=entities", headers=user_headers
+    ).json()
+    assert comm_hit["sources"] == []
+    assert comm_hit["communities"] == []
+    assert len(executed_sql) == 1
+
+    assert (
+        client.get("/search?q=jessica&scope=invalid", headers=user_headers).status_code
+        == 422
+    )
+
+
 def test_unknown_ids_are_404(client: TestClient, user_headers: dict[str, str]) -> None:
     for path in (
         "/communities/not-a-uuid",

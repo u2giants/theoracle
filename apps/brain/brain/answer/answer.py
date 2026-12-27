@@ -2040,82 +2040,120 @@ def _finalize_citations(
                 continue
             allowed.add(source_id)
             texts_by_source.setdefault(source_id, []).append(text)
+    # Pre-scan source-level citations so visibility/title lookup happens in one
+    # batched query and chunk-only answers skip checking out a DB connection.
+    source_candidates: dict[int, tuple[str, str, str]] = {}
+    lookup_ids: list[str] = []
+    seen_lookup_ids: set[str] = set()
+    for index, cite in enumerate(raw_citations, start=1):
+        if str(cite.get("chunk_id") or ""):
+            continue
+        source_id = str(cite.get("source_id") or "")
+        if source_id not in allowed:
+            continue
+        finding = str(cite.get("finding") or "")
+        if bind_findings:
+            finding = _shown_finding(finding, texts_by_source[source_id])
+            if not finding:
+                continue
+        try:
+            normalized_id = str(uuid.UUID(source_id))
+        except ValueError:
+            # Models sometimes cite a word ("REPORTS") instead of a real id;
+            # those citations are dropped like any other invalid one.
+            continue
+        source_candidates[index] = (source_id, normalized_id, finding)
+        if normalized_id not in seen_lookup_ids:
+            seen_lookup_ids.add(normalized_id)
+            lookup_ids.append(normalized_id)
+
+    visible_titles: dict[str, str] = {}
+    if lookup_ids:
+        vis_sql, vis_params = source_visible_sql(
+            "s", employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+        )
+        with get_pool().connection() as conn:
+            rows = conn.execute(
+                f"SELECT s.id::text, s.title FROM cmap.source s "
+                f"WHERE s.id = ANY(%s::uuid[]) AND {vis_sql}",
+                [lookup_ids, *vis_params],
+            ).fetchall()
+        visible_titles = {str(r[0]): str(r[1]) for r in rows}
+
     kept: list[dict[str, Any]] = []
     old_to_new: dict[int, int] = {}
-    with get_pool().connection() as conn:
-        for index, cite in enumerate(raw_citations, start=1):
-            chunk_id = str(cite.get("chunk_id") or "")
-            quote = str(cite.get("quote") or "")
-            if chunk_id:
-                chunk = by_id.get(chunk_id)
-                if (
-                    chunk is None
-                    or count_units(" ".join(re.findall(r"[^\W_]+", quote)))
-                    < MIN_CITATION_UNITS
-                    or quote not in chunk["text"]
-                ):
-                    continue
-                # #768 5.4: the quote must also be in the final prompt text. A
-                # bad chunk citation never falls back to a source-level one.
-                if prompt_text is not None and quote not in prompt_text:
-                    continue
-                kept.append(
-                    {
-                        "source_id": chunk["source_id"],
-                        "title": chunk["title"],
-                        "chunk_id": chunk_id,
-                        "quote": quote,
-                        "locator": chunk["locator"],
-                    }
-                )
-                old_to_new[index] = len(kept)
+    for index, cite in enumerate(raw_citations, start=1):
+        chunk_id = str(cite.get("chunk_id") or "")
+        quote = str(cite.get("quote") or "")
+        if chunk_id:
+            chunk = by_id.get(chunk_id)
+            if (
+                chunk is None
+                or count_units(" ".join(re.findall(r"[^\W_]+", quote)))
+                < MIN_CITATION_UNITS
+                or quote not in chunk["text"]
+            ):
                 continue
-            source_id = str(cite.get("source_id") or "")
-            if source_id not in allowed:
+            # #768 5.4: the quote must also be in the final prompt text. A
+            # bad chunk citation never falls back to a source-level one.
+            if prompt_text is not None and quote not in prompt_text:
                 continue
-            finding = str(cite.get("finding") or "")
-            if bind_findings:
-                finding = _shown_finding(finding, texts_by_source[source_id])
-                if not finding:
-                    continue
-            try:
-                uuid.UUID(source_id)
-            except ValueError:
-                # Models sometimes cite a word ("REPORTS") instead of a real id;
-                # those citations are dropped like any other invalid one.
-                continue
-            vis_sql, vis_params = source_visible_sql(
-                "s", employee_id if employee_id is not None else _EMPLOYEE_ID.get()
-            )
-            row = conn.execute(
-                f"SELECT s.title FROM cmap.source s WHERE s.id = %s AND {vis_sql}",
-                [source_id, *vis_params],
-            ).fetchone()
-            if row is None:
-                continue
-            marker = f"[{index}]"
-            paragraph = answer_md
-            for sentence, _separator in _support_slices(_space_citations(answer_md)):
-                if marker in sentence:
-                    paragraph = sentence
-                    break
             kept.append(
                 {
-                    "source_id": source_id,
-                    "title": str(row[0]),
-                    "chunk_id": None,
-                    "quote": finding
-                    if bind_findings
-                    else _supporting_text(paragraph, texts_by_source[source_id]),
-                    "locator": None,
+                    "source_id": chunk["source_id"],
+                    "title": chunk["title"],
+                    "chunk_id": chunk_id,
+                    "quote": quote,
+                    "locator": chunk["locator"],
                 }
             )
             old_to_new[index] = len(kept)
-        _name_only_sure_writers(conn, kept, by_id)
-        marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
-        answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
-        if bind_findings:
-            answer_md, kept = _keep_referenced_citations(answer_md, kept)
+            continue
+        candidate = source_candidates.get(index)
+        if candidate is None:
+            continue
+        source_id, normalized_id, finding = candidate
+        title = visible_titles.get(normalized_id)
+        if title is None:
+            continue
+        marker = f"[{index}]"
+        paragraph = answer_md
+        for sentence, _separator in _support_slices(_space_citations(answer_md)):
+            if marker in sentence:
+                paragraph = sentence
+                break
+        kept.append(
+            {
+                "source_id": source_id,
+                "title": title,
+                "chunk_id": None,
+                "quote": finding
+                if bind_findings
+                else _supporting_text(paragraph, texts_by_source[source_id]),
+                "locator": None,
+            }
+        )
+        old_to_new[index] = len(kept)
+    if any(
+        isinstance(cite["locator"], dict) and cite["locator"].get("speaker")
+        for cite in kept
+    ):
+        with get_pool().connection() as conn:
+            _name_only_sure_writers(conn, kept, by_id)
+    marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
+    answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
+    if bind_findings:
+        answer_md, kept = _keep_referenced_citations(answer_md, kept)
+    cited = {str(c.get("source_id")) for c in kept}
+    needs_dflow = any(
+        item.get("designflow_source_id")
+        and item.get("stage_name")
+        and item.get("designflow_source_id") not in cited
+        for item in (evidence or [])
+    )
+    with (
+        get_pool().connection() if needs_dflow else contextlib.nullcontext()
+    ) as conn:
         return add_designflow_citations(
             conn,
             answer_md,

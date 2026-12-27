@@ -32,12 +32,23 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
         "quote", "description", "owns", "practice", "Notes", None,
         sources[4], sources[5], False,
     )
-    conn = Mock()
-    conn.execute.return_value.fetchall.return_value = [
+    conflict_rows = [
         conflict_row,
         (*conflict_row[:2], long_text, *conflict_row[3:15], sources[6], sources[5], False),
     ]
-    conn.execute.return_value.fetchone.return_value = ("Source title",)
+
+    def execute(sql, params=None):
+        if "SELECT s.id::text, s.title FROM cmap.source s WHERE s.id = ANY(%s::uuid[])" in sql:
+            return SimpleNamespace(
+                fetchall=lambda: [(sid, "Source title") for sid in params[0]]
+            )
+        return SimpleNamespace(
+            fetchall=lambda: conflict_rows,
+            fetchone=lambda: ("Source title",),
+        )
+
+    conn = Mock()
+    conn.execute.side_effect = execute
     pool = SimpleNamespace(connection=lambda: nullcontext(conn))
     monkeypatch.setattr(answer, "get_pool", lambda: pool)
     monkeypatch.setattr(answer, "_load_reports", lambda *_: [company, function])
@@ -93,8 +104,15 @@ def test_rollup_lines_do_not_shift_the_company_findings_evidence(monkeypatch):
             {"text": "Shown finding", "source_ids": [shown]},
         ],
     }
+    def execute(sql, params=None):
+        if "SELECT s.id::text, s.title FROM cmap.source s WHERE s.id = ANY(%s::uuid[])" in sql:
+            return SimpleNamespace(
+                fetchall=lambda: [(sid, "Source title") for sid in params[0]]
+            )
+        return SimpleNamespace(fetchone=lambda: ("Source title",))
+
     conn = Mock()
-    conn.execute.return_value.fetchone.return_value = ("Source title",)
+    conn.execute.side_effect = execute
     monkeypatch.setattr(
         answer, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn))
     )
