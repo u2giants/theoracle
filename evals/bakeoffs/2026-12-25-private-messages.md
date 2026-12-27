@@ -71,6 +71,20 @@ The 3 pay conversations still missed state a commission to a rep's company. Earl
 
 Asking twice narrows the gap and does not close it: two conversations were marked in only 3 of 6 runs. It doubles the price. Not adopted; measured only. In the one-run test above, 34 of the 38 words lost in random emails were business: a request for system access for a new designer.
 
+**Freelancers, design remarks and leave (Muse Ember 1.1 only, December 26):** the wording was changed in steps on named cases, so those counts are not an independent measure. The last wording was run once or twice on each case.
+
+| Set | Last wording |
+|---|---|
+| Payment notices with a freelancer | the freelancer's amounts cut in every run |
+| Remarks on a design (3) | stay; one line of plain praise is cut |
+| Factory and supplier conversations (14) | no price cut; one absence notice cut |
+| Work costs paid back (3) | stay, except one of them in 1 of 2 runs |
+| Asked-for leave and absence notices | cut in both runs |
+
+288 conversations that no wording was tuned on were asked once with the wording before the last. 49 were marked. Reading the marks found no conversation that lost an order, a price of a company or a process. A word search of the lines that stayed found four misses: two leave requests and two looks at a job or freelance candidate. The last wording catches those four; it was not run on the other 284.
+
+**The question about the whole conversation (282 labelled conversations, one run):** 51 of 53 wholly private ones left out. The two others lose lines only. Of 205 labelled "lines", 9 were left out whole. On reading them, seven are about one person's hiring, pay or a quarrel, and two hold a little work. The 7 of 205 were judged after the answer was known.
+
 ## Method and limits
 
 - **Truth:** read by hand. The 63 passages were found by a word search and by an earlier version of the judge, so talk that neither finds is not measured.
@@ -85,3 +99,5 @@ Asking twice narrows the gap and does not close it: two conversations were marke
 `Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages-teams.zip`: 3 files, SHA-256 starts `8ff613ab67717fbd`.
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages-twice.zip`: 10 files, SHA-256 starts `c6d53b48d4f91e75`.
+
+`Dropbox/ai/bake-offs/theoracle/2026-12-26-private-messages-whole.zip`: 32 files, SHA-256 starts `94753148846033f9`.
