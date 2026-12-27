@@ -43,3 +43,35 @@ read those tasks (one run; the map was still building).
 
 So the false yes belongs to the question (`private_report.md`: "If you are not sure,
 answer true"), and line by line only narrows the loss.
+
+## One question that names the lines (2026-12-27, same model and seat)
+
+The report's lines and the removed sentences are numbered and asked together: which
+report line says or implies which removed sentence. No second round.
+
+Misses, two runs each, old question (pieces, yes or no) against the final wording:
+
+| Made-up cases | Old missed | New missed |
+|---|---:|---:|
+| 64 (32 indirect), removed sentence alone | 0 | 0 |
+| 64, removed sentence among 15 others | 1 | 0 |
+| 30 written after the wording was fixed (22 indirect), alone and crowded | 0 | 0 |
+
+In 15 of the 30 the removed sentence also carried ordinary business; a report line
+telling only that business was never named.
+
+False alarms on the live reports that read the three tasks (the map was still building,
+so the set grew between runs):
+
+| | Reports | Blank | Back with lines out |
+|---|---:|---:|---:|
+| Check on main | 259 | 42 | 0 |
+| One question, first wording | 259 | 2 | 92 (169 lines) |
+| One question, final wording | 325 | 0 | 28 (37 lines, 23 distinct) |
+
+- No line named by either wording says any removed sentence.
+- The first wording matched the ordinary business in a removed sentence; the final one
+  says only the private part counts.
+- 28 reports is still above the limit set for this change (about 10).
+
+Cases, scripts and outputs: `Dropbox/ai/bake-offs/theoracle/2026-12-27-held-report-one-question.zip`.

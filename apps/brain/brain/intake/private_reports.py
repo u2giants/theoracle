@@ -2,17 +2,16 @@
 
 A conversation stored again with private lines cut withdraws its older versions.
 A report that used one is not thrown away at once: ``hold`` takes it off view and
-job ``check_held_reports`` asks whether it says or implies any removed line. A
-clear "no" puts it back, citing the cut version and marked for rewriting. On a
-"yes" or an unsure or unusable answer its lines are asked one by one, the ones
-that say it are left out, and the rest is asked once more together. It stays
-blank, as after any other withdrawal, when that is still "yes", when the title or
-summary says it, or when a check fails or there is no money to ask.
+job ``check_held_reports`` asks which of its lines say or imply a removed line.
+It comes back without those lines, citing the cut version and marked for
+rewriting. It stays blank, as after any other withdrawal, when the title or
+summary says it, or when the answer cannot be read, a check fails or there is no
+money to ask.
 
 The removed lines are every line of the withdrawn versions that the cut version
 does not hold, read from the stored files for the one question. Neither they nor
-the model's reply is logged or stored; cmap.private_check keeps the yes or no and
-a hash of the question, under its own rule.
+the model's reply is logged or stored; cmap.private_check keeps the numbers of
+the report lines named and a hash of the question, under its own rule.
 """
 
 from __future__ import annotations
@@ -277,6 +276,19 @@ def _groups(texts: list[str]) -> list[list[int]]:
     return [*out, held] if held else out
 
 
+def _questions(texts: list[str], gone: set[int]) -> list[tuple[list[int], list[str]]]:
+    """What is shown to the model: the lines still in, and the number of each."""
+    out: list[tuple[list[int], list[str]]] = []
+    for group in _groups(texts):
+        numbers = [n for n in group if n not in gone]
+        if len(numbers) == 1 and len(texts[numbers[0]]) > PIECE_CHARS:
+            # One long line is read in parts, each under its own number.
+            out += [(numbers, [p.replace("\n", " ")]) for p in _pieces(texts[numbers[0]])]
+        elif numbers:
+            out.append((numbers, [texts[n] for n in numbers]))
+    return out
+
+
 def _judged(
     cfg: Settings, heads: list[str], body: list[str], lines: list[str], stored: bool
 ) -> list[str] | None:
@@ -284,48 +296,42 @@ def _judged(
 
     ``heads`` (title and summary) cannot be left out.
     """
-    if _repeated("\n".join(heads), lines):
-        return None
     texts = [*heads, *body]
-    stretches = _stretches(lines)
-
-    def says_it(shown: list[str]) -> bool:
-        text = "\n".join(shown)
-        return _repeated(text, lines) or any(
-            _asked(cfg, piece, stretch, stored)
-            for piece in _pieces(text)
-            for stretch in stretches
-        )
-
-    groups = _groups(texts)
-    with ThreadPoolExecutor(PIECE_THREADS) as pool:
-        found = list(pool.map(says_it, [[texts[n] for n in group] for group in groups]))
-        flagged = [group for group, yes in zip(groups, found, strict=True) if yes]
-        # A stretch of title and summary alone has no line to leave out.
-        if any(max(group) < len(heads) for group in flagged):
-            return None
-        suspects = [n for group in flagged for n in group]
-        answers = list(pool.map(says_it, [[texts[n]] for n in suspects]))
-        bad = {n for n, yes in zip(suspects, answers, strict=True) if yes}
-        if any(n < len(heads) for n in bad):
-            return None
-        # What is left of each such stretch, together: two lines can say it.
-        rest = [[texts[n] for n in group if n not in bad] for group in flagged]
-        if any(list(pool.map(says_it, [shown for shown in rest if shown]))):
-            return None
+    # A removed sentence word for word needs no model to say so.
+    bad = {n for n, text in enumerate(texts) if _repeated(text, lines)}
+    if any(n < len(heads) for n in bad):
+        return None
+    asks = [
+        (numbers, shown, stretch)
+        for numbers, shown in _questions(texts, bad)
+        for stretch in _stretches(lines)
+    ]
+    if asks:
+        with ThreadPoolExecutor(min(PIECE_THREADS, len(asks))) as pool:
+            answers = list(pool.map(lambda a: _asked(cfg, a[1], a[2], stored), asks))
+        for (numbers, _, _), found in zip(asks, answers, strict=True):
+            if found is None:
+                return None
+            bad |= {numbers[n] for n in found}
+    if any(n < len(heads) for n in bad):
+        return None
+    # A removed sentence that runs over two of the lines left.
     if _repeated("\n".join(t for n, t in enumerate(texts) if n not in bad), lines):
         return None
     return [texts[n] for n in sorted(bad)]
 
 
-def _stretches(lines: list[str]) -> list[str]:
-    out: list[str] = []
-    held = ""
+def _stretches(lines: list[str]) -> list[list[str]]:
+    """The removed lines, as many at a time as one question takes."""
+    out: list[list[str]] = []
+    held: list[str] = []
+    size = 0
     for line in lines:
-        if held and len(held) + len(line) > LINE_CHARS:
+        if held and size + len(line) > LINE_CHARS:
             out.append(held)
-            held = ""
-        held += line + "\n"
+            held, size = [], 0
+        held.append(line)
+        size += len(line)
     return [*out, held] if held else out
 
 
@@ -343,14 +349,21 @@ def _money_left(conn: Any, stored: bool) -> bool:
     return spent < MONTHLY_USD
 
 
-def says(cfg: Settings, report: str, lines: str) -> tuple[bool, float]:
-    """Ask once. False only when the model clearly answers that the report says none of it."""
+def _numbered(texts: list[str]) -> str:
+    return "".join(f"[{n}] {text}\n" for n, text in enumerate(texts, 1))
+
+
+def names(cfg: Settings, report: list[str], lines: list[str]) -> tuple[list[int] | None, float]:
+    """Ask once which report lines say a removed line: their places in ``report``.
+
+    None when the reply cannot be read or names a line that was not shown.
+    """
     template = PROMPT_PATH.read_text(encoding="utf-8")
     before, after = template.split("{{lines}}")
     middle, end = after.split("{{report}}")
     body = stage_chat(
         SEAT,
-        [{"role": "user", "content": before + lines + middle + report + end}],
+        [{"role": "user", "content": before + _numbered(lines) + middle + _numbered(report) + end}],
         cfg,
         max_tokens=6000,
         reasoning={"effort": "low"},
@@ -361,37 +374,44 @@ def says(cfg: Settings, report: str, lines: str) -> tuple[bool, float]:
         tested_models=TESTED_MODELS,
     )
     cost = ai_cost.reply_cost(body, str(body.get("model") or stage_model(cfg, SEAT) or ""))
+    usd = EST_USD if cost is None else cost
     try:
-        answer = parse_json_reply(message_content(body))["says_or_implies"] is not False
+        found: set[int] = set()
+        for one in parse_json_reply(message_content(body))["found"]:
+            line, removed = int(one["line"]), int(one["removed"])
+            if not (1 <= line <= len(report) and 1 <= removed <= len(lines)):
+                return None, usd
+            found.add(line - 1)
     except (ValueError, KeyError, TypeError, AttributeError):
-        answer = True  # no usable answer: the report does not come back
-    return answer, EST_USD if cost is None else cost
+        return None, usd
+    return sorted(found), usd
 
 
-def _asked(cfg: Settings, report: str, lines: str, stored: bool) -> bool:
-    """``says``, within the money limits; raises when no money is left."""
+def _asked(cfg: Settings, report: list[str], lines: list[str], stored: bool) -> list[int] | None:
+    """``names``, within the money limits; raises when no money is left."""
     sha = hashlib.sha256(
-        "\0".join([PROMPT_PATH.read_text(encoding="utf-8"), lines, report]).encode("utf-8")
+        "\0".join(
+            [PROMPT_PATH.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)]
+        ).encode("utf-8")
     ).hexdigest()
     with get_pool().connection() as conn:
         kept = conn.execute(
-            "SELECT marks->>'says' FROM cmap.private_check "
+            "SELECT marks->'found' FROM cmap.private_check "
             "WHERE question_sha256 = %s AND rule = %s",
             (sha, RULE),
         ).fetchone()
         if kept is not None:
-            return kept[0] != "false"
+            return kept[0]
         if not _money_left(conn, stored):
-            # Not a "yes": that would take out every line in turn.
             raise PrivateTalkError("this month's money is spent")
-    answer, usd = says(cfg, report, lines)
+    found, usd = names(cfg, report, lines)
     with get_pool().connection() as conn:
         conn.execute(
             "INSERT INTO cmap.private_check (question_sha256, rule, marks, usd, stored) "
             "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-            (sha, RULE, Json({"says": answer}), usd, stored),
+            (sha, RULE, Json({"found": found}), usd, stored),
         )
-    return answer
+    return found
 
 
 def _texts(conn: Any, community_id: str) -> tuple[list[str], list[str]]:
