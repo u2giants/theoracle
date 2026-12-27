@@ -350,6 +350,18 @@ def retract_or_delete_source_data(
     # A new comment with a private line cuts the new version only: the older ones
     # lost no line, so no report has anything to be asked about them (#1921).
     same = _readable_replacements(conn, ids, lost_nothing(conn, cut))
+    # These questions skip restoration too. Match their report before its
+    # citations change, since a private cut leaves no replaced_by pointer.
+    for old, new in same.items():
+        conn.execute(
+            "UPDATE cmap.open_question q SET source_ids = "
+            "array_replace(q.source_ids, %(old)s::uuid, %(new)s::uuid) "
+            "FROM cmap.community c WHERE c.report_md IS NOT NULL "
+            "AND q.why = c.title AND q.entity_ids = c.entity_ids "
+            "AND %(old)s::uuid = ANY(q.source_ids) "
+            "AND (%(old)s::uuid = ANY(c.source_ids) OR %(old)s::uuid = ANY(c.rewrite_sources))",
+            {"old": old, "new": new},
+        )
     stay = {**kept, **same}
     keep_replaced_reports(conn, stay)  # first: a refill must see the new copy
     if hard_delete:  # erased text must not wait anywhere

@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 
 from brain.api import map as map_api
+from brain.contradictions import question_shown_sql
 from brain.db import get_pool, insert_job
 from brain.intake import ingest, private_reports
 from brain.intake.private_talk import PrivateTalkError
@@ -272,13 +273,19 @@ def test_only_a_version_that_lost_a_line_holds_its_reports(
         db.execute("UPDATE cmap.source SET storage_path = 'synthetic/gone' WHERE id = %s", (old,))
     retract_or_delete_source_data(db, [old], cut_by={old: new})
     db.commit()
+    shown, params = question_shown_sql("q")
+    question_sql = f"SELECT {shown} FROM cmap.open_question q WHERE q.question = 'Who ships?'"
+    assert db.execute(question_sql, params).fetchone()[0] is not held
     if held:
+        assert _question_cites(db) == {old}
         assert _shown(db, report)[0] != ORDINARY and _waiting(db) == 1
     else:
+        assert _question_cites(db) == {new}
         assert _shown(db, report)[:2] == (ORDINARY, [new]) and _waiting(db) == 0
         retract_or_delete_source_data(db, [new])  # a real withdrawal still blanks
         db.commit()
         assert _shown(db, report)[0] is None
+        assert not db.execute(question_sql, params).fetchone()[0]
 
 
 def _waits_on_a_replaced_copy(db: Any, key: str) -> tuple[str, str, str, str]:
