@@ -706,10 +706,37 @@ def test_reaching_linked_passages_from_their_documents_finds_the_same(
     monkeypatch.setattr(passage_index, "FEW_PASSAGES", 1)
     many_rows, many_also, many_ran = _linked(db, linked, employee, scope)
 
-    assert "cmap.chunk k JOIN" in few_ran[1] and "cmap.chunk k JOIN" not in many_ran[1]
+    assert "cmap.chunk k CROSS" in few_ran[1] and "cmap.chunk k CROSS" not in many_ran[1]
     assert (few_rows, few_also) == (many_rows, many_also)
     assert open_ in few_rows or copy in few_rows
     assert (private in few_rows) == (employee == ALICE)
     assert (other in few_rows) == (not department)
     assert hidden not in few_rows and unlinked not in few_rows
 
+
+
+@pytest.mark.parametrize(
+    "misled",
+    [(), ("enable_nestloop",), ("enable_seqscan",), ("enable_nestloop", "enable_seqscan")],
+)
+def test_named_documents_never_read_the_passage_list_whole(
+    db: Any, misled: tuple[str, ...]
+) -> None:
+    """#1920: the wording, not the planner's estimate, keeps the read per chunk."""
+    source = _passage(db, SHARED, "per-chunk")
+    db.commit()
+    for setting in misled:
+        db.execute(f"SET LOCAL {setting} = off")
+    plan = db.execute(
+        "EXPLAIN (FORMAT JSON) SELECT DISTINCT c.key FROM " + passage_index._COPIES_OF,
+        [[source]],
+    ).fetchone()[0][0]["Plan"]
+
+    def nodes(node: dict[str, Any]) -> list[dict[str, Any]]:
+        return [node] + [n for child in node.get("Plans", []) for n in nodes(child)]
+
+    reads = [n for n in nodes(plan) if n.get("Relation Name") == "chunk_passage"]
+    db.rollback()
+    assert [(n.get("Index Name"), n.get("Index Cond")) for n in reads] == [
+        ("chunk_passage_pkey", "(chunk_id = k.id)")
+    ]
