@@ -235,6 +235,7 @@ export type EntityDetail = {
     string,
     { entity_id: string; name: string; type: string; direction: 'in' | 'out'; quotes: Quote[] }[]
   >;
+  neighbour_totals?: Record<string, number>;
   functions: FunctionAssignment[];
   contradictions: EntityContradiction[];
   translations?: Translations;
