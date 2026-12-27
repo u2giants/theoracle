@@ -100,4 +100,4 @@ Asking twice narrows the gap and does not close it: two conversations were marke
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages-twice.zip`: 10 files, SHA-256 starts `c6d53b48d4f91e75`.
 
-`Dropbox/ai/bake-offs/theoracle/2026-12-26-private-messages-whole.zip`: 32 files, SHA-256 starts `4f7e3c90aaa4c077`.
+`Dropbox/ai/bake-offs/theoracle/2026-12-26-private-messages-whole.zip`: 32 files, SHA-256 starts `94753148846033f9`.
