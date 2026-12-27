@@ -281,10 +281,13 @@ def test_private_talk_releases_connection_before_model(monkeypatch: pytest.Monke
     monkeypatch.setattr(private_talk, "stage_model", lambda *a, **k: "test-model")
     monkeypatch.setattr(private_talk, "MONTHLY_USD", 30.0)
 
-    def fake_chat(*_a: Any, **_k: Any) -> dict[str, Any]:
+    def fake_chat(_seat: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
         seen.append((pool.open, pool.lock_held))
+        reply = '{"private": [{"first": 0, "last": 0, "kind": "health"}]}'
+        if '{"answer": "whole"}' in messages[0]["content"]:  # about the whole conversation
+            reply = '{"answer": "lines"}'
         return {
-            "choices": [{"message": {"content": '{"private": [{"first": 0, "last": 0, "kind": "health"}]}'}}],
+            "choices": [{"message": {"content": reply}}],
             "usage": {"cost": 0.001},
         }
 
@@ -300,10 +303,11 @@ def test_private_talk_releases_connection_before_model(monkeypatch: pytest.Monke
     page = private_talk.business_of_page(None, ["Out for knee surgery.", "Steps: pack box"])
     assert page == {1: "Steps: pack box"}
 
-    assert seen == [(0, False), (0, False)]
+    # The email, whether it is private as a whole, and the page.
+    assert seen == [(0, False)] * 3
     assert pool.open == 0
     inserts = [q for q in pool.queries if q[0].startswith("INSERT INTO cmap.private_check")]
-    assert len(inserts) == 2
+    assert len(inserts) == 3
 
 
 def test_passwords_releases_connection_before_model(monkeypatch: pytest.MonkeyPatch) -> None:
