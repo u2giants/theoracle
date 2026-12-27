@@ -992,10 +992,19 @@ def test_entity_relations_same_as_before(
 
 def test_entity_lookup_uses_indexes(db: Any) -> None:
     """#2289: EXPLAIN finds no Seq Scan on mention or relation and uses the right indexes."""
+    from brain.db import run_sql
+    from brain.migrate import SQL_DIR
+
+    # Start-up skips CONCURRENTLY index files; apply them here as production has.
+    db.rollback()
+    run_sql(SQL_DIR / "093_mention_entity_chunk_index.sql")
+    run_sql(SQL_DIR / "167_retire_redundant_indexes.sql")
+
     entity_id = "00000000-0000-4000-8000-000000002289"
-    vis_sql, vis_params = source_visible_sql("s", "00000000-0000-4000-8000-0000000000b1")
     rel_sql, rel_params = relation_ids_touching(entity_id)
-    full_sql, full_params = _entity_relations_query(entity_id, vis_sql, vis_params)
+    full_sql, full_params = _entity_relations_query(
+        entity_id, "00000000-0000-4000-8000-0000000000b1"
+    )
 
     try:
         db.execute("SET LOCAL enable_seqscan = off")
@@ -1057,15 +1066,21 @@ def test_busy_name_is_limited_with_totals(
 
     top_id = "00000000-0000-4000-9000-000000000001"
     second_id = "00000000-0000-4000-9000-000000000002"
+    third_id = "00000000-0000-4000-9000-000000000003"
     m_top_2 = _seed_mention(db, ch_2, top_id, "top-2")
     m_top_3 = _seed_mention(db, ch_3, top_id, "top-3")
     m_second_2 = _seed_mention(db, ch_2, second_id, "second-2")
+    m_third_1 = "00000000-0000-4000-9100-000000000003"
     for idx in range(9):
         chunk_id, busy_m, target_m = (
             (ch_2, m_busy_2, m_top_2) if idx < 5 else (ch_3, m_busy_3, m_top_3)
         )
         _seed_relation(db, chunk_id, busy_m, target_m, "OWNS", f"top extra quote {idx}")
+    # second_id has 2 quotes across 2 docs; third_id has 4 quotes in 1 doc,
+    # proving ranking uses distinct supporting documents rather than quote count.
     _seed_relation(db, ch_2, m_busy_2, m_second_2, "OWNS", "second doc quote")
+    for idx in range(3):
+        _seed_relation(db, ch_1, m_busy_1, m_third_1, "OWNS", f"third same-doc quote {idx}")
     db.commit()
 
     started = time.monotonic()
@@ -1083,4 +1098,5 @@ def test_busy_name_is_limited_with_totals(
     assert len(owns[0]["quotes"]) == MAX_QUOTES_PER_NEIGHBOUR
     assert owns[1]["entity_id"] == second_id
     assert len(owns[1]["quotes"]) == 2
+    assert third_id not in {owns[0]["entity_id"], owns[1]["entity_id"]}
     assert all(1 <= len(item["quotes"]) <= MAX_QUOTES_PER_NEIGHBOUR for item in owns)

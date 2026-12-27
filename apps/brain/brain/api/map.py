@@ -645,12 +645,14 @@ def list_contradictions(
     return {"contradictions": rows}
 
 
-def _entity_relations_query(entity_id: str, vis_sql: str, vis_params: list[Any]) -> tuple[str, list[Any]]:
+def _entity_relations_query(entity_id: str, employee_id: str | None) -> tuple[str, list[Any]]:
     """Bounded, visibility-checked neighbours for one entity (#2289).
 
-    Applies ``vis_sql`` before counting or ranking so hidden documents never
-    affect totals, ordering or shown quotes. Keeps ``r.id`` last in tie breaks.
+    Applies ``source_visible_sql`` before counting or ranking so hidden
+    documents never affect totals, ordering or shown quotes. Uses a single
+    grouped pass (no self-join) and keeps ``r.id`` last in tie breaks.
     """
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
     rel_sql, rel_params = relation_ids_touching(entity_id)
     sql = (
         f"WITH touched AS ({rel_sql}), "
@@ -668,55 +670,45 @@ def _entity_relations_query(entity_id: str, vis_sql: str, vis_params: list[Any])
         "  WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
         f"  AND r.retracted_at IS NULL AND {vis_sql}"
         "), "
-        "neighbour_stats AS ("
+        "per_neighbour AS ("
         "  SELECT rel_type, other_id, direction, "
         "    count(DISTINCT source_id) AS doc_count, "
         "    min(source_title) AS first_title, "
-        "    min(id::text) AS first_id "
+        "    min(id::text) AS first_id, "
+        "    (array_agg(id ORDER BY source_title, id))[1:%s] AS kept_rel_ids "
         "  FROM visible_rels "
         "  GROUP BY rel_type, other_id, direction"
         "), "
         "ranked_neighbours AS ("
-        "  SELECT rel_type, other_id, direction, "
+        "  SELECT rel_type, other_id, direction, kept_rel_ids, "
         "    count(*) OVER (PARTITION BY rel_type) AS total_neighbours, "
         "    row_number() OVER ("
         "      PARTITION BY rel_type "
         "      ORDER BY doc_count DESC, first_title, first_id, other_id, direction"
         "    ) AS neighbour_rank "
-        "  FROM neighbour_stats"
+        "  FROM per_neighbour"
         "), "
-        "kept_neighbours AS ("
-        "  SELECT rel_type, other_id, direction, total_neighbours, neighbour_rank "
+        "kept_rels AS ("
+        "  SELECT rel_type, other_id, direction, total_neighbours, neighbour_rank, "
+        "    unnest(kept_rel_ids) AS rel_id "
         "  FROM ranked_neighbours "
         "  WHERE neighbour_rank <= %s"
-        "), "
-        "ranked_quotes AS ("
-        "  SELECT vr.id AS rel_id, vr.rel_type, vr.other_id, vr.direction, "
-        "    vr.source_id, vr.source_title, kn.total_neighbours, kn.neighbour_rank, "
-        "    row_number() OVER ("
-        "      PARTITION BY vr.rel_type, vr.other_id, vr.direction "
-        "      ORDER BY vr.source_title, vr.id"
-        "    ) AS quote_rank "
-        "  FROM visible_rels vr "
-        "  JOIN kept_neighbours kn "
-        "    ON kn.rel_type = vr.rel_type "
-        "   AND kn.other_id = vr.other_id "
-        "   AND kn.direction = vr.direction"
         ") "
-        "SELECT r.rel_type, rq.other_id, rq.direction, r.quote, r.chunk_id, "
-        "  rq.source_id, rq.source_title, r.stance, r.description, rq.total_neighbours "
-        "FROM ranked_quotes rq "
-        "JOIN cmap.relation r ON r.id = rq.rel_id "
-        "WHERE rq.quote_rank <= %s "
-        "ORDER BY r.rel_type, rq.neighbour_rank, rq.source_title, r.id"
+        "SELECT r.rel_type, kr.other_id, kr.direction, r.quote, r.chunk_id, "
+        "  ch.source_id, s.title AS source_title, r.stance, r.description, kr.total_neighbours "
+        "FROM kept_rels kr "
+        "JOIN cmap.relation r ON r.id = kr.rel_id "
+        "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+        "JOIN cmap.source s ON s.id = ch.source_id "
+        "ORDER BY r.rel_type, kr.neighbour_rank, s.title, r.id"
     )
     params = [
         *rel_params,
         entity_id,
         entity_id,
         *vis_params,
-        MAX_NEIGHBOURS_PER_REL_TYPE,
         MAX_QUOTES_PER_NEIGHBOUR,
+        MAX_NEIGHBOURS_PER_REL_TYPE,
     ]
     return sql, params
 
@@ -729,7 +721,7 @@ def get_entity(
     """One entity: name, type, aliases, sources and quoted neighbours."""
     key = _uuid(entity_id, "entity")
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
-    rel_sql, rel_params = _entity_relations_query(key, vis_sql, vis_params)
+    rel_sql, rel_params = _entity_relations_query(key, user.employee_id)
     with get_pool().connection() as conn:
         row = conn.execute(
             "SELECT id, entity_type, canonical_name, description, mention_count, "
