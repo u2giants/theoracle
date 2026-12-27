@@ -1097,9 +1097,12 @@ def _passage_texts(citations: list[dict[str, Any]]) -> dict[str, str]:
     ids = {str(cite["chunk_id"]) for cite in citations if cite.get("chunk_id")}
     if not ids:
         return {}
+    predicate, params = source_visible_sql("s", _EMPLOYEE_ID.get())
     with get_pool().connection() as conn:
         rows = conn.execute(
-            "SELECT id::text, text FROM cmap.chunk WHERE id = ANY(%s::uuid[])", (sorted(ids),)
+            "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            f"WHERE c.id = ANY(%s::uuid[]) AND {predicate}",
+            [sorted(ids), *params],
         ).fetchall()
     return {str(row[0]): str(row[1]) for row in rows}
 
