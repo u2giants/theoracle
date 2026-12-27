@@ -122,6 +122,7 @@ def join(conn: Any, job_id: str, old: str, new: str) -> str | None:
     """Make ``old`` part of ``new``. Returns why not, if it may not be done."""
     from brain.api.entities import (
         _ENTITY_REF_COLUMNS,
+        QUESTION_LIST_MOVES,
         _check_merge_references,
         _repoint_references,
     )
@@ -164,11 +165,12 @@ def join(conn: Any, job_id: str, old: str, new: str) -> str | None:
             (job_id, table, column, old, new, old),
         )
     for table, column in LISTS:
+        follows = QUESTION_LIST_MOVES if table == "open_question" else "true"
         conn.execute(
             "INSERT INTO cmap.entity_repair "
             "(job_id, table_name, column_name, row_key, from_id, to_id, old_row) "
             f"SELECT %s, %s, %s, {_key_sql(table)}, %s, %s, to_jsonb(t.{column}) "  # noqa: S608
-            f"FROM cmap.{table} t WHERE %s::uuid = ANY(t.{column})",
+            f"FROM cmap.{table} t WHERE {follows} AND %s::uuid = ANY(t.{column})",
             (job_id, table, column, old, new, old),
         )
     for table, column in (

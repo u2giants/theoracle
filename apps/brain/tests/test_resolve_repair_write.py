@@ -402,3 +402,31 @@ def test_an_undo_survives_a_recount_but_keeps_what_an_admin_set(db: Any) -> None
     assert rows() == before - {(keep, "set", 0.2, "auto"), (keep, "removed", 1.0, "admin")} | {
         (keep, "set", 1.0, "admin")
     }
+
+
+def test_a_join_leaves_dismissed_and_whole_area_questions(db: Any) -> None:
+    keep, twin = _twins(db)
+    for question, state, others in (("gone", "dismissed", 0), ("area", "open", 1000)):
+        db.execute(
+            "INSERT INTO cmap.open_question (question, why, state, entity_ids) SELECT %s, 'w', "
+            "%s, ARRAY[%s]::uuid[] || ARRAY(SELECT gen_random_uuid() FROM generate_series(1, %s))",
+            (question, state, twin, others),
+        )
+    db.commit()
+    before = _state(db)
+    count = _job(db)
+    _run(db, count)
+    joined = _job(db, step="join", report=count)
+    assert _run(db, joined)["joined"] == 1
+    named = dict(
+        db.execute("SELECT question, %s::uuid = ANY(entity_ids) FROM cmap.open_question", (twin,))
+        .fetchall()
+    )
+    assert named == {"q": False, "gone": True, "area": True}
+    kept = db.execute(
+        "SELECT count(*) FROM cmap.entity_repair WHERE table_name = 'open_question'"
+    ).fetchone()[0]
+    assert kept == 1
+    db.commit()
+    _run(db, _job(db, step="undo", of=joined))
+    assert _state(db) == before
