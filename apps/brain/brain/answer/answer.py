@@ -1313,6 +1313,7 @@ def _check_and_rewrite(
     shown: Texts,
     settings: Settings,
     passages: dict[int, tuple[list[str], list[str]]] | None = None,
+    supported_by_passage: set[int] | None = None,
 ) -> tuple[
     dict[int, str | None], dict[int, str], int, list[int], list[tuple[int, str, list[str]]]
 ]:
@@ -1461,6 +1462,8 @@ def _check_and_rewrite(
             if more.get(i) == "supported"
         }
         adopted.update(reworded)
+        if supported_by_passage is not None:
+            supported_by_passage.update(right, reworded)
         logger.info(
             "rewrites: made=%d lost_a_limit=%d right_by_passage=%d reworded_from_passage=%d",
             len(rewrites), len(wider), len(right), len(reworded),
@@ -1490,7 +1493,13 @@ def _verify_support_inner(
     quotes_of: dict[int, list[str]] = {}
     numbers: dict[int, list[int]] = {}
     rewrite_from: dict[int, list[str]] = {}
-    passage_of = _passage_texts(citations)
+    # A longer quote must survive the same prompt budget as the original (#768).
+    prompt = result.pop("_prompt_evidence", None)
+    passage_of = {
+        key: text for key, text in _passage_texts(citations).items()
+        if prompt is None or text in prompt
+    }
+    supported_by_passage: set[int] = set()
     passages: dict[int, tuple[list[str], list[str]]] = {}
 
     def for_rewrite(cites: list[dict[str, Any]]) -> list[str]:
@@ -1533,7 +1542,7 @@ def _verify_support_inner(
     # Like a verified calculation, one of these is never reworded.
     verdicts, adopted, tokens, failed, rechecks = _check_and_rewrite(
         planned + extra, rewrite_from, copied, calc_ok | set(beside), withheld, shown, settings,
-        passages,
+        passages, supported_by_passage,
     )
     # A quote that holds only part of such a sentence: the whole passage decides.
     half = {
@@ -1548,6 +1557,9 @@ def _verify_support_inner(
     for key, (index, text, found) in beside.items():
         if verdicts.get(key) == "supported" and index not in found_beside:
             found_beside[index] = text
+            if key in more:
+                supported_by_passage.add(index)
+                numbers[index] = found
             quotes_of[index] = [str(citations[n - 1]["quote"]) for n in found]
     pieces: list[str] = []
     lost = uncited = 0
@@ -1639,6 +1651,14 @@ def _verify_support_inner(
         )
     # A sentence cut without a space gets one back.
     verified_md = re.sub(r"(\[\d+\])(?=[A-Za-z0-9])", r"\1 ", "".join(pieces)).strip()
+    # Return the evidence that passed the check, including for a shared marker.
+    for number in {n for i in supported_by_passage for n in numbers[i]}:
+        cite = citations[number - 1]
+        passage = passage_of.get(str(cite.get("chunk_id")))
+        if passage and passage != cite["quote"]:
+            citations[number - 1] = {
+                **cite, "quote": passage, "locator": certain_locator(cite.get("locator"), passage)
+            }
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
@@ -5616,6 +5636,7 @@ def _local_answer(
                 item for item in candidates if item["id"] not in kept_chunk_ids
             ],
         },
+        "_prompt_evidence": prompt_evidence,
         "answer_md": final_md,
         "_abstained": bool(raw.get("abstained")),
         "_abstention": str(raw.get("abstention") or "").strip(),
@@ -6294,6 +6315,7 @@ def _global_answer(
             ]
             + [item for item in chunk_trace if item["id"] not in kept_chunk_ids],
         },
+        "_prompt_evidence": prompt_evidence,
         "answer_md": final_md,
         "_abstained": bool(raw.get("abstained")),
         "_abstention": str(raw.get("abstention") or "").strip(),
