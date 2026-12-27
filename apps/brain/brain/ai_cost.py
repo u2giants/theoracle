@@ -285,6 +285,7 @@ def flush() -> bool:
 
 
 _SPENT_CACHE_SECONDS = 60.0
+_spent_lock = threading.Lock()
 _spent: tuple[float, float] | None = None  # (read again after, dollars)
 
 
@@ -293,12 +294,16 @@ def muse_openrouter_today() -> float:
 
     When the table cannot be read, the last figure stands: this never fails a call.
     """
+    with _spent_lock:
+        return _muse_openrouter_today_locked()
+
+
+def _muse_openrouter_today_locked() -> float:
     global _spent
     now = time.monotonic()
     if _spent is not None and now < _spent[0]:
         return _spent[1]
     dollars = _spent[1] if _spent else 0.0
-    _spent = (now + _SPENT_CACHE_SECONDS, dollars)  # one reader at a time is enough
     try:
         with get_pool().connection(timeout=2) as conn:
             row = conn.execute(
@@ -308,9 +313,9 @@ def muse_openrouter_today() -> float:
                 (),
             ).fetchone()
         dollars = float(row[0]) if row else 0.0
-        _spent = (now + _SPENT_CACHE_SECONDS, dollars)
     except Exception as exc:  # noqa: BLE001
         logger.warning("today's Muse spending not read: %s", type(exc).__name__)
+    _spent = (now + _SPENT_CACHE_SECONDS, dollars)
     return dollars
 
 
