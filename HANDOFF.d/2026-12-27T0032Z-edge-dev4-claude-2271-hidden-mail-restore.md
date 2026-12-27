@@ -78,7 +78,7 @@ Main code: [held_copies.py](https://github.com/u2giants/theoracle/blob/250aa037d
 
 ## 6. Exact next steps
 
-1. **Tell the release owner you watch the results.** It starts no batch of this workstream before a new chat says so. Ask whether PR 2621 and PR 2639 are live. You'll know it worked when it answers both.
+1. **Tell the release owner you watch the results.** It starts no batch of this workstream before a new chat says so. Ask whether PR 2621, PR 2639 and the revert of PR 2809 are live. **Restore nothing before that revert is live.** You'll know it worked when it answers all three.
 2. **Re-check step 2 on the day.** For each of the 48 ids: still held, row equal to the saved old state, conversation not quarantined, `source_id` not in `source_ids` of any `cmap.community` row of the newest complete `graph_version`. Move any that fail to the report step. The job itself compares the mailbox copies again. You'll know it worked when all remaining ids pass.
 3. **Send the step 2 payload to the release owner to queue.** It is an `intake_collect` job, mode `held_copy_release`. You'll know it worked when its report lists the ids as released and the rebuild jobs show `lane = 'intake_backfill'`.
 4. **Read at least 20 of the restored emails as rebuilt,** and the lines the private-talk check cut. Check that every rebuilt source has `private_checked` set and no job failed. Any private one or wrong match: ask the release owner to run the undo payload for all 48, stop, and tell the coordinator. You'll know it worked when 20 are read and nothing is private.
@@ -116,6 +116,7 @@ House rules: database reads only through the Supabase connector for Oracle, smal
 
 ## 9. Open questions and risks
 
+- [PR 2809](https://github.com/u2giants/theoracle/pull/2809), merged December 26, 2026, undid [PR 2357](https://github.com/u2giants/theoracle/pull/2357): copies whose links differ only by the recipient's own address counted as different again. The release owner takes it out before the next brain release. It held no email: on December 26, 7:38 PM EST the held, not withdrawn emails number 541, exactly 589 minus the 48 restored. A repair that also tells two different invoices apart is open in [#2395](https://github.com/u2giants/theoracle/issues/2395); if it lands first, run the count of A and B again before restoring.
 - One review note on PR 2639 was left open on purpose: if collection is switched off while a rebuild waits in the backfill line, that rebuild waits until collection is on again. Production has collection on.
 - Files attached to restored emails may be collected later. Look once whether the private-paper check judged them.
 - The issue text still says 236 conversations; the real size is in section 1.
