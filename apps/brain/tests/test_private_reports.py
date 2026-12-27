@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 
 from brain.api import map as map_api
+from brain.config import get_settings
 from brain.db import get_pool, insert_job
 from brain.intake import ingest, private_reports
 from brain.intake.private_talk import PrivateTalkError
@@ -26,14 +27,20 @@ ORDINARY = "PO 4471 ships Friday."
 RETOLD = "Pat is away for some weeks."
 
 
-def _named(prompt: str, says: Any) -> dict[str, Any]:
-    """A reply that names the shown report lines ``says`` picks."""
+def _named(prompt: str, says: Any, **quotes: Any) -> dict[str, Any]:
+    """A reply that names the shown report lines ``says`` picks.
+
+    Each is quoted whole from both sides; ``quotes`` replaces or (None) drops one.
+    """
+    removed = prompt.split("\nREMOVED LINES:\n")[1].split("\n")[1].split("] ", 1)[1]
     shown = prompt.split("\nREPORT LINES:\n")[1].split("\n")
-    found = [
-        {"line": int(line[1 : line.index("]")]), "removed": 1}
-        for line in shown
-        if line.startswith("[") and says(line)
-    ]
+    found = []
+    for line in shown:
+        if not line.startswith("[") or not says(line):
+            continue
+        number, text = line[1:].split("] ", 1)
+        one = {"line": int(number), "removed": 1, "private": removed, "repeats": text} | quotes
+        found.append({k: v for k, v in one.items() if v is not None})
     return {"choices": [{"message": {"content": json.dumps({"found": found})}}]}
 
 
@@ -624,3 +631,73 @@ def test_a_summary_that_says_it_blanks_the_report(
     report, _old, _new = _stored_then_cut(db, key, _laid_out(RETOLD, "Orders ship."), 0)
     _run(db)
     assert _shown(db, report)[0] is None
+
+
+# The shapes of the sentences live cuts: a person out with what waits on it, a team's
+# yearly leave, and the plain question beside them. Every name and word is made up.
+SHAPES = [
+    "Ana: @Mira Holt @Sana Iqbal - Dev is out until Monday so we will not get notes until he is back.",
+    "Ana: QBX team is OOO for their annual leave and should be back on 3-14.",
+    "Ana: But Can I send what we have to him?",
+]
+SHOWN = ["Notes wait because Dev is away until next week.", "Licensor notes are still awaited."]
+
+
+def _reply(monkeypatch: pytest.MonkeyPatch, **one: Any) -> list[int] | None:
+    content = json.dumps({"found": [{"line": 1, "removed": 1} | one]})
+    body = {"choices": [{"message": {"content": content}}]}
+    monkeypatch.setattr(private_reports, "stage_chat", lambda *_a, **_k: body)
+    return private_reports.names(get_settings(), SHOWN, SHAPES)[0]
+
+
+@pytest.mark.parametrize(
+    ("private", "repeats"),
+    [
+        ("Dev is out until Monday", "Dev is away until next week"),
+        ("dev is out  until monday.", "“Dev is away until next week”"),
+    ],
+)
+def test_a_line_is_named_with_both_quotes_really_there(
+    monkeypatch: pytest.MonkeyPatch, private: str, repeats: str
+) -> None:
+    assert _reply(monkeypatch, private=private, repeats=repeats) == [0]
+
+
+@pytest.mark.parametrize(
+    ("private", "repeats"),
+    [
+        (None, "Dev is away until next week"),
+        ("Dev is out until Monday", None),
+        ("", "Dev is away until next week"),
+        ("Dev is out until Monday", "."),
+        ("Dev is on leave", "Dev is away until next week"),  # invented
+        ("Dev is out until Monday", "Dev is on holiday"),  # invented
+        ("back on 3-14", "Dev is away until next week"),  # from another removed line
+        ("Dev is out until Monday", "Licensor notes are still awaited"),  # another report line
+        (["Dev is out"], "Dev is away until next week"),
+    ],
+)
+def test_a_line_stays_when_a_quote_is_missing_or_not_in_its_text(
+    monkeypatch: pytest.MonkeyPatch, private: Any, repeats: Any
+) -> None:
+    quotes = {k: v for k, v in {"private": private, "repeats": repeats}.items() if v is not None}
+    assert _reply(monkeypatch, **quotes) == []
+
+
+def test_marks_of_emphasis_do_not_spoil_a_quote() -> None:
+    assert private_reports._quoted("Dev’s leave", "- **Dev's** leave")
+    assert not private_reports._quoted("**", "anything")
+
+
+def test_a_report_named_without_quotes_comes_back_whole(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    def chat_(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        return _named(messages[0]["content"], lambda _line: True, repeats="not in the report")
+
+    monkeypatch.setattr(private_reports, "stage_chat", chat_)
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, ORDINARY, 0)
+    _run(db)
+    assert _shown(db, report)[0] == ORDINARY
+    assert _waiting(db) == 0
