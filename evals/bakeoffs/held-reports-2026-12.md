@@ -23,3 +23,23 @@ prompt, pieces of 900 characters, five removed lines at a time.
 
 Measure again on real reports before changing the prompt, the piece size, the seat
 or its model.
+
+
+## Line by line after a yes (2026-12-27, Muse Ember 1.1 through OpenRouter)
+
+Five removed sentences from three task comments, against the 215 current reports that
+read those tasks (one run; the map was still building).
+
+| | Whole report | Line by line after a yes |
+|---|---:|---:|
+| Reports blank | 37 | 24 |
+| Reports back with lines left out | 0 | 8 (16 lines) |
+
+- None of the 15 distinct lines left out says any removed sentence.
+- All the blanks come from a stretch answered yes while none of its lines is, asked
+  alone. In 13 of the 18 such reports checked, no two neighbouring lines are either.
+- 18 reports that a whole-report pass called clean were blanked or cut here: the answer
+  moves with how the text is cut into pieces.
+
+So the false yes belongs to the question (`private_report.md`: "If you are not sure,
+answer true"), and line by line only narrows the loss.
