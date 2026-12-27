@@ -1203,12 +1203,7 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
 
 def _leave_former_flow(conn: Any, source_id: str, process_entity_id: str | None) -> None:
     """Take a source read before out of the flow it no longer belongs to."""
-    if conn.execute(
-        "SELECT 1 FROM cmap.process_flow WHERE %s::uuid = ANY(sources) "
-        "AND process_entity_id IS DISTINCT FROM %s::uuid LIMIT 1",
-        (source_id, process_entity_id),
-    ).fetchone():
-        forget_flow_words(conn, [source_id])
+    forget_flow_words(conn, [source_id], keep_process_id=process_entity_id)
 
 
 # --------------------------------------------------------------------- runs
