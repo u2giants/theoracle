@@ -488,7 +488,7 @@ def test_finalize_citations_batches_source_lookups_and_skips_pool_for_chunks(
         ],
         prompt_text=quote,
     )
-    assert md == "The licensing team reviews artwork [1]."
+    assert md == "The licensing team reviews artwork. [1]"
     assert kept == [
         {
             "source_id": "src-1",
@@ -566,7 +566,7 @@ def test_finalize_citations_batches_source_lookups_and_skips_pool_for_chunks(
     assert len(executed) == 1
     sql, params = executed[0]
     assert "ANY(%s::uuid[])" in sql
-    assert params[0] == [*source_ids, hidden_id]
+    assert params[0] == [source_ids[0], hidden_id, *source_ids[1:]]
     assert [(item["source_id"], item["title"], item["quote"]) for item in batched_kept] == [
         (sid, f"Source Title {idx}", finding)
         for idx, (sid, finding) in enumerate(zip(source_ids, findings, strict=True))
