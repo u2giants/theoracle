@@ -13,7 +13,7 @@ from tests.test_held_copies import boxes as boxes
 from tests.test_held_copies import privacy_checks as privacy_checks
 from tests.test_intake_screen import T0
 
-CUT = f"{PASSWORD_REMOVED} <https://t1.co/z>"
+CUT = f"{PASSWORD_REMOVED} <https://t1.co/a>"
 WHOLE = "zebra <https://t1.co/z>"  # what the mailbox answers
 
 
