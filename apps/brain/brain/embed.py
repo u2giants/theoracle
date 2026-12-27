@@ -358,6 +358,9 @@ def embed_and_store(
         return
     cfg = settings if settings is not None else get_settings()
     vectors = embed_texts([text for _, text in chunks], cfg, usage)
+    # Checked before a connection is taken: nothing invalid reaches the database.
+    if len(chunks) != len(vectors):
+        raise EmbedError("embedding count does not match chunk count")
     pool = get_pool()
     with pool.connection() as conn:
         store_vectors(conn, [chunk_id for chunk_id, _ in chunks], vectors)
