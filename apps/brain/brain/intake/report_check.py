@@ -1,7 +1,7 @@
 """Keep private talk and one person's pay out of report text (Q126, Q157, #1921).
 
-Report text is read line by line with the question that guards new messages
-(``prompts/private_messages.md``), and a line that speaks of money is also asked
+Report text is read line by line with its own wording of the question that guards
+messages (``prompts/private_report_lines.md``), and a line that speaks of money is also asked
 the pay question that guards files. A line that fails is left out; a title or
 summary that fails means the report cannot stand. No line is ever logged.
 """

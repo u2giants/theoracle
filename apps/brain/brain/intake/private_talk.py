@@ -60,6 +60,8 @@ PAGE = 40  # stored conversations judged at a time
 MAX_FAILED_SHARE = 0.1
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "private_messages.md"
 WHOLE_PROMPT_PATH = PROMPT_PATH.with_name("private_whole.md")
+# Reports keep their own wording: a change to it asks every stored report again.
+REPORT_PROMPT_PATH = PROMPT_PATH.with_name("private_report_lines.md")
 # A ClickUp task is about work; it only loses its private lines.
 WHOLE_ORIGINS = frozenset({"email", "teams_chat"})
 WHOLE_LINES = 40  # shown from the start, of the private lines, and of the others
@@ -134,7 +136,7 @@ def _lines(turns: list[Turn]) -> list[tuple[int, int, str]]:
     ]
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
 def _prompt_template(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
@@ -146,8 +148,10 @@ def questions(
 ) -> list[Question]:
     if lines is None:
         lines = _lines(turns)
-    what = ORIGINS.get(origin, "a report about the company's work")  # reports: report_check
-    template = _prompt_template(PROMPT_PATH).replace("{{what}}", what)
+    # Anything else is a report (``report_check``).
+    what = ORIGINS.get(origin, "a report about the company's work")
+    path = PROMPT_PATH if origin in ORIGINS else REPORT_PROMPT_PATH
+    template = _prompt_template(path).replace("{{what}}", what)
     out = []
     for first in range(0, len(lines), LINES_PER_QUESTION):
         end = min(first + LINES_PER_QUESTION, len(lines))

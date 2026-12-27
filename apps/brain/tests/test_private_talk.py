@@ -1219,7 +1219,7 @@ def test_capped_commits_password_cuts_and_cut_race_requeues(
 
     commits = 0
     rollbacks = 0
-    requeued: list[tuple[str, str]] = []
+    requeued: list[tuple[str, dict[str, Any]]] = []
 
     class _Conn:
         def commit(self) -> None:
@@ -1267,12 +1267,27 @@ def test_capped_commits_password_cuts_and_cut_race_requeues(
     assert outcome == "capped"
     assert commits == 1 and rollbacks == 0
 
-    monkeypatch.setattr(ingest, "ingest_thread", lambda *_a, **_k: ("waiting", 0))
+    monkeypatch.setattr(ingest, "_cut_one_pooled", lambda one, _now: "waiting" if one == "t1" else "versioned")
     monkeypatch.setattr(ingest, "money_stop", lambda: None)
     monkeypatch.setattr(
-        ingest,
-        "queue_thread_reassembly",
-        lambda _conn, origin, key: requeued.append((origin, key)) or True,
+        ingest, "insert_job", lambda _conn, kind, payload: requeued.append((kind, payload))
     )
-    assert ingest._cut_one_pooled("t1", T0) == "waiting"
-    assert requeued == [("teams_chat", "k1")]
+    report = {"cut_threads": ["t1", "t2"]}
+    monkeypatch.setattr(
+        _Conn, "execute", lambda *_a: SimpleNamespace(fetchone=lambda: (report,))
+    )
+    ingest.handle_cut_private_messages({"id": "j1", "payload": {"from_job": "c1"}})
+    again = {"from_job": "c1", "again": ["t1"]}
+    assert requeued == [(ingest.CUT_KIND, again)]  # still a cut, so the check stays forced
+    ingest.handle_cut_private_messages({"id": "j2", "payload": again})
+    assert len(requeued) == 1
+    monkeypatch.setattr(ingest, "money_stop", lambda: "spent")
+    ingest.handle_cut_private_messages({"id": "j3", "payload": {"from_job": "c1"}})
+    assert len(requeued) == 1
+
+
+def test_a_report_line_keeps_its_own_wording() -> None:
+    """Changing it asks every stored report again, so it is changed on purpose only."""
+    turn = {"speaker": "Report", "text": "PO 4471 ships.", "timestamp": "", "n": 0}
+    report, chat = (private_talk.questions([turn], o)[0].sha for o in ("report", "teams_chat"))
+    assert report == "bda8588f90e86f9b9b9d8e725eb8804458fe3282dc4a1f2261b019fb47f4a110" and chat != report

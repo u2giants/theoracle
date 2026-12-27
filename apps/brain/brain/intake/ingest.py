@@ -58,7 +58,6 @@ from brain.intake.private_talk import (
 )
 from brain.intake.retract import (
     lock_intake_source_changes,
-    queue_thread_reassembly,
     retract_or_delete_source_data,
     thread_source_ids,
 )
@@ -1327,7 +1326,9 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
             raise ValueError("from_job is not a finished check_private_messages job")
     report = row[0]
     covered = report.get("covered") or {}
-    found = [*covered, *report["cut_threads"]]
+    again = payload.get("again")
+    found = again or [*covered, *report["cut_threads"]]
+    changing: list[str] = []
     for one in found[start : start + CUT_PER_JOB]:
         if report.get("old_copies"):
             with get_pool().connection() as conn:
@@ -1335,11 +1336,17 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
                 conn.commit()
         else:
             outcome = _cut_one_pooled(one, now)
+            if outcome == "waiting" and money_stop() is None:
+                changing.append(one)
         counts[outcome] = counts.get(outcome, 0) + 1
     end = min(start + CUT_PER_JOB, len(found))
     with get_pool().connection() as conn:
         if end < len(found):
             insert_job(conn, CUT_KIND, {"from_job": payload["from_job"], "start": end})
+        if changing and not again:
+            # It changed while it was checked. Once more as a cut: an ordinary read
+            # does not check an old conversation. Still changing then: only counted.
+            insert_job(conn, CUT_KIND, {"from_job": payload["from_job"], "again": changing})
         conn.execute(
             "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
             (Json({"report": {**counts, "end": end, "of": len(found)}}), job["id"]),
@@ -1367,10 +1374,6 @@ def _cut_one_pooled(thread_id: str, now: datetime) -> str:
             raise
         logger.warning("%s: thread %s failed: %s", CUT_KIND, thread_id, type(exc).__name__)
         return "failed"
-    if outcome == "waiting" and money_stop() is None:
-        with get_pool().connection() as conn:
-            queue_thread_reassembly(conn, origin, key)
-            conn.commit()
     return outcome
 
 
