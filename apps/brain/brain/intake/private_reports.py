@@ -372,9 +372,9 @@ def names(cfg: Settings, report: list[str], lines: list[str]) -> tuple[list[int]
     """Ask once which report lines say a removed line: their places in ``report``.
 
     A line is named only with the private words quoted from the removed line and
-    the words quoted from the report line that repeat them; without both, really
-    there, it stays. Neither quote is logged or stored. None when the reply cannot
-    be read or names a line that was not shown.
+    the words quoted from the report line that repeat them. Neither quote is
+    logged or stored. An unreadable reply, unknown line or unverifiable quote
+    fails the whole check (None).
     """
     template = PROMPT_PATH.read_text(encoding="utf-8")
     before, after = template.split("{{lines}}")
@@ -400,8 +400,9 @@ def names(cfg: Settings, report: list[str], lines: list[str]) -> tuple[list[int]
             if not (1 <= line <= len(report) and 1 <= removed <= len(lines)):
                 return None, usd
             private, repeats = one.get("private"), one.get("repeats")
-            if _quoted(private, lines[removed - 1]) and _quoted(repeats, report[line - 1]):
-                found.add(line - 1)
+            if not _quoted(private, lines[removed - 1]) or not _quoted(repeats, report[line - 1]):
+                return None, usd
+            found.add(line - 1)
     except (ValueError, KeyError, TypeError, AttributeError):
         return None, usd
     return sorted(found), usd
@@ -410,7 +411,8 @@ def names(cfg: Settings, report: list[str], lines: list[str]) -> tuple[list[int]
 def _asked(cfg: Settings, report: list[str], lines: list[str], stored: bool) -> list[int] | None:
     """``names``, within the money limits; raises when no money is left."""
     sha = hashlib.sha256(
-        "\0".join(
+        # Older results silently skipped unverifiable matches, even on a clean verdict.
+        b"verified-quotes-v2\0" + "\0".join(
             [PROMPT_PATH.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)]
         ).encode("utf-8")
     ).hexdigest()
