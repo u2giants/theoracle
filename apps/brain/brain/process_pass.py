@@ -20,10 +20,10 @@ evidence and arrive in the outline.
 
 The model is resolved through ``brain.seats`` on the ``process`` seat (the
 heavy/frontier seat of plan §8); model ids never appear here. Cross-source
-merge is deterministic: steps are matched by their Step entity, ordering and
-performer/system disagreements are recorded in ``cmap.contradiction`` (D3
-shape; see sql/033), and the merged order anchors new steps between the shared
-steps they sit among.
+merge is deterministic: steps are matched by their Step entity, else by the
+sentence they quote; ordering and performer/system disagreements are recorded in
+``cmap.contradiction`` (D3 shape; see sql/033), and the merged order anchors new
+steps between the shared steps they sit among.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, bulk_read, get_pool, insert_job
 from brain.extract.normalize import normalize_name
 from brain.flow_words import (
+    MIN_QUOTE,
     follow_rebuilt_conversations,
     forget_flow_words,
     still_shared,
@@ -638,6 +639,71 @@ def _relation_evidence(
     }
 
 
+def _plain_quotes(
+    conn: Any, existing: list[dict[str, Any]], new: list[FlowStepDraft]
+) -> dict[str, str]:
+    """The words of each cited quote, without case and punctuation; short ones left out."""
+    ids = {str(v) for row in existing for v in row.get("evidence_relation_ids") or []}
+    ids |= {value for draft in new for value in draft.evidence_ids}
+    rows = conn.execute(
+        "SELECT id::text, quote FROM cmap.relation WHERE id = ANY(%(ids)s::uuid[]) "
+        "UNION ALL SELECT id::text, quote FROM cmap.mention WHERE id = ANY(%(ids)s::uuid[])",
+        {"ids": sorted(ids)},
+    ).fetchall()
+    plain = {str(key): re.sub(r"\W+", " ", str(quote).casefold()).strip() for key, quote in rows}
+    return {key: quote for key, quote in plain.items() if len(quote) >= MIN_QUOTE}
+
+
+def _add_repeats(
+    existing: list[dict[str, Any]], new: list[FlowStepDraft], quotes: dict[str, str]
+) -> list[FlowStepDraft]:
+    """Give a step that is there already its new proof; return the steps left to place.
+
+    A standing rule is printed under many emails. Its steps often have no Step entity
+    to match by, and each email added them again (#520). A stored step that quotes
+    the same sentence is the same step; a sentence that says more may hold a new one.
+    Several steps may rest on one sentence, so one that took nothing yet from this
+    source goes first.
+    """
+    named = {draft.step_entity_id for draft in new if draft.step_entity_id}
+    said = [
+        {quotes[v] for v in map(str, row.get("evidence_relation_ids") or []) if v in quotes}
+        for row in existing
+    ]
+    stored = {str(row["step_entity_id"]) for row in existing if row.get("step_entity_id")}
+    taken = {n for n, row in enumerate(existing) if str(row.get("step_entity_id")) in named}
+    rest: list[FlowStepDraft] = []
+    for draft in new:
+        mine = {quotes[v] for v in draft.evidence_ids if v in quotes}
+        best = max(
+            (
+                (sum(any(q in s for s in said[n]) for q in mine), n not in taken, -n)
+                for n in range(len(existing))
+            ),
+            default=(0, False, 0),
+        )
+        if not best[0] or draft.step_entity_id in stored:
+            rest.append(draft)
+            continue
+        row = existing[-best[2]]
+        taken.add(-best[2])
+        held = [str(value) for value in row.get("evidence_relation_ids") or []]
+        evidence = [*held, *draft.evidence_ids]
+        if not any(row.get(name) for name in STEP_WORDS):
+            # The first evidence is always from the source of the step's words.
+            row.update({name: getattr(draft, name) for name in STEP_WORDS})
+            evidence = [*draft.evidence_ids, *held]
+        row["evidence_relation_ids"] = list(dict.fromkeys(evidence))
+        row["observed_person_entity_ids"] = list(
+            dict.fromkeys(
+                [*(row.get("observed_person_entity_ids") or []), *draft.observed_person_entity_ids]
+            )
+        )
+        if not row.get("performer_role_entity_id"):
+            row["performer_role_entity_id"] = draft.performer_role_entity_id
+    return rest
+
+
 def _entity_names(
     conn: Any, existing: list[dict[str, Any]], new: list[FlowStepDraft]
 ) -> dict[str, str]:
@@ -1021,6 +1087,7 @@ def _write_flow(
             (flow_id,),
         ).fetchall()
     ]
+    steps = _add_repeats(existing, steps, _plain_quotes(conn, existing, steps))
     merged, conflicts = _merge_steps(
         existing,
         steps,
