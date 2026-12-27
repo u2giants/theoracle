@@ -26,6 +26,17 @@ ORDINARY = "PO 4471 ships Friday."
 RETOLD = "Pat is away for some weeks."
 
 
+def _named(prompt: str, says: Any) -> dict[str, Any]:
+    """A reply that names the shown report lines ``says`` picks."""
+    shown = prompt.split("\nREPORT LINES:\n")[1].split("\n")
+    found = [
+        {"line": int(line[1 : line.index("]")]), "removed": 1}
+        for line in shown
+        if line.startswith("[") and says(line)
+    ]
+    return {"choices": [{"message": {"content": json.dumps({"found": found})}}]}
+
+
 @pytest.fixture()
 def judge(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """A model that knows the retold fact; the questions it was sent."""
@@ -34,9 +45,7 @@ def judge(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     def chat_(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
         prompt = messages[0]["content"]
         prompts.append(prompt)
-        report = prompt.split("\nREPORT:\n")[1]
-        content = json.dumps({"says_or_implies": "Pat is away" in report})
-        return {"choices": [{"message": {"content": content}}]}
+        return _named(prompt, lambda line: "Pat is away" in line)
 
     monkeypatch.setattr(private_reports, "stage_chat", chat_)
     return prompts
@@ -136,7 +145,7 @@ def test_an_ordinary_report_waits_hidden_and_then_stays(
     # Its translation is not brought back: only the English text was asked about.
     assert _shown(db, report) == (ORDINARY, [new], True, 0)
     assert _question_cites(db) == {new} and _waiting(db) == 0
-    assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
+    assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT LINES:\n")[0]
     # The removed line is kept nowhere by the check.
     jobs = db.execute("SELECT payload::text FROM cmap.job WHERE kind = 'check_held_reports'")
     assert PRIVATE not in str(jobs.fetchall())
@@ -154,7 +163,10 @@ def test_a_retold_fact_blanks_the_report(
     assert old in _question_cites(db)
 
 
-@pytest.mark.parametrize("answer", ["down", "not json", '{"says_or_implies": "no"}'])
+@pytest.mark.parametrize("answer", [
+    "down", "not json", '{"found": false}', '{"found": [{"line": 99, "removed": 1}]}',
+    '{"found": [{"line": 1}]}',
+])
 def test_a_failed_or_unsure_check_blanks(
     db: Any, asked: list[str], chat: tuple[str, list[bytes]], monkeypatch: pytest.MonkeyPatch, answer: str  # noqa: F811,E501
 ) -> None:
@@ -281,7 +293,7 @@ def test_a_cut_version_replaced_by_a_copy_is_followed_too(
     _run(db)
     assert _shown(db, report)[:2] == (ORDINARY, [cover]) and _waiting(db) == 0
     # The private line was still asked about.
-    assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
+    assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT LINES:\n")[0]
 
 
 @pytest.mark.parametrize("text", [ORDINARY, f"{ORDINARY} {PRIVATE}"])
@@ -332,7 +344,7 @@ def test_an_unchanged_cut_version_holds_reports_too_and_asks_again(
     # The first report still marks the old version for rewriting, so it waits again too.
     assert _current(db, key) == new and _waiting(db) == 2
     _run(db)
-    assert _shown(db, second)[0] is None and len(judge) == 2
+    assert _shown(db, second)[0] is None and len(judge) > 1
     assert _shown(db, report)[0] == ORDINARY
 
 
@@ -405,7 +417,7 @@ def test_only_yes_or_no_is_kept(
     _stored_then_cut(db, key, ORDINARY, 0)
     _run(db)
     kept = "SELECT DISTINCT jsonb_object_keys(marks) FROM cmap.private_check WHERE rule = 'report'"
-    assert db.execute(kept).fetchall() == [("says",)]
+    assert db.execute(kept).fetchall() == [("found",)]
 
 
 def test_a_text_written_while_the_model_answers_is_not_put_back(
@@ -421,7 +433,7 @@ def test_a_text_written_while_the_model_answers_is_not_put_back(
             (RETOLD, report),
         )
         db.commit()
-        return {"choices": [{"message": {"content": '{"says_or_implies": false}'}}]}
+        return {"choices": [{"message": {"content": '{"found": []}'}}]}
 
     monkeypatch.setattr(private_reports, "stage_chat", slow)
     _run(db)
@@ -477,7 +489,8 @@ def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
     shown, cleared = db.execute(
         "SELECT report_md, cleared_ids::text[] FROM cmap.community WHERE id = %s", (report,)
     ).fetchone()
-    assert len(judge) == 1 and PRIVATE in judge[0].split("\nREPORT:\n")[0]
+    assert PRIVATE in judge[0].split("\nREPORT LINES:\n")[0]
+    once = len(judge)
     assert _waiting(db) == 0
     if not kept:
         assert shown is None
@@ -489,7 +502,7 @@ def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
         "SELECT rewrite_sources::text[] FROM cmap.community WHERE id = %s", (report,)
     ).fetchone()[0]
     assert marked == [source]
-    assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == 1
+    assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == once
 
 
 def _cards() -> list[str]:
@@ -529,3 +542,85 @@ def test_a_report_on_a_closed_source_reaches_a_card_only_once_kept(
     assert _cards() == []  # closed, not asked about yet
     _ask_closed_job(db, write=True)
     assert _cards() == [report]
+
+
+def _unanswered(db: Any) -> None:
+    """Forget what other tests were answered about the same short lines."""
+    db.execute("DELETE FROM cmap.private_check")
+
+
+def _laid_out(summary: str, *findings: str, question: str = "Who ships?") -> str:
+    """A report as one is stored: title, summary, findings, open questions."""
+    lines = ["# T", "", summary, "", "## Findings", *(f"- {f}" for f in findings)]
+    return "\n".join([*lines, "", "## Open questions", f"- {question}"])
+
+
+def test_only_the_lines_that_say_it_are_left_out(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str],  # noqa: F811
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    key, _ = chat
+    _unanswered(db)
+    text = _laid_out(ORDINARY, "Orders ship.", RETOLD, question="Who ships?")
+    report, _old, new = _stored_then_cut(db, key, text, 0)
+    db.execute(
+        "UPDATE cmap.held_report SET findings = %s WHERE community_id = %s",
+        (json.dumps([{"text": "Orders ship."}, {"text": RETOLD}]), report),
+    )
+    db.commit()
+    with caplog.at_level("INFO"):
+        _run(db)
+    shown = _shown(db, report)
+    assert shown[:3] == (text.replace(f"- {RETOLD}\n", ""), [new], True)
+    kept = db.execute("SELECT findings FROM cmap.community WHERE id = %s", (report,)).fetchone()
+    assert kept[0] == [{"text": "Orders ship."}]
+    assert _question_cites(db) == {new}
+    assert RETOLD not in caplog.text and PRIVATE not in caplog.text
+
+
+def test_a_question_that_says_it_stays_hidden_and_is_dismissed(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    _unanswered(db)
+    report, old, _new = _stored_then_cut(db, key, _laid_out(ORDINARY, "Orders ship."), 0)
+    db.execute("UPDATE cmap.open_question SET question = %s WHERE question = 'Who ships?'", (RETOLD,))
+    db.execute(
+        "UPDATE cmap.held_report SET report_md = %s WHERE community_id = %s",
+        (_laid_out(ORDINARY, "Orders ship.", question=RETOLD), report),
+    )
+    db.commit()
+    _run(db)
+    assert RETOLD not in _shown(db, report)[0]
+    row = db.execute(
+        "SELECT state, source_ids::text[] FROM cmap.open_question WHERE question = %s", (RETOLD,)
+    ).fetchone()
+    assert row[0] == "dismissed" and old in row[1]
+
+
+def test_two_lines_that_only_together_say_it_are_both_left_out(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def both(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        together = "Pat is out" in prompt and "for weeks" in prompt
+        return _named(prompt, lambda line: together and ("Pat is out" in line or "weeks" in line))
+
+    monkeypatch.setattr(private_reports, "stage_chat", both)
+    key, _ = chat
+    _unanswered(db)
+    text = _laid_out(ORDINARY, "Pat is out.", "The cover runs for weeks.")
+    report, _old, _new = _stored_then_cut(db, key, text, 0)
+    _run(db)
+    shown = _shown(db, report)[0]
+    assert "Pat is out" not in shown and "for weeks" not in shown and ORDINARY in shown
+
+
+def test_a_summary_that_says_it_blanks_the_report(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], judge: list[str]  # noqa: F811
+) -> None:
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, _laid_out(RETOLD, "Orders ship."), 0)
+    _run(db)
+    assert _shown(db, report)[0] is None

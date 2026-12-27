@@ -2,15 +2,16 @@
 
 A conversation stored again with private lines cut withdraws its older versions.
 A report that used one is not thrown away at once: ``hold`` takes it off view and
-job ``check_held_reports`` asks whether it says or implies any removed line. Only
-a clear "no" puts it back, citing the cut version and marked for rewriting. A
-"yes", an unsure or unusable answer or a failed check leaves it blank, as any
-other withdrawal does.
+job ``check_held_reports`` asks which of its lines say or imply a removed line.
+It comes back without those lines, citing the cut version and marked for
+rewriting. It stays blank, as after any other withdrawal, when the title or
+summary says it, or when the answer cannot be read, a check fails or there is no
+money to ask.
 
 The removed lines are every line of the withdrawn versions that the cut version
 does not hold, read from the stored files for the one question. Neither they nor
-the model's reply is logged or stored; cmap.private_check keeps the yes or no and
-a hash of the question, under its own rule.
+the model's reply is logged or stored; cmap.private_check keeps the numbers of
+the report lines named and a hash of the question, under its own rule.
 """
 
 from __future__ import annotations
@@ -261,26 +262,76 @@ def _pieces(report: str) -> list[str]:
     return [*out, held] if held else out
 
 
-def _clean(cfg: Settings, report: str, lines: list[str], stored: bool) -> bool:
-    """True only when no piece of the report says or implies any removed line."""
-    if _repeated(report, lines):
-        return False
-    asked = [(piece, stretch) for piece in _pieces(report) for stretch in _stretches(lines)]
-    if not asked:
-        return True
-    with ThreadPoolExecutor(min(PIECE_THREADS, len(asked))) as pool:
-        answers = list(pool.map(lambda one: _asked(cfg, one[0], one[1], stored), asked))
-    return not any(answers)
-
-
-def _stretches(lines: list[str]) -> list[str]:
-    out: list[str] = []
-    held = ""
-    for line in lines:
-        if held and len(held) + len(line) > LINE_CHARS:
+def _groups(texts: list[str]) -> list[list[int]]:
+    """The lines in stretches short enough to read closely; a longer line is alone."""
+    out: list[list[int]] = []
+    held: list[int] = []
+    size = 0
+    for number, text in enumerate(texts):
+        if held and size + len(text) > PIECE_CHARS:
             out.append(held)
-            held = ""
-        held += line + "\n"
+            held, size = [], 0
+        held.append(number)
+        size += len(text)
+    return [*out, held] if held else out
+
+
+def _questions(texts: list[str], gone: set[int]) -> list[tuple[list[int], list[str]]]:
+    """What is shown to the model: the lines still in, and the number of each."""
+    out: list[tuple[list[int], list[str]]] = []
+    for group in _groups(texts):
+        numbers = [n for n in group if n not in gone]
+        if len(numbers) == 1 and len(texts[numbers[0]]) > PIECE_CHARS:
+            # One long line is read in parts, each under its own number.
+            out += [(numbers, [p.replace("\n", " ")]) for p in _pieces(texts[numbers[0]])]
+        elif numbers:
+            out.append((numbers, [texts[n] for n in numbers]))
+    return out
+
+
+def _judged(
+    cfg: Settings, heads: list[str], body: list[str], lines: list[str], stored: bool
+) -> list[str] | None:
+    """The lines to leave out so the report may come back; None when it may not.
+
+    ``heads`` (title and summary) cannot be left out.
+    """
+    texts = [*heads, *body]
+    # A removed sentence word for word needs no model to say so.
+    bad = {n for n, text in enumerate(texts) if _repeated(text, lines)}
+    if any(n < len(heads) for n in bad):
+        return None
+    asks = [
+        (numbers, shown, stretch)
+        for numbers, shown in _questions(texts, bad)
+        for stretch in _stretches(lines)
+    ]
+    if asks:
+        with ThreadPoolExecutor(min(PIECE_THREADS, len(asks))) as pool:
+            answers = list(pool.map(lambda a: _asked(cfg, a[1], a[2], stored), asks))
+        for (numbers, _, _), found in zip(asks, answers, strict=True):
+            if found is None:
+                return None
+            bad |= {numbers[n] for n in found}
+    if any(n < len(heads) for n in bad):
+        return None
+    # A removed sentence that runs over two of the lines left.
+    if _repeated("\n".join(t for n, t in enumerate(texts) if n not in bad), lines):
+        return None
+    return [texts[n] for n in sorted(bad)]
+
+
+def _stretches(lines: list[str]) -> list[list[str]]:
+    """The removed lines, as many at a time as one question takes."""
+    out: list[list[str]] = []
+    held: list[str] = []
+    size = 0
+    for line in lines:
+        if held and size + len(line) > LINE_CHARS:
+            out.append(held)
+            held, size = [], 0
+        held.append(line)
+        size += len(line)
     return [*out, held] if held else out
 
 
@@ -298,14 +349,21 @@ def _money_left(conn: Any, stored: bool) -> bool:
     return spent < MONTHLY_USD
 
 
-def says(cfg: Settings, report: str, lines: str) -> tuple[bool, float]:
-    """Ask once. False only when the model clearly answers that the report says none of it."""
+def _numbered(texts: list[str]) -> str:
+    return "".join(f"[{n}] {text}\n" for n, text in enumerate(texts, 1))
+
+
+def names(cfg: Settings, report: list[str], lines: list[str]) -> tuple[list[int] | None, float]:
+    """Ask once which report lines say a removed line: their places in ``report``.
+
+    None when the reply cannot be read or names a line that was not shown.
+    """
     template = PROMPT_PATH.read_text(encoding="utf-8")
     before, after = template.split("{{lines}}")
     middle, end = after.split("{{report}}")
     body = stage_chat(
         SEAT,
-        [{"role": "user", "content": before + lines + middle + report + end}],
+        [{"role": "user", "content": before + _numbered(lines) + middle + _numbered(report) + end}],
         cfg,
         max_tokens=6000,
         reasoning={"effort": "low"},
@@ -316,40 +374,50 @@ def says(cfg: Settings, report: str, lines: str) -> tuple[bool, float]:
         tested_models=TESTED_MODELS,
     )
     cost = ai_cost.reply_cost(body, str(body.get("model") or stage_model(cfg, SEAT) or ""))
+    usd = EST_USD if cost is None else cost
     try:
-        answer = parse_json_reply(message_content(body))["says_or_implies"] is not False
+        found: set[int] = set()
+        for one in parse_json_reply(message_content(body))["found"]:
+            line, removed = int(one["line"]), int(one["removed"])
+            if not (1 <= line <= len(report) and 1 <= removed <= len(lines)):
+                return None, usd
+            found.add(line - 1)
     except (ValueError, KeyError, TypeError, AttributeError):
-        answer = True  # no usable answer: the report does not come back
-    return answer, EST_USD if cost is None else cost
+        return None, usd
+    return sorted(found), usd
 
 
-def _asked(cfg: Settings, report: str, lines: str, stored: bool) -> bool:
-    """``says``, within the money limits; no money left counts as yes."""
+def _asked(cfg: Settings, report: list[str], lines: list[str], stored: bool) -> list[int] | None:
+    """``names``, within the money limits; raises when no money is left."""
     sha = hashlib.sha256(
-        "\0".join([PROMPT_PATH.read_text(encoding="utf-8"), lines, report]).encode("utf-8")
+        "\0".join(
+            [PROMPT_PATH.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)]
+        ).encode("utf-8")
     ).hexdigest()
     with get_pool().connection() as conn:
         kept = conn.execute(
-            "SELECT marks->>'says' FROM cmap.private_check "
+            "SELECT marks->'found' FROM cmap.private_check "
             "WHERE question_sha256 = %s AND rule = %s",
             (sha, RULE),
         ).fetchone()
         if kept is not None:
-            return kept[0] != "false"
+            return kept[0]
         if not _money_left(conn, stored):
-            return True
-    answer, usd = says(cfg, report, lines)
+            raise PrivateTalkError("this month's money is spent")
+    found, usd = names(cfg, report, lines)
     with get_pool().connection() as conn:
         conn.execute(
             "INSERT INTO cmap.private_check (question_sha256, rule, marks, usd, stored) "
             "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-            (sha, RULE, Json({"says": answer}), usd, stored),
+            (sha, RULE, Json({"found": found}), usd, stored),
         )
-    return answer
+    return found
 
 
-def _text(conn: Any, community_id: str) -> str:
-    """Everything that would be shown again: title, text, findings and questions."""
+def _texts(conn: Any, community_id: str) -> tuple[list[str], list[str]]:
+    """Everything that would be shown again: the title and summary, then the lines."""
+    from brain.intake.report_check import split_report  # noqa: PLC0415  (it imports this)
+
     title, report_md, findings = conn.execute(
         "SELECT title, report_md, findings FROM cmap.held_report WHERE community_id = %s",
         (community_id,),
@@ -359,21 +427,41 @@ def _text(conn: Any, community_id: str) -> str:
         "ON q.why = h.title AND q.entity_ids = h.entity_ids WHERE h.community_id = %s",
         (community_id,),
     ).fetchall()
+    heads, lines = split_report(str(report_md))
     said = [str((f or {}).get("text") or "") for f in findings or [] if isinstance(f, dict)]
-    return "\n".join(
-        [str(title or ""), str(report_md), *said, *(r[0] for r in questions)]
-    )
+    # A finding or question no line shows is asked about as a line of its own.
+    shown = "\n".join([*heads, *lines])
+    lines += [t for t in [*said, *(r[0] for r in questions)] if t and t not in shown]
+    return [t for t in (str(title or ""), *heads) if t.strip()], lines
 
 
 def _put_back(
-    conn: Any, community_id: str, replaced: Mapping[str, str], asked_closed: set[str]
+    conn: Any,
+    community_id: str,
+    replaced: Mapping[str, str],
+    asked_closed: set[str],
+    gone: list[str],
 ) -> bool:
     """Show the held text again, citing the cut versions; False if it may not be.
 
+    The ``gone`` lines are left out, and a question among them stays hidden.
+
     Not when a source was withdrawn or closed for another reason meanwhile.
     """
+    from brain.intake import report_check  # noqa: PLC0415  (it imports this module)
     from brain.intake.mail_copies import keep_replaced_reports  # noqa: PLC0415
 
+    if gone:
+        report_md, findings = conn.execute(
+            "SELECT report_md, findings FROM cmap.held_report WHERE community_id = %s",
+            (community_id,),
+        ).fetchone()
+        text, kept = report_check.without(report_md, findings, gone)
+        conn.execute(
+            "UPDATE cmap.held_report SET report_md = %s, findings = %s "
+            "WHERE community_id = %s",
+            (text, Json(kept), community_id),
+        )
     source_ids, closed = conn.execute(
         "SELECT source_ids::text[], closed::text[] FROM cmap.held_report "
         "WHERE community_id = %s",
@@ -416,12 +504,16 @@ def _put_back(
         "DELETE FROM cmap.translation WHERE kind = 'community' AND ref_id = %s",
         (community_id,),
     )
+    hidden = [report_check.asked_in(line) for line in gone]
     for old, new in final.items():
         conn.execute(
             "UPDATE cmap.open_question SET source_ids = array_replace(source_ids, %s::uuid, "
-            "%s::uuid) WHERE why = %s AND entity_ids = %s AND %s::uuid = ANY(source_ids)",
-            (old, new, title, entity_ids, old),
+            "%s::uuid) WHERE why = %s AND entity_ids = %s AND %s::uuid = ANY(source_ids) "
+            "AND NOT question = ANY(%s)",
+            (old, new, title, entity_ids, old, hidden),
         )
+    if gone:
+        report_check.dismiss_questions(conn, gone)
     return True
 
 
@@ -463,15 +555,15 @@ def _check(cfg: Settings, community_id: str) -> str:
                 lines.update(dict.fromkeys(removed_lines(conn, sorted(old_ids), new)))
             for target in sorted(closed):
                 lines.update(dict.fromkeys(_private_lines(conn, target)))
-            report = _text(conn, community_id)
+            heads, body = _texts(conn, community_id)
         # No connection is held while the model answers: the job pool is shared.
-        clean = bool(targets) and _clean(cfg, report, list(lines), stored)
+        gone = _judged(cfg, heads, body, list(lines), stored) if targets else None
     except Exception as exc:  # a failed check blanks, as the withdrawal would
         if is_billing_refusal(exc):  # it stays off view and is asked later
             raise
         # The type only: the message could quote a line.
         logger.warning("%s: a check failed: %s", KIND, type(exc).__name__)
-        clean = False
+        gone = None
     with get_pool().connection() as conn:
         held = conn.execute(_HELD_SQL + " FOR UPDATE", (community_id,)).fetchone()
         if held is None:
@@ -479,9 +571,14 @@ def _check(cfg: Settings, community_id: str) -> str:
         # Cut again, or another text held, while we asked: the next run asks anew.
         if held[:3] != (replaced, content_hash, text_hash):
             return "again"
-        put_back = clean and _put_back(conn, community_id, replaced, closed)
+        put_back = gone is not None and _put_back(conn, community_id, replaced, closed, gone)
         conn.execute("DELETE FROM cmap.held_report WHERE community_id = %s", (community_id,))
-    return "kept" if put_back else "blank"
+    if not put_back:
+        return "blank"
+    if gone:
+        logger.info("%s: %d lines left out", KIND, len(gone))
+        return "cut"
+    return "kept"
 
 
 def handle_check_held_reports(job: dict[str, Any]) -> None:

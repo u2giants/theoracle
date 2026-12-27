@@ -195,12 +195,44 @@ _WRITTEN_SQL = (
 )
 
 
+def split_report(report_md: str) -> tuple[list[str], list[str]]:
+    """A report's title and summary lines, and its lines that can be left out."""
+    head, _, rest = report_md.partition("\n## ")
+    # The first line of ``rest`` is what is left of a section heading.
+    lines = [t for t in rest.split("\n")[1:] if t.strip() and not t.startswith("## ")]
+    return [t for t in head.split("\n") if t.strip() and not t.startswith("# ")], lines
+
+
+def without(report_md: str, findings: Any, gone: list[str]) -> tuple[str, list[Any]]:
+    """A report with the ``gone`` lines taken out, and the findings they state."""
+    kept = [
+        f
+        for f in findings or []
+        if not (f.get("text") and any(str(f["text"]) in line for line in gone))
+    ]
+    return "\n".join(line for line in report_md.split("\n") if line not in gone), kept
+
+
+def asked_in(line: str) -> str:
+    """The open question a report line shows."""
+    return line.removeprefix("- ")
+
+
+def dismiss_questions(conn: Any, gone: list[str]) -> None:
+    """Dismiss the open questions among the ``gone`` lines."""
+    conn.execute(
+        "UPDATE cmap.open_question SET state = 'dismissed' "
+        "WHERE state IN ('open', 'asked') AND question = ANY(%s)",
+        ([asked_in(line) for line in gone],),
+    )
+
+
 def _parts(
     conn: Any, community_id: str, title: str | None, report_md: str
 ) -> tuple[list[str], list[str]]:
     """A stored report as its head (cannot be left out) and its other lines."""
-    head, _, rest = report_md.partition("\n## ")
-    heads = [str(title or ""), *head.split("\n")]
+    head, lines = split_report(report_md)
+    heads = [str(title or ""), *head]
     heads += [
         r[0]
         for r in conn.execute(
@@ -209,8 +241,6 @@ def _parts(
             (community_id,),
         ).fetchall()
     ]
-    # The first line of ``rest`` is what is left of a section heading.
-    lines = [t for t in rest.split("\n")[1:] if t.strip() and not t.startswith("## ")]
     return [t for t in heads if t.strip() and not t.startswith("# ")], lines
 
 
@@ -256,27 +286,14 @@ def _apply(community_id: str, title: str | None, report_md: str, findings: Any) 
             )
             return "blanked" if done else "changed"
         gone = [lines[n - len(heads)] for n in sorted(bad)]
-        kept = [
-            f
-            for f in findings or []
-            if not (f.get("text") and any(str(f["text"]) in line for line in gone))
-        ]
+        text, kept = without(report_md, findings, gone)
         done = conn.execute(
             "UPDATE cmap.community SET report_md = %s, findings = %s "
             "WHERE id = %s::uuid AND report_md = %s",
-            (
-                "\n".join(line for line in report_md.split("\n") if line not in gone),
-                Json(kept),
-                community_id,
-                report_md,
-            ),
+            (text, Json(kept), community_id, report_md),
         ).rowcount
         if done:
-            conn.execute(
-                "UPDATE cmap.open_question SET state = 'dismissed' "
-                "WHERE state IN ('open', 'asked') AND question = ANY(%s)",
-                ([line.removeprefix("- ") for line in gone],),
-            )
+            dismiss_questions(conn, gone)
         return "cut" if done else "changed"
 
 
