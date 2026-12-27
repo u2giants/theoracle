@@ -1114,3 +1114,27 @@ def test_a_flow_without_its_own_process_goes_to_the_closest_name(db: Any) -> Non
     for title in ("Introduction to edge home", "Urgent approval", "Resample approval"):
         assert process(title) is None, title
     db.commit()
+
+
+def test_process_names_follow_renames_and_current_type(db: Any) -> None:
+    context = SimpleNamespace(title="", entity_by_key={})
+
+    def process(title: str) -> str | None:
+        return process_pass_mod._attribute_process({"title": title}, context, db)
+
+    entity_id = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
+        "VALUES ('Process', 'The Sample Approvals', '') RETURNING id::text"
+    ).fetchone()[0]
+    assert process("Sample approval") == entity_id
+    # A rename preserves the previous name as the only alias.
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang) "
+        "VALUES (%s, 'Process', 'buyer review', 'en')",
+        (entity_id,),
+    )
+    assert process("Sample approval") == entity_id
+    assert process("Buyer review") == entity_id
+    db.execute("UPDATE cmap.entity SET entity_type = 'Role' WHERE id = %s", (entity_id,))
+    assert process("Buyer review") is None
+    assert process("Sample approval") is None
