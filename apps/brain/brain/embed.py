@@ -13,6 +13,7 @@ import logging
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from typing import Any
 
 import httpx
@@ -322,8 +323,13 @@ def embed_and_store(
     chunks: Sequence[tuple[str, str]],
     settings: Settings | None = None,
     usage: dict[str, int] | None = None,
+    *,
+    conn: Any = None,
 ) -> None:
-    """Embed ``(chunk_id, text)`` pairs and write ``cmap.chunk.embedding``."""
+    """Embed ``(chunk_id, text)`` pairs and write ``cmap.chunk.embedding``.
+
+    Given ``conn``, the vectors join that transaction and the caller commits.
+    """
     if not chunks:
         return
     cfg = settings if settings is not None else get_settings()
@@ -331,10 +337,9 @@ def embed_and_store(
     if len(chunks) != len(vectors):
         raise EmbedError("embedding count does not match chunk count")
 
-    pool = get_pool()
-    with pool.connection() as conn:
+    with get_pool().connection() if conn is None else nullcontext(conn) as target:
         if len(chunks) == 1:
-            conn.execute(
+            target.execute(
                 "UPDATE cmap.chunk SET embedding = %s::vector "
                 "WHERE id = %s AND embedding IS DISTINCT FROM %s::vector",
                 (vector_literal(vectors[0]), chunks[0][0], vector_literal(vectors[0])),
@@ -349,7 +354,7 @@ def embed_and_store(
             pairs = list(by_id.items())
             for start in range(0, len(pairs), EMBED_BATCH):
                 batch = pairs[start : start + EMBED_BATCH]
-                conn.execute(
+                target.execute(
                     "UPDATE cmap.chunk AS c SET embedding = v.embedding "
                     "FROM unnest(%s::uuid[], %s::vector[]) AS v(id, embedding) "
                     "WHERE c.id = v.id AND c.embedding IS DISTINCT FROM v.embedding",
@@ -358,4 +363,5 @@ def embed_and_store(
                         [vector_literal(vector) for _, vector in batch],
                     ),
                 )
-        conn.commit()
+        if conn is None:
+            target.commit()

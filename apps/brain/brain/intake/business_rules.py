@@ -522,7 +522,7 @@ def sync(
     *,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Apply one library snapshot. Caller commits and embeds ``result['todo']``."""
+    """Apply one library snapshot. Caller embeds ``result['todo']``, then commits."""
     result: dict[str, Any] = {
         "commit": commit,
         "topics": len(files),
@@ -547,7 +547,7 @@ def sync(
             result[outcome] += 1
         result["retracted"] = retract_removed(conn, set(files))
         mark_commit(conn, f"{commit}@{PARSER_VERSION}")
-    # Embedding runs after commit. Recover unfinished batches even on a skipped snapshot.
+    # Recover unfinished batches even on a skipped snapshot.
     result["todo"] = conn.execute(
         "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
         "WHERE s.origin = %s AND s.retracted_at IS NULL AND c.embedding IS NULL",
@@ -567,12 +567,14 @@ def run_business_rules_sync(
         commit, committed, files = fetch_library(client)
     with get_pool(cfg).connection() as conn:
         result = sync(conn, commit, committed, files, force=force)
-        conn.commit()
-    todo = result.pop("todo")
-    if todo:
-        from brain.embed import embed_and_store  # noqa: PLC0415
+        todo = result.pop("todo")
+        if todo:
+            from brain.embed import embed_and_store  # noqa: PLC0415
 
-        embed_and_store(todo, cfg)
+            embed_and_store(todo, cfg, conn=conn)
+        # #1920: the rules search needs vectors, so old passages go out and new
+        # ones come in with theirs in one commit. If embedding fails, the old stay.
+        conn.commit()
     result["embedded"] = len(todo)
     return result
 
