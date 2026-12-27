@@ -4200,7 +4200,6 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             stats["communities_l1"] += not retried
             # A withdrawal during the call rejects the report. One more try,
             # without what was withdrawn; never one a later report needs.
-            again = not retried and frontier.calls_left() > len(pending) + 1
             asked = set(seen_questions)
             if (
                 existing
@@ -4228,7 +4227,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 level1_rows[function_id] = function_id
                 if not commit_report(l1_source_ids, row_id=function_id, cleared=cleared):
-                    if again:
+                    if not retried and frontier.calls_left() > len(pending) + 1:
                         pending.insert(0, (function_id, True))
                         continue
                     compose_fallbacks(conn)
@@ -4298,7 +4297,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             partial_function |= not complete
             report["handoffs"] = function_handoffs
             if not hold_inputs(l1_source_ids, row_id=function_id, cleared=cleared):
-                if again:
+                if not retried and frontier.calls_left() > len(pending) + 1:
                     pending.insert(0, (function_id, True))
                     continue
                 compose_fallbacks(conn)
@@ -4346,7 +4345,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             )
             if not commit_report(l1_source_ids, cleared=cleared):
                 seen_questions.intersection_update(asked)  # rolled back with it
-                if again:
+                if not retried and frontier.calls_left() > len(pending) + 1:
                     pending.insert(0, (function_id, True))
                     continue
                 compose_fallbacks(conn)
@@ -4392,6 +4391,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 ):
                     partial_function = True
                     continue
+                partial_function |= stored["incomplete"]
                 company_cleared |= stored["cleared"]
                 input_sources.update(stored["source_ids"] or ())
                 input_rows.append(summary["row_id"])
@@ -4670,7 +4670,8 @@ def prune_old_versions(
     Runs only after a successful build. ``selected`` is every report this
     build chose (new or reused). A report left at the current version number
     that this build did not choose (two builds of one projection) is first
-    moved back one version, so "current" stays exactly this build's choice.
+    moved back one version, except for active department reports with text
+    kept visible by _show_parents.
     Reports older than the newest ``KEEP_VERSIONS`` versions are deleted
     unless a recommendation or a review flag still points at them, or it is the
     newest text a department or the company has (#1921). A withdrawal and the
@@ -4678,7 +4679,9 @@ def prune_old_versions(
     """
     conn.execute(
         "UPDATE cmap.community SET graph_version = %s "
-        "WHERE graph_version >= %s AND NOT (id = ANY(%s::uuid[]))",
+        "WHERE graph_version >= %s AND NOT (id = ANY(%s::uuid[])) "
+        "AND NOT (level = 1 AND report_md IS NOT NULL "
+        "AND id IN (SELECT id FROM cmap.function WHERE active))",
         (graph_version - 1, graph_version, selected),
     )
     # A topic this build did not choose is never rewritten, so text still
