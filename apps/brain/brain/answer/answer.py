@@ -115,6 +115,7 @@ from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
 from brain.own_words import Texts, codes, copies, folded, withheld_texts
 from brain.questions import answering
+from brain.read.writer import MAX_BEFORE, certain_locator
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
@@ -1882,6 +1883,33 @@ def _shown_finding(finding: str, shown: list[str]) -> str:
     return whole.pop() if len(whole) == 1 else ""
 
 
+def _name_only_sure_writers(
+    conn: Any, citations: list[dict[str, Any]], chunks: dict[str, dict[str, Any]]
+) -> None:
+    """Leave out of each citation a speaker or time that may not be the quote's (#2764)."""
+    named = [
+        cite
+        for cite in citations
+        if isinstance(cite["locator"], dict) and cite["locator"].get("speaker")
+    ]
+    if not named:
+        return
+    # A long message is cut into several passages; a mail quoted in an earlier one goes on.
+    rows = conn.execute(
+        "SELECT c.id::text, array_agg(p.text ORDER BY p.ordinal) FROM cmap.chunk c "
+        "JOIN cmap.chunk p ON p.source_id = c.source_id AND p.ordinal < c.ordinal "
+        "AND p.ordinal >= c.ordinal - %s AND p.locator->>'turn' = c.locator->>'turn' "
+        "WHERE c.id = ANY(%s::uuid[]) GROUP BY c.id",
+        (MAX_BEFORE + 1, [cite["chunk_id"] for cite in named]),
+    ).fetchall()
+    before = {str(row[0]): row[1] for row in rows}
+    for cite in named:
+        key = cite["chunk_id"]
+        cite["locator"] = certain_locator(
+            cite["locator"], chunks[key]["text"], cite["quote"], before.get(key, ())
+        )
+
+
 def _finalize_citations(
     answer_md: str,
     raw_citations: list[dict[str, Any]],
@@ -1985,6 +2013,7 @@ def _finalize_citations(
                 }
             )
             old_to_new[index] = len(kept)
+        _name_only_sure_writers(conn, kept, by_id)
         marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
         answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
         if bind_findings:
