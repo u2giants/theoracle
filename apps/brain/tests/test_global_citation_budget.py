@@ -38,7 +38,7 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
     ]
 
     def execute(sql, params=None):
-        if "ANY(%s::uuid[])" in sql:
+        if "SELECT s.id::text, s.title FROM cmap.source s WHERE s.id = ANY(%s::uuid[])" in sql:
             return SimpleNamespace(
                 fetchall=lambda: [(sid, "Source title") for sid in params[0]]
             )
@@ -105,7 +105,7 @@ def test_rollup_lines_do_not_shift_the_company_findings_evidence(monkeypatch):
         ],
     }
     def execute(sql, params=None):
-        if "ANY(%s::uuid[])" in sql:
+        if "SELECT s.id::text, s.title FROM cmap.source s WHERE s.id = ANY(%s::uuid[])" in sql:
             return SimpleNamespace(
                 fetchall=lambda: [(sid, "Source title") for sid in params[0]]
             )
