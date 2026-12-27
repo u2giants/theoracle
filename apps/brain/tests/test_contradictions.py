@@ -1728,3 +1728,24 @@ def test_the_scan_of_one_answer_links_its_names_first(
     runs = _fake_linking(monkeypatch, db, mention, person)
     assert cx.run_contradictions(source_id=answer)["conflicts"] == 1
     assert runs == [1]
+
+
+def test_only_a_short_loop_is_written_and_a_longer_one_is_counted(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _seed_source(db, "Two loops", "2026-03-01")
+    for length in (3, 4):
+        steps = [_seed_entity(db, f"Step {n} of {length}", "Step") for n in range(length)]
+        for step, following in zip(steps, steps[1:] + steps[:1], strict=True):
+            text = f"{step} before {following}"
+            _seed_relation(db, source, step, following, text, text, rel_type="PRECEDES")
+    monkeypatch.setattr(cx, "_post_chat", FakeClassifier("same"))
+    stats = cx.run_contradictions()
+    assert (stats["cycles"], stats["long_cycles"], stats["gaps"]) == (1, 1, 1)
+    summaries = [row[2] for row in _contradictions(db)]
+    questions = [str(row[0]) for row in _gap_rows(db)]
+    assert len(summaries) == len(questions) == 1
+    assert all("of 3" in text and "of 4" not in text for text in summaries + questions)
+    # Nothing new on the next run, and the long loop is still told.
+    again = cx.run_contradictions()
+    assert (again["cycles"], again["long_cycles"], again["gaps"]) == (0, 1, 0)
