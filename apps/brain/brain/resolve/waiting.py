@@ -29,14 +29,9 @@ from brain.extract.tables import noted_as_order_or_item
 MENTION_DUE = "m.entity_id IS NULL AND m.waits_since IS NULL"
 MENTION_WAITS = "m.entity_id IS NULL AND m.waits_since IS NOT NULL"
 
-# Condition on ``cmap.source s``. Names in a source that is withdrawn, quarantined
-# or closed to everyone (a private paper) are not linked and do not count as seen:
-# an entity is shown to all staff. The mention stays, so it is due again once the
-# source is open.
-SOURCE_OPEN = (
-    "s.retracted_at IS NULL AND (s.visibility_scope = 'workspace' OR "
-    "(s.visibility_scope = 'restricted' AND cardinality(s.allowed_employee_ids) > 0))"
-)
+# Entities are shown to all staff. Only shared sources may contribute names
+# or count toward frequency. Other mentions stay due if the source opens.
+SOURCE_OPEN = "s.retracted_at IS NULL AND s.visibility_scope = 'workspace'"
 
 RARE_BELOW = 3
 # A customer mentioned once still matters.
@@ -129,7 +124,7 @@ def is_short_number(entity_type: str, surface: str) -> bool:
 
 def _says_what(fact: str, number: str) -> bool:
     return (
-        re.search(rf"{_NUMBER_OF}{number}(?!\w|[.,]\d)", fact, re.IGNORECASE) is not None
+        re.search(rf"{_NUMBER_OF}{number}(?!\w|[.,/\u2013-]\d)", fact, re.IGNORECASE) is not None
     )
 
 
@@ -179,6 +174,40 @@ def set_numbers_aside(mentions: list[tuple[str, str, str, str | None]]) -> set[s
             )
             conn.commit()
     return unclear
+
+
+def release_told_numbers() -> int:
+    """Make waiting numbers due again when a later fact says what they are.
+
+    Facts are read after names, and a number no entry has yet is not found by name.
+    """
+    if not rare_names_may_wait():
+        return 0
+    with get_pool().connection() as conn:
+        # The hour covers a fact whose transaction was open while the number was set aside.
+        rows = conn.execute(
+            "SELECT m.id::text, m.entity_type, m.surface_name, m.description "
+            "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+            "JOIN cmap.source s ON s.id = c.source_id "
+            f"WHERE {MENTION_WAITS} AND {SOURCE_OPEN} AND m.entity_type = ANY(%s) "
+            "AND m.normalized_name ~ '^[0-9]{1,4}$' "
+            "AND (EXISTS (SELECT 1 FROM cmap.relation r WHERE r.from_mention_id = m.id "
+            "AND r.observed_at > m.waits_since - interval '1 hour') "
+            "OR EXISTS (SELECT 1 FROM cmap.relation r WHERE r.to_mention_id = m.id "
+            "AND r.observed_at > m.waits_since - interval '1 hour'))",
+            (list(NUMBER_TYPES),),
+        ).fetchall()
+    mentions = [(row[0], row[1], row[2], row[3]) for row in rows]
+    told = {mention[0] for mention in mentions} - unclear_numbers(mentions)
+    if told:
+        with get_pool().connection() as conn:
+            conn.execute(
+                "UPDATE cmap.mention m SET waits_since = NULL "
+                f"WHERE m.id = ANY(%s::uuid[]) AND {MENTION_WAITS}",
+                (sorted(told),),
+            )
+            conn.commit()
+    return len(told)
 
 
 def waiting_count() -> int:

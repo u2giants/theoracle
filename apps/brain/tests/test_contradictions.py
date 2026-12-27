@@ -1583,6 +1583,50 @@ def test_a_run_asks_the_model_only_so_often(
     assert len(fake.prompts) == 6
 
 
+@pytest.mark.parametrize("length", [4, 9])
+def test_long_loop_prefers_workspace_evidence(length: int) -> None:
+    relations = [
+        {
+            "id": f"{prefix}-{i}",
+            "from_entity": str(i),
+            "to_entity": str((i + 1) % length),
+            "rel_type": "PRECEDES",
+            "visibility_scope": scope,
+        }
+        for i in range(length)
+        for prefix, scope in (("a", "restricted"), ("b", "workspace"))
+    ]
+    expected = [{
+        "entities": [str(i) for i in range(length)],
+        "edges": [f"b-{i}" for i in range(length)],
+    }]
+    assert cx.precedes_cycles(relations) == expected
+    assert cx.precedes_cycles(relations[::-1]) == expected
+    # A restricted middle link cannot be checked by readers.
+    assert cx.precedes_cycles([r for r in relations if r["id"] != "b-1"]) == []
+
+
+@pytest.mark.parametrize("source_id", [None, "answer"])
+@pytest.mark.parametrize("left", [0, 1])
+def test_scan_continues_only_unfinished_work_in_the_same_scope(
+    monkeypatch: pytest.MonkeyPatch, source_id: str | None, left: int
+) -> None:
+    from unittest.mock import MagicMock
+
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    monkeypatch.setattr(cx, "get_pool", lambda: pool)
+    monkeypatch.setattr(cx, "run_contradictions", lambda **kw: {"left_for_next_run": left})
+    payload = {"source_id": source_id} if source_id else {}
+    cx.handle_contradictions({"id": 17, "payload": payload})
+    inserts = [args for args, _ in conn.execute.call_args_list if "INSERT INTO cmap.job" in args[0]]
+    assert len(inserts) == left
+    if left:
+        continuation, job_id, scope = inserts[0][1]
+        assert (continuation.obj, job_id, scope) == (payload, 17, source_id)
+    conn.commit.assert_called_once()
+
+
 def test_the_loop_search_ends_on_a_tangled_map() -> None:
     """Every step before every other: all loops together would never be listed."""
     steps = [f"{n:02d}" for n in range(30)]

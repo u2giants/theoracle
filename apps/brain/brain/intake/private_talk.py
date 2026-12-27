@@ -15,6 +15,7 @@ the job that then cuts what it found (``cut_private_messages`` in ``ingest``).
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import time
@@ -22,6 +23,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -115,10 +117,20 @@ def _lines(turns: list[Turn]) -> list[tuple[int, int, str]]:
     ]
 
 
-def questions(turns: list[Turn], origin: str) -> list[Question]:
-    lines = _lines(turns)
+@lru_cache(maxsize=1)
+def _prompt_template(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def questions(
+    turns: list[Turn],
+    origin: str,
+    lines: list[tuple[int, int, str]] | None = None,
+) -> list[Question]:
+    if lines is None:
+        lines = _lines(turns)
     what = ORIGINS.get(origin, "a report about the company's work")  # reports: report_check
-    template = PROMPT_PATH.read_text(encoding="utf-8").replace("{{what}}", what)
+    template = _prompt_template(PROMPT_PATH).replace("{{what}}", what)
     out = []
     for first in range(0, len(lines), LINES_PER_QUESTION):
         end = min(first + LINES_PER_QUESTION, len(lines))
@@ -183,20 +195,49 @@ def kept_answers(conn: Any, asked: list[Question]) -> dict[str, Marks]:
     return {sha: {int(line): kind for line, kind in marks.items()} for sha, marks in rows}
 
 
-def _keep(conn: Any, sha: str, marks: Marks, usd: float, *, stored: bool) -> None:
+def _keep_many(
+    conn: Any,
+    rows: list[tuple[str, Marks, float]],
+    *,
+    stored: bool,
+) -> None:
+    if not rows:
+        return
+    unique: dict[str, tuple[Marks, float]] = {}
+    for sha, marks, usd in rows:
+        unique.setdefault(sha, (marks, usd))
+    shas = list(unique)
+    marks_json = [
+        json.dumps({str(line): kind for line, kind in unique[sha][0].items()}) for sha in shas
+    ]
+    usds = [unique[sha][1] for sha in shas]
+    storeds = [stored] * len(shas)
     conn.execute(
         "INSERT INTO cmap.private_check (question_sha256, marks, usd, stored) "
-        "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
-        (sha, Json({str(line): kind for line, kind in marks.items()}), usd, stored),
+        "SELECT sha, marks::jsonb, usd, stored "
+        "FROM unnest(%s::text[], %s::text[], %s::real[], %s::boolean[]) "
+        "AS t(sha, marks, usd, stored) "
+        "ON CONFLICT DO NOTHING",
+        (shas, marks_json, usds, storeds),
     )
 
 
-def cut(turns: list[Turn], asked: list[Question], answers: dict[str, Marks]) -> Cut:
+def _keep(conn: Any, sha: str, marks: Marks, usd: float, *, stored: bool) -> None:
+    _keep_many(conn, [(sha, marks, usd)], stored=stored)
+
+
+def cut(
+    turns: list[Turn],
+    asked: list[Question],
+    answers: dict[str, Marks],
+    lines: list[tuple[int, int, str]] | None = None,
+) -> Cut:
     """``turns`` without their private lines. A turn with none is left as it was."""
     marks = {line: kind for q in asked for line, kind in answers[q.sha].items()}
     if not marks:
         return Cut(turns, 0)
-    lines = _lines(turns)
+    if lines is None:
+        lines = _lines(turns)
     papers = {lines[i][0] for i, kind in marks.items() if kind in PAPER_KINDS}
     gone = set(marks) | {
         i for i, (t, _, text) in enumerate(lines) if t in papers and _LINK.search(text)
@@ -241,8 +282,27 @@ def money_stop() -> str | None:
     return f"this month's ${MONTHLY_USD:.0f} is spent; new conversations wait"
 
 
-def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
+def _read_drop_state(
+    conn: Any, asked: list[Question]
+) -> tuple[dict[str, Marks], list[Question], float]:
+    answers = kept_answers(conn, asked)
+    missing = [q for q in asked if q.sha not in answers]
+    if not missing:
+        return answers, missing, 0.0
+    spent = conn.execute(
+        "SELECT COALESCE(sum(usd), 0) FROM cmap.private_check "
+        "WHERE NOT stored AND rule IN ('private', 'report') "
+        "AND checked_at >= date_trunc('month', now())"
+    ).fetchone()[0]
+    return answers, missing, float(spent)
+
+
+def drop_private(conn: Any | None, turns: list[Turn], origin: str) -> Cut | None:
     """The conversation without its private talk; None when this month's money is gone.
+
+    Pass ``conn=None`` to run in three pool-backed phases with zero DB connection
+    held while waiting on the model. Passing an explicit ``conn`` reuses the
+    caller's transaction without committing or rolling it back.
 
     A stretch the model gives no usable answer for is removed whole. That answer
     is not kept, so the stretch is asked about again next time.
@@ -250,16 +310,15 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
     cfg = get_settings()
     if not stage_model(cfg, SEAT):
         raise PrivateTalkError(f"no model is set for stage {SEAT}")
-    asked = questions(turns, origin)
-    answers = kept_answers(conn, asked)
-    missing = [q for q in asked if q.sha not in answers]
+    lines = _lines(turns)
+    asked = questions(turns, origin, lines=lines)
+    if conn is None:
+        with get_pool(cfg).connection() as read_conn:
+            answers, missing, spent = _read_drop_state(read_conn, asked)
+    else:
+        answers, missing, spent = _read_drop_state(conn, asked)
     if not missing:
-        return cut(turns, asked, answers)
-    spent = conn.execute(
-        "SELECT COALESCE(sum(usd), 0) FROM cmap.private_check "
-        "WHERE NOT stored AND rule IN ('private', 'report') "
-        "AND checked_at >= date_trunc('month', now())"
-    ).fetchone()[0]
+        return cut(turns, asked, answers, lines=lines)
     global _stopped_at
     if spent >= MONTHLY_USD:
         _stopped_at = datetime.now(UTC)
@@ -273,6 +332,7 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
             logger.warning("private-talk check: no usable reply; removed the whole stretch")
             return None
 
+    to_keep: list[tuple[str, Marks, float]] = []
     with ThreadPoolExecutor(min(THREADS, len(missing))) as pool:
         for question, answer in zip(missing, pool.map(one, missing), strict=True):
             if answer is None:
@@ -281,11 +341,18 @@ def drop_private(conn: Any, turns: list[Turn], origin: str) -> Cut | None:
                 )
             else:
                 answers[question.sha] = answer[0]
-                _keep(conn, question.sha, *answer, stored=False)
-    return cut(turns, asked, answers)
+                to_keep.append((question.sha, answer[0], answer[1]))
+    if to_keep:
+        if conn is None:
+            with get_pool(cfg).connection() as write_conn:
+                _keep_many(write_conn, to_keep, stored=False)
+                write_conn.commit()
+        else:
+            _keep_many(conn, to_keep, stored=False)
+    return cut(turns, asked, answers, lines=lines)
 
 
-def business_of_page(conn: Any, texts: list[str]) -> dict[int, str] | None:
+def business_of_page(conn: Any | None, texts: list[str]) -> dict[int, str] | None:
     """What stays of a ClickUp page's passages, by passage; None when the money is gone."""
     turns = [{"speaker": "Page", "text": t, "timestamp": "", "n": n} for n, t in enumerate(texts)]
     result = drop_private(conn, turns, "clickup")
@@ -363,29 +430,37 @@ def check_stored(
                 threads = conn.execute(listed, asking).fetchall()
                 if not threads:
                     return finish("done")
-                read = [(t, with_title(render(conn, t[1], t[2]), t[4])) for t in threads]
-                asked = {t[0]: questions(turns, t[1]) for t, turns in read}
+                read: list[tuple[Any, list[Turn], list[tuple[int, int, str]]]] = []
+                asked: dict[Any, list[Question]] = {}
+                for t in threads:
+                    turns = with_title(render(conn, t[1], t[2]), t[4])
+                    lines = _lines(turns)
+                    read.append((t, turns, lines))
+                    asked[t[0]] = questions(turns, t[1], lines=lines)
                 every = {q.sha: q for found in asked.values() for q in found}
                 answers = kept_answers(conn, list(every.values()))
             missing = [q for sha, q in every.items() if sha not in answers]
             replies = list(zip(missing, pool.map(one, missing), strict=True))
-            with get_pool(cfg).connection() as conn:
-                for question, reply in replies:
-                    if reply is not None:
-                        answers[question.sha] = reply[0]
-                        report["usd"] = round(report["usd"] + reply[1], 6)
-                        _keep(conn, question.sha, *reply, stored=True)
-                conn.commit()
+            to_keep: list[tuple[str, Marks, float]] = []
+            for question, reply in replies:
+                if reply is not None:
+                    answers[question.sha] = reply[0]
+                    report["usd"] = round(report["usd"] + reply[1], 6)
+                    to_keep.append((question.sha, reply[0], reply[1]))
+            if to_keep:
+                with get_pool(cfg).connection() as conn:
+                    _keep_many(conn, to_keep, stored=True)
+                    conn.commit()
             if refused:  # this page is asked again; what was answered is kept
                 raise RefusedError(finish("refused"), refused[0]) from refused[0]
-            for thread, turns in read:
+            for thread, turns, lines in read:
                 found = asked[thread[0]]
                 if any(q.sha not in answers for q in found):
                     counts["failed"] += 1
                     continue
-                result = cut(turns, found, answers)
+                result = cut(turns, found, answers, lines=lines)
                 counts["conversations"] += 1
-                counts["lines"] += len(_lines(turns))
+                counts["lines"] += len(lines)
                 counts["words"] += _words(turns)
                 if result.lines:
                     counts["cut_conversations"] += 1
