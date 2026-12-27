@@ -30,6 +30,7 @@ from brain.config import get_settings
 from brain.db import get_pool
 from brain.function_assign import function_assign_prompt_hash
 from brain.interview.conversation import awaits_reply
+from brain.process_pass import queue_next_sweep
 from brain.read.state import set_read_state
 from brain.resolve.waiting import names_are_due
 
@@ -270,6 +271,15 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         ):
             _queue(conn, kind)
             stats[kind] += 1
+    # A sweep can exhaust its daily budget without another resolve ever finishing.
+    if not _active(conn, "process_pass", whole=True) and not _recently_failed(conn, "process_pass"):
+        last = conn.execute(
+            "SELECT payload FROM cmap.job WHERE kind = 'process_pass' AND state = 'done' "
+            f"AND {_WHOLE} AND NOT payload ? 'limit' "
+            "ORDER BY finished_at DESC NULLS LAST LIMIT 1"
+        ).fetchone()
+        if last and queue_next_sweep(conn, last[0], last[0].get("stats") or {}):
+            stats["process_pass"] += 1
     conn.commit()
     if (
         names_are_due(conn)

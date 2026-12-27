@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -385,6 +387,8 @@ def test_only_what_oracle_kept_is_summarized_and_failures_go_last(
             raise RuntimeError("boom")
         return "Clean meeting summary."
 
+    # Verify SQL retry order deterministically; concurrency is tested separately below.
+    monkeypatch.setattr(sweep, "SUMMARY_THREADS", 1)
     monkeypatch.setattr(sweep, "summarize", fake_summarize)
     result = sweep.summarize_pending(get_settings())
     assert result == {"summarized": 3, "summary_failed": 1}
@@ -411,6 +415,68 @@ def test_only_what_oracle_kept_is_summarized_and_failures_go_last(
     assert rows["s-recent"][0] == "Clean meeting summary."
     assert rows["s-old"][0] == "Clean meeting summary."
     assert rows["s-old"][1] is None
+
+
+def test_summarize_pending_runs_in_parallel_without_holding_db(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_candidates(db)
+    for i in range(4):
+        ref = f"par-{i}"
+        source_id = source(db, ref, "transcript")
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, '{}'::jsonb, %s, 5)",
+            (source_id, f"Meeting {i} content"),
+        )
+        db.execute(
+            "INSERT INTO cmap.transcript_candidate (external_ref, source_kind, title, raw_text, "
+            "state, source_id) VALUES (%s, 'graph', 't', 'raw', 'ingested', %s)",
+            (ref, source_id),
+        )
+    db.commit()
+
+    real_pool = sweep.get_pool(get_settings())
+    active_conns = 0
+    conn_lock = threading.Lock()
+    conns_seen_in_summarize: list[int] = []
+    barrier = threading.Barrier(4, timeout=5.0)
+
+    class _TrackedPool:
+        @contextmanager
+        def connection(self) -> Any:
+            nonlocal active_conns
+            with conn_lock:
+                active_conns += 1
+            try:
+                with real_pool.connection() as conn:
+                    yield conn
+            finally:
+                with conn_lock:
+                    active_conns -= 1
+
+    def fake_summarize(text: str, _cfg: Any) -> str:
+        with conn_lock:
+            conns_seen_in_summarize.append(active_conns)
+        barrier.wait()
+        if "Meeting 2" in text:
+            raise RuntimeError("summary boom")
+        return f"Summary for {text}"
+
+    monkeypatch.setattr(sweep, "get_pool", lambda _cfg=None: _TrackedPool())
+    monkeypatch.setattr(sweep, "summarize", fake_summarize)
+    assert sweep.summarize_pending(get_settings()) == {"summarized": 3, "summary_failed": 1}
+    assert conns_seen_in_summarize == [0, 0, 0, 0]
+    rows = {
+        r[0]: r[1:]
+        for r in db.execute(
+            "SELECT external_ref, summary, summary_error FROM cmap.transcript_candidate"
+        ).fetchall()
+    }
+    assert rows["par-0"] == ("Summary for Meeting 0 content", None)
+    assert rows["par-1"] == ("Summary for Meeting 1 content", None)
+    assert rows["par-2"] == (None, "summary boom")
+    assert rows["par-3"] == ("Summary for Meeting 3 content", None)
 
 
 def test_maybe_queue_meeting_sweep_single_enqueue_and_dedup(

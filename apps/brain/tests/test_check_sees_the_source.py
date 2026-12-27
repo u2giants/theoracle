@@ -113,3 +113,12 @@ def test_only_open_sources_may_be_named(monkeypatch: pytest.MonkeyPatch) -> None
     result: dict[str, Any] = {}
     answer_mod._read_texts(result, [{"source_id": MAIL}, {"source_id": RULE}])
     assert result["_open_sources"] == {RULE}
+
+
+def test_a_rule_is_shown_under_its_section_heading(monkeypatch: pytest.MonkeyPatch) -> None:
+    cite = _rule("Settled")
+    cite["locator"]["heading_path"] = ["Workflow", "Early start", "Who decides"]
+    for prompt in _prompts(monkeypatch, "Sales decides. [1]", cite):
+        assert f"[Source: {cite['title']} › Early start › Who decides] [POP RULE" in prompt
+    mail = {**cite, "locator": {"heading_path": ["Mail", "Other"]}}
+    assert "Other" not in answer_mod._with_source(mail)

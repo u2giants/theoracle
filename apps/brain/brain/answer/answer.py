@@ -656,12 +656,15 @@ def _with_source(
 
     Without them the check cannot see whose rule it is or whether it is approved.
     A rule's authority can be a whole story, which the rewrite step would retell:
-    it gets the status alone.
+    it gets the status alone. The rule's section heading names what a short quote
+    such as "me or sales decides" is about.
     """
     locator = cite.get("locator")
     if not authority and isinstance(locator, dict):
         locator = {**locator, "authority": None, "effective_date": None}
     title = " ".join(str(cite.get("title") or "").split()) if titled else ""
+    if title and isinstance(locator, dict) and rule_tag(locator):
+        title = " › ".join([title, *map(str, (locator.get("heading_path") or [])[1:])])
     label = " ".join(
         part for part in (title and f"[Source: {title}]", rule_tag(locator)) if part
     )
@@ -688,6 +691,85 @@ _ABOUT_MATERIAL = re.compile(
     r"|\bI\s+(?:can(?:not|['’]t)|could(?:\s+not|n['’]t))\b",
     re.I,
 )
+# What narrows a sentence, and the words a rewrite may say it with instead.
+_LIMITS = tuple(
+    (re.compile(rf"\b(?:{said})\b", re.I), re.compile(rf"\b(?:{kept})\b", re.I))
+    for said, kept in (
+        (r"if|when(?:ever)?|once|provided that|as long as",
+         r"if|unless|provided|when\w*|once|as long as|after|following|upon"),
+        (r"unless|except(?:ions?)?|excluding|(?:aside|apart) from|other than",
+         r"unless|except\w*|exclud\w*|(?:aside|apart) from|other than|only|solely|alone|without|until|if"),
+        (r"only|solely|alone|exclusively",
+         r"only|solely|alone|exclusively|just|sole|nobody|no one|other than|(?:aside|apart) from"
+         r"|unless|itself|(?:not|cannot) .*\b(?:until|before)"),
+        (r"until|before|prior to",
+         r"until|till|before\w*|prior|ahead|advance|earlier|pending|wait\w* (?:on|for)|unless|without|first"),
+        (r"after", r"after\w*|once|following|upon|when|later|since|then"),
+        (_NEGATION.pattern,
+         _NEGATION.pattern + r"|unable|barred?|bars|prohibit\w*|forbid\w*|absent|lacks?|ended"
+         r"|expired|instead|rather|un[a-z]{5,}"),
+    )
+)
+_PROPOSED = re.compile(r"\b(?:propos\w*|(?:not|un)(?: yet)?[ -]?approved)\b", re.I)
+_SAYS = r"(?:said|says|wrote|writes|asked|answered|replied|told|describe[sd]|confirmed)"
+_SPEAKER = re.compile(
+    rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
+)
+_NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
+_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?(?:(?:\*\*[^*]+\*\*:?|[A-Z][\w -]{1,30}:)\s*)?")
+
+
+def _loses_a_limit(
+    original: str, rewritten: str, quotes: list[str], supported: bool = False
+) -> bool:
+    """Whether a rewrite says more than the sentence did, by leaving something out.
+
+    A condition, exception, name, number, date or speaker counts as lost when the
+    rewrite has no word for it. When the quote itself has it, the check has seen
+    it and judges the rewrite; what only the sentence says, nobody else misses.
+    A lost "proposed" always counts, as does a name that only the title gives.
+    Codes of up to three capitals (PO, FOB) are not taken for names.
+    A ``supported`` sentence is rewritten only for its wording: its quotes hold all
+    it says, so the second check misses nothing, and only a lost "proposed" counts.
+    """
+    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1)
+    after = _MARKER.sub("", rewritten)
+    if _PROPOSED.search(original) and not _PROPOSED.search(after):
+        return True
+    if supported:
+        return False
+    titles = " ".join(q.partition("\n")[0] for q in quotes if q.startswith("["))
+    seen = "\n".join(q.partition("\n")[2] if q.startswith("[") else q for q in quotes)
+    speaker = _SPEAKER.search(before)
+    if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
+        return True
+    # A closing contrast ("not the whole order") only stresses what was said.
+    before = re.sub(r",(?: and)? (?:not|rather than)\b[^,;]*$", "", before.rstrip())
+    if any(
+        said.search(before) and not kept.search(after) and not kept.search(seen)
+        for said, kept in _LIMITS
+    ):
+        return True
+    numbers = [set(re.findall(r"\d+(?:[.,]\d+)*", text)) for text in (before, after, seen)]
+    if numbers[0] - numbers[1] - numbers[2]:
+        return True
+    # A capital that opens a sentence or a quotation need not be a name.
+    names = [
+        name[0].removeprefix("A ")
+        for name in _NAMES.finditer(before)
+        if name[0].startswith("A ") or not re.search(r"(?:^|[.!?:\"“])\s*$", before[: name.start()])
+    ]
+    first = re.match(r"[A-Z]\w+", before)
+    if first and re.search(rf"[\w:]\s{first[0]}\b", f"{titles}\n{seen}"):
+        names.append(first[0])
+    known = f"{after}\n{seen}".casefold()
+    return any(
+        words and not any(word in known for word in words)
+        for name in names
+        if (words := re.findall(r"\w{2,}", re.sub(r"\b(?:[A-Z]{1,3}|DATA)\b", "", name).casefold()))
+    )
+
+
 # Opens by pointing at the sentence before it.
 _POINTS_BACK = re.compile(r"\s*(?:That|This|These|Those|They|It|The same)\b")
 _FILLER = frozenset(
@@ -1016,6 +1098,10 @@ PARTLY_VERIFIED = (
     "the remaining details.\n\n"
 )
 NOT_FULLY_ANSWERED = "The records do not fully answer this question.\n\n"
+SEARCH_CUT = (
+    "Part of the search did not finish, so this answer may be missing something. "
+    "Please ask again.\n\n"
+)
 GAP_PREFIX = "Not answered: "
 
 
@@ -1035,7 +1121,11 @@ def _opens_with_gap(slices: list[tuple[str, str]]) -> bool:
 
 
 def _state_offered_numbers(
-    question: str, result: dict[str, Any], settings: Settings, usage: dict[str, int]
+    question: str,
+    history: list[dict[str, str]],
+    result: dict[str, Any],
+    settings: Settings,
+    usage: dict[str, int],
 ) -> dict[str, Any]:
     """Give an answer that failed its check the stored numbers that answer it.
 
@@ -1048,6 +1138,7 @@ def _state_offered_numbers(
         return result
     prompt = (
         NUMBER_PICK_PROMPT_PATH.read_text(encoding="utf-8")
+        .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{sentences}}", "\n".join(f"{i}. {s}" for i, s in enumerate(offered, 1)))
     )
@@ -1205,6 +1296,8 @@ def _check_and_rewrite(
             return False
         if _copied(rewritten, withheld, shown):
             return False
+        if _loses_a_limit(original, rewritten, quotes_by_index[index], verdict == "supported"):
+            return False
         if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
             return False
         # Only its wording was wrong, so every number and code must survive.
@@ -1273,6 +1366,12 @@ def _check_and_rewrite(
             for index in failed
             if worth_rechecking(index, verdicts.get(index), rewrites.get(index))
         ]
+        wider = sum(
+            _loses_a_limit(sentence_by_index[i], text, quotes_by_index[i], verdicts.get(i) == "supported")
+            for i, text in rewrites.items()
+            if text is not None
+        )
+        logger.info("rewrites: made=%d lost_a_limit=%d", len(rewrites), wider)
         if rechecks:
             recheck_verdicts = {
                 i: early_rechecks[i][0] for i, *_ in rechecks if i in early_rechecks
@@ -2939,6 +3038,8 @@ NEIGHBOR_SHARE_OF_RESERVE = 0.25
 NAMED_DOC_SOURCES = 10
 # #768 C1-BR: business-rule passages always offered to the answer.
 POLICY_CHUNKS = 4
+# #1920: rules taken from their small index before the filters are applied.
+RULE_CANDIDATES = 16
 NAMED_DOC_CHUNKS_PER_SOURCE = 3
 _TITLE_TSV = "to_tsvector('english', regexp_replace(s.title, '[_.-]+', ' ', 'g'))"
 
@@ -3717,6 +3818,45 @@ def _run_searches(
     return part[1]
 
 
+def _rules_indexed(conn: Any) -> bool:
+    """True once the rules' index is built; it is built beside the running app."""
+    row = conn.execute(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = "
+        "to_regclass('cmap.chunk_rule_embedding_idx')"
+    ).fetchone()
+    return row == (True,)
+
+
+def _indexed_rules(
+    conn: Any,
+    queries: list[tuple[str, str, list[Any]]],
+    columns: str,
+    where: str,
+    vec: str,
+    function_params: list[Any],
+) -> list[tuple[str, str, list[Any]]]:
+    """The rules search from their own index, once it is built.
+
+    The index names the closest rules; status, visibility and withdrawal are
+    read from the rows themselves, as before.
+    """
+    if not _rules_indexed(conn):
+        return queries
+    rules = (
+        "passages_rules",
+        "WITH near AS MATERIALIZED (SELECT c.id FROM cmap.chunk c "
+        "WHERE c.locator->>'origin' = 'business_rules' AND c.embedding IS NOT NULL "
+        "ORDER BY c.embedding::halfvec(1024) <=> %s::halfvec(1024) LIMIT %s), "
+        "mine AS MATERIALIZED ("
+        + columns
+        + "WHERE c.id = ANY(ARRAY(SELECT id FROM near)) AND s.origin = 'business_rules'"
+        + where
+        + ") SELECT * FROM mine WHERE 1 - distance >= %s ORDER BY distance LIMIT %s",
+        [vec, RULE_CANDIDATES, vec] + function_params + [SIMILARITY_FLOOR, POLICY_CHUNKS],
+    )
+    return [rules if query[0] == "passages_rules" else query for query in queries]
+
+
 def _select_chunks(
     vector: list[float],
     source_ids: list[str],
@@ -3823,6 +3963,7 @@ def _select_chunks(
     )
     with get_pool().connection() if conn is None else nullcontext(conn) as conn:
         _configure_hnsw_scan(conn)
+        queries = _indexed_rules(conn, queries, columns, where, vec, function_params)
         by_text = (
             get_settings().brain_passage_signature_search_enabled
             and bool(question)
@@ -4889,6 +5030,39 @@ def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> s
     return "\n".join(lines)
 
 
+def _search_was_cut(strategies: list[str]) -> bool:
+    return any(n.startswith("skipped_") and n.endswith("_timeout") for n in strategies)
+
+
+def _cut_note(strategies: list[str]) -> str:
+    """What the writer is told when part of the search did not finish (#1920)."""
+    if not _search_was_cut(strategies):
+        return ""
+    return (
+        "\n\nPART OF THE SEARCH DID NOT FINISH: the DATA may lack what answers the "
+        "question. Never write that the records or the DATA do not address, hold or "
+        "state something. Add no sentence about the search: that is said for you."
+    )
+
+
+def _say_search_cut(result: dict[str, Any]) -> dict[str, Any]:
+    """A gap after a cut search is not a gap in the records: say which it is."""
+    trace = result.get("_trace") or {}
+    if not _search_was_cut(trace.get("strategies_fired") or []):
+        return result
+    text = str(result.get("answer_md") or "")
+    if not result.get("context_tokens"):
+        text = ""  # nothing was read, so nothing can be said about the records
+    elif (
+        result.get("answered", True)
+        and not text.startswith(NOT_FULLY_ANSWERED)
+        and not result.get("unknowns")
+    ):
+        return result
+    result["answer_md"] = (SEARCH_CUT + text.removeprefix(NOT_FULLY_ANSWERED)).strip()
+    return result
+
+
 def _dont_know(
     question: str,
     functions_consulted: list[dict[str, Any]],
@@ -5203,7 +5377,7 @@ def _local_answer(
     template = LOCAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         (lens_block(_LENS.get()) + template)
-        .replace("{{framing}}", framing_block(question))
+        .replace("{{framing}}", framing_block(question) + _cut_note(strategies))
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{function_reports}}", rendered["function_reports"] or "(none)")
@@ -6224,7 +6398,7 @@ def _answer_question_inner(
         result = _answer_core(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
-        result = _state_offered_numbers(text, result, cfg, counters)
+        result = _say_search_cut(_state_offered_numbers(text, turns, result, cfg, counters))
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)

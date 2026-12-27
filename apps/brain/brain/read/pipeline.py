@@ -338,9 +338,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 ]
             all_private = False
             if origin == "clickup" and provider_item_type == "doc_page" and chunks:
-                with pool.connection() as conn:
-                    kept = business_of_page(conn, [c.text for c in chunks])
-                    conn.commit()
+                kept = business_of_page(None, [c.text for c in chunks])
                 if kept is None:
                     raise PrivateTalkError("the money for the private-talk check is spent")
                 chunks = [

@@ -39,7 +39,7 @@ def asked(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         found = [
             {"line": int(n), "value": value}
             for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
-            for value in (PW, CODE, "sunflower")
+            for value in (PW, CODE, "123-456", "sunflower")
             if value in line
         ]
         return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
@@ -447,13 +447,13 @@ def test_old_empty_answer_is_refreshed_for_a_long_token(
     old_key = hashlib.sha256(passwords._prompt((line,)).encode()).hexdigest()
     db = Mock()
     db.execute.side_effect = lambda _sql, params: Mock(
-        fetchone=lambda: ([],) if params[0] == old_key else None
+        fetchall=lambda: [(old_key, [])] if old_key in params[0] else []
     )
     _answers(monkeypatch, {"line": 0, "value": token})
     rows = _rows(line)
     assert strip_passwords(rows, db)[:2] == (1, False)
     assert rows[0]["body_text"] == f"access token {PASSWORD_REMOVED}"
-    assert db.execute.call_args.args[1][0] != old_key
+    assert old_key not in db.execute.call_args.args[1][0]
 
 
 @pytest.mark.parametrize("label", ["Password: ", "the wifi password is ", "密码："])
@@ -469,6 +469,19 @@ def test_without_an_answer_a_labelled_word_goes_too(
     assert clean_passages([discussion, f"{label}tulip-garden", f"{label}rose garden"]) == [
         discussion, f"{label}{PASSWORD_REMOVED}", f"{label}{PASSWORD_REMOVED}",
     ]
+
+
+def test_unusable_reply_removes_wifi_password(asked: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "?"}}]})
+    rows = _rows("Wi-Fi: Summer2026")
+    assert strip_passwords(rows)[:2] == (1, True)
+    assert rows[0]["body_text"] == f"Wi-Fi: {PASSWORD_REMOVED}"
+
+
+def test_code_alone_supports_a_grouped_login_code(asked: list[str]) -> None:
+    rows = _rows("Your code is 123-456")
+    assert strip_passwords(rows).values == 1
+    assert rows[0]["body_text"] == f"Your code is {PASSWORD_REMOVED}"
 
 
 ITEM, PRICE_CODE, ORDER = "QQQ2XYZQRS01", "QQ1X234-5678", "7000123"
@@ -550,9 +563,9 @@ def test_in_an_email_only_its_own_text_and_the_one_before_count(marks_codes: Non
 
 @pytest.mark.parametrize(
     ("value", "goes"),
-    [("448210", True), ("44821099", True), ("448210990", False), ("QQ1-448", False)],
+    [("448210", True), ("44821099", True), ("448210990", False), ("QQ1-448", False), ("123-456", True)],
 )
-def test_only_a_short_value_without_a_dash_is_a_code(value: str, goes: bool) -> None:
+def test_short_codes_exclude_dashed_business_numbers(value: str, goes: bool) -> None:
     line = f"I received two DHL codes: {value}"
     assert passwords._goes(value, line, "", line, alone=False) is goes
 
@@ -646,3 +659,86 @@ def test_a_word_or_an_item_number_sent_alone_costs_no_question(asked: list[str])
 def test_a_picture_inside_an_email_costs_no_question(asked: list[str]) -> None:
     rows = _rows(f"These are the SKUs:\n{ITEM}\n[cid:image001.png@01AB2CD3.4E5F6A70]")
     assert strip_passwords(rows)[:2] == (0, False) and not asked
+
+
+def test_password_cache_does_not_retain_raw_lines(
+    asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    secret = "Kite" + "!2041x"
+    rows = _rows("What is the NAS password?", secret, "PO 4471 ships")
+    passwords._ask.cache_clear()
+    assert strip_passwords(rows)[:2] == (1, False)
+    assert secret not in repr(rows)
+    assert passwords._ask.cache_info()[0] == 1
+    assert passwords._ask.cache_info()[1] == passwords.ASK_CACHE_MAXSIZE
+    cache_snapshot = dict(passwords._ask_cache._data)
+    assert secret not in repr(cache_snapshot)
+    for key, (offsets, guessed) in cache_snapshot.items():
+        assert isinstance(key, str) and len(key) == 64 and re.fullmatch(r"[0-9a-f]{64}", key)
+        assert guessed is False
+        assert all(
+            isinstance(item, tuple) and len(item) == 3 and all(isinstance(v, int) for v in item)
+            for item in offsets
+        )
+
+    # DB-backed pooled mode must not populate the RAM cache and must batch-insert.
+    passwords._ask.cache_clear()
+    queries: list[tuple[str, Any]] = []
+    seen_open: list[int] = []
+
+    class _Conn:
+        def commit(self) -> None:
+            pass
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            queries.append((sql, params))
+            return SimpleNamespace(fetchall=lambda: [])
+
+    class _Pool:
+        def __init__(self) -> None:
+            self.open = 0
+
+        @contextmanager
+        def connection(self):
+            self.open += 1
+            try:
+                yield _Conn()
+            finally:
+                self.open -= 1
+
+    pool = _Pool()
+
+    import threading
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fake_chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        barrier.wait()
+        seen_open.append(pool.open)
+        data = messages[0]["content"].split("<<<\n")[1]
+        found = [
+            {"line": int(n), "value": secret}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
+            if secret in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
+
+    monkeypatch.setattr(passwords, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(passwords, "stage_chat", fake_chat)
+
+    multi_lines: list[str] = []
+    for idx in range(5):
+        multi_lines.extend([f"password block {idx}", secret, *["filler line"] * 20])
+    multi = _rows(*multi_lines)
+    assert strip_passwords(multi, use_pool=True)[:2] == (1, False)
+    assert secret not in repr(multi)
+    assert seen_open == [0, 0]
+    assert pool.open == 0
+    assert passwords._ask.cache_info()[0] == 0
+    selects = [q for q in queries if q[0].startswith("SELECT question_sha256")]
+    inserts = [q for q in queries if q[0].startswith("INSERT INTO cmap.private_check")]
+    assert len(selects) == 1 and len(selects[0][1][0]) == 2
+    assert len(inserts) == 1 and "unnest(" in inserts[0][0] and len(inserts[0][1][0]) == 2
