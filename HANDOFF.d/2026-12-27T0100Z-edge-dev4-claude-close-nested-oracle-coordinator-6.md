@@ -1,5 +1,5 @@
 ---
-summary: "Oracle coordinator 6 closed its 12 side sessions. This file lists what landed and the 12 open tasks, each with its next action and proof, for a new coordinator that starts one session per task."
+summary: "Oracle coordinator 6 closed its 12 side sessions. This file lists what landed and the 13 open tasks (task 13 is a session card nobody has started), each with its next action and proof, for a new coordinator that starts one session per task."
 kind: handoff
 status: OPEN
 read-when: "Starting as Oracle coordinator, or looking for who carries on a task of the sessions closed on December 26, 2026."
@@ -52,22 +52,20 @@ Albert's words: "pull the latest repo and spin up nested subsessions to resolve 
 
 ## 3. Current state
 
-**Live:** brain version [4fab5e7c](https://github.com/u2giants/theoracle/commit/4fab5e7c8a7d89d793f591f8203c75b382f33910), since December 26, 7:05 PM EST.
+**Live when this was written** (updated December 27: a later release may be out, ask the release owner): brain version [4fab5e7c](https://github.com/u2giants/theoracle/commit/4fab5e7c8a7d89d793f591f8203c75b382f33910), since December 26, 7:05 PM EST.
 
 **Merged, waiting for the next brain release** (planned for the night of December 26): [#2848](https://github.com/u2giants/theoracle/pull/2848) (name matching pauses at $20), [#2849](https://github.com/u2giants/theoracle/pull/2849) (smaller name join), [#2794](https://github.com/u2giants/theoracle/pull/2794) (short numbers), [#2847](https://github.com/u2giants/theoracle/pull/2847) (a quote carries its writer's name), [#2855](https://github.com/u2giants/theoracle/pull/2855) (step-loop limit) and the speed changes #2808 to #2843. The release owner read those by hand. [#2830](https://github.com/u2giants/theoracle/pull/2830) (locks around the private and password steps) was read a second time and is safe.
 
-**Open pull requests of this work** (state at 8:00 PM EST; look again, most were only waiting for tests; the release owner takes over any that stays open):
+**Open pull requests of this work** (updated December 27, 11 AM EST: only #2795 and the nine fixer changes are still open):
 
 | Pull request | What | Task |
 | --- | --- | --- |
-| [#2851](https://github.com/u2giants/theoracle/pull/2851) | Conditions and limits stay in answers (the sea-days question) | 1 |
-| [#2853](https://github.com/u2giants/theoracle/pull/2853) | Private talk: whole private conversations, freelancers, and a safe repeat of a cut | 2 |
-| [#2858](https://github.com/u2giants/theoracle/pull/2858) | Takes back #2809, which would hide business emails again | 3 |
-| [#2866](https://github.com/u2giants/theoracle/pull/2866) | A rule printed under many emails is stored once | 9 |
+| [#2851](https://github.com/u2giants/theoracle/pull/2851) | **Merged December 26** (needed [#2881](https://github.com/u2giants/theoracle/pull/2881) too). Conditions and limits stay in answers (the sea-days question) | 1 |
+| [#2853](https://github.com/u2giants/theoracle/pull/2853) | **Merged December 26.** Private talk: whole private conversations, freelancers, and a safe repeat of a cut | 2 |
+| [#2858](https://github.com/u2giants/theoracle/pull/2858) | **Merged December 26.** Takes back #2809, which would hide business emails again | 3 |
+| [#2866](https://github.com/u2giants/theoracle/pull/2866) | **Merged December 26.** A rule printed under many emails is stored once | 9 |
 | [#2795](https://github.com/u2giants/theoracle/pull/2795) | Clean-up of short numbers; green, **held on purpose** | 8 |
-| ten branches `review-fix/…` | Held by the fixer because they touch ruling code | 11 |
-
-Three handoffs were also still in the test queue: [#2867](https://github.com/u2giants/theoracle/pull/2867) (task 9), [#2871](https://github.com/u2giants/theoracle/pull/2871) (task 8) and [#2873](https://github.com/u2giants/theoracle/pull/2873) (task 1). If a link to `main` in those tasks does not open, read the file on the pull request.
+| nine branches `review-fix/…` | Held by the fixer because they touch ruling code | 11 |
 
 **Queued batches stand still.** The release owner starts none of them until a new session says that it watches the result. Ordinary collection goes on.
 
@@ -77,8 +75,8 @@ All ran on edge-dev4. No session holds a claim or lock in the shared database.
 
 | Session | Id | Final state |
 | --- | --- | --- |
-| Answer and report fixes | `local_dc81648c-e3d8-4ba5-9c2a-45326955178b` | closed; branch `claude/lost-limit-second-look` open (#2851) |
-| Issues waiting on people | `local_762f4f4f-b8c1-4b42-b929-c32525db0a90` | closed; branch `claude/private-whole-520` open (#2853) |
+| Answer and report fixes | `local_dc81648c-e3d8-4ba5-9c2a-45326955178b` | closed; #2851 merged |
+| Issues waiting on people | `local_762f4f4f-b8c1-4b42-b929-c32525db0a90` | closed; #2853 merged; keep the branch `claude/private-whole-520`, its handoff links to a file on it |
 | Mail collection fixes | `local_e9cb5c40-9cf4-45ed-b880-c9ca862d97b7` | closed; all landed |
 | Message file fixes | `local_26dbf294-1b79-4495-aa6e-99f62216ecf7` | closed; all landed |
 | ClickUp fixes | `local_6b11c255-9508-4a08-a782-caef9f41812a` | closed; all landed |
@@ -125,22 +123,22 @@ All ran on edge-dev4. No session holds a claim or lock in the shared database.
 
 ### Task 1. Answers keep their conditions and name the right speaker (#2764, #1990)
 
-- **State:** #2847 is merged. #2851 is accepted by the release owner; after a tidy-up its tests run again. In tests the sea-days question gave its 35 days in 2 of 3 tries, before the fix in 0 of 4.
-- **Next action:** see that #2851 is merged and released. Then the release owner asks the sea-days question three times on the live system.
+- **State:** #2847 is merged. #2851 is merged. The fixer then undid its core in [#2879](https://github.com/u2giants/theoracle/pull/2879), and [#2881](https://github.com/u2giants/theoracle/pull/2881) put it back; all are merged. In tests the sea-days question gave its 35 days in 2 of 3 tries, before the fix in 0 of 4.
+- **Next action:** see that a release holds #2851 **and** #2881. Then the release owner asks the sea-days question three times on the live system.
 - **Full brief:** [handoff, section 6](https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-27T0058Z-edge-dev4-claude-answer-checks-and-quoted-writers.md), steps 1 to 10.
 - **Done when:** sea-days gives "about 35 days" each time and "add 7 days" never stands without its condition; the counts of the first 20 live answers are on #520; [#2764](https://github.com/u2giants/theoracle/issues/2764) and [#1990](https://github.com/u2giants/theoracle/issues/1990) are closed.
-- **Resume:** `claude/lost-limit-second-look` for #2851, `claude/remove-passage-fill` for [#2042](https://github.com/u2giants/theoracle/pull/2042), else fresh from main.
+- **Resume:** `claude/remove-passage-fill` for [#2042](https://github.com/u2giants/theoracle/pull/2042), else fresh from main.
 
 ### Task 2. Private talk stays out, lost numbers come back, old copies go (#520)
 
 - **Grouped** because all three change the same stored conversations and share one set of saved texts.
-- **State:** the check on new messages is live. #2853 is open. Nothing stored has been cut. 5 of 40 safe old copies are withdrawn; 35 are left, then 492 to be checked. Of 399 emails with lost numbers, 243 can come back.
-- **Next action:** see that #2853 is merged and live. Then ask for the count `recount-4`, on a version with #2858.
+- **State:** the check on new messages is live. #2853 is merged, not yet confirmed live. Nothing stored has been cut. 5 of 40 safe old copies are withdrawn; 35 are left, then 492 to be checked. Of 399 emails with lost numbers, 243 can come back.
+- **Next action:** see that #2853 is live. Then ask for the count `recount-4`, on a version with #2858.
 - **Full brief:** [handoff](https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-27T0032Z-edge-dev4-claude-520-private-talk-and-lost-numbers.md), section 6, steps 1 to 8, and the conditions in section 7.
 - **The coordinator gives the written go for the cut,** after the counts and the hand check, and only when both show no lost business text. No cut before #2853 is live. $130 in all, about $15 a day.
 - **Also:** a password inside a sentence far from any sign-in word is not caught ([#2782](https://github.com/u2giants/theoracle/issues/2782), about $1 to $5 a week, an estimate). Propose a way there; build nothing before the release owner agrees.
 - **Done when:** each number is checked back; all 35 copies are withdrawn or written down as kept, and the 492 are checked; a sample read by hand after the cut holds no private line, and map, reports and answers are clean.
-- **Resume:** `claude/private-whole-520` for #2853, else fresh from main.
+- **Resume:** fresh from main.
 
 ### Task 3. Hidden emails come back (#2271), and a right rule for link addresses (#2395)
 
@@ -222,11 +220,11 @@ All ran on edge-dev4. No session holds a claim or lock in the shared database.
 
 ### Task 11. What the automatic fixer left, and what it changed
 
-- **State:** the fixer now refuses findings that go against a ruling (4 seen live) and holds changes to ruling code. Ten changes wait open.
-- **Next action:** check the ten against [owner-rulings.md](https://github.com/u2giants/theoracle/blob/main/docs/owner-rulings.md), then merge on green or close with the reason: [#2822](https://github.com/u2giants/theoracle/pull/2822), [#2821](https://github.com/u2giants/theoracle/pull/2821), [#2818](https://github.com/u2giants/theoracle/pull/2818), [#2815](https://github.com/u2giants/theoracle/pull/2815), [#2814](https://github.com/u2giants/theoracle/pull/2814), [#2813](https://github.com/u2giants/theoracle/pull/2813), [#2788](https://github.com/u2giants/theoracle/pull/2788), [#2786](https://github.com/u2giants/theoracle/pull/2786), [#2711](https://github.com/u2giants/theoracle/pull/2711), [#2694](https://github.com/u2giants/theoracle/pull/2694).
+- **State:** the fixer now refuses findings that go against a ruling (4 seen live) and holds changes to ruling code. Nine of the ten changes it held still wait open; #2813 was closed since.
+- **Next action:** check the nine against [owner-rulings.md](https://github.com/u2giants/theoracle/blob/main/docs/owner-rulings.md), then merge on green or close with the reason: [#2822](https://github.com/u2giants/theoracle/pull/2822), [#2821](https://github.com/u2giants/theoracle/pull/2821), [#2818](https://github.com/u2giants/theoracle/pull/2818), [#2815](https://github.com/u2giants/theoracle/pull/2815), [#2814](https://github.com/u2giants/theoracle/pull/2814), [#2788](https://github.com/u2giants/theoracle/pull/2788), [#2786](https://github.com/u2giants/theoracle/pull/2786), [#2711](https://github.com/u2giants/theoracle/pull/2711), [#2694](https://github.com/u2giants/theoracle/pull/2694).
 - **Then** the three refused findings: [#2347](https://github.com/u2giants/theoracle/issues/2347), [#2387](https://github.com/u2giants/theoracle/issues/2387), [#2373](https://github.com/u2giants/theoracle/issues/2373). The refusals of #2387 and #2373 look overcautious: they treat how capitalised words are counted as a ruling. #2387 also holds findings that were left alone.
-- **Then** read the fixer's own merged changes since December 25 for one question: did it take back something an earlier change did on purpose? #2809 and #2816 did. Post the count on [ai-devops #4052](https://github.com/popcre/ai-devops/issues/4052) and propose a guard there. The release owner already read #2808 to #2843.
-- **Done when:** none of the ten and three is open, and the count is posted.
+- **Then** read the fixer's own merged changes since December 25 for one question: did it take back something an earlier change did on purpose? #2809, #2816 and #2879 did. Give the count to the session of task 13, which builds the guard; do not build it here. The release owner already read #2808 to #2843.
+- **Done when:** none of the nine and three is open, and the count is with task 13.
 - **Resume:** each pull request's own branch. Ask the session that holds a file before changing it.
 
 ### Task 12. Small leftovers (#2016)
@@ -237,6 +235,21 @@ All ran on edge-dev4. No session holds a claim or lock in the shared database.
 - **Next action:** `cross-spawn`, then the live upload and the page.
 - **Done when:** each item is ticked or answered on #2016.
 - **Resume:** fresh from main.
+
+### Task 13. The fixer may not undo a repair's own tests (waiting card)
+
+- **Where it comes from:** the only session card of this tree that nobody has started: "Hold automatic fixes that change a repair's own tests", offered by the fixer session on December 26, 9:08 PM EST. **Before starting it, check that no session with that title exists** (Albert may have clicked the card). If one runs, only follow its result.
+- **Repository:** [popcre/ai-devops](https://github.com/popcre/ai-devops), not Oracle. Find the installed copy with `ai-devops root`, and work only in your own worktree of that repository.
+- **Goal:** the automatic review fixer must not merge by itself a fix that changes or weakens an existing test of the pull request it corrects. Such a fix is held and the finding stays open for a session.
+- **State:** not started. [#4052](https://github.com/popcre/ai-devops/issues/4052) (closed; [#4091](https://github.com/popcre/ai-devops/pull/4091) and [#4096](https://github.com/popcre/ai-devops/pull/4096)) taught the fixer to respect owner rulings. It does not cover a repair that was measured and tested but is named in no ruling.
+- **Next action:** read the two reported cases first; the report was not checked independently. [#2809](https://github.com/u2giants/theoracle/pull/2809) undid #2357 (taken back by [#2858](https://github.com/u2giants/theoracle/pull/2858)), and [#2879](https://github.com/u2giants/theoracle/pull/2879) undid the core of #2851 (put back by [#2881](https://github.com/u2giants/theoracle/pull/2881)). Decide from them how to tell a changed or removed test from a new one: adding tests must not cause a hold.
+- **Then** measure how many fixes merged in the last weeks in theoracle, ai-devops and shared-db the rule would have held. Keep it narrow if it catches ordinary fixes.
+- **Then build:** extend the existing `ruling_hold` in [review-fixer.sh](https://github.com/popcre/ai-devops/blob/main/tools/ci/review-fixer.sh) and [review-fixer-state.py](https://github.com/popcre/ai-devops/blob/main/tools/ci/review-fixer-state.py), with tests in [test-review-fixer.sh](https://github.com/popcre/ai-devops/blob/main/tests/test-review-fixer.sh) and [test_review_fixer_state.py](https://github.com/popcre/ai-devops/blob/main/tests/test_review_fixer_state.py). No new service or second mechanism. The prompt must also tell the fixer to weigh measurements stated in the source pull request.
+- **Limits:** the fixer keeps working for every other finding. Merging to main there makes the change live.
+- **Done when:** both cases are shown held, ordinary fixes still go through, all tests are green, the change is merged and installed, and the result is on the issue that owns it. No open issue was found for it on December 27: search once more, then open one in ai-devops.
+- **Resume:** fresh from main of ai-devops. It can start at once.
+
+**Session cards, checked December 27.** All chats of this tree were searched. Task 13 is the only card still waiting. Four other suggestions were never shown to Albert; none is lost: the pre-pack quantities are fixed ([#2489](https://github.com/u2giants/theoracle/issues/2489), closed), the nightly sheet copy is in task 10, the library alerts are in task 12, and the brain tests already run in three shares. Cards from other projects' chats belong to those chats and are not in this file.
 
 **Not tasks now, and why.** [#518](https://github.com/u2giants/theoracle/issues/518), [#604](https://github.com/u2giants/theoracle/issues/604), [#597](https://github.com/u2giants/theoracle/issues/597) and [#546](https://github.com/u2giants/theoracle/issues/546) wait until accuracy is complete and Albert reviews. [#474](https://github.com/u2giants/theoracle/issues/474) has its technical proof; read its last comment. [#981](https://github.com/u2giants/theoracle/issues/981) was parked by Albert ([handoff](https://github.com/u2giants/theoracle/blob/main/HANDOFF.d/2026-12-24T1918Z-edge-dev4-claude-oracle-email-sign-in-parked.md)). The architecture, maintainability, best-practice and performance issues (#2101 to #2110, #2264 to #2307, #2643 to #2672) have their own coordinator handoffs in [HANDOFF.d](https://github.com/u2giants/theoracle/tree/main/HANDOFF.d). Other open "Review finding" issues belong to the fixer.
 
@@ -268,4 +281,4 @@ All ran on edge-dev4. No session holds a claim or lock in the shared database.
 
 ## Child handoffs
 
-One per task, linked there: tasks 1 to 10 in section 6. The fixer session, the DesignFlow password session and task 12 have none. Do not edit those files. The session that finishes a task deletes its file.
+One per task, linked there: tasks 1 to 10 in section 6. The fixer session, the DesignFlow password session and tasks 12 and 13 have none. Do not edit those files. The session that finishes a task deletes its file.
