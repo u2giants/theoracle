@@ -219,8 +219,9 @@ def _upsert_directory_entity(
         return str(row[0]), False
     entity_id = str(
         conn.execute(
-            "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
-            "VALUES (%s, %s, %s) RETURNING id",
+            # The staff directory, not a source, is what this text is from.
+            "INSERT INTO cmap.entity (entity_type, canonical_name, description, "
+            "description_sources) VALUES (%s, %s, %s, '{}') RETURNING id",
             (entity_type, name, description),
         ).fetchone()[0]
     )

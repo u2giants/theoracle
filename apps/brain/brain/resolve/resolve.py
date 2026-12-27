@@ -1007,8 +1007,10 @@ def _create_entity(conn: psycopg.Connection, mention: Mention) -> str:
     if mention.entity_type != "Person":
         name = title_case(name)
     row = conn.execute(
-        "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding) "
-        "SELECT %s, %s, %s, embedding FROM cmap.mention WHERE id = %s RETURNING id",
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding, "
+        "description_sources) "
+        "SELECT %s, %s, %s, m.embedding, ARRAY[c.source_id] FROM cmap.mention m "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id WHERE m.id = %s RETURNING id",
         (mention.entity_type, name, mention.description or mention.quote, mention.id),
     ).fetchone()
     return str(row[0])
@@ -1552,6 +1554,7 @@ def _describe(  # noqa: C901 - over the limit before the check existed
             names_u = [p[3] for p in prepared]
             descs_u = [p[4] for p in prepared]
             counts_u = [p[2] for p in prepared]
+            read_u = ["{" + ",".join(sorted(sources_by_eid[eid])) + "}" for eid in eids_u]
             vecs_u = [vector_literal(v) for v in vectors]
 
             with _describe_conn(conn, lock=True) as wconn:
@@ -1594,13 +1597,17 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                     # The mark goes only when new text is stored.
                     "rewrite_sources = CASE WHEN v.descr = '' "
                     "THEN e.rewrite_sources END, "
+                    # The record goes with the text it is of.
+                    "description_sources = CASE WHEN v.descr = '' "
+                    "THEN e.description_sources ELSE v.read_from::uuid[] END, "
                     "embedding = v.vec "
-                    "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[]) "
-                    "AS v(id, name, descr, mcount, vec) "
+                    "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[], "
+                    "%s::text[]) "
+                    "AS v(id, name, descr, mcount, vec, read_from) "
                     "WHERE e.id = v.id AND v.id = ANY(%s::uuid[]) "
                     "RETURNING e.id::text, e.entity_type, e.described_at_count, "
                     "e.rewrite_sources IS NOT NULL",
-                    (eids_u, names_u, descs_u, counts_u, vecs_u, sorted(usable)),
+                    (eids_u, names_u, descs_u, counts_u, vecs_u, read_u, sorted(usable)),
                 ).fetchall()
                 for eid_s, _et, _mc, _nm, canon_desc, desc, desc_zh, _fn in prepared:
                     if eid_s not in usable:
@@ -1881,11 +1888,14 @@ def _commit_wave(
                 descs = [m.description or m.quote for m, _ in remaining_new]
                 mids = [m.id for m, _ in remaining_new]
                 inserted = conn.execute(
-                    "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding) "
-                    "SELECT q.entity_type, q.canonical_name, q.description, m.embedding "
+                    "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding, "
+                    "description_sources) "
+                    "SELECT q.entity_type, q.canonical_name, q.description, m.embedding, "
+                    "CASE WHEN c.id IS NOT NULL THEN ARRAY[c.source_id] END "
                     "FROM unnest(%s::int[], %s::text[], %s::text[], %s::text[], %s::uuid[]) "
                     "AS q(ord, entity_type, canonical_name, description, mention_id) "
                     "LEFT JOIN cmap.mention m ON m.id = q.mention_id "
+                    "LEFT JOIN cmap.chunk c ON c.id = m.chunk_id "
                     "ORDER BY q.ord "
                     "RETURNING id::text, described_at_count",
                     (ords, etypes, cnames, descs, mids),

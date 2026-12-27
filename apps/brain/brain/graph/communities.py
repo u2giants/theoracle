@@ -608,6 +608,7 @@ def _handoff_lines(
     names: dict[str, str],
     function_names: dict[str, list[str]],
     edges_by_entity: dict[str, list[dict[str, Any]]] | None = None,
+    read: set[str] | None = None,
 ) -> list[str]:
     """ "Hand-offs in / out" lines for one level-0/level-1 report (repair E4).
 
@@ -628,6 +629,8 @@ def _handoff_lines(
         outer_functions = function_names.get(outer)
         if outer_functions:
             target = f"{target} [{', '.join(outer_functions)}]"
+        if read is not None:
+            read.update(edge.get("source_ids") or ())
         descriptions = "; ".join(edge.get("descriptions") or [])
         lines.append(
             f"- {direction}: {names.get(inner, inner)} -[{edge['rel_type']}]-> "
@@ -1519,6 +1522,47 @@ def _load_disagreements_by_entity(
     return out
 
 
+def _read_record(
+    cluster: Mapping[str, Any],
+    current: Mapping[str, tuple[Any, ...]],
+    read: Mapping[str, set[str]],
+) -> dict[str, Any]:
+    """What one topic report is written from, to be stored beside it (#1921).
+
+    A record only: nothing is shown or blanked by it. ``unrecorded`` names the
+    members whose description was written before its sources were kept, so any
+    source naming them may be behind it.
+    """
+    descriptions: set[str] = set()
+    unrecorded = []
+    for member in cluster["members"]:
+        row = current.get(member["id"])
+        if row is None or not member["description"]:
+            continue
+        descriptions.update(row[2])  # a replaced source it still waits on
+        if row[4] is None:
+            unrecorded.append(member["id"])
+        else:
+            descriptions.update(row[4])
+    previous = cluster.get("previous") or {}
+    carried: set[str] = set()
+    if cluster.get("title_override"):  # an older report's title, and its inputs
+        older = previous.get("read_record")
+        if older is None:
+            carried.update(previous.get("source_ids") or ())
+        else:
+            for key, value in older.items():
+                if key != "unrecorded":
+                    carried.update(value)
+            unrecorded.extend(older.get("unrecorded") or ())
+    kinds = {**read, "descriptions": descriptions, "title": carried}
+    kinds["handoffs"] = cluster.get("handoff_read") or set()
+    record = {key: sorted(value) for key, value in kinds.items() if value}
+    if unrecorded:
+        record["unrecorded"] = sorted(set(unrecorded))
+    return record
+
+
 def _context_l0_lines(
     conn: psycopg.Connection,
     members: list[dict[str, Any]],
@@ -1528,8 +1572,14 @@ def _context_l0_lines(
     edges_by_entity: dict[str, list[dict[str, Any]]] | None = None,
     disagreements_by_entity: Mapping[str, Iterable[str]] | None = None,
     quotes_by_entity: dict[str, list[tuple[Any, ...]]] | None = None,
+    read: dict[str, set[str]] | None = None,
 ) -> list[str]:
-    """Build raw L0 context lines before token fitting."""
+    """Build raw L0 context lines before token fitting.
+
+    ``read`` is given the sources behind the relation, quote and disagreement
+    lines, by kind (#1921).
+    """
+    read = {} if read is None else read
     member_ids = {member["id"] for member in members}
     names = {member["id"]: member["name"] for member in members}
     lines = []
@@ -1565,6 +1615,7 @@ def _context_l0_lines(
     scoped.sort(key=edge_rank, reverse=True)
     lines.append("EDGES:")
     for edge in scoped[:MAX_EDGES_IN_CONTEXT]:
+        read.setdefault("edges", set()).update(edge.get("source_ids") or ())
         descriptions = "; ".join(edge.get("descriptions") or [])
         auth_tag = " [AUTHORITATIVE]" if edge.get("authority_sources") else ""
         score_val = edge.get("score")
@@ -1598,6 +1649,7 @@ def _context_l0_lines(
             item.get("effective_date"),
         )
         seen[item["source_id"]] = f"{tag} {item['title']}"
+    read.setdefault("quotes", set()).update(seen)
     for source_id, title in seen.items():
         lines.append(f"- {source_id}: {title}")
     lines.append("QUOTES:")
@@ -1607,7 +1659,10 @@ def _context_l0_lines(
         seen_disagreements: set[str] = set()
         disagreements: list[str] = []
         for member in members:
-            for line in disagreements_by_entity.get(member["id"], ()):
+            found = disagreements_by_entity.get(member["id"], ())
+            for line in found:
+                if isinstance(found, Mapping):
+                    read.setdefault("disagreements", set()).update(found[line])
                 if line not in seen_disagreements:
                     seen_disagreements.add(line)
                     disagreements.append(line)
@@ -2156,6 +2211,7 @@ def _store(
     cut: bool = False,
     waiting: Iterable[str] = (),
     cleared: Iterable[str] = (),
+    read_record: Mapping[str, Any] | None = None,
 ) -> tuple[str, int]:
     """Write one report, updating its stable row in place when there is one.
 
@@ -2197,9 +2253,9 @@ def _store(
     row = conn.execute(
         "INSERT INTO cmap.community (id, level, parent_id, title, report_md, "
         "findings, entity_ids, graph_version, content_hash, incomplete, function_id, "
-        "source_ids, rewrite_sources, cleared_ids) "
+        "source_ids, rewrite_sources, cleared_ids, read_record) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s::uuid[], "
-        "%s::uuid[]) "
+        "%s::uuid[], %s::jsonb) "
         "ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, "
         "title = EXCLUDED.title, report_md = EXCLUDED.report_md, "
         "findings = EXCLUDED.findings, entity_ids = EXCLUDED.entity_ids, "
@@ -2207,7 +2263,7 @@ def _store(
         "content_hash = EXCLUDED.content_hash, incomplete = EXCLUDED.incomplete, "
         "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids, "
         "rewrite_sources = EXCLUDED.rewrite_sources, "
-        "cleared_ids = EXCLUDED.cleared_ids "
+        "cleared_ids = EXCLUDED.cleared_ids, read_record = EXCLUDED.read_record "
         "RETURNING id",
         (
             community_id,
@@ -2224,6 +2280,7 @@ def _store(
             stored_sources,
             waiting or None,
             sorted(set(cleared).intersection(stored_sources)) or None,
+            None if read_record is None else json.dumps(read_record),
         ),
     ).fetchone()
     community_id = str(row[0])
@@ -2937,12 +2994,14 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     died.
     """
     rows = conn.execute(
-        f"SELECT {_ROW_COLUMNS}, function_id::text FROM cmap.community WHERE level = 0"
+        f"SELECT {_ROW_COLUMNS}, function_id::text, read_record "
+        "FROM cmap.community WHERE level = 0"
     ).fetchall()
     out = []
     for row in rows:
         parsed = _parse_row(row)
         parsed["function_id"] = str(row[10]) if row[10] is not None else None
+        parsed["read_record"] = row[11]
         out.append(parsed)
     return out
 
@@ -3614,12 +3673,14 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             cluster["content_hash"] = _content_hash(
                 conn, cluster["member_ids"], index=hash_index
             )
+            cluster["handoff_read"] = set()
             cluster["handoffs"] = _handoff_lines(
                 edges,
                 set(cluster["member_ids"]),
                 names,
                 function_names,
                 edges_by_entity=edges_by_entity,
+                read=cluster["handoff_read"],
             )
             cluster["kept"] = False
             cluster["summary"] = None
@@ -3795,12 +3856,14 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             for entity_id, items in edges_by_entity.items():
                 edges_by_entity[entity_id] = kept(items)
             for cluster in clusters:
+                cluster["handoff_read"] = set()
                 cluster["handoffs"] = _handoff_lines(
                     edges,
                     set(cluster["member_ids"]),
                     names,
                     function_names,
                     edges_by_entity=edges_by_entity,
+                    read=cluster["handoff_read"],
                 )
 
         total_ask = len(ask_items)
@@ -3845,12 +3908,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             # cleared a description, or it was rewritten from what is left.
             # The live new copies are read with the text, in one statement.
             current = {
-                str(row[0]): (str(row[1] or ""), row[2], row[3] or [], row[4])
+                str(row[0]): (str(row[1] or ""), row[2], row[3] or [], row[4], row[5])
                 for row in conn.execute(
                     "SELECT e.id, e.description, e.described_at_count, "
                     "e.rewrite_sources::text[], ARRAY(SELECT s.id::text "
                     "FROM cmap.source s WHERE s.id = ANY(e.rewrite_sources) "
-                    f"AND {TRACKED_SOURCE_SQL}) "
+                    f"AND {TRACKED_SOURCE_SQL}), e.description_sources::text[] "
                     "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
                     (chunk_eids,),
                 ).fetchall()
@@ -3877,6 +3940,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 for member in cluster["members"]:
                     if member["id"] in current:
                         member["description"] = current[member["id"]][0]
+            read_by_kind: list[dict[str, set[str]]] = [{} for _ in chunk]
             raw_lines_list = [
                 _context_l0_lines(
                     conn,
@@ -3887,9 +3951,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     edges_by_entity=edges_by_entity,
                     disagreements_by_entity=disagreements_by_entity,
                     quotes_by_entity=quotes_by_entity,
+                    read=read,
                 )
-                for cluster in chunk
+                for cluster, read in zip(chunk, read_by_kind, strict=True)
             ]
+            for cluster, read in zip(chunk, read_by_kind, strict=True):
+                cluster["read_record"] = _read_record(cluster, current, read)
             fit_results: list[tuple[str, bool]] = [("", False)] * len(chunk)
             if len(chunk) == 1:
                 fit_results[0] = _fit(raw_lines_list[0], frontier)
@@ -3995,6 +4062,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     title_override=cluster["title_override"],
                     source_ids=cluster["source_ids"],
                     waiting=cluster["waiting"],
+                    read_record=cluster["read_record"],
                 )
                 cluster["source_ids"] = sorted(
                     set(cluster["source_ids"])
