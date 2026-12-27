@@ -1,0 +1,106 @@
+"""Who wrote a quote, as far as its passage shows for certain (#2764).
+
+A passage stores one speaker and one time: those of its first message. It can
+also hold messages, forwarded mail and dated notes by other people. A name that
+is not certain is left out; no other name is guessed.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from typing import Any
+
+# Of a message cut into more passages than this, only the first ones keep the name.
+MAX_BEFORE = 5
+_WORD = r"[^\W\d_][\w.'’&()-]*"
+_DATE = r"\d{1,4}\s?[./-]\s?\d{1,2}(?:\s?[./-]\s?\d{2,4})?"
+# A line that can start somebody else's words.
+_OTHER = re.compile(
+    # Quoted or forwarded mail, in English, Spanish and Chinese.
+    r"\s*>"
+    r"|\s*[*_]*(?:From|Sent|De|Enviado|发件人|寄件者|寄件人|发件时间|发送时间)[*_]*\s*[:：]"
+    r"|\s*-{2,}.*(?:Original|Forwarded|原始|转发)"
+    r"|.*(?:\bwrote|\bescribi[oó]|写道|寫道)\s*[:：]\s*$"
+    # A dated note: "9.9.2026 Name: ..." or "Name 9/9: ...".
+    rf"|[\s*•\[(-]*{_DATE}[^:：\n]{{0,45}}[^\W\d_][^:：\n]{{0,45}}[:：]"
+    rf"|[\s*•-]*{_WORD}(?: {_WORD}){{0,4}}[\s,(\[-]+{_DATE}[)\]]?\s*[:：]"
+    # The next message: "Name: ...", "name@company.com: ...".
+    r"|[^\s:：]+@[^\s:：]+\s*[:：]",
+    re.I,
+)
+_LABEL = re.compile(rf"\s*[*_]*({_WORD}(?:,? {_WORD}){{0,5}})[*_]*\s*[:：]")
+
+
+def _may_be_another(line: str) -> bool:
+    if _OTHER.match(line):
+        return True
+    label = _LABEL.match(line)
+    if not label:
+        return False
+    words = label[1].split()
+    # A name starts and ends with a capital; Chinese has none, so it counts too.
+    # One small word may be a user name ("bob: approved").
+    return len(words) == 1 or all(not word[0].islower() for word in (words[0], words[-1]))
+
+
+def _states(speaker: str, text: str, own: bool) -> list[tuple[int, int, bool, bool]]:
+    """Per line: start, end, surely the speaker's, still in the first message."""
+    lines: list[tuple[int, int, bool, bool]] = []
+    label, first, start, quoted = f"{speaker}: ", True, 0, False
+    for number, line in enumerate(text.split("\n")):
+        said = line.removeprefix(label)
+        # Inside a quoted mail the same words may only address the speaker.
+        if number and said != line and not quoted:
+            own, first = True, False
+        quoted = quoted or bool(_OTHER.match(said))
+        if _may_be_another(said):
+            own = False
+        lines.append((start, start + len(line), own, first))
+        start += len(line) + 1
+    return lines
+
+
+def certain_locator(
+    locator: Any, text: str, quote: str | None = None, before: Sequence[str] = ()
+) -> Any:
+    """The passage's ``locator`` without a speaker or time that may be wrong for ``quote``.
+
+    Without a quote it answers for the whole passage. ``before`` are the earlier
+    passages of the same long message, in order: a forwarded mail that starts
+    there goes on here.
+    """
+    if not isinstance(locator, dict) or not isinstance(locator.get("speaker"), str):
+        return locator
+    speaker = locator["speaker"]
+    own = len(before) <= MAX_BEFORE
+    for earlier in before if own else ():
+        own = _states(speaker, earlier, own)[-1][2]
+    lines = _states(speaker, text, own)
+    spans = [(0, len(text))]
+    if quote:
+        spans = [(m.start(), m.start() + len(quote)) for m in re.finditer(re.escape(quote), text)]
+    touched = [
+        line for line in lines for start, end in spans if line[0] < end and start <= line[1]
+    ]
+    sure = bool(touched) and all(line[2] for line in touched)
+    same_message = sure and all(line[3] for line in touched)
+    return {
+        key: value
+        for key, value in locator.items()
+        if (key != "speaker" or sure) and (key != "t0" or same_message)
+    }
+
+
+def certain_locators(passages: Sequence[tuple[Any, str]]) -> list[Any]:
+    """``certain_locator`` for every whole passage of one source, given in order."""
+    out: list[Any] = []
+    turn: Any = None
+    before: list[str] = []
+    for locator, text in passages:
+        number = locator.get("turn") if isinstance(locator, dict) else None
+        if number is None or number != turn:
+            turn, before = number, []
+        out.append(certain_locator(locator, text, before=before[: MAX_BEFORE + 1]))
+        before.append(text)
+    return out
