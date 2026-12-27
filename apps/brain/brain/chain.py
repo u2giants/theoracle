@@ -45,6 +45,10 @@ _ACTIVE = "state IN ('queued', 'running')"
 # A job for the whole company, not for one source.
 _WHOLE = "NOT payload ? 'source_id'"
 
+# Repairs share the linker worker. Only steps that change the map feed later stages.
+_LINKING = "payload->>'mode' IS DISTINCT FROM 'count_repairs'"
+_GRAPH_CHANGE = f"({_LINKING} OR payload->>'step' IN ('join', 'move', 'undo'))"
+
 # Whole-company steps, each with the step whose result it needs.
 GRAPH_STEPS: tuple[tuple[str, str], ...] = (
     ("project", "resolve"),
@@ -97,7 +101,7 @@ def _rag_fa_probe(conn: Any, prompt_hash: str) -> Any:
 def _recently_failed(conn: Any, kind: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'failed' "
-        "AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
+        f"AND {_LINKING} AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
         (kind, FAILED_COOLDOWN_SECONDS),
     ).fetchone()
     return row is not None
@@ -106,7 +110,8 @@ def _recently_failed(conn: Any, kind: str) -> bool:
 def _active(conn: Any, kind: str, *, whole: bool = False) -> bool:
     only = f"AND {_WHOLE} " if whole else ""
     row = conn.execute(
-        f"SELECT 1 FROM cmap.job WHERE kind = %s AND {_ACTIVE} {only}LIMIT 1", (kind,)
+        f"SELECT 1 FROM cmap.job WHERE kind = %s AND {_ACTIVE} AND {_LINKING} {only}LIMIT 1",
+        (kind,),
     ).fetchone()
     return row is not None
 
@@ -234,7 +239,8 @@ def _overdue(conn: Any, kind: str, before: str) -> bool:
     return bool(
         conn.execute(
             "SELECT min(b.finished_at) < now() - make_interval(hours => %s) FROM cmap.job b "
-            "WHERE b.kind = %s AND b.state = 'done' AND b.finished_at > COALESCE(("
+            f"WHERE b.kind = %s AND b.state = 'done' AND {_GRAPH_CHANGE} "
+            "AND b.finished_at > COALESCE(("
             "  SELECT max(started_at) FROM cmap.job "
             f"  WHERE kind = %s AND state = 'done' AND {_WHOLE}), '-infinity'::timestamptz)",
             (OVERDUE_HOURS, before, kind),
@@ -248,7 +254,7 @@ def steps_without_success(conn: Any) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT k.kind, max(j.finished_at) FROM unnest(%s::text[]) WITH ORDINALITY k(kind, n) "
         f"LEFT JOIN cmap.job j ON j.kind = k.kind AND j.state = 'done' AND {_WHOLE} "
-        "GROUP BY k.kind, k.n "
+        f"AND {_LINKING} GROUP BY k.kind, k.n "
         "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => %s) "
         "ORDER BY k.n",
         (kinds, OVERDUE_HOURS),
@@ -292,7 +298,8 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         return
     for kind, before in GRAPH_STEPS:
         behind = conn.execute(
-            "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = %s AND state = 'done') "
+            "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = %s AND state = 'done' "
+            f"AND {_GRAPH_CHANGE}) "
             "> COALESCE((SELECT max(started_at) FROM cmap.job "
             "            WHERE kind = %s AND state = 'done'), '-infinity'::timestamptz)",
             (before, kind),
