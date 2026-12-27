@@ -2,10 +2,12 @@
 
 A conversation stored again with private lines cut withdraws its older versions.
 A report that used one is not thrown away at once: ``hold`` takes it off view and
-job ``check_held_reports`` asks whether it says or implies any removed line. Only
-a clear "no" puts it back, citing the cut version and marked for rewriting. A
-"yes", an unsure or unusable answer or a failed check leaves it blank, as any
-other withdrawal does.
+job ``check_held_reports`` asks whether it says or implies any removed line. A
+clear "no" puts it back, citing the cut version and marked for rewriting. On a
+"yes" or an unsure or unusable answer its lines are asked one by one, the ones
+that say it are left out, and the rest is asked once more together. It stays
+blank, as after any other withdrawal, when that is still "yes", when the title or
+summary says it, or when a check fails or there is no money to ask.
 
 The removed lines are every line of the withdrawn versions that the cut version
 does not hold, read from the stored files for the one question. Neither they nor
@@ -261,16 +263,59 @@ def _pieces(report: str) -> list[str]:
     return [*out, held] if held else out
 
 
-def _clean(cfg: Settings, report: str, lines: list[str], stored: bool) -> bool:
-    """True only when no piece of the report says or implies any removed line."""
-    if _repeated(report, lines):
-        return False
-    asked = [(piece, stretch) for piece in _pieces(report) for stretch in _stretches(lines)]
-    if not asked:
-        return True
-    with ThreadPoolExecutor(min(PIECE_THREADS, len(asked))) as pool:
-        answers = list(pool.map(lambda one: _asked(cfg, one[0], one[1], stored), asked))
-    return not any(answers)
+def _groups(texts: list[str]) -> list[list[int]]:
+    """The lines in stretches short enough to read closely; a longer line is alone."""
+    out: list[list[int]] = []
+    held: list[int] = []
+    size = 0
+    for number, text in enumerate(texts):
+        if held and size + len(text) > PIECE_CHARS:
+            out.append(held)
+            held, size = [], 0
+        held.append(number)
+        size += len(text)
+    return [*out, held] if held else out
+
+
+def _judged(
+    cfg: Settings, heads: list[str], body: list[str], lines: list[str], stored: bool
+) -> list[str] | None:
+    """The lines to leave out so the report may come back; None when it may not.
+
+    ``heads`` (title and summary) cannot be left out.
+    """
+    if _repeated("\n".join(heads), lines):
+        return None
+    texts = [*heads, *body]
+    stretches = _stretches(lines)
+
+    def says_it(shown: list[str]) -> bool:
+        text = "\n".join(shown)
+        return _repeated(text, lines) or any(
+            _asked(cfg, piece, stretch, stored)
+            for piece in _pieces(text)
+            for stretch in stretches
+        )
+
+    groups = _groups(texts)
+    with ThreadPoolExecutor(PIECE_THREADS) as pool:
+        found = list(pool.map(says_it, [[texts[n] for n in group] for group in groups]))
+        flagged = [group for group, yes in zip(groups, found, strict=True) if yes]
+        # A stretch of title and summary alone has no line to leave out.
+        if any(max(group) < len(heads) for group in flagged):
+            return None
+        suspects = [n for group in flagged for n in group]
+        answers = list(pool.map(says_it, [[texts[n]] for n in suspects]))
+        bad = {n for n, yes in zip(suspects, answers, strict=True) if yes}
+        if any(n < len(heads) for n in bad):
+            return None
+        # What is left of each such stretch, together: two lines can say it.
+        rest = [[texts[n] for n in group if n not in bad] for group in flagged]
+        if any(list(pool.map(says_it, [shown for shown in rest if shown]))):
+            return None
+    if _repeated("\n".join(t for n, t in enumerate(texts) if n not in bad), lines):
+        return None
+    return [texts[n] for n in sorted(bad)]
 
 
 def _stretches(lines: list[str]) -> list[str]:
@@ -324,7 +369,7 @@ def says(cfg: Settings, report: str, lines: str) -> tuple[bool, float]:
 
 
 def _asked(cfg: Settings, report: str, lines: str, stored: bool) -> bool:
-    """``says``, within the money limits; no money left counts as yes."""
+    """``says``, within the money limits; raises when no money is left."""
     sha = hashlib.sha256(
         "\0".join([PROMPT_PATH.read_text(encoding="utf-8"), lines, report]).encode("utf-8")
     ).hexdigest()
@@ -337,7 +382,8 @@ def _asked(cfg: Settings, report: str, lines: str, stored: bool) -> bool:
         if kept is not None:
             return kept[0] != "false"
         if not _money_left(conn, stored):
-            return True
+            # Not a "yes": that would take out every line in turn.
+            raise PrivateTalkError("this month's money is spent")
     answer, usd = says(cfg, report, lines)
     with get_pool().connection() as conn:
         conn.execute(
@@ -348,8 +394,10 @@ def _asked(cfg: Settings, report: str, lines: str, stored: bool) -> bool:
     return answer
 
 
-def _text(conn: Any, community_id: str) -> str:
-    """Everything that would be shown again: title, text, findings and questions."""
+def _texts(conn: Any, community_id: str) -> tuple[list[str], list[str]]:
+    """Everything that would be shown again: the title and summary, then the lines."""
+    from brain.intake.report_check import split_report  # noqa: PLC0415  (it imports this)
+
     title, report_md, findings = conn.execute(
         "SELECT title, report_md, findings FROM cmap.held_report WHERE community_id = %s",
         (community_id,),
@@ -359,21 +407,41 @@ def _text(conn: Any, community_id: str) -> str:
         "ON q.why = h.title AND q.entity_ids = h.entity_ids WHERE h.community_id = %s",
         (community_id,),
     ).fetchall()
+    heads, lines = split_report(str(report_md))
     said = [str((f or {}).get("text") or "") for f in findings or [] if isinstance(f, dict)]
-    return "\n".join(
-        [str(title or ""), str(report_md), *said, *(r[0] for r in questions)]
-    )
+    # A finding or question no line shows is asked about as a line of its own.
+    shown = "\n".join([*heads, *lines])
+    lines += [t for t in [*said, *(r[0] for r in questions)] if t and t not in shown]
+    return [t for t in (str(title or ""), *heads) if t.strip()], lines
 
 
 def _put_back(
-    conn: Any, community_id: str, replaced: Mapping[str, str], asked_closed: set[str]
+    conn: Any,
+    community_id: str,
+    replaced: Mapping[str, str],
+    asked_closed: set[str],
+    gone: list[str],
 ) -> bool:
     """Show the held text again, citing the cut versions; False if it may not be.
 
+    The ``gone`` lines are left out, and a question among them stays hidden.
+
     Not when a source was withdrawn or closed for another reason meanwhile.
     """
+    from brain.intake import report_check  # noqa: PLC0415  (it imports this module)
     from brain.intake.mail_copies import keep_replaced_reports  # noqa: PLC0415
 
+    if gone:
+        report_md, findings = conn.execute(
+            "SELECT report_md, findings FROM cmap.held_report WHERE community_id = %s",
+            (community_id,),
+        ).fetchone()
+        text, kept = report_check.without(report_md, findings, gone)
+        conn.execute(
+            "UPDATE cmap.held_report SET report_md = %s, findings = %s "
+            "WHERE community_id = %s",
+            (text, Json(kept), community_id),
+        )
     source_ids, closed = conn.execute(
         "SELECT source_ids::text[], closed::text[] FROM cmap.held_report "
         "WHERE community_id = %s",
@@ -416,12 +484,16 @@ def _put_back(
         "DELETE FROM cmap.translation WHERE kind = 'community' AND ref_id = %s",
         (community_id,),
     )
+    hidden = [report_check.asked_in(line) for line in gone]
     for old, new in final.items():
         conn.execute(
             "UPDATE cmap.open_question SET source_ids = array_replace(source_ids, %s::uuid, "
-            "%s::uuid) WHERE why = %s AND entity_ids = %s AND %s::uuid = ANY(source_ids)",
-            (old, new, title, entity_ids, old),
+            "%s::uuid) WHERE why = %s AND entity_ids = %s AND %s::uuid = ANY(source_ids) "
+            "AND NOT question = ANY(%s)",
+            (old, new, title, entity_ids, old, hidden),
         )
+    if gone:
+        report_check.dismiss_questions(conn, gone)
     return True
 
 
@@ -463,15 +535,15 @@ def _check(cfg: Settings, community_id: str) -> str:
                 lines.update(dict.fromkeys(removed_lines(conn, sorted(old_ids), new)))
             for target in sorted(closed):
                 lines.update(dict.fromkeys(_private_lines(conn, target)))
-            report = _text(conn, community_id)
+            heads, body = _texts(conn, community_id)
         # No connection is held while the model answers: the job pool is shared.
-        clean = bool(targets) and _clean(cfg, report, list(lines), stored)
+        gone = _judged(cfg, heads, body, list(lines), stored) if targets else None
     except Exception as exc:  # a failed check blanks, as the withdrawal would
         if is_billing_refusal(exc):  # it stays off view and is asked later
             raise
         # The type only: the message could quote a line.
         logger.warning("%s: a check failed: %s", KIND, type(exc).__name__)
-        clean = False
+        gone = None
     with get_pool().connection() as conn:
         held = conn.execute(_HELD_SQL + " FOR UPDATE", (community_id,)).fetchone()
         if held is None:
@@ -479,9 +551,14 @@ def _check(cfg: Settings, community_id: str) -> str:
         # Cut again, or another text held, while we asked: the next run asks anew.
         if held[:3] != (replaced, content_hash, text_hash):
             return "again"
-        put_back = clean and _put_back(conn, community_id, replaced, closed)
+        put_back = gone is not None and _put_back(conn, community_id, replaced, closed, gone)
         conn.execute("DELETE FROM cmap.held_report WHERE community_id = %s", (community_id,))
-    return "kept" if put_back else "blank"
+    if not put_back:
+        return "blank"
+    if gone:
+        logger.info("%s: %d lines left out", KIND, len(gone))
+        return "cut"
+    return "kept"
 
 
 def handle_check_held_reports(job: dict[str, Any]) -> None:
