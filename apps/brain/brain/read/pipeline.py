@@ -331,7 +331,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 raise PictureSecretError("the file shows a credential")
             if origin == "clickup":
                 # Pages, tasks and files: only the value goes, the rest is read.
-                texts = clean_passages([c.text for c in chunks])
+                texts = clean_passages([c.text for c in chunks], attachment=is_attachment)
                 chunks = [
                     c if c.text == text else Chunk(c.locator, text, count_tokens(text))
                     for c, text in zip(chunks, texts, strict=True)

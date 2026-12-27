@@ -118,7 +118,7 @@ _SECRET = re.compile(
     r"|\bgh[pousr]_[A-Za-z0-9]{30,}"
     r"|\bxox[abpr]-[A-Za-z0-9-]{10,}"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r"|\b(password|passwd|pwd|passcode|api[ _-]?key|secret|token)\b\s*[:=]\s*\S{4,})",
+    r"|\b(password|passwd|pwd|passcode|api[ _-]?key|secret|token)\b\s*[:=]\s*(?P<value>\S{4,}))",
     re.IGNORECASE,
 )
 _NOREPLY = re.compile(
@@ -286,6 +286,11 @@ def strip_lines(
     while kept and not kept[0].strip():
         kept.pop(0)
     return kept, dropped
+
+
+def credential_values(text: str) -> set[str]:
+    """Values caught by the local screen, without their labels."""
+    return {m["value"] or m.group() for m in _SECRET.finditer(text)}
 
 
 def is_secret(text: str) -> bool:

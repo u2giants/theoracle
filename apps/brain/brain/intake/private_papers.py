@@ -39,7 +39,7 @@ PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
-VERSION = "7"  # stored with each verdict; raise it when the question changes
+VERSION = "8"  # stored with each verdict; raise it when the question changes
 BY_HAND = "hand"  # someone looked at the file; no later check replaces it
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
@@ -395,6 +395,14 @@ def _ask(text: str, criteria: dict[str, str], instructions: str = QUESTION) -> s
     return choice
 
 
+class _Part(list[str]):
+    """Keep the document boundary when a ZIP member has several sheets or pages."""
+
+    def __init__(self, member: str | None) -> None:
+        super().__init__()
+        self.member = member
+
+
 def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[str]]:
     """The parts to judge: each file of a ZIP, each sheet, each stretch of a long text."""
     papers: dict[tuple[Any, str, int], list[str]] = {}
@@ -413,7 +421,7 @@ def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[st
         if not sheet and length + len(text) > PART_CHARS:
             number, length = number + 1, 0
         stretch[member] = number, length + len(text) + 1
-        papers.setdefault((member, sheet, 0 if sheet else number), []).append(text)
+        papers.setdefault((member, sheet, 0 if sheet else number), _Part(member)).append(text)
     return list(papers.values())
 
 
@@ -491,15 +499,18 @@ def verdict_on(papers: list[list[str]], name: str = "") -> str:
     """One verdict for the file: a private part closes it, and it passes only as a whole."""
     if len(papers) > MAX_PARTS:
         return TOO_LONG
-    found: set[str] = set()
+    passed: dict[str | None, bool] = {}
+    unreadable = False
     for texts in papers:
         checked = verdict(texts, name)
         if checked not in KEPT:
             return checked
-        # A page or sheet with almost no words says nothing against the others.
-        if checked == PASSED or _letters(texts) >= MIN_LETTERS:
-            found.add(checked)
-    return PASSED if found == {PASSED} else UNREADABLE
+        # A nearly empty sheet is harmless only if its own document passes.
+        member = texts.member if isinstance(texts, _Part) else None
+        passed[member] = passed.get(member, False) or checked == PASSED
+        if checked == UNREADABLE and _letters(texts) >= MIN_LETTERS:
+            unreadable = True
+    return PASSED if passed and all(passed.values()) and not unreadable else UNREADABLE
 
 
 def check_new_text(source_id: str, papers: list[list[str]]) -> str:
@@ -539,6 +550,7 @@ def stored_verdict(
     ``seen`` gets the parts of the file before they are judged.
     """
     from brain.db import get_pool  # noqa: PLC0415
+    from brain.intake.passwords import PASSWORD_REMOVED  # noqa: PLC0415
     from brain.intake.screen import contains_secret  # noqa: PLC0415
 
     with get_pool().connection() as conn:
@@ -550,7 +562,7 @@ def stored_verdict(
         ).fetchall()
     if not rows:
         return None
-    if any(contains_secret(row[0], None) for row in rows):
+    if any(contains_secret(row[0].replace(PASSWORD_REMOVED, "***"), None) for row in rows):
         return LOGIN  # refused without showing the password to a model
     papers = split_papers(row[:2] for row in rows)
     if seen is not None:

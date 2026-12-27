@@ -25,7 +25,7 @@ from typing import Any, NamedTuple
 
 from brain.config import Settings, get_settings
 from brain.db import get_pool
-from brain.intake.clean import html_to_text
+from brain.intake.clean import credential_values, html_to_text
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -605,8 +605,16 @@ def _without_private_keys(texts: list[str]) -> list[str]:
     return out
 
 
-def clean_passages(texts: list[str]) -> list[str]:
+def clean_passages(texts: list[str], *, attachment: bool = False) -> list[str]:
     """One source's passages without their secrets."""
-    records = [{"passage": text} for text in _without_private_keys(texts)]
+    texts = _without_private_keys(texts)
+    if attachment:
+        # Remove known values from every passage before asking about ambiguous ones.
+        secrets = {
+            value for text in texts for value in credential_values(text.replace(PASSWORD_REMOVED, "***"))
+        }
+        if secrets:
+            texts = _without(texts, sorted(secrets, key=len, reverse=True))
+    records = [{"passage": text} for text in texts]
     strip_passwords(records)
     return [record["passage"] for record in records]
