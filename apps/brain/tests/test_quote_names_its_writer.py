@@ -42,6 +42,7 @@ def test_a_plain_message_keeps_its_sender_and_time() -> None:
         "Bo 9/9: note",
         "Bo Chan: next message",
         "Bo: next message",
+        "bo: next message",
         "bo@example.com: next message",
         "陈波: next message",
     ],
@@ -63,6 +64,11 @@ def test_a_dated_note_right_after_the_senders_name() -> None:
 def test_a_later_message_of_the_same_sender_keeps_the_name_not_the_time() -> None:
     text = "Ann Lee: First.\nBo Chan: Second.\nAnn Lee: The carton changed."
     assert _of(text, "The carton changed.") == {"turn": 4, "speaker": "Ann Lee"}
+
+
+def test_a_quoted_mail_may_address_the_sender() -> None:
+    text = "Ann Lee: See below.\nFrom: Bo Chan\nAnn Lee: please confirm.\nThe carton changed."
+    assert _of(text, "The carton changed.") == NAMELESS
 
 
 def test_words_said_twice_need_the_same_writer() -> None:

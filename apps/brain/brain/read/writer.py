@@ -40,17 +40,20 @@ def _may_be_another(line: str) -> bool:
         return False
     words = label[1].split()
     # A name starts and ends with a capital; Chinese has none, so it counts too.
-    return all(not word[0].islower() for word in (words[0], words[-1]))
+    # One small word may be a user name ("bob: approved").
+    return len(words) == 1 or all(not word[0].islower() for word in (words[0], words[-1]))
 
 
 def _states(speaker: str, text: str, own: bool) -> list[tuple[int, int, bool, bool]]:
     """Per line: start, end, surely the speaker's, still in the first message."""
     lines: list[tuple[int, int, bool, bool]] = []
-    label, first, start = f"{speaker}: ", True, 0
+    label, first, start, quoted = f"{speaker}: ", True, 0, False
     for number, line in enumerate(text.split("\n")):
         said = line.removeprefix(label)
-        if number and said != line:
+        # Inside a quoted mail the same words may only address the speaker.
+        if number and said != line and not quoted:
             own, first = True, False
+        quoted = quoted or bool(_OTHER.match(said))
         if _may_be_another(said):
             own = False
         lines.append((start, start + len(line), own, first))
