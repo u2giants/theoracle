@@ -49,12 +49,13 @@ def _claims(metric: dict[str, Any]) -> list[tuple[str, str, str, float]]:
     if len(set(values)) < 2:
         return claims
     time = metric["unit"] in ("days", "hours", "minutes")
-    span = f"{month_name(months[0][0])} to {month_name(months[-1][0])}"
+    names = [month_name(period) for period, _ in months]
+    recorded = f"{', '.join(names[:-1])} and {names[-1]}"
     for word, value in (("Longest" if time else "Highest", max(values)),
                         ("Shortest" if time else "Lowest", min(values))):
         if values.count(value) == 1:  # two equal months: neither is "the" longest
             period = months[values.index(value)][0]
-            scope = f"{month_name(period)}, of the months {span},"
+            scope = f"{month_name(period)}, of the recorded months {recorded},"
             claims.append((f"{word} {metric['name']}", scope, period, value))
     return claims
 
