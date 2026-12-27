@@ -141,6 +141,8 @@ TOP_LEVEL_RESERVE = 1000
 L0_TOPICS_PER_AREA = 24
 FALLBACK_CHILDREN = 12
 FALLBACK_FINDINGS = 30
+# Recorded decisions per department read ahead, so enough outlast a withdrawal.
+STANDIN_POOL = 3 * FALLBACK_FINDINGS
 FALLBACK_SUMMARY_CHARS = 600
 FALLBACK_NOTE = (
     "Assembled from topic reports that did not use a withdrawn source; a "
@@ -3057,7 +3059,7 @@ def _decision_children(
         (
             *([function_id] if function_id else []),
             sorted(exclude),
-            FALLBACK_FINDINGS,
+            STANDIN_POOL,
         ),
     ).fetchall()
     return [
@@ -3082,16 +3084,47 @@ def _decision_children(
 def _without_private_decisions(children: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The recorded decisions the private-talk check lets a stand-in repeat (#1921).
 
-    None when it cannot be asked: the stand-in then waits for the next build.
+    Those read ahead are used with no call, so a withdrawal fills a department
+    while the model cannot be paid for. Only when none was read is it asked now;
+    if it cannot be, the stand-in waits for the next build.
     """
     if not children:
         return []
-    bad = report_check.private_texts(
-        [text for child in children for text in (child["title"], child["summary"])]
-    )
-    if bad is None:
-        return []
-    return [c for n, c in enumerate(children) if not {2 * n, 2 * n + 1} & bad]
+    passages = [[child["title"], child["summary"]] for child in children]
+    passed = report_check.passed_before(passages)
+    if not any(passed):
+        passed = report_check.read_passages(passages[:FALLBACK_FINDINGS]) or []
+    return [c for c, ok in zip(children, passed, strict=False) if ok][:FALLBACK_FINDINGS]
+
+
+def read_stand_ins_ahead() -> dict[str, int]:
+    """Read the decisions a stand-in would repeat while the check can be asked (#1921)."""
+    with get_pool().connection() as conn:
+        functions = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id::text FROM cmap.function WHERE active ORDER BY name"
+            ).fetchall()
+        ]
+        found = dict.fromkeys(
+            (child["title"], child["summary"])
+            for function_id in [*functions, None]  # None: the company's stand-in
+            for child in _decision_children(conn, function_id, frozenset())
+        )
+    passages = [list(passage) for passage in found]
+    kept = report_check.passed_before(passages)
+    unread = [p for p, ok in zip(passages, kept, strict=True) if not ok]
+    read = passed = 0
+    for start in range(0, len(unread), FALLBACK_FINDINGS):
+        answers = report_check.read_passages(unread[start : start + FALLBACK_FINDINGS])
+        if answers is None:
+            break
+        read += len(answers)
+        passed += sum(answers)
+    return {
+        "stand_ins_ready": len(passages) - len(unread) + passed,
+        "stand_ins_unread": len(unread) - read,
+    }
 
 
 def _compose_report(
@@ -4652,6 +4685,10 @@ def handle_communities(job: dict[str, Any]) -> None:
             ).fetchone()
         build_since = row[0] if row else None
     stats = run_communities(build_since=build_since)
+    try:
+        stats.update(read_stand_ins_ahead())
+    except Exception as exc:  # noqa: BLE001 - the build stands without it
+        logger.warning("communities: stand-ins not read ahead: %s", type(exc).__name__)
     if job_id is not None:
         with get_pool().connection() as conn:
             conn.execute(

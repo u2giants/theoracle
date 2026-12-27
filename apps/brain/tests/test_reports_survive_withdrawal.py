@@ -21,6 +21,7 @@ from brain.graph import communities as communities_mod
 from brain.graph.communities import (
     compose_fallbacks,
     prune_old_versions,
+    read_stand_ins_ahead,
     run_communities,
 )
 from brain.graph.project import run_project
@@ -411,6 +412,86 @@ def test_a_stand_in_repeats_no_decision_the_private_check_refuses(
         "SELECT report_md FROM cmap.community WHERE id = %s", (function_id,)
     ).fetchone()[0]
     assert seen and "autumn line" in md and "let go" not in md
+
+
+def _department_on_one_source(db: Any) -> tuple[str, str]:
+    """A department whose topic and report all rest on one source."""
+    # Kept answers outlive a test: the per-test clean-up leaves this table.
+    db.execute("DELETE FROM cmap.private_check WHERE rule = 'standin'")
+    function = _seed_function(db, "licensing-1921", "Licensing 1921")
+    shared = _source(db, "in every topic")
+    _report(db, 0, f"{SECRET} topic", [shared], function)
+    _report(db, 1, f"{SECRET} department", [shared], function, row_id=function)
+    return function, shared
+
+
+def _department_md(db: Any, function: str) -> str | None:
+    return db.execute(
+        "SELECT report_md FROM cmap.community WHERE id = %s", (function,)
+    ).fetchone()[0]
+
+
+def _check_stopped(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The model cannot be paid for; returns what was still asked of it."""
+    calls: list[list[str]] = []
+    monkeypatch.setattr(report_check, "private_texts", lambda texts, **kw: calls.append(texts))
+    return calls
+
+
+def test_a_withdrawal_while_the_money_is_stopped_fills_the_department(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    function, shared = _department_on_one_source(db)
+    _decision(db, function, _source(db, "other doc"), "Ship the autumn line early")
+    db.commit()
+    assert read_stand_ins_ahead() == {"stand_ins_ready": 1, "stand_ins_unread": 0}
+    calls = _check_stopped(monkeypatch)
+
+    retract_or_delete_source_data(db, [shared])
+    db.commit()
+
+    md = _department_md(db, function)
+    assert md and "autumn line" in md and SECRET not in md and calls == []
+
+
+def test_a_decision_that_did_not_pass_is_never_shown(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    function, shared = _department_on_one_source(db)
+    _decision(db, function, _source(db, "a"), "Ship the autumn line early")
+    _decision(db, function, _source(db, "b"), "Chris was let go")
+    db.commit()
+    monkeypatch.setattr(
+        report_check,
+        "private_texts",
+        lambda texts, **kw: {n for n, text in enumerate(texts) if "let go" in text},
+    )
+    assert read_stand_ins_ahead() == {"stand_ins_ready": 1, "stand_ins_unread": 0}
+    _decision(db, function, _source(db, "c"), "Nobody has read this one")
+    db.commit()
+    _check_stopped(monkeypatch)
+    assert read_stand_ins_ahead() == {"stand_ins_ready": 1, "stand_ins_unread": 2}
+
+    retract_or_delete_source_data(db, [shared])
+    db.commit()
+
+    md = _department_md(db, function)
+    assert md and "autumn line" in md
+    assert "let go" not in md and "Nobody has read" not in md
+
+
+def test_with_nothing_read_and_no_money_the_department_stays_blank(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    function, shared = _department_on_one_source(db)
+    _decision(db, function, _source(db, "other doc"), "Ship the autumn line early")
+    db.commit()
+    _check_stopped(monkeypatch)
+
+    retract_or_delete_source_data(db, [shared])
+    db.commit()
+
+    assert _department_md(db, function) is None
 
 
 def test_the_newest_text_of_a_department_and_the_company_is_not_pruned(db: Any) -> None:
