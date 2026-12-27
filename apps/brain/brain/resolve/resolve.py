@@ -2648,8 +2648,11 @@ def run_resolve(
         _walk_after.clear()
         _walk_after.update(walked)
         # Known names need no model: a refused call must not stop them (#768).
-        if isinstance(exc, (ResolveError, httpx.HTTPError)) and not walk_open:
-            _link_known_names(corrections, vec_cache, stats)
+        if isinstance(exc, (ResolveError, httpx.HTTPError)):
+            if not walk_open:
+                _link_known_names(corrections, vec_cache, stats)
+            if rare_names_may_wait():
+                _link_waiting_names(corrections, vec_cache, stats)
             logger.info("resolve: the model failed; stats=%s", stats)
         raise
     full_batch = loaded >= RESOLVE_BATCH_MENTIONS
