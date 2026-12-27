@@ -2506,6 +2506,22 @@ def test_number_only_from_metric_store(db: Any, monkeypatch: pytest.MonkeyPatch)
     assert "1,014" not in check(claim)["answer_md"]
 
 
+def test_month_comparisons_only_name_recorded_months() -> None:
+    from brain.answer.numbers import _claims
+
+    metric = {
+        "name": "Licensor approval time",
+        "unit": "days",
+        "values": [
+            {"period": "2026-09", "value": 12, "dims": {}},
+            {"period": "2026-11", "value": 9, "dims": {}},
+        ],
+    }
+    longest, shortest = _claims(metric)[2:]
+    assert longest[1] == "Sep 2026, of the recorded months Sep 2026 and Nov 2026,"
+    assert shortest[1] == "Nov 2026, of the recorded months Sep 2026 and Nov 2026,"
+
+
 def test_the_slowest_month_has_a_sentence_of_its_own(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
