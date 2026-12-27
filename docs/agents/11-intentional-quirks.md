@@ -479,3 +479,11 @@ Code: `apps/brain/brain/mail_privacy.py`, `_WithheldCache`, `clear_withheld_cach
 - Never negative-cache existing `cmap.source` rows (even open or retracted ones), never replace the stamp check with a time-based TTL, and never stop scanning `"id"` in `_walk`: `visibility.upsert_provider_source`, `visibility.release_provider`, and ClickUp parent links can turn an existing source withheld without bumping `rights_version` or `clickup_spaces`.
 - `MailPrivacyMiddleware._screened` returns the original UTF-8 response bytes without calling `json.dumps` when `redact_mail` returns the parsed object unchanged and `result_publishable` passes.
 - `clear_withheld_cache()` runs in `conftest.py` between tests so databases never share cache state.
+
+## Entity relation lookups use `UNION`, not `OR`, and cap neighbours after visibility (#2289, 2026-12-27)
+
+Code: `relation_ids_touching`, `apps/brain/brain/relation_lookup.py`, `MAX_NEIGHBOURS_PER_REL_TYPE`, `MAX_QUOTES_PER_NEIGHBOUR`
+
+- An `OR` across `fm.entity_id` and `tm.entity_id` cannot use `mention_entity_chunk_idx` with `relation_from_mention_idx` / `relation_to_mention_idx`. `relation_ids_touching` looks up each side separately and combines them with `UNION` (never `UNION ALL`, so self-relations appear once).
+- `get_entity` filters with `source_visible_sql` inside `visible_rels` before counting `neighbour_totals` or ranking with `MAX_NEIGHBOURS_PER_REL_TYPE` (50 neighbours per relation type, most supporting sources first) and `MAX_QUOTES_PER_NEIGHBOUR` (5 quotes per neighbour, `r.id` last so ties never swap). Hidden documents are neither shown nor counted.
+- `entity-panel.tsx` shows `"showing X of Y"` whenever a relation type's returned list is shorter than its total.

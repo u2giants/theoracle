@@ -33,6 +33,7 @@ from brain.graph.project import _load_edges
 from brain.graph.version import current_graph_version
 from brain.mail_privacy import TITLE_SHOWN_SQL
 from brain.read.writer import certain_locators
+from brain.relation_lookup import relation_ids_touching
 from brain.translate import translations_for
 from brain.visibility import source_visible_sql
 
@@ -44,6 +45,7 @@ MAX_GRAPH_EDGES = 5000
 GRAPH_LINKS_TIMEOUT = "60s"
 LINKS_TIMED_OUT = "the links took too long to load, so only the entities are shown"
 MAX_QUOTES_PER_NEIGHBOUR = 5
+MAX_NEIGHBOURS_PER_REL_TYPE = 50
 COMPANY_ISSUES = 10
 # Repair C5: the map page is organised by function. The card "top issues"
 # degrade to what exists today — open D3 conflicts and the gap rows D3 writes
@@ -643,6 +645,82 @@ def list_contradictions(
     return {"contradictions": rows}
 
 
+def _entity_relations_query(entity_id: str, vis_sql: str, vis_params: list[Any]) -> tuple[str, list[Any]]:
+    """Bounded, visibility-checked neighbours for one entity (#2289).
+
+    Applies ``vis_sql`` before counting or ranking so hidden documents never
+    affect totals, ordering or shown quotes. Keeps ``r.id`` last in tie breaks.
+    """
+    rel_sql, rel_params = relation_ids_touching(entity_id)
+    sql = (
+        f"WITH touched AS ({rel_sql}), "
+        "visible_rels AS ("
+        "  SELECT r.id, r.rel_type, "
+        "    CASE WHEN fm.entity_id = %s::uuid THEN tm.entity_id ELSE fm.entity_id END AS other_id, "
+        "    CASE WHEN fm.entity_id = %s::uuid THEN 'out' ELSE 'in' END AS direction, "
+        "    ch.source_id, s.title AS source_title "
+        "  FROM touched "
+        "  JOIN cmap.relation r ON r.id = touched.id "
+        "  JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+        "  JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+        "  JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+        "  JOIN cmap.source s ON s.id = ch.source_id "
+        "  WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+        f"  AND r.retracted_at IS NULL AND {vis_sql}"
+        "), "
+        "neighbour_stats AS ("
+        "  SELECT rel_type, other_id, direction, "
+        "    count(DISTINCT source_id) AS doc_count, "
+        "    min(source_title) AS first_title, "
+        "    min(id::text) AS first_id "
+        "  FROM visible_rels "
+        "  GROUP BY rel_type, other_id, direction"
+        "), "
+        "ranked_neighbours AS ("
+        "  SELECT rel_type, other_id, direction, "
+        "    count(*) OVER (PARTITION BY rel_type) AS total_neighbours, "
+        "    row_number() OVER ("
+        "      PARTITION BY rel_type "
+        "      ORDER BY doc_count DESC, first_title, first_id, other_id, direction"
+        "    ) AS neighbour_rank "
+        "  FROM neighbour_stats"
+        "), "
+        "kept_neighbours AS ("
+        "  SELECT rel_type, other_id, direction, total_neighbours, neighbour_rank "
+        "  FROM ranked_neighbours "
+        "  WHERE neighbour_rank <= %s"
+        "), "
+        "ranked_quotes AS ("
+        "  SELECT vr.id AS rel_id, vr.rel_type, vr.other_id, vr.direction, "
+        "    vr.source_id, vr.source_title, kn.total_neighbours, kn.neighbour_rank, "
+        "    row_number() OVER ("
+        "      PARTITION BY vr.rel_type, vr.other_id, vr.direction "
+        "      ORDER BY vr.source_title, vr.id"
+        "    ) AS quote_rank "
+        "  FROM visible_rels vr "
+        "  JOIN kept_neighbours kn "
+        "    ON kn.rel_type = vr.rel_type "
+        "   AND kn.other_id = vr.other_id "
+        "   AND kn.direction = vr.direction"
+        ") "
+        "SELECT r.rel_type, rq.other_id, rq.direction, r.quote, r.chunk_id, "
+        "  rq.source_id, rq.source_title, r.stance, r.description, rq.total_neighbours "
+        "FROM ranked_quotes rq "
+        "JOIN cmap.relation r ON r.id = rq.rel_id "
+        "WHERE rq.quote_rank <= %s "
+        "ORDER BY r.rel_type, rq.neighbour_rank, rq.source_title, r.id"
+    )
+    params = [
+        *rel_params,
+        entity_id,
+        entity_id,
+        *vis_params,
+        MAX_NEIGHBOURS_PER_REL_TYPE,
+        MAX_QUOTES_PER_NEIGHBOUR,
+    ]
+    return sql, params
+
+
 @router.get("/entities/{entity_id}")
 def get_entity(
     entity_id: str,
@@ -651,6 +729,7 @@ def get_entity(
     """One entity: name, type, aliases, sources and quoted neighbours."""
     key = _uuid(entity_id, "entity")
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
+    rel_sql, rel_params = _entity_relations_query(key, vis_sql, vis_params)
     with get_pool().connection() as conn:
         row = conn.execute(
             "SELECT id, entity_type, canonical_name, description, mention_count, "
@@ -692,59 +771,51 @@ def get_entity(
             f"WHERE m.entity_id = %s AND {vis_sql} ORDER BY s.title, ch.ordinal LIMIT 20",
             [key, *vis_params],
         ).fetchall()
-        relations = conn.execute(
-            "SELECT r.rel_type, fm.entity_id, tm.entity_id, r.quote, r.chunk_id, "
-            "ch.source_id, s.title, r.stance, r.description "
-            "FROM cmap.relation r "
-            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-            "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-            "JOIN cmap.source s ON s.id = ch.source_id "
-            "WHERE (fm.entity_id = %s OR tm.entity_id = %s) "
-            "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-            f"AND r.retracted_at IS NULL AND {vis_sql} "
-            "ORDER BY r.rel_type, s.title, r.id",  # id last: ties must not swap on reload
-            [key, key, *vis_params],
-        ).fetchall()
-        other_ids = {
-            str(rel[2]) if str(rel[1]) == key else str(rel[1]) for rel in relations
-        }
-        others = {
-            str(item[0]): {"name": str(item[1]), "type": str(item[2])}
-            for item in conn.execute(
-                "SELECT id, canonical_name, entity_type FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[])",
-                (sorted(other_ids),),
-            ).fetchall()
-        }
+        relations = conn.execute(rel_sql, rel_params).fetchall()
+        other_ids = sorted({str(rel[1]) for rel in relations})
+        others = (
+            {
+                str(item[0]): {"name": str(item[1]), "type": str(item[2])}
+                for item in conn.execute(
+                    "SELECT id, canonical_name, entity_type FROM cmap.entity "
+                    "WHERE id = ANY(%s::uuid[])",
+                    (other_ids,),
+                ).fetchall()
+            }
+            if other_ids
+            else {}
+        )
         functions = item_assignments(conn, "entity_function", "entity_id", key)
         contradictions = entity_contradictions(
             conn, key, employee_id=user.employee_id
         )
     grouped: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+    totals: dict[str, int] = {}
     for (
         rel_type,
-        from_id,
-        to_id,
+        other_id,
+        direction,
         quote,
         chunk_id,
         source_id,
         title,
         stance,
         desc,
+        total_neighbours,
     ) in relations:
-        outgoing = str(from_id) == key
-        other = str(to_id) if outgoing else str(from_id)
+        rel_key = str(rel_type)
+        other = str(other_id)
+        dir_str = str(direction)
         info = others.get(other, {"name": other, "type": ""})
-        direction = "out" if outgoing else "in"
-        bucket = grouped.setdefault(str(rel_type), {})
+        totals[rel_key] = int(total_neighbours)
+        bucket = grouped.setdefault(rel_key, {})
         neighbour = bucket.setdefault(
-            (other, direction),
+            (other, dir_str),
             {
                 "entity_id": other,
                 "name": info["name"],
                 "type": info["type"],
-                "direction": direction,
+                "direction": dir_str,
                 "quotes": [],
             },
         )
@@ -762,6 +833,7 @@ def get_entity(
     neighbours = {
         rel_type: list(bucket.values()) for rel_type, bucket in sorted(grouped.items())
     }
+    neighbour_totals = {rel_type: totals[rel_type] for rel_type in neighbours}
     return {
         "id": str(row[0]),
         "type": str(row[1]),
@@ -790,6 +862,7 @@ def get_entity(
             for item in mentions
         ],
         "neighbours": neighbours,
+        "neighbour_totals": neighbour_totals,
         "functions": functions,
         "contradictions": contradictions,
         "translations": translations_for("entity", key),
