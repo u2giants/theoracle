@@ -115,11 +115,12 @@ def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
             name=t, flow_bearing=True, entity_by_key={}, evidence_by_key={}
         ),
     )
-    everyone = threading.Barrier(len(names), timeout=10)
+    everyone = threading.Barrier(process_pass.MAX_FAILURES_IN_A_ROW, timeout=10)
     held: list[int] = []
 
     def fake_model(context: Any, _settings: Any):
-        everyone.wait()  # breaks unless all of them are asked at the same time
+        if context.name != "s3":  # the fourth waits for the failure count
+            everyone.wait()
         held.append(pool.open)
         if context.name == "s1":
             raise process_pass.ProcessPassError("unreadable reply")
@@ -164,7 +165,30 @@ def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
     with pytest.raises(process_pass.ProcessPassError) as refused:
         process_pass.run_process_pass(settings=SimpleNamespace(brain_process_pass_parallel=4))
     assert refused.value is refusal
-    assert notes == [("s1", "unnamed"), ("s2", "unnamed"), ("s3", "unnamed")]
+    assert notes == [("s1", "unnamed"), ("s2", "unnamed")]
+
+
+def test_process_pass_rechecks_access_after_loading_other_documents(monkeypatch):
+    pool = _Pool()
+    shared = {"first", "second"}
+    sent = []
+
+    def load(conn, target):
+        if target == "second":
+            shared.remove("first")
+        return SimpleNamespace(name=target, flow_bearing=True)
+
+    monkeypatch.setattr(process_pass, "get_pool", lambda: pool)
+    monkeypatch.setattr(
+        process_pass,
+        "_pending_source_ids",
+        lambda conn, h, target: [target] if target in shared else [],
+    )
+    monkeypatch.setattr(process_pass, "_load_context", load)
+    monkeypatch.setattr(process_pass, "_call_model", lambda ctx, cfg: sent.append(ctx.name) or {})
+    answers = process_pass._read_documents(["first", "second"], "h", SimpleNamespace())
+    assert sent == ["second"]
+    assert [answer[0] for answer in answers] == sent
 
 
 def test_pending_chunks_is_bounded_with_timeout(monkeypatch: Any):
