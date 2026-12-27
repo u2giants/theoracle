@@ -3803,6 +3803,7 @@ def _ranked_linked_rows(
         floor=SIMILARITY_FLOOR,
         limit=CHUNKS_RESTRICTED,
         listing_where=linked_where.replace(_CURRENT_CHUNK, ""),
+        within=sources,
     )
     logger.info(
         "linked search ranked %d documents in %.1fs",
