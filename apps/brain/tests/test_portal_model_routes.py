@@ -246,6 +246,19 @@ def test_decisions_leave_the_last_dollars_to_new_messages(monkeypatch: pytest.Mo
     assert not llm.decisions_wait_for_midnight(settings)
 
 
+def test_old_work_that_asks_muse_waits_near_the_daily_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#520: name matching took the dollars kept for new messages on 2026-12-26."""
+    monkeypatch.setattr(llm, "openrouter_key_left", lambda _s: 90.0)
+    near = {"stop": True}
+    monkeypatch.setattr(llm, "decisions_wait_for_midnight", lambda _s: near["stop"])
+    kinds, until = llm.kinds_waiting_for_money(Settings())
+    assert {"decisions", "resolve", "contradictions"} <= set(kinds) <= set(llm.OLD_WORK_KINDS)
+    assert not set(kinds) & {*llm.NEW_MESSAGE_KINDS, "communities", "interview_reply"}
+    assert until is not None and until.hour == 0
+    near["stop"] = False
+    assert llm.kinds_waiting_for_money(Settings()) == ((), None)
+
+
 def test_bulk_work_leaves_the_keys_last_dollars_to_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     """#1922: the provider's own number decides, whoever spent the rest."""
     settings = Settings(openrouter_api_key="k")

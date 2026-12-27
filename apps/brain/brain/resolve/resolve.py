@@ -90,7 +90,10 @@ from brain.resolve.waiting import (
     MENTION_WAITS,
     SOURCE_OPEN,
     rare_names_may_wait,
+    release_told_numbers,
+    set_numbers_aside,
     set_rare_aside,
+    unclear_numbers,
     waiting_count,
 )
 from brain.seats import stage_model
@@ -575,6 +578,31 @@ def _commit_known(
         )
 
 
+def _undecided(
+    rows: list[tuple[str, str, str, str, str | None]], corrections: Corrections
+) -> list[tuple[str, str, str, str | None]]:
+    """(id, type, surface, note) of the names no person has decided about."""
+    return [
+        (mid, etype, surface, note)
+        for mid, etype, surface, name, note in rows
+        if not corrections.merge_partners(key := mention_key(name, etype))
+        and not corrections.has_blocking_pair(key)
+    ]
+
+
+def _without_unclear_numbers(
+    mentions: list[Mention], corrections: Corrections, stats: dict[str, int]
+) -> list[Mention]:
+    """The mentions to link; a bare number that could mean anything waits (#768)."""
+    named = [
+        (m.id, m.entity_type, m.surface_name, m.normalized_name, m.description)
+        for m in mentions
+    ]
+    aside = set_numbers_aside(_undecided(named, corrections))
+    stats["numbers_aside"] = stats.get("numbers_aside", 0) + len(aside)
+    return [m for m in mentions if m.id not in aside]
+
+
 def _corrected_names(corrections: Corrections) -> set[tuple[str, str]]:
     """Both sides of a merge, split or rejection need ordinary matching."""
     return {
@@ -611,14 +639,20 @@ def _link_waiting_names(
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT m.id::text, m.entity_type, m.surface_name, m.normalized_name, "
-            "a.entity_id::text FROM cmap.mention m JOIN cmap.entity_alias a "
+            "a.entity_id::text, m.description "
+            "FROM cmap.mention m JOIN cmap.entity_alias a "
             "ON a.entity_type = m.entity_type AND a.normalized_name = m.normalized_name "
             "JOIN cmap.chunk c ON c.id = m.chunk_id "
             "JOIN cmap.source s ON s.id = c.source_id "
             f"WHERE {MENTION_WAITS} AND {SOURCE_OPEN}"
         ).fetchall()
+    # A number read before its facts is linked once a fact says what it is.
+    unclear = unclear_numbers(
+        _undecided([(*row[:4], row[5]) for row in rows], corrections)
+    )
+    known = [row[:5] for row in rows if row[0] not in unclear]
     try:
-        _commit_known(rows, corrections, vec_cache, found)
+        _commit_known(known, corrections, vec_cache, found)
     finally:
         stats["waiting_linked"] = found.get("alias", 0)
         refresh_marked_counts()
@@ -648,7 +682,7 @@ def _link_known_names(
             with get_pool().connection() as conn:
                 rows = conn.execute(
                     "SELECT m.id::text, m.entity_type, m.surface_name, "
-                    "m.normalized_name, a.entity_id::text "
+                    "m.normalized_name, a.entity_id::text, m.description "
                     "FROM cmap.chunk c JOIN cmap.mention m "
                     f"ON m.chunk_id = c.id AND {MENTION_DUE} "
                     "JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
@@ -656,9 +690,14 @@ def _link_known_names(
                     "WHERE c.source_id = ANY(%s::uuid[])",
                     ([sid for _, sid in page],),
                 ).fetchall()
+            numbers = set_numbers_aside(
+                _undecided([(*row[:4], row[5]) for row in rows], corrections)
+            )
+            stats["numbers_aside"] = stats.get("numbers_aside", 0) + len(numbers)
+            known = [row[:5] for row in rows if row[0] not in numbers]
             # Only the ordinary batch checks corrections, prior mentions and
             # spelling variants before deciding which unknown names can wait.
-            _commit_known(rows, corrections, vec_cache, found)
+            _commit_known(known, corrections, vec_cache, found)
             start += UNRESOLVED_PAGE_SOURCES
             _save_known_after(page[-1])
         if start >= len(sources):
@@ -2020,9 +2059,11 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
     """Resolve up to ``limit`` mentions using in-memory indexing and parallel waves."""
     with get_pool().connection() as conn:
         mentions = _load_unresolved(conn, limit=limit)
-        loaded = len(mentions)
-        if not mentions:
-            return 0
+    loaded = len(mentions)
+    if not mentions:
+        return 0
+    mentions = _without_unclear_numbers(mentions, corrections, stats)
+    with get_pool().connection() as conn:
         index = ResolveIndex.load(conn)
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
@@ -2526,6 +2567,7 @@ def _resolve_loop(
     try:
         mentions = _load_unresolved(conn, source_id, limit)
         loaded = len(mentions)
+        mentions = _without_unclear_numbers(mentions, corrections, stats)
         slow_in_a_row = 0
         # The caller holds the entity lock throughout: handing it over mid-way
         # let another writer delete mentions this list still names (#1136).
@@ -2563,6 +2605,8 @@ def run_resolve(
     with get_pool().connection() as conn:
         corrections = load_corrections(conn)
         _resume_corrected_names(conn, corrections)
+    if release_told_numbers():
+        _walk_after.clear()  # they may be behind the batch's saved source
     vec_cache = get_entity_vector_cache(cfg)
     walked = dict(_walk_after)
     # A walk a restart cut short goes on first: a batch can take longer than the

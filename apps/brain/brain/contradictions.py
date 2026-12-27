@@ -23,7 +23,8 @@ each pair on the frontier seat (``prompts/contradiction_compare.md``, stage
   to an eligible evidence contributor in the relevant function.
 
 A PRECEDES cycle (entity-level, current relations only) is flagged as a
-``precedes_cycle`` contradiction without a model call. An interview answer
+``precedes_cycle`` contradiction without a model call; one of more than
+``MAX_CYCLE_STEPS`` steps is only counted in the job's stats. An interview answer
 that contradicts a document runs the same classifier immediately (the
 relations stage queues a scoped scan when the source is an interview answer).
 """
@@ -84,6 +85,9 @@ _CLASS_TO_KIND = {
 }
 
 # Kinds stored as open conflicts: shown, labelled in answers/reports, gap for F1.
+# On 2026-12-26 the live map had 147 loops of up to 3 steps and about 1,550 longer
+# ones. A longer loop is only counted, so it asks nobody a question.
+MAX_CYCLE_STEPS = 3
 CONFLICT_KINDS = (KIND_TRUE, KIND_POLICY_PRACTICE, KIND_CYCLE)
 
 CONFLICT_REL_TYPES = frozenset({"OWNS", "RESPONSIBLE_FOR", "PRECEDES", "APPROVES"})
@@ -727,6 +731,7 @@ def run_contradictions(
         "changed_over_time": 0,
         "same_or_refinement": 0,
         "cycles": 0,
+        "long_cycles": 0,
         "gaps": 0,
     }
     for rel_a, rel_b, group_kind in pending:
@@ -764,7 +769,9 @@ def run_contradictions(
             classification,
         )
 
-    cycles = precedes_cycles(relations)
+    found = precedes_cycles(relations)
+    cycles = [cycle for cycle in found if len(cycle["entities"]) <= MAX_CYCLE_STEPS]
+    stats["long_cycles"] = len(found) - len(cycles)
     with get_pool().connection() as conn:
         names = {
             str(row[0]): str(row[1])
