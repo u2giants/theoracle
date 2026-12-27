@@ -570,6 +570,11 @@ def test_eval_endpoints(
         "UPDATE cmap.eval_question SET approved_at = NULL, approved_by = NULL"
     )
     db.commit()
+    db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, visibility_scope) "
+        "VALUES ('text', 'Restricted guide', 'test/restricted', gen_random_uuid()::text, "
+        "10, 'restricted')"
+    )
     for score in (0.5, 0.75):
         db.execute(
             "INSERT INTO cmap.eval_run "
@@ -583,6 +588,11 @@ def test_eval_endpoints(
                             "score": score,
                             "answer_md": "Synthetic answer text.",
                             "cited_sources": ["Synthetic guide"],
+                            "hops": [{
+                                "required": ["Restricted guide", "Synthetic guide"],
+                                "retrieved": ["Restricted guide"],
+                                "kept": ["Restricted guide"],
+                            }],
                         }
                     ]
                 ),
@@ -596,6 +606,11 @@ def test_eval_endpoints(
     # #2263: nothing could withdraw a stored answer, so employees do not get it.
     assert {r["answer_md"] for run in runs["runs"] for r in run["results"]} == {""}
     assert runs["runs"][0]["results"][0]["cited_sources"] == ["Synthetic guide"]
+    assert runs["runs"][0]["results"][0]["hops"] == [{
+        "required": ["Withheld", "Synthetic guide"],
+        "retrieved": ["Withheld"],
+        "kept": ["Withheld"],
+    }]
     assert runs["runs"][0]["mean_delta"] == 0.25
     assert runs["runs"][0]["diff"][0]["previous"] == 0.5
     assert runs["runs"][0]["models"] == {"answer": "test/a", "grade": "test/b"}

@@ -1529,7 +1529,7 @@ def _read_record(
 ) -> dict[str, Any]:
     """What one topic report is written from, to be stored beside it (#1921).
 
-    A record only: nothing is shown or blanked by it. ``unrecorded`` names the
+    Questions inherit these inputs. ``unrecorded`` names the
     members whose description was written before its sources were kept, so any
     source naming them may be behind it.
     """
@@ -2777,10 +2777,14 @@ def _prepare_open_questions(
 def _shown_quote_sources(
     cluster: dict[str, Any], quotes_by_entity: dict[str, list[tuple[Any, ...]]]
 ) -> set[str]:
-    """The documents a topic's prompt shows, picked as ``_context_l0_lines`` does."""
+    """Documents behind the topic prompt, including descriptions and disagreements."""
     rows = [q for eid in cluster["member_ids"] for q in quotes_by_entity.get(eid, ())]
     beside = {_member_source(quotes_by_entity.get(eid, ())) for eid in cluster["member_ids"]}
-    return {item["source_id"] for item in _pick_quotes_from_rows(rows)} | (beside - {None})
+    shown = {item["source_id"] for item in _pick_quotes_from_rows(rows)} | (beside - {None})
+    for kind, ids in cluster.get("read_record", {}).items():
+        # For older descriptions we only know the report's full source list.
+        shown.update(cluster["source_ids"] if kind == "unrecorded" else ids)
+    return shown
 
 
 def _member_source(rows: Sequence[tuple[Any, ...]]) -> str | None:
@@ -2796,15 +2800,8 @@ def _member_source(rows: Sequence[tuple[Any, ...]]) -> str | None:
 def _question_sources(
     report: dict[str, Any], shown: Iterable[str], valid_sources: set[str]
 ) -> list[str]:
-    """The documents a report's questions can come from (#2342).
-
-    Those its findings name and those its prompt showed: quotes for a topic,
-    the findings of the reports below for a department or the company. Not every
-    document of every member, thousands of them, or any withdrawal would hide
-    the question. The report itself follows those, and writing it again
-    replaces its questions.
-    """
-    return sorted((_cited(report.get("findings")) | set(shown)) & valid_sources)
+    """Only citations need validation. Recorded inputs also include non-map sources."""
+    return sorted((_cited(report.get("findings")) & valid_sources) | set(shown))
 
 
 def _insert_open_questions(
@@ -4337,7 +4334,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 report,
                 member_ids,
                 _question_sources(
-                    report, (sid for c in available for sid in c["source_ids"]), valid_sources
+                    report, l1_source_ids, valid_sources
                 ),
                 frontier,
                 cfg,
@@ -4578,7 +4575,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         entity_ids,
                         _question_sources(
                             company,
-                            (sid for c in company_inputs for sid in c["source_ids"]),
+                            company_source_ids,
                             valid_sources,
                         ),
                         frontier,

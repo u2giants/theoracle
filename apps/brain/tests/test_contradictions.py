@@ -1333,7 +1333,8 @@ def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None
         )
     role = "role change detected by the directory or role lifting"
     for question, why in (
-        ("Known?", "Known report"), ("Two reports?", "Twice"), ("Gone?", "Gone report"),
+        ("Known?", "Known report"), ("Citations only?", "Known report"),
+        ("Two reports?", "Twice"), ("Gone?", "Gone report"),
         ("Closed?", "Partly closed"),
         ("Moved?", role), ("Conflict?", "Sources disagree: x"),
     ):
@@ -1342,6 +1343,11 @@ def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None
             "VALUES (%s, %s, ARRAY[%s::uuid])",
             (question, why, person),
         )
+    db.execute(
+        "UPDATE cmap.open_question SET source_ids = ARRAY[%s::uuid] "
+        "WHERE question = 'Citations only?'",
+        (guide,),
+    )
     db.commit()
     for _ in range(2):
         run_sql(SQL_DIR / "136_report_question_sources.sql")
@@ -1350,10 +1356,13 @@ def test_old_report_questions_get_their_documents_or_are_hidden(db: Any) -> None
     )
     db.commit()
     assert stored == {
-        "Known?": [guide], "Two reports?": [], "Gone?": [], "Closed?": [], "Moved?": None,
+        "Known?": sorted([guide, note]), "Citations only?": sorted([guide, note]),
+        "Two reports?": [], "Gone?": [], "Closed?": [], "Moved?": None,
         "Conflict?": None,
     }
-    assert set(_shown(db, EMPLOYEE_ID, person)) == {"Known?", "Moved?"}
+    assert set(_shown(db, EMPLOYEE_ID, person)) == {"Known?", "Citations only?", "Moved?"}
+    _narrow(db, note, "restricted", [ADMIN_ID])
+    assert _shown(db, EMPLOYEE_ID, person) == ["Moved?"]
 
     # An answered question that was reopened later, without a list (148).
     for question, state in (("Reopened?", "open"), ("Answered?", "answered")):
@@ -1493,6 +1502,16 @@ def test_a_file_replaced_by_a_newer_copy_does_not_hide_a_question(db: Any) -> No
     db.commit()
     assert not shown()  # a live file that did not take its place changes nothing
     db.execute("UPDATE cmap.source SET replaced_by = %s WHERE id = %s", (new, old))
+    db.commit()
+    assert not shown()  # no passages to verify yet
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}', 'Original price', 2), (%s, 0, '{}', 'Edited price', 2)",
+        (old, new),
+    )
+    db.commit()
+    assert not shown()  # the replacement removed the original wording
+    db.execute("UPDATE cmap.chunk SET text = 'Original price' WHERE source_id = %s", (new,))
     db.commit()
     assert shown()
     _narrow(db, new, "restricted", [ADMIN_ID])

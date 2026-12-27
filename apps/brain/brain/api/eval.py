@@ -78,9 +78,9 @@ def _clean(items: list[str]) -> list[str]:
     return [item.strip() for item in items if item and item.strip()]
 
 
-def _screened(conn: Any, rows: list[tuple]) -> list[dict[str, Any]]:
+def _screened(conn: Any, rows: list[tuple], employee_id: str) -> list[dict[str, Any]]:
     """Questions without the titles nobody may read (#2080); an edit keeps them."""
-    hidden = hidden_title_texts(conn, {t for row in rows for t in row[3]})
+    hidden = hidden_title_texts(conn, {t for row in rows for t in row[3]}, employee_id)
     questions = [_question_dict(row) for row in rows]
     for item in questions:
         item["expected_source_titles"] = [
@@ -92,17 +92,20 @@ def _screened(conn: Any, rows: list[tuple]) -> list[dict[str, Any]]:
 _TITLE_LISTS = ("expected_sources", "cited_sources", "expected_sources_cited")
 
 
-def _without_document_text(conn: Any, rows: list[tuple]) -> list[tuple]:
+def _without_document_text(conn: Any, rows: list[tuple], employee_id: str) -> list[tuple]:
     """Runs without their answers; a hidden title keeps its place in the count."""
     runs = [row[4] if isinstance(row[4], list) else json.loads(row[4]) for row in rows]
-    titles = {t for run in runs for item in run for k in _TITLE_LISTS for t in item.get(k) or []}
-    hidden = hidden_title_texts(conn, titles)
+    fields = []
     for run in runs:
         for item in run:
             item["answer_md"] = ""
-            for key in _TITLE_LISTS:
-                if key in item:
-                    item[key] = ["Withheld" if t in hidden else t for t in item[key] or []]
+            fields.extend((item, key) for key in _TITLE_LISTS if key in item)
+            for hop in item.get("hops") or []:
+                fields.extend((hop, key) for key in ("required", "retrieved", "kept") if key in hop)
+    titles = {t for obj, key in fields for t in obj[key] or []}
+    hidden = hidden_title_texts(conn, titles, employee_id)
+    for obj, key in fields:
+        obj[key] = ["Withheld" if t in hidden else t for t in obj[key] or []]
     return [(*row[:4], run, *row[5:]) for row, run in zip(rows, runs, strict=True)]
 
 
@@ -237,12 +240,11 @@ def _validate_body(body: QuestionBody) -> tuple[str, list[str], list[str]]:
 def list_questions(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
     """Every eval question, plus each department's name and whether it has
     an approver (the page says "no approver set" otherwise; Step 5.5)."""
-    del user
     with get_pool().connection() as conn:
         rows = conn.execute(
             f"SELECT {_QUESTION_COLUMNS} FROM cmap.eval_question ORDER BY question"
         ).fetchall()
-        questions = _screened(conn, rows)
+        questions = _screened(conn, rows, user.employee_id)
         departments = conn.execute(
             "SELECT f.id::text, f.name, EXISTS (SELECT 1 FROM cmap.eval_approver a "
             "WHERE a.function_id = f.id AND a.is_default) "
@@ -317,7 +319,7 @@ def edit_question(
             (key,),
         ).fetchone()
         # The page never showed these, so a save must not drop them.
-        hidden = hidden_title_texts(conn, set(stored[0]) if stored else set())
+        hidden = hidden_title_texts(conn, set(stored[0]) if stored else set(), user.employee_id)
         titles += sorted(hidden - set(titles))
         row = conn.execute(
             "UPDATE cmap.eval_question SET question = %s, expected_points = %s, "
@@ -366,7 +368,7 @@ def approve_question(
         conn.commit()
         if row is None:
             raise HTTPException(status_code=404, detail="no such question")
-        return _screened(conn, [row])[0]
+        return _screened(conn, [row], user.employee_id)[0]
 
 
 @router.post("/eval/questions/{question_id}/retire")
@@ -386,7 +388,7 @@ def retire_question(
         conn.commit()
         if row is None:
             raise HTTPException(status_code=404, detail="no such question")
-        return _screened(conn, [row])[0]
+        return _screened(conn, [row], user.employee_id)[0]
 
 
 @router.delete("/eval/questions/{question_id}")
@@ -523,7 +525,7 @@ def list_runs(
             (limit + 1,),
         ).fetchall()
         if user is not None:
-            rows = _without_document_text(conn, rows)
+            rows = _without_document_text(conn, rows, user.employee_id)
         job = conn.execute(
             "SELECT state, error, created_at FROM cmap.job WHERE kind = 'evaluate' "
             "ORDER BY created_at DESC LIMIT 1"
