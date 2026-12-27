@@ -101,3 +101,19 @@ Asking twice narrows the gap and does not close it: two conversations were marke
 `Dropbox/ai/bake-offs/theoracle/2026-12-25-private-messages-twice.zip`: 10 files, SHA-256 starts `c6d53b48d4f91e75`.
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-26-private-messages-whole.zip`: 32 files, SHA-256 starts `94753148846033f9`.
+
+## Praise that opens a design remark (2026-12-27, Muse Ember 1.1 through OpenRouter)
+
+A real task comment thanked two designers by name and then suggested a change. The rule
+cut it as remarks on a coworker, so reports resting on the older version were asked about
+a plain design question. One clause was added under `performance`.
+
+| Lines | Rule before | Rule now |
+|---|---:|---:|
+| The real comment, runs that cut it | 3 of 4 | 0 of 4 |
+| 4 invented remarks on a coworker, cut in both of 2 runs | 4 | 4 |
+| 3 invented remarks on a piece of work, cut at least once | 1 | 0 |
+
+Time off: by keyword, then this rule on a sample, about 1,000 stored email threads, 50
+Teams chats and 1 ClickUp task hold a `leave` line that was never cut and will be cut
+when each is next stored.
