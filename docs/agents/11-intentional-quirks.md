@@ -99,7 +99,7 @@ The migration runner applies generated DDL plus hand-written SQL in deterministi
 Do not change because:
 Editing old generated files breaks replay expectations and production drift recovery.
 
-### The Drizzle snapshot does not match `schema.ts` — trim every generated migration
+### The Drizzle snapshot does not match `schema.ts`
 
 Code: `packages/db/src/schema.ts`, `packages/db/migrations/meta/0011_snapshot.json`, `packages/db/migrations/sql/15_employee_directory_roles.sql`, `packages/db/migrations/sql/61_departments.sql`
 
@@ -113,7 +113,7 @@ Why:
 Tables were added by hand-written SQL, and the old system was removed without a generated migration. Snapshots `0007` to `0009` were reconciled by hand for the same reason; `0008` and `0009` contain no SQL on purpose.
 
 Do not change because:
-Never commit the full output of a `generate`. Trim it to your own new objects, as `0007` was, before it is first applied or committed. After that a generated file is never changed. Committing the rest replays objects that exist, which breaks `pnpm db:migrate`, or drops tables nobody reviewed.
+Never hand-edit generated migrations, even before the first commit ([AGENTS.md §5](../../AGENTS.md#5-prime-directive-custom-code-boundary)). If the output includes changes beyond your own new objects, stop before applying or committing it. Unrelated statements can recreate existing objects and break `pnpm db:migrate`, or drop tables nobody reviewed.
 
 ### Microsoft Graph Teams transcripts arrive after the call
 
