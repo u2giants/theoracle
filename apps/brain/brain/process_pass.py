@@ -32,10 +32,13 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from psycopg.types.json import Json
@@ -1286,7 +1289,14 @@ def _read_documents(
     if not contexts:
         return []
 
-    def _ask(context: SourceContext) -> dict[str, Any] | ProcessPassError:
+    access_lock = Lock()
+
+    def _ask(target: str, context: SourceContext) -> dict[str, Any] | ProcessPassError | None:
+        # Earlier documents may have closed while the rest were loading.
+        with access_lock, get_pool().connection() as conn:
+            if not _pending_source_ids(conn, prompt_hash, target):
+                return None
+            conn.commit()
         try:
             return _call_model(context, cfg)
         except ProcessPassError as exc:
@@ -1294,10 +1304,14 @@ def _read_documents(
 
     with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=len(contexts)) as pool:
         # Helper threads keep the job's pricing tier (#891).
-        waiting = [pool.submit(copy_context().run, _ask, context) for _, context in contexts]
+        waiting = [
+            pool.submit(copy_context().run, _ask, target, context)
+            for target, context in contexts
+        ]
         answers = [
-            (target, context, future.result())
+            (target, context, answer)
             for (target, context), future in zip(contexts, waiting, strict=True)
+            if (answer := future.result()) is not None
         ]
     return sorted(answers, key=lambda answer: _refused_over_billing(answer[2]))
 
@@ -1333,12 +1347,14 @@ def run_process_pass(
     in_a_row = 0
     error: ProcessPassError | None = None
     targets, together = targets[:limit], cfg.brain_process_pass_parallel
-    answers = (
-        answer
-        for start in range(0, len(targets), together)
-        for answer in _read_documents(targets[start : start + together], prompt_hash, cfg)
-    )
-    for target, context, payload in answers:
+
+    def answers() -> Iterator[tuple[str, SourceContext, dict[str, Any] | ProcessPassError]]:
+        remaining = iter(targets)
+        # Even if every outstanding call fails, never send past the cutoff.
+        while batch := list(islice(remaining, min(together, MAX_FAILURES_IN_A_ROW - in_a_row))):
+            yield from _read_documents(batch, prompt_hash, cfg)
+
+    for target, context, payload in answers():
         if isinstance(payload, ProcessPassError):
             in_a_row, error = in_a_row + 1, payload
             if _refused_over_billing(payload):
