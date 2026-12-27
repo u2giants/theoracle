@@ -225,6 +225,62 @@ def test_a_conversation_cut_twice_is_followed_to_the_last_version(
     assert _shown(db, report)[:2] == (ORDINARY, [last]) and _waiting(db) == 0
 
 
+def _next_version(db: Any, source_id: str, change: Any) -> str:
+    """The same conversation stored again, its messages changed by ``change``."""
+    copy = _copy_of(db, source_id)
+    path = db.execute(
+        "SELECT storage_path FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()[0]
+    store = ingest.storage_mod.get_storage()
+    data = json.loads(store.download(path))
+    turns = data["turns"] if isinstance(data, dict) else data
+    turns[:] = change(turns)
+    new_path = f"synthetic/{copy}.json"
+    store.upload(new_path, json.dumps(data).encode("utf-8"), "application/json")
+    db.execute("UPDATE cmap.source SET storage_path = %s WHERE id = %s", (new_path, copy))
+    return copy
+
+
+def _added(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [*turns, {**turns[-1], "text": "Samples arrive Monday."}]
+
+
+def _lost_one(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return turns[:-1]
+
+
+@pytest.mark.parametrize(
+    ("change", "seen_by", "held"),
+    [
+        (_added, "workspace", False),  # a new comment: the older version lost no line
+        (_lost_one, "workspace", True),
+        (_added, "restricted", True),  # not everyone may read the new version
+        (None, "workspace", True),  # the older version cannot be read
+    ],
+)
+def test_only_a_version_that_lost_a_line_holds_its_reports(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], change: Any, seen_by: str, held: bool  # noqa: F811,E501
+) -> None:
+    key, _ = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    old = _current(db, key)
+    report = _report(db, old, ORDINARY, 0)
+    new = _next_version(db, old, change or _added)
+    db.execute("UPDATE cmap.source SET visibility_scope = %s WHERE id = %s", (seen_by, new))
+    if change is None:
+        db.execute("UPDATE cmap.source SET storage_path = 'synthetic/gone' WHERE id = %s", (old,))
+    retract_or_delete_source_data(db, [old], cut_by={old: new})
+    db.commit()
+    if held:
+        assert _shown(db, report)[0] != ORDINARY and _waiting(db) == 1
+    else:
+        assert _shown(db, report)[:2] == (ORDINARY, [new]) and _waiting(db) == 0
+        retract_or_delete_source_data(db, [new])  # a real withdrawal still blanks
+        db.commit()
+        assert _shown(db, report)[0] is None
+
+
 def _waits_on_a_replaced_copy(db: Any, key: str) -> tuple[str, str, str, str]:
     """A waiting report also rests on a copy that then gave way to another one (#520)."""
     report, _old, new = _stored_then_cut(db, key, ORDINARY, 0)

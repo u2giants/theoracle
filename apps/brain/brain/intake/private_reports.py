@@ -177,6 +177,22 @@ def removed_lines(conn: Any, old_ids: list[str], new_id: str) -> list[str]:
     return list(gone)
 
 
+def lost_nothing(conn: Any, cut_by: Mapping[str, str]) -> dict[str, str]:
+    """The pairs of ``cut_by`` whose newer version says every line of the older one.
+
+    A report resting on such an older version has nothing to be asked about: it
+    stays, as after a plain replacement. An unreadable version is not one.
+    """
+    same: dict[str, str] = {}
+    for old, new in cut_by.items():
+        try:
+            if not removed_lines(conn, [old], new):
+                same[old] = new
+        except Exception as exc:  # the type only: the message could quote a line
+            logger.warning("%s: a version was not compared: %s", KIND, type(exc).__name__)
+    return same
+
+
 # Written reports resting on a source closed as private and never asked about it.
 _CLOSED_SQL = (
     "SELECT c.id::text, s.id::text, s.kind, length(c.report_md) FROM cmap.community c "

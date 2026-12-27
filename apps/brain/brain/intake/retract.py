@@ -267,6 +267,8 @@ def retract_or_delete_source_data(
     ``cut_by`` (old id -> new id) names versions that gave way only to the same
     conversation with private lines cut. Reports resting on them wait, off view,
     until they are asked about those lines (``brain.intake.private_reports``).
+    One whose every line is still in the new version lost nothing: where everyone
+    may read the new one, its reports stay.
 
     ``live_threads`` (origin, thread key) are the conversations that keep other
     messages of these sources. A process step stays while one still says it.
@@ -342,18 +344,23 @@ def retract_or_delete_source_data(
     _record_replacements(conn, ids, kept)
     # #1921: no report keeps text built from a retracted source, any origin.
     from brain.intake.mail_copies import drop_reports_for_sources, keep_replaced_reports
-    from brain.intake.private_reports import hold
+    from brain.intake.private_reports import hold, lost_nothing
 
-    keep_replaced_reports(conn, kept)  # first: a refill must see the new copy
+    cut = {} if hard_delete else dict(cut_by or {})
+    # A new comment with a private line cuts the new version only: the older ones
+    # lost no line, so no report has anything to be asked about them (#1921).
+    same = _readable_replacements(conn, ids, lost_nothing(conn, cut))
+    stay = {**kept, **same}
+    keep_replaced_reports(conn, stay)  # first: a refill must see the new copy
     if hard_delete:  # erased text must not wait anywhere
         conn.execute(
             "DELETE FROM cmap.held_report "
             "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
             (ids, ids),
         )
-    elif cut_by:
-        hold(conn, cut_by)
-    drop_reports_for_sources(conn, [i for i in ids if i not in kept])
+    else:
+        hold(conn, {old: new for old, new in cut.items() if old not in same})
+    drop_reports_for_sources(conn, [i for i in ids if i not in stay])
     # Keep only the remote cleanup receipt for an attachment being read.
     conn.execute(
         "UPDATE cmap.job SET payload = payload #- '{attachment_vision_batch,results}', "
