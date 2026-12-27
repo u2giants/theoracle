@@ -8,6 +8,8 @@ summary that fails means the report cannot stand. No line is ever logged.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import uuid
@@ -97,6 +99,51 @@ def private_texts(texts: list[str], *, stored: bool = False) -> set[int] | None:
     bad = {n for n, text in enumerate(texts) if re.search(r"\w", text) and left.get(n) != text}
     # ``cut`` returns nothing at all when nothing is left, so unmarked text is in ``bad``.
     return bad | {n for n, text in enumerate(texts) if n not in bad and _pay(text)}
+
+
+STANDIN_RULE = "standin"  # in cmap.private_check: a recorded decision that passed
+
+
+def _passage_key(texts: list[str]) -> str:
+    """One passage by the rules' wording and its own lines, whatever stands beside it."""
+    asked = private_talk.questions(_turns(texts), ORIGIN)
+    words = "".join(q.sha for q in asked) + json.dumps(_PAY_OR_BILL, sort_keys=True)
+    return hashlib.sha256(words.encode("utf-8")).hexdigest()
+
+
+def passed_before(passages: list[list[str]]) -> list[bool]:
+    """Which passages passed already, from what is kept: no model is asked."""
+    keys = [_passage_key(passage) for passage in passages]
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT question_sha256 FROM cmap.private_check WHERE question_sha256 = ANY(%s)",
+            (keys,),
+        ).fetchall()
+    kept = {row[0] for row in rows}
+    return [key in kept for key in keys]
+
+
+def read_passages(passages: list[list[str]]) -> list[bool] | None:
+    """Which passages may be kept, keeping each that passes; None when not asked.
+
+    One that fails is not kept: it stays unread and is asked again.
+    """
+    bad = private_texts([text for passage in passages for text in passage])
+    if bad is None:
+        return None
+    answers, start = [], 0
+    for passage in passages:
+        answers.append(not bad.intersection(range(start, start + len(passage))))
+        start += len(passage)
+    with get_pool().connection() as conn:
+        for passage, ok in zip(passages, answers, strict=True):
+            if ok:
+                conn.execute(
+                    "INSERT INTO cmap.private_check (question_sha256, rule, marks) "
+                    "VALUES (%s, %s, '{}'::jsonb) ON CONFLICT DO NOTHING",
+                    (_passage_key(passage), STANDIN_RULE),
+                )
+    return answers
 
 
 class CheckUnavailableError(RuntimeError):
