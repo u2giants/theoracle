@@ -1101,20 +1101,6 @@ def _in_full(cites: list[dict[str, Any]], passage_of: dict[str, str]) -> list[di
     ]
 
 
-def _check_passage_and_quote(
-    wave: list[tuple[int, str, list[str]]],
-    quotes: dict[int, list[str]],
-    settings: Settings,
-) -> tuple[dict[int, str | None], int]:
-    """A passage can suggest a recovery, but the citation must support it on its own."""
-    verdicts, tokens = _check_wave(wave, settings)
-    confirmed, used = _check_wave(
-        [(i, text, quotes[i]) for i, text, _ in wave if verdicts.get(i) == "supported"],
-        settings,
-    )
-    return confirmed, tokens + used
-
-
 def _supported_in_full(
     items: dict[int, tuple[str, list[dict[str, Any]]]],
     passage_of: dict[str, str],
@@ -1126,8 +1112,7 @@ def _supported_in_full(
         for key, (text, cites) in items.items()
         if (full := _in_full(cites, passage_of)) != cites
     ]
-    quotes = {key: [_with_source(cite) for cite in cites] for key, (_, cites) in items.items()}
-    verdicts, tokens = _check_passage_and_quote(wave, quotes, settings)
+    verdicts, tokens = _check_wave(wave, settings)
     return {key: verdict for key, verdict in verdicts.items() if verdict == "supported"}, tokens
 
 
@@ -1339,8 +1324,8 @@ def _check_and_rewrite(
 
     ``passages`` holds, for the check and for the rewrite, the whole passages
     behind a sentence's quotes. A rewrite often loses a limit only because the
-    quote is too short: the passage can suggest keeping it or rewriting it
-    again, subject to confirmation against the cited quotes (#520).
+    quote is too short: then the passage decides whether the sentence itself is
+    right, else a rewrite from the passage gets one more chance (#520).
     """
     quotes_by_index = {index: quotes for index, _sentence, quotes in planned}
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
@@ -1453,7 +1438,7 @@ def _check_and_rewrite(
                     adopted[index] = _fit_rewrite(sentence_by_index[index], rewritten)
         looks = {i: passages[i] for i in wider if passages and i in passages}
         whole = [(i, sentence_by_index[i], looks[i][0]) for i in looks if i not in copied]
-        more, more_tokens = _check_passage_and_quote(whole, quotes_by_index, settings)
+        more, more_tokens = _check_wave(whole, settings)
         tokens += more_tokens
         right = {i: sentence_by_index[i] for i, verdict in more.items() if verdict == "supported"}
         adopted.update(right)
@@ -1466,9 +1451,9 @@ def _check_and_rewrite(
         whole = [
             (i, text, looks[i][0])
             for i, text in again.items()
-            if text is not None and worth_rechecking(i, verdicts.get(i), text, quotes_by_index[i])
+            if text is not None and worth_rechecking(i, verdicts.get(i), text, looks[i][0])
         ]
-        more, more_tokens = _check_passage_and_quote(whole, quotes_by_index, settings)
+        more, more_tokens = _check_wave(whole, settings)
         tokens += more_tokens
         reworded = {
             i: _fit_rewrite(sentence_by_index[i], text)
@@ -1550,7 +1535,7 @@ def _verify_support_inner(
         planned + extra, rewrite_from, copied, calc_ok | set(beside), withheld, shown, settings,
         passages,
     )
-    # A quote that holds only part of such a sentence: check the passage and confirm against the quote.
+    # A quote that holds only part of such a sentence: the whole passage decides.
     half = {
         key: (text, [citations[n - 1] for n in found])
         for key, (_index, text, found) in beside.items()
