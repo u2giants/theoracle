@@ -158,9 +158,15 @@ _COPIES = (
 # above reads both passage tables whole, about 250 MB, however few documents are
 # asked about; from the documents it reads their passages only (#1920). Past this
 # many passages the look-ups cost more than the two tables, so those keep it.
+#
+# Each chunk looks up its own row, and the wording forces that: a lateral with
+# OFFSET 0 cannot be flattened into a join. As a plain join the planner's row
+# estimate decided, and it matched 250 chunks against the whole 110 MB key index,
+# 6 s cold.
 _COPIES_OF = (
     "(SELECT p.chunk_id AS id, p.source_id, p.key FROM cmap.chunk k "
-    "JOIN cmap.chunk_passage p ON p.chunk_id = k.id "
+    "CROSS JOIN LATERAL (SELECT chunk_id, source_id, key FROM cmap.chunk_passage "
+    "WHERE chunk_id = k.id OFFSET 0) p "
     "WHERE k.source_id = ANY(%s::uuid[])) c "
     "JOIN cmap.source s ON s.id = c.source_id WHERE s.ingest_tier != 'rag_only'"
 )
