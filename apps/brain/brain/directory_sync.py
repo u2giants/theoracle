@@ -339,11 +339,16 @@ def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
         counts.update(seed_directory_entities(conn, rows))
         # #768 Step 3.1: the directory is role lifting's primary source, so
         # re-lift right after it changes (also runs at the end of resolve).
-        from brain.resolve.roles import lift_person_roles
+        from brain.resolve.roles import lift_done, lift_due, lift_person_roles
 
-        lifted = lift_person_roles(conn)
-        counts["roles_lifted"] = lifted["inserted"] + lifted["changed"]
+        stamp = lift_due(conn)
+        counts["roles_lifted"] = 0
+        if stamp is not None:
+            lifted = lift_person_roles(conn)
+            counts["roles_lifted"] = lifted["inserted"] + lifted["changed"]
         conn.commit()
+        if stamp is not None:
+            lift_done(stamp)
     result.update(counts)
     return result
 
