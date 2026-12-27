@@ -666,6 +666,43 @@ def test_only_a_statement_about_it_can_disagree() -> None:
     ]
 
 
+def test_a_rule_printed_under_many_emails_is_stored_once(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#520: steps without a Step entity were added again by every email."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
+    get_settings.cache_clear()
+    names = ["Weigh the carton", "Sign for the carton"]
+    ids = _seed_flow_source(db, "one", "Carton dispatch", names)["entity_ids"]
+    _seed_flow_source(db, "two", "Carton dispatch", names, ids)
+    db.commit()
+
+    def builder(entities: list[dict], evidence: list[dict], prompt: str) -> dict[str, Any]:
+        return {
+            "about": "way_of_working", "title": "Carton dispatch", "trigger": "", "outcome": "",
+            "process_key": next(i["key"] for i in entities if i["type"] == "Process"),
+            "steps": [
+                _grounded_step({"key": ""}, evidence, n, output=words)
+                for n, words in enumerate(("weighed", "signed for"), start=1)
+            ],
+        }
+
+    fake_process_pass(monkeypatch, builder)
+
+    def stored() -> list[tuple[str, int]]:
+        rows = db.execute(
+            "SELECT output, cardinality(evidence_relation_ids) FROM cmap.flow_step ORDER BY 1"
+        ).fetchall()
+        db.commit()
+        return [(str(output), int(proofs)) for output, proofs in rows]
+
+    sources = dict(db.execute("SELECT title, id::text FROM cmap.source").fetchall())
+    db.commit()
+    for tag in ("one", "two"):
+        handle_process_pass({"payload": {"source_id": sources[f"flows {tag}"]}})
+    assert stored() == [("signed for", 2), ("weighed", 2)]
+
+
 # ----------------------------------------- contradiction FK guard (#752)
 
 
