@@ -176,6 +176,20 @@ def set_numbers_aside(mentions: list[tuple[str, str, str, str | None]]) -> set[s
     return unclear
 
 
+# mention_waiting_short_number_idx holds exactly these numbers: change both or neither.
+_TOLD_SQL = (
+    "SELECT m.id::text, m.entity_type, m.surface_name, m.description "
+    "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+    "JOIN cmap.source s ON s.id = c.source_id "
+    f"WHERE {MENTION_WAITS} AND {SOURCE_OPEN} AND m.entity_type = ANY(%s) "
+    "AND m.normalized_name ~ '^[0-9]{1,4}$' "
+    "AND (EXISTS (SELECT 1 FROM cmap.relation r WHERE r.from_mention_id = m.id "
+    "AND r.observed_at > m.waits_since - interval '1 hour') "
+    "OR EXISTS (SELECT 1 FROM cmap.relation r WHERE r.to_mention_id = m.id "
+    "AND r.observed_at > m.waits_since - interval '1 hour'))"
+)
+
+
 def release_told_numbers() -> int:
     """Make waiting numbers due again when a later fact says what they are.
 
@@ -186,15 +200,7 @@ def release_told_numbers() -> int:
     with get_pool().connection() as conn:
         # The hour covers a fact whose transaction was open while the number was set aside.
         rows = conn.execute(
-            "SELECT m.id::text, m.entity_type, m.surface_name, m.description "
-            "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-            "JOIN cmap.source s ON s.id = c.source_id "
-            f"WHERE {MENTION_WAITS} AND {SOURCE_OPEN} AND m.entity_type = ANY(%s) "
-            "AND m.normalized_name ~ '^[0-9]{1,4}$' "
-            "AND (EXISTS (SELECT 1 FROM cmap.relation r WHERE r.from_mention_id = m.id "
-            "AND r.observed_at > m.waits_since - interval '1 hour') "
-            "OR EXISTS (SELECT 1 FROM cmap.relation r WHERE r.to_mention_id = m.id "
-            "AND r.observed_at > m.waits_since - interval '1 hour'))",
+            _TOLD_SQL,
             (list(NUMBER_TYPES),),
         ).fetchall()
     mentions = [(row[0], row[1], row[2], row[3]) for row in rows]
