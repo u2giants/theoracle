@@ -1092,6 +1092,18 @@ def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tupl
     return tuple(withheld), tuple(map(folded, shown))
 
 
+def _passage_texts(citations: list[dict[str, Any]]) -> dict[str, str]:
+    """The whole passage behind each citation that quotes one."""
+    ids = {str(cite["chunk_id"]) for cite in citations if cite.get("chunk_id")}
+    if not ids:
+        return {}
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT id::text, text FROM cmap.chunk WHERE id = ANY(%s::uuid[])", (sorted(ids),)
+        ).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
 NOT_VERIFIED = "I couldn't verify an answer. Ask your manager who can confirm it."
 PARTLY_VERIFIED = (
     "I couldn't verify a complete answer. Ask your manager who can confirm "
@@ -1273,6 +1285,7 @@ def _check_and_rewrite(
     withheld: Texts,
     shown: Texts,
     settings: Settings,
+    passages: dict[int, tuple[list[str], list[str]]] | None = None,
 ) -> tuple[
     dict[int, str | None], dict[int, str], int, list[int], list[tuple[int, str, list[str]]]
 ]:
@@ -1281,6 +1294,11 @@ def _check_and_rewrite(
     Returns the first verdicts, the adopted rewrites, the tokens used, the
     sentences sent to rewrite and the rewrites sent to a second check.
     ``rewrite_from`` is the evidence as the rewrite step may see it.
+
+    ``passages`` holds, for the check and for the rewrite, the whole passages
+    behind a sentence's quotes. A rewrite often loses a limit only because the
+    quote is too short: then the passage decides whether the sentence itself is
+    right, else a rewrite from the passage gets one more chance (#520).
     """
     quotes_by_index = {index: quotes for index, _sentence, quotes in planned}
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
@@ -1288,7 +1306,9 @@ def _check_and_rewrite(
     def needs_rewrite(index: int, verdict: str | None) -> bool:
         return (verdict in ("partly", "not") or index in copied) and index not in calc_ok
 
-    def worth_rechecking(index: int, verdict: str | None, rewritten: str | None) -> bool:
+    def worth_rechecking(
+        index: int, verdict: str | None, rewritten: str | None, quotes: list[str]
+    ) -> bool:
         original = sentence_by_index[index]
         if rewritten is None:
             return False
@@ -1296,7 +1316,7 @@ def _check_and_rewrite(
             return False
         if _copied(rewritten, withheld, shown):
             return False
-        if _loses_a_limit(original, rewritten, quotes_by_index[index], verdict == "supported"):
+        if _loses_a_limit(original, rewritten, quotes, verdict == "supported"):
             return False
         if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
             return False
@@ -1320,7 +1340,7 @@ def _check_and_rewrite(
         if answer[0] is None and _time_left() <= 0:
             return
         early_rewrites[index] = answer
-        if worth_rechecking(index, verdict, answer[0]):
+        if worth_rechecking(index, verdict, answer[0], quotes):
             again = _support_verdict(answer[0], quotes, settings)
             if again[0] is not None or _time_left() > 0:
                 early_rechecks[index] = again
@@ -1364,14 +1384,18 @@ def _check_and_rewrite(
         rechecks = [
             (index, rewrites[index], quotes_by_index[index])
             for index in failed
-            if worth_rechecking(index, verdicts.get(index), rewrites.get(index))
+            if worth_rechecking(
+                index, verdicts.get(index), rewrites.get(index), quotes_by_index[index]
+            )
         ]
-        wider = sum(
-            _loses_a_limit(sentence_by_index[i], text, quotes_by_index[i], verdicts.get(i) == "supported")
+        wider = [
+            i
             for i, text in rewrites.items()
             if text is not None
-        )
-        logger.info("rewrites: made=%d lost_a_limit=%d", len(rewrites), wider)
+            and _loses_a_limit(
+                sentence_by_index[i], text, quotes_by_index[i], verdicts.get(i) == "supported"
+            )
+        ]
         if rechecks:
             recheck_verdicts = {
                 i: early_rechecks[i][0] for i, *_ in rechecks if i in early_rechecks
@@ -1385,6 +1409,35 @@ def _check_and_rewrite(
             for index, rewritten, _quotes in rechecks:
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = _fit_rewrite(sentence_by_index[index], rewritten)
+        looks = {i: passages[i] for i in wider if passages and i in passages}
+        whole = [(i, sentence_by_index[i], looks[i][0]) for i in looks if i not in copied]
+        more, more_tokens = _check_wave(whole, settings)
+        tokens += more_tokens
+        right = {i: sentence_by_index[i] for i, verdict in more.items() if verdict == "supported"}
+        adopted.update(right)
+        again, more_tokens = _check_wave(
+            [(i, sentence_by_index[i], look[1]) for i, look in looks.items() if i not in right],
+            settings,
+            rewrite=True,
+        )
+        tokens += more_tokens
+        whole = [
+            (i, text, looks[i][0])
+            for i, text in again.items()
+            if text is not None and worth_rechecking(i, verdicts.get(i), text, looks[i][0])
+        ]
+        more, more_tokens = _check_wave(whole, settings)
+        tokens += more_tokens
+        reworded = {
+            i: _fit_rewrite(sentence_by_index[i], text)
+            for i, text, _quotes in whole
+            if more.get(i) == "supported"
+        }
+        adopted.update(reworded)
+        logger.info(
+            "rewrites: made=%d lost_a_limit=%d right_by_passage=%d reworded_from_passage=%d",
+            len(rewrites), len(wider), len(right), len(reworded),
+        )
     return verdicts, adopted, tokens, failed, rechecks
 
 
@@ -1410,6 +1463,17 @@ def _verify_support_inner(
     quotes_of: dict[int, list[str]] = {}
     numbers: dict[int, list[int]] = {}
     rewrite_from: dict[int, list[str]] = {}
+    passage_of = _passage_texts(citations)
+    passages: dict[int, tuple[list[str], list[str]]] = {}
+
+    def for_rewrite(cites: list[dict[str, Any]]) -> list[str]:
+        return [
+            _with_source(
+                cite, titled=str(cite.get("source_id")) in open_sources, authority=False
+            )
+            for cite in cites
+        ]
+
     for index, (sentence, _separator) in enumerate(slices):
         if not _has_factual_content(sentence) or index in calc_failed:
             continue
@@ -1424,12 +1488,13 @@ def _verify_support_inner(
         planned.append((index, sentence, [_with_source(cite) for cite in cited]))
         quotes_of[index] = [str(cite["quote"]) for cite in cited]
         numbers[index] = list(dict.fromkeys(found))
-        rewrite_from[index] = [
-            _with_source(
-                cite, titled=str(cite.get("source_id")) in open_sources, authority=False
-            )
+        rewrite_from[index] = for_rewrite(cited)
+        full = [
+            {**cite, "quote": passage_of.get(str(cite.get("chunk_id")), cite["quote"])}
             for cite in cited
         ]
+        if full != cited:
+            passages[index] = ([_with_source(cite) for cite in full], for_rewrite(full))
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
     # They share the wave of the other checks, and never push it over its cap.
     room = max(0, min(SUPPORT_BESIDE_MAX, SUPPORT_PARALLEL_MAX - len(planned)))
@@ -1443,7 +1508,8 @@ def _verify_support_inner(
     ]
     # Like a verified calculation, one of these is never reworded.
     verdicts, adopted, tokens, failed, rechecks = _check_and_rewrite(
-        planned + extra, rewrite_from, copied, calc_ok | set(beside), withheld, shown, settings
+        planned + extra, rewrite_from, copied, calc_ok | set(beside), withheld, shown, settings,
+        passages,
     )
     found_beside: dict[int, str] = {}
     for key, (index, text, found) in beside.items():
