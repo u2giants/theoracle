@@ -39,7 +39,7 @@ jobs:
   review:
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'
-    uses: popcre/ai-devops/.github/workflows/ai-review.yml@main
+    uses: popcre/ai-devops/.github/workflows/ai-review.yml@ci-stable
     with:
       runner_labels: '["self-hosted", "edge-dev4"]'
     permissions:
