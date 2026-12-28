@@ -27,7 +27,7 @@ from brain.intake.held_copies import (
     _rebuild_soon,
 )
 from brain.intake.ingest import _items
-from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
+from brain.intake.passwords import PASSWORD_REMOVED, _without, strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
 from brain.intake.screen import screen
@@ -100,7 +100,10 @@ def _checked(
         mine |= {"body_text": text, "raw": new_raw}
         removed = strip_passwords(rows, conn)
         conn.commit()
-    if any(secret in str((stored, raw)) for secret in removed.secrets):
+    plain = [word for word, _ in removed.plain_words]
+    if any(secret in str((stored, raw)) for secret in removed.secrets) or (
+        plain and _without([stored, raw], plain) != [stored, raw]
+    ):
         return "takes_more_out"  # a value that is still there today
     return "no_answer" if removed.guessed else (mine["body_text"], mine["raw"])
 

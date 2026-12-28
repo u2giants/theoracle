@@ -722,8 +722,11 @@ def _lost_its_text(conn: Any, source_id: str, data: bytes) -> bool:
     the conversation has that hash again (#520).
     """
     row = conn.execute(
-        "SELECT storage_path FROM cmap.source s WHERE id = %s AND EXISTS (SELECT 1 "
-        "FROM cmap.chunk c WHERE c.source_id = s.id AND strpos(c.text, %s) > 0)",
+        # Cleaning can change the file before any passages have been made.
+        "SELECT storage_path FROM cmap.source s WHERE id = %s AND ("
+        "NOT EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id) "
+        "OR EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
+        "AND strpos(c.text, %s) > 0))",
         (source_id, PASSWORD_REMOVED),
     ).fetchone()
     if row is None:
