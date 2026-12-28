@@ -308,6 +308,7 @@ def test_no_stop_is_left_alone(monkeypatch: pytest.MonkeyPatch, draft: str) -> N
     ("original", "rewritten", "fitted"),
     [
         ("- Billing is per line. [1]", "Lines are billed apart. [1]", "- Lines are billed apart. [1]"),
+        ("- Shipping deadline. [1]", "Ship by May 15. [1]", "- Ship by May 15. [1]"),
         ("3. Billing. [1]", "3. Lines are billed. [1]", "3. Lines are billed. [1]"),
         ("3. Billing. [1]", "1. Lines are billed. [1]", "3. Lines are billed. [1]"),
         ("Billing. [1]", "Lines are billed. [1]", "Lines are billed. [1]"),

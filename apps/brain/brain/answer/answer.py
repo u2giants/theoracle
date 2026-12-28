@@ -1271,7 +1271,9 @@ def _fit_rewrite(original: str, rewritten: str) -> str:
     rewritten = re.sub(r"\s*[;,:]((?:\s*\[\d+\])+)\.?\s*$", r".\1", rewritten)
     marker = _LIST_PREFIX.match(original)
     if marker:
-        rewritten = marker[0] + _LIST_PREFIX.sub("", rewritten, count=1).lstrip()
+        if prefix := _LIST_PREFIX.match(rewritten):
+            rewritten = rewritten[prefix.end() :]
+        rewritten = marker[0] + rewritten.lstrip()
     return rewritten
 
 
