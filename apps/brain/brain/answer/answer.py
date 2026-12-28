@@ -696,7 +696,9 @@ _ABOUT_MATERIAL = re.compile(
 _LIMITS = tuple(
     (re.compile(rf"\b(?:{said})\b", re.I), re.compile(rf"\b(?:{kept})\b", re.I))
     for said, kept in (
-        (r"if|when(?:ever)?|once|provided that|as long as",
+        (r"if|when(?:ever)?|provided that|as long as",
+         r"if|unless|provided|when(?:ever)?|once|as long as"),
+        (r"once",
          r"if|unless|provided|when\w*|once|as long as|after|following|upon"),
         (r"unless|except(?:ions?)?|excluding|(?:aside|apart) from|other than",
          r"unless|except\w*|exclud\w*|(?:aside|apart) from|other than|only|solely|alone|without|until|if"),
@@ -717,7 +719,7 @@ _SPEAKER = re.compile(
     rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
 )
 _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
-_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?(?:(?:\*\*[^*]+\*\*:?|[A-Z][\w -]{1,30}:)\s*)?")
+_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?")
 
 
 def _loses_a_limit(
@@ -733,7 +735,7 @@ def _loses_a_limit(
     A ``supported`` sentence is rewritten only for its wording: its quotes hold all
     it says, so the second check misses nothing, and only a lost "proposed" counts.
     """
-    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1)
+    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1).replace("**", "")
     after = _MARKER.sub("", rewritten)
     if _PROPOSED.search(original) and not _PROPOSED.search(after):
         return True
@@ -744,8 +746,19 @@ def _loses_a_limit(
     speaker = _SPEAKER.search(before)
     if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
         return True
-    # A closing contrast ("not the whole order") only stresses what was said.
-    before = re.sub(r",(?: and)? (?:not|rather than)\b[^,;]*$", "", before.rstrip())
+    # Per-unit wording already rules out doing the whole lot at once.
+    before = re.sub(
+        r"(\bper \w+), not the whole \w+ at once[.!]?\s*$", r"\1", before, flags=re.I
+    )
+    # Check a closing exclusion separately so "except" can stand for "not" here.
+    contrast = re.search(r",(?: and)? (?:not|rather than)\b(?=[^,;]*$)", before, re.I)
+    if contrast:
+        if not re.search(
+            r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
+            f"{after}\n{seen}", re.I,
+        ):
+            return True
+        before = before[:contrast.start()] + "," + before[contrast.end():]
     if any(
         said.search(before) and not kept.search(after) and not kept.search(seen)
         for said, kept in _LIMITS
@@ -763,7 +776,7 @@ def _loses_a_limit(
     first = re.match(r"[A-Z]\w+", before)
     if first and re.search(rf"[\w:]\s{first[0]}\b", f"{titles}\n{seen}"):
         names.append(first[0])
-    known = f"{after}\n{seen}".casefold()
+    known = set(re.findall(r"\w+", f"{after}\n{seen}".casefold()))
     return any(
         words and not any(word in known for word in words)
         for name in names
