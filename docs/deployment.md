@@ -196,6 +196,12 @@ None of these deploys:
 
 There is no checked-in workflow for DB migrations.
 
+Brain CI retires fixes whose source changes through the advisory stale-fixes job on same-repository pull request runs outside Dependabot and on merge-group runs. It runs the trusted ai-devops main script independently of the required brain tests. The scheduled review-fixer sweep handles fixes whose source has merged.
+
+Evidence: apps/brain/tests/test_review_fixer_workflows.py
+
+<!-- kb-decision {"id":"oracle.oracle-stale-review-fix-cleanup-oracle-stale-review-fix-cleanup","kind":"incident","scope":"oracle-stale-review-fix-cleanup","authority":"application","date":"2026-12-28","status":"settled","source":"docs/deployment.md#ci-workflows-that-currently-exist","terms":["stale-fixes","review-fixer","Brain CI"],"bindings":[],"includes":["Brain CI retires fixes whose source changes through the advisory stale-fixes job on same-repository pull request runs outside Dependabot and on merge-group runs. It runs the trusted ai-devops main script independently of the required brain tests. The scheduled review-fixer sweep handles fixes whose source has merged."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
 ## Environment management
 
 Runtime env vars currently live in:
