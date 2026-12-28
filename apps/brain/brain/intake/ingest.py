@@ -780,16 +780,23 @@ def _link_version(
     """Record that ``source_id`` took the place of the conversation's version before it.
 
     Also when it was stored earlier: without the link nothing leads to the version
-    before it any more, and it stays open (#520). A version that is current again
-    is superseded by none of the later ones.
+    before it any more, and it stays open (#520). On a return to an earlier version,
+    break only the paths back to it from the outgoing version. Other conversations
+    may still need their links to the same text.
     """
     if old_source is None or str(old_source) == source_id:
         return
     if stored_before:
         conn.execute(
-            "DELETE FROM cmap.source_version "
-            "WHERE supersedes_source_id = %s AND origin = 'intake_update'",
-            (source_id,),
+            "WITH RECURSIVE history(id) AS ("
+            "  SELECT %s::uuid UNION "
+            "  SELECT v.supersedes_source_id FROM cmap.source_version v "
+            "  JOIN history h ON v.source_id = h.id "
+            "  WHERE v.origin = 'intake_update' AND v.supersedes_source_id <> %s"
+            ") DELETE FROM cmap.source_version "
+            "WHERE supersedes_source_id = %s AND origin = 'intake_update' "
+            "AND source_id IN (SELECT id FROM history)",
+            (old_source, source_id, source_id),
         )
     conn.execute(
         "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
