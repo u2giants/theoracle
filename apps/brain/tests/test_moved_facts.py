@@ -6,10 +6,12 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from conftest import fake_embeddings
 
 from brain.intake import old_copies
 from brain.intake.moved_facts import NOTE
 from brain.intake.retract import retract_or_delete_source_data
+from brain.reembed import handle_reembed
 
 RULE = "Use only the round head on the small clock."
 CODE = "Item AB12 has quote number 7731."
@@ -121,7 +123,9 @@ def test_a_fact_with_no_single_passage_keeps_the_copy(db: Any, pair: Any) -> Non
     assert kept.fetchone()[0]
 
 
-def test_a_withdrawal_can_be_undone(db: Any, pair: Any) -> None:
+def test_a_withdrawal_can_be_undone(
+    db: Any, pair: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     old, new, withdraw = pair
     _fact(db, old, ("ab12", "7731"), CODE)
     _fact(db, old, ("ab12", "round head"), CODE)
@@ -143,7 +147,23 @@ def test_a_withdrawal_can_be_undone(db: Any, pair: Any) -> None:
         "WHERE id = %s",
         (NOTE, old),
     )
-    assert row.fetchone() == (None, None, "queued", False)
+    assert row.fetchone() == (None, None, "read", False)
+    # Finish the restoration job. No fresh extraction has to rediscover either fact.
+    jobs = db.execute(
+        "SELECT id, kind, payload FROM cmap.job WHERE payload->>'source_id' = %s",
+        (old,),
+    ).fetchall()
+    assert [job[1] for job in jobs] == ["reembed"]
+    db.commit()
+    calls = fake_embeddings(monkeypatch)
+    handle_reembed({"id": jobs[0][0], "payload": jobs[0][2]})
+    assert calls == [[f"{RULE} {CODE}"]]
+    assert _facts(db, old) == [("ab12", "7731", CODE, 0), ("ab12", "round head", CODE, 0)]
+    assert db.execute(
+        "SELECT count(*) FROM cmap.chunk c JOIN cmap.relation r ON r.chunk_id = c.id "
+        "WHERE c.source_id = %s AND c.embedding IS NOT NULL AND r.retracted_at IS NULL",
+        (old,),
+    ).fetchone()[0] == 2
     assert old_copies.bring_back(db, old) == "not_withdrawn"
 
 
