@@ -9,6 +9,7 @@ out. Changes nothing unless told to; the report holds ids and fixed words only.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -27,7 +28,13 @@ from brain.intake.held_copies import (
     _rebuild_soon,
 )
 from brain.intake.ingest import _items
-from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
+from brain.intake.passwords import (
+    PASSWORD_REMOVED,
+    _goes,
+    _is_known_number,
+    _text,
+    strip_passwords,
+)
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
 from brain.intake.screen import screen
@@ -80,6 +87,32 @@ def _matching_copy(
     return None, found or {"no_copy"}
 
 
+def _restore_numbers(stored: str, checked: str, near: str) -> str | None:
+    """Fill only existing marks. Keep the stored links, even when tracking URLs differ."""
+    if PASSWORD_REMOVED not in stored:
+        return stored
+    links = re.compile(r'https?://[^\s<>"]+', re.I)
+    parts = links.sub("<link>", stored).split(PASSWORD_REMOVED)
+    if len(parts) != stored.count(PASSWORD_REMOVED) + 1:
+        return None  # a mark inside a link
+    slot = rf"({re.escape(PASSWORD_REMOVED)}|\S{{4,200}}?)"
+    whole = links.sub("<link>", checked)
+    match = re.fullmatch(slot.join(map(re.escape, parts)), whole)
+    if not match:
+        return None
+    near = near.replace(PASSWORD_REMOVED, "")
+    for i, value in enumerate(match.groups(), 1):
+        if value == PASSWORD_REMOVED:
+            continue
+        start = whole.rfind("\n", 0, match.start(i)) + 1
+        line = whole[start:].partition("\n")[0]
+        before = whole[:start].rstrip().rpartition("\n")[2].strip()
+        if not _is_known_number(value, line, before) or _goes(value, line, before, near, alone=False):
+            return None
+    values = iter(match.groups())
+    return re.sub(re.escape(PASSWORD_REMOVED), lambda _: next(values), stored)
+
+
 def _checked(
     pool: Any, item_id: str, key: str, message: dict[str, Any], stored: str,
     raw: dict[str, Any],
@@ -98,11 +131,29 @@ def _checked(
         if mine is None:
             return "not_used"
         mine |= {"body_text": text, "raw": new_raw}
+        index = rows.index(mine)
+        near = "\n".join(_text(row) for row in rows[max(0, index - 1) : index + 1])
         removed = strip_passwords(rows, conn)
         conn.commit()
     if any(secret in str((stored, raw)) for secret in removed.secrets):
         return "takes_more_out"  # a value that is still there today
-    return "no_answer" if removed.guessed else (mine["body_text"], mine["raw"])
+    if removed.guessed:
+        return "no_answer"
+    restored = _restore_numbers(stored, mine["body_text"], near)
+    if restored is None:
+        return "unknown_number"
+    # Never import a history or other fields that the stored message didn't have.
+    result = raw.copy()
+    for field in ("uniqueBody", "body"):
+        original = (raw.get(field) or {}).get("content")
+        if original is None:
+            continue
+        checked = (mine["raw"].get(field) or {}).get("content") or ""
+        content = _restore_numbers(original, checked, near)
+        if content is None:
+            return "unknown_number"
+        result[field] = raw[field] | {"content": content}
+    return restored, result
 
 
 def put_numbers_back(

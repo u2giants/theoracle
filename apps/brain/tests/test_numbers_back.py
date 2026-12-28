@@ -14,7 +14,8 @@ from tests.test_held_copies import privacy_checks as privacy_checks
 from tests.test_intake_screen import T0
 
 CUT = f"{PASSWORD_REMOVED} <https://t1.co/a>"
-WHOLE = "zebra <https://t1.co/z>"  # what the mailbox answers
+ITEM = "QQQ2XYZQRS01"
+WHOLE = CUT.replace(PASSWORD_REMOVED, ITEM)
 
 
 def _cut(db: Any, name: str, box: str, text: str = CUT) -> str:
@@ -35,6 +36,7 @@ def _text(db: Any, item: str) -> str:
 
 
 def test_only_the_named_email_gets_its_number_back(db: Any, boxes: dict[str, Any]) -> None:
+    boxes["word"] = ITEM
     item, other = _cut(db, "one", "a"), _cut(db, "two", "a")
     ingest.ingest_thread(db, "email", "one", "t", T0)
     db.commit()
@@ -54,6 +56,7 @@ def test_only_the_named_email_gets_its_number_back(db: Any, boxes: dict[str, Any
 @pytest.mark.parametrize(
     ("box", "text", "why"),
     [
+        ("a", CUT, "unknown_number"),
         ("words", CUT, "text:"),
         ("trash", CUT, "deleted_by_someone"),
         ("gone", CUT, "unreadable"),
@@ -114,6 +117,7 @@ def test_a_number_is_back_in_the_conversation_too(
         db.commit()
         return outcome, source
 
+    boxes["word"] = ITEM
     item = _cut(db, "m", "a", WHOLE)
     first = ingested()[1]
     db.execute(
@@ -121,12 +125,12 @@ def test_a_number_is_back_in_the_conversation_too(
         "VALUES (%s, 0, '{}'::jsonb, %s, 5)",
         (first, WHOLE),
     )
-    ingest._clean_versions(db, "email", "m", Removed(1, False, ("zebra",)))
-    assert "zebra" not in storage.objects[f"cmap/{first}/thread.json"].decode()
+    ingest._clean_versions(db, "email", "m", Removed(1, False, (ITEM,)))
+    assert ITEM not in storage.objects[f"cmap/{first}/thread.json"].decode()
     db.execute(
         "UPDATE cmap.intake_item SET body_text = %s, "
-        "raw = replace(raw::text, 'zebra', %s)::jsonb WHERE id = %s",
-        (CUT, PASSWORD_REMOVED, item),
+        "raw = replace(raw::text, %s, %s)::jsonb WHERE id = %s",
+        (CUT, ITEM, PASSWORD_REMOVED, item),
     )
     assert ingested()[0] == "versioned"
 
@@ -135,7 +139,7 @@ def test_a_number_is_back_in_the_conversation_too(
     outcome, back = ingested()
     assert outcome == "versioned" and back != first
     stored = storage.objects[f"cmap/{back}/thread.json"].decode()
-    assert "zebra" in stored and f'"reassembled_from": "{first}"' in stored
+    assert ITEM in stored and f'"reassembled_from": "{first}"' in stored
     assert ingested() == ("unchanged", back)
 
 

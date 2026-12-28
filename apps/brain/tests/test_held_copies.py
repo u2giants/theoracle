@@ -164,6 +164,9 @@ def boxes(
             full = "zebra <https://t9.co/z> history"
         if "plain" in path:
             full = text
+        if "word" in world:
+            text = text.replace("zebra", world["word"])
+            full = full.replace("zebra", world["word"])
         who = "Priya.new@example.test" if "renamed" in path else "PRIYA@example.test"
         mark = "2" if "secretly" in path else "0"
         return httpx.Response(
