@@ -672,16 +672,17 @@ def test_a_line_is_named_with_both_quotes_really_there(
         ("Dev is out until Monday", "."),
         ("Dev is on leave", "Dev is away until next week"),  # invented
         ("Dev is out until Monday", "Dev is on holiday"),  # invented
+        ("Dev is out until Monday", "Dev is away until next month"),  # one word miscopied
         ("back on 3-14", "Dev is away until next week"),  # from another removed line
         ("Dev is out until Monday", "Licensor notes are still awaited"),  # another report line
         (["Dev is out"], "Dev is away until next week"),
     ],
 )
-def test_a_line_stays_when_a_quote_is_missing_or_not_in_its_text(
+def test_check_is_inconclusive_when_a_quote_is_missing_or_not_in_its_text(
     monkeypatch: pytest.MonkeyPatch, private: Any, repeats: Any
 ) -> None:
     quotes = {k: v for k, v in {"private": private, "repeats": repeats}.items() if v is not None}
-    assert _reply(monkeypatch, **quotes) == []
+    assert _reply(monkeypatch, **quotes) is None
 
 
 def test_marks_of_emphasis_do_not_spoil_a_quote() -> None:
@@ -689,15 +690,19 @@ def test_marks_of_emphasis_do_not_spoil_a_quote() -> None:
     assert not private_reports._quoted("**", "anything")
 
 
-def test_a_report_named_without_quotes_comes_back_whole(
+def test_miscopied_absence_keeps_the_report_hidden(
     db: Any, asked: list[str], chat: tuple[str, list[bytes]], monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
     def chat_(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
-        return _named(messages[0]["content"], lambda _line: True, repeats="not in the report")
+        return _named(
+            messages[0]["content"],
+            lambda line: "Pat is away" in line,
+            repeats="Pat is away for two weeks.",
+        )
 
     monkeypatch.setattr(private_reports, "stage_chat", chat_)
     key, _ = chat
-    report, _old, _new = _stored_then_cut(db, key, ORDINARY, 0)
+    report, _old, _new = _stored_then_cut(db, key, RETOLD, 0)
     _run(db)
-    assert _shown(db, report)[0] == ORDINARY
+    assert _shown(db, report)[0] is None
     assert _waiting(db) == 0
