@@ -433,7 +433,9 @@ def test_a_build_stores_no_report_the_private_talk_check_refuses(
     ).fetchone() == (0,)
 
 
-def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:
+def _locked_source_map(
+    monkeypatch: pytest.MonkeyPatch, db: Any, *, questions: bool = False
+) -> str:
     """Two topics, their department and the company, all due for a rewrite.
 
     Returns the one source of the second topic.
@@ -458,6 +460,12 @@ def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:
     run_communities()
     built.append(1)
     db.execute("UPDATE cmap.community SET content_hash = 'old', incomplete = false")
+    if questions:
+        db.execute(
+            "INSERT INTO cmap.open_question (question, why, entity_ids, source_ids) "
+            "SELECT 'Who handles report ' || id::text || '?', 'old', entity_ids, source_ids "
+            "FROM cmap.community"
+        )
     source = db.execute(
         "SELECT source_ids[1]::text FROM cmap.community c "
         "JOIN cmap.entity e ON e.id = ANY(c.entity_ids) "
@@ -486,8 +494,7 @@ def _on_retry(monkeypatch: pytest.MonkeyPatch, action: Any) -> None:
 def _newest_reports(db: Any) -> list[tuple[int, str, bool, list[str]]]:
     return db.execute(
         "SELECT level, report_md, incomplete, source_ids::text[] FROM cmap.community c "
-        "WHERE graph_version = (SELECT max(graph_version) FROM cmap.community o "
-        "WHERE o.level = c.level)"
+        "WHERE graph_version = (SELECT max(graph_version) FROM cmap.community)"
     ).fetchall()
 
 
@@ -495,7 +502,7 @@ def test_a_report_whose_sources_stay_locked_keeps_its_text_and_stays_marked(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
     """#1921: a lock someone else holds must not end a build of hours."""
-    source = _locked_source_map(monkeypatch, db)
+    source = _locked_source_map(monkeypatch, db, questions=True)
     waits: list[int] = []
     _on_retry(monkeypatch, lambda: waits.append(1))
 
@@ -511,6 +518,11 @@ def test_a_report_whose_sources_stay_locked_keeps_its_text_and_stays_marked(
         else:
             assert "build 1 report" in report_md
     assert sum(source in sources for *_, sources in rows) == 3
+    assert db.execute(
+        "SELECT state, %s = ANY(source_ids::text[]), count(*) FROM cmap.open_question "
+        "WHERE why = 'old' GROUP BY 1, 2 ORDER BY 2",
+        (source,),
+    ).fetchall() == [("dismissed", False, 1), ("open", True, 3)]
     assert len(waits) % 2 == 0 and waits  # two waits for every three tries
 
 

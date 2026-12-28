@@ -3464,6 +3464,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
     }
     seen_questions: set[str] = set()
     kept_sets: set[frozenset[str]] = set()
+    locked_reports: set[str] = set()
     with get_pool().connection() as conn:
         start_versions = current_map_rights_versions(conn)
         # Each model step is checked against the versions read just before it,
@@ -3513,6 +3514,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         raise
             conn.rollback()
             if row_id:
+                locked_reports.add(row_id)
                 conn.execute(
                     "UPDATE cmap.community SET incomplete = true WHERE id = %s",
                     (row_id,),
@@ -4354,6 +4356,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 partial_function = True
                 continue
             level1_rows[function_id] = row_id
+            locked_reports.discard(row_id)
             stats["findings_dropped"] += dropped
             stats["open_questions"] += open_questions
             l1_summary = _summary_of(report)
@@ -4589,6 +4592,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     if commit_report(
                         company_source_ids, row_id=company_row, cleared=company_cleared
                     ):
+                        locked_reports.discard(company_row)
                         stats["findings_dropped"] += dropped
                         stats["open_questions"] += open_questions
                     else:
@@ -4598,6 +4602,18 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         company_row = company_fallback(company_row)
             break
         stats["reports"] += 1
+
+        # A lock can outlast every retry. Keep the surviving report's original
+        # question area, even if this build grouped its members differently.
+        if locked_reports:
+            for row_id, level, members in conn.execute(
+                "SELECT id::text, level, entity_ids::text[] FROM cmap.community "
+                "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL",
+                (sorted(locked_reports),),
+            ).fetchall():
+                kept_sets.add(frozenset(members))
+                if level == 1:
+                    level1_rows[row_id] = row_id
 
         # Wire the tree: level 0 under its function report (unassigned
         # clusters straight under the company), functions under the company.
