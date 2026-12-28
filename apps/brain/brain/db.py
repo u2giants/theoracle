@@ -128,7 +128,6 @@ _stopping = threading.Event()
 _job_conns: dict[psycopg.Connection, threading.Event | None] = {}
 _job_conns_lock = threading.Lock()
 _job_mark: ContextVar[threading.Event | None] = ContextVar("job_cut_mark", default=None)
-_unmarked_cut = threading.Event()  # cut on a thread that carries no job's mark
 
 
 class Stopping(Exception):
@@ -140,7 +139,8 @@ def stopping() -> bool:
 
 
 def _mark_cut(mark: threading.Event | None) -> None:
-    (mark or _unmarked_cut).set()
+    if mark is not None:
+        mark.set()
 
 
 @contextmanager
@@ -152,7 +152,7 @@ def job_run() -> Iterator[Callable[[], bool]]:
     mark = threading.Event()
     token = _job_mark.set(mark)
     try:
-        yield lambda: mark.is_set() or _unmarked_cut.is_set()
+        yield mark.is_set
     finally:
         _job_mark.reset(token)
 
@@ -197,9 +197,13 @@ class _SharedPool(ConnectionPool):
             _mark_cut(_job_mark.get())
             raise Stopping("the brain is stopping")
         with super().connection(timeout) as conn:
-            _held.depth = depth + 1
             with _job_conns_lock:
+                # Shutdown may have started while we waited for a connection.
+                if stopping():
+                    _mark_cut(_job_mark.get())
+                    raise Stopping("the brain is stopping")
                 _job_conns[conn] = _job_mark.get()
+            _held.depth = depth + 1
             try:
                 yield conn
             finally:
