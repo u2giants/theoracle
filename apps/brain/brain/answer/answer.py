@@ -5240,6 +5240,7 @@ def _say_search_cut(result: dict[str, Any]) -> dict[str, Any]:
     text = str(result.get("answer_md") or "")
     if not result.get("context_tokens"):
         text = ""  # nothing was read, so nothing can be said about the records
+        result["unknowns"] = []
     elif (
         result.get("answered", True)
         and not text.startswith(NOT_FULLY_ANSWERED)
