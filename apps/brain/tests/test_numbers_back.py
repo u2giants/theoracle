@@ -13,8 +13,8 @@ from tests.test_held_copies import boxes as boxes
 from tests.test_held_copies import privacy_checks as privacy_checks
 from tests.test_intake_screen import T0
 
-CUT = f"{PASSWORD_REMOVED} <https://t1.co/a>"
-WHOLE = "zebra <https://t1.co/z>"  # what the mailbox answers
+CUT = f"{PASSWORD_REMOVED} <https://t1.co/z>"
+WHOLE = "QQQ2XYZQRS01 <https://t1.co/z>"  # what the mailbox answers
 
 
 def _cut(db: Any, name: str, box: str, text: str = CUT) -> str:
@@ -35,7 +35,7 @@ def _text(db: Any, item: str) -> str:
 
 
 def test_only_the_named_email_gets_its_number_back(db: Any, boxes: dict[str, Any]) -> None:
-    item, other = _cut(db, "one", "a"), _cut(db, "two", "a")
+    item, other = _cut(db, "one", "number"), _cut(db, "two", "number")
     ingest.ingest_thread(db, "email", "one", "t", T0)
     db.commit()
     _run(mode="numbers_back", ids=[item])
@@ -55,10 +55,11 @@ def test_only_the_named_email_gets_its_number_back(db: Any, boxes: dict[str, Any
     ("box", "text", "why"),
     [
         ("words", CUT, "text:"),
+        ("a", CUT, "not_a_number"),  # zebra, missed by the second password check
         ("trash", CUT, "deleted_by_someone"),
         ("gone", CUT, "unreadable"),
         ("secretly", CUT, "marked_private"),
-        ("a", WHOLE, "nothing_removed"),
+        ("number", WHOLE, "nothing_removed"),
     ],
 )
 def test_any_other_difference_leaves_the_email_alone(
@@ -68,6 +69,22 @@ def test_any_other_difference_leaves_the_email_alone(
     _run(mode="numbers_back", ids=[item], act=True)
     assert any(kind.startswith(why) for kind in _saved(db, "numbers_back")["held"][item])
     assert _text(db, item) == text
+
+
+def test_unstored_history_is_not_imported(db: Any, boxes: dict[str, Any]) -> None:
+    item = _cut(db, "m", "number")
+    db.execute("UPDATE cmap.intake_item SET raw = raw - 'body' WHERE id = %s", (item,))
+    db.commit()
+    _run(mode="numbers_back", ids=[item], act=True)
+    assert _saved(db, "numbers_back")["held"] == {item: ["history_changed"]}
+    assert _text(db, item) == CUT
+
+
+def test_every_restored_value_must_be_a_number() -> None:
+    cut = f"Item {PASSWORD_REMOVED} and {PASSWORD_REMOVED}"
+    assert numbers_back._only_numbers(cut, f"Item QQQ2XYZQRS01 and {PASSWORD_REMOVED}", "")
+    assert not numbers_back._only_numbers(cut, "Item QQQ2XYZQRS01 and zebra", "")
+    assert not numbers_back._only_numbers(CUT, WHOLE, "login")
 
 
 def test_a_real_password_stays_out(
@@ -82,7 +99,7 @@ def test_a_real_password_stays_out(
             }
         return Removed(1, False)
 
-    item = _cut(db, "m", "a")
+    item = _cut(db, "m", "number")
     monkeypatch.setattr(numbers_back, "strip_passwords", cut_again)
     _run(mode="numbers_back", ids=[item], act=True)
     assert _saved(db, "numbers_back")["held"] == {item: ["still_removed"]}
@@ -92,7 +109,7 @@ def test_a_real_password_stays_out(
 def test_a_value_that_is_still_there_is_not_taken_out(
     db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    item = _cut(db, "m", "a")
+    item = _cut(db, "m", "number")
     monkeypatch.setattr(
         numbers_back, "strip_passwords", lambda *_: Removed(1, False, ("history",))
     )
@@ -114,18 +131,18 @@ def test_a_number_is_back_in_the_conversation_too(
         db.commit()
         return outcome, source
 
-    item = _cut(db, "m", "a", WHOLE)
+    item = _cut(db, "m", "number", WHOLE)
     first = ingested()[1]
     db.execute(
         "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
         "VALUES (%s, 0, '{}'::jsonb, %s, 5)",
         (first, WHOLE),
     )
-    ingest._clean_versions(db, "email", "m", Removed(1, False, ("zebra",)))
-    assert "zebra" not in storage.objects[f"cmap/{first}/thread.json"].decode()
+    ingest._clean_versions(db, "email", "m", Removed(1, False, ("QQQ2XYZQRS01",)))
+    assert "QQQ2XYZQRS01" not in storage.objects[f"cmap/{first}/thread.json"].decode()
     db.execute(
         "UPDATE cmap.intake_item SET body_text = %s, "
-        "raw = replace(raw::text, 'zebra', %s)::jsonb WHERE id = %s",
+        "raw = replace(raw::text, 'QQQ2XYZQRS01', %s)::jsonb WHERE id = %s",
         (CUT, PASSWORD_REMOVED, item),
     )
     assert ingested()[0] == "versioned"
@@ -135,7 +152,7 @@ def test_a_number_is_back_in_the_conversation_too(
     outcome, back = ingested()
     assert outcome == "versioned" and back != first
     stored = storage.objects[f"cmap/{back}/thread.json"].decode()
-    assert "zebra" in stored and f'"reassembled_from": "{first}"' in stored
+    assert "QQQ2XYZQRS01" in stored and f'"reassembled_from": "{first}"' in stored
     assert ingested() == ("unchanged", back)
 
 

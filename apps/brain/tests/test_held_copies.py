@@ -164,6 +164,9 @@ def boxes(
             full = "zebra <https://t9.co/z> history"
         if "plain" in path:
             full = text
+        if "number" in path:
+            text = "QQQ2XYZQRS01 <https://t1.co/z>"
+            full = f"{text} history"
         who = "Priya.new@example.test" if "renamed" in path else "PRIYA@example.test"
         mark = "2" if "secretly" in path else "0"
         return httpx.Response(

@@ -9,6 +9,7 @@ out. Changes nothing unless told to; the report holds ids and fixed words only.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -27,13 +28,13 @@ from brain.intake.held_copies import (
     _rebuild_soon,
 )
 from brain.intake.ingest import _items
-from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
+from brain.intake.passwords import PASSWORD_REMOVED, _goes, _is_known_number, _text, strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
 from brain.intake.screen import screen
 
 _WHERE = "i.retracted_at IS NULL AND NOT i.restricted_review"
-_TEXTS = ("uniqueBody", "body", "capture_gap")
+_TEXTS = ("uniqueBody", "body")
 _COPIES_SQL = (
     "SELECT o.mailbox, o.provider_id FROM cmap.mail_occurrence o "
     "LEFT JOIN cmap.mailbox_freshness f USING (tenant_id, mailbox) "
@@ -44,6 +45,30 @@ _COPIES_SQL = (
 
 def _marks(body_text: str | None, raw: Any) -> int:
     return str((body_text, raw)).count(PASSWORD_REMOVED)
+
+
+def _only_numbers(old: str, new: str, near: str) -> bool:
+    """Every changed mark must be a known number with no sign of a login."""
+    before = ""
+    original, replacement = old.split("\n"), new.split("\n")
+    if len(original) != len(replacement):
+        return False
+    for cut, line in zip(original, replacement, strict=True):
+        if cut != line:
+            parts = cut.split(PASSWORD_REMOVED)
+            slot = rf"({re.escape(PASSWORD_REMOVED)}|\S{{4,200}}?)"
+            match = re.fullmatch(slot.join(map(re.escape, parts)), line)
+            if not match:
+                return False
+            for value in match.groups():
+                if value != PASSWORD_REMOVED and (
+                    not _is_known_number(value, line, before)
+                    or _goes(value, line, before, near, alone=False)
+                ):
+                    return False
+        if line.strip():
+            before = line.strip()
+    return True
 
 
 def _matching_copy(
@@ -74,6 +99,8 @@ def _matching_copy(
             found.add("unreadable")
             continue
         differs = _message_differences(m, stored, history, sender)
+        if (history is not None) != ("body" in m):
+            differs.add("history_changed")
         if not differs:
             return m, set()
         found |= differs
@@ -86,8 +113,11 @@ def _checked(
 ) -> tuple[str, dict[str, Any]] | str:
     """The email's text and record after the password check, or why it has none."""
     text = str((message.get("uniqueBody") or {}).get("content") or "")
-    new_raw = {k: v for k, v in raw.items() if k not in _TEXTS}
-    new_raw |= {k: message[k] for k in _TEXTS if k in message}
+    new_raw = dict(raw)
+    for field in _TEXTS:
+        content = (message.get(field) or {}).get("content")
+        if content is not None:
+            new_raw[field] = {**(raw.get(field) or {}), "content": content}
     text, new_raw, _, drop = screen(text.replace("\r\n", "\n").strip(), new_raw, "")
     if drop:
         return "labelled_password"
@@ -98,11 +128,24 @@ def _checked(
         if mine is None:
             return "not_used"
         mine |= {"body_text": text, "raw": new_raw}
+        index = rows.index(mine)
+        near = "\n".join(
+            _text(row).replace(PASSWORD_REMOVED, "") for row in rows[max(0, index - 1) : index + 1]
+        )
         removed = strip_passwords(rows, conn)
         conn.commit()
     if any(secret in str((stored, raw)) for secret in removed.secrets):
         return "takes_more_out"  # a value that is still there today
-    return "no_answer" if removed.guessed else (mine["body_text"], mine["raw"])
+    if removed.guessed:
+        return "no_answer"
+    if not _only_numbers(stored, mine["body_text"], near):
+        return "not_a_number"
+    for field in _TEXTS:
+        old = (raw.get(field) or {}).get("content") or ""
+        new = (mine["raw"].get(field) or {}).get("content") or ""
+        if not _only_numbers(old, new, near):
+            return "not_a_number"
+    return mine["body_text"], mine["raw"]
 
 
 def put_numbers_back(
