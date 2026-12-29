@@ -561,7 +561,9 @@ def _asked(
 ) -> list[tuple[int, int]] | None:
     """``names``, within the money limits."""
     return _cached(
-        [path.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)],
+        # "pairs" is the shape of the answer: one saved as line numbers alone is
+        # not read, and code from before this reads none saved since.
+        ["pairs", path.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)],
         stored,
         lambda: names(cfg, report, lines, path),
     )
