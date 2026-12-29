@@ -31,7 +31,7 @@ from brain.extract.relations import handle_relations
 from brain.graph import communities as communities_mod
 from brain.graph.communities import edge_rank, run_communities
 from brain.graph.project import run_project
-from brain.intake import report_check
+from brain.intake import mail_copies, private_reports, report_check
 from brain.intake.retract import retract_or_delete_source_data
 from brain.llm import background_pricing, is_background
 from brain.resolve import index as index_mod
@@ -2798,6 +2798,121 @@ def test_departments_are_written_after_the_wait_for_held_topics(
     run_communities(get_settings())
     topics = {r[0] for r in db.execute("SELECT id::text FROM cmap.community WHERE level = 0")}
     assert seen == [(topics, 0)]
+
+
+def _hold_topic(db: Any) -> tuple[str, dict[str, str]]:
+    """A written topic goes on view hold: its source was cut mid-build."""
+    row_id, old = db.execute(
+        "SELECT id::text, source_ids[1]::text FROM cmap.community "
+        "WHERE level = 0 AND report_md IS NOT NULL ORDER BY id LIMIT 1"
+    ).fetchone()
+    new = str(_seed_text(db, "The cut copy of the message.", "cut copy"))
+    private_reports.hold(db, {old: new})
+    mail_copies._clear_reports(db, " AND id = %s::uuid", (row_id,))
+    db.commit()
+    return row_id, {old: new}
+
+
+def _return_topic(db: Any, row_id: str, replaced: dict[str, str]) -> None:
+    """What the check does when it finds nothing private."""
+    assert private_reports._put_back(db, row_id, replaced, set(), [])
+    db.execute("DELETE FROM cmap.held_report WHERE community_id = %s", (row_id,))
+    db.commit()
+
+
+def _build_holding_a_topic(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+    during: Callable[[str, dict[str, str]], None] | None = None,
+) -> tuple[str, dict[str, str]]:
+    """One build in which the wait gives up on a held topic."""
+    _two_topic_map(db)
+    _fake(monkeypatch)
+    held: list[tuple[str, dict[str, str]]] = []
+    monkeypatch.setattr(
+        communities_mod, "_wait_for_held", lambda *_: held.append(_hold_topic(db))
+    )
+    ask = communities_mod._ask_with_retry
+
+    def asking(*args: Any) -> Any:
+        if during and args[1] == communities_mod.SCOPE_L2:
+            during(*held[0])
+        return ask(*args)
+
+    monkeypatch.setattr(communities_mod, "_ask_with_retry", asking)
+    run_communities()
+    return held[0]
+
+
+def _topic(db: Any, row_id: str) -> tuple[bool, bool]:
+    """Whether it has text, and whether answers read its version."""
+    return db.execute(
+        "SELECT report_md IS NOT NULL, graph_version = (SELECT max(graph_version) "
+        "FROM cmap.community WHERE level = 0) FROM cmap.community WHERE id = %s",
+        (row_id,),
+    ).fetchone()
+
+
+def test_a_topic_returned_during_the_build_keeps_its_text(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id, _ = _build_holding_a_topic(
+        monkeypatch, db, lambda *held: _return_topic(db, *held)
+    )
+    assert _topic(db, row_id) == (True, True)
+
+
+def test_a_topic_returned_after_the_build_is_read(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id, replaced = _build_holding_a_topic(monkeypatch, db)
+    _return_topic(db, row_id, replaced)
+    assert _topic(db, row_id) == (True, True)
+
+
+def test_a_topic_still_held_stands_in_the_new_version(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    row_id, _ = _build_holding_a_topic(monkeypatch, db)
+    assert _topic(db, row_id) == (False, True)
+
+
+def test_a_returned_topic_whose_source_is_gone_is_not_chosen(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    def returned_then_dead(row_id: str, replaced: dict[str, str]) -> None:
+        _return_topic(db, row_id, replaced)
+        db.execute(
+            "UPDATE cmap.source SET retracted_at = now() WHERE id = %s",
+            (next(iter(replaced.values())),),
+        )
+        db.commit()
+
+    row_id, _ = _build_holding_a_topic(monkeypatch, db, returned_then_dead)
+    assert _topic(db, row_id) == (False, False)
+
+
+def test_an_unchosen_topic_waiting_for_a_rewrite_is_still_blanked(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    _two_topic_map(db)
+    _fake(monkeypatch)
+    added: list[str] = []
+
+    def add_unchosen(*_: Any) -> None:
+        added.append(
+            db.execute(
+                "INSERT INTO cmap.community (id, level, report_md, entity_ids, "
+                "graph_version, source_ids, rewrite_sources) SELECT gen_random_uuid(), 0, "
+                "'left over', '{}', graph_version, source_ids, source_ids "
+                "FROM cmap.community WHERE level = 0 LIMIT 1 RETURNING id::text"
+            ).fetchone()[0]
+        )
+        db.commit()
+
+    monkeypatch.setattr(communities_mod, "_wait_for_held", add_unchosen)
+    run_communities()
+    assert _topic(db, added[0]) == (False, False)
 
 
 def _two_topic_map(db: Any) -> None:
