@@ -1,0 +1,73 @@
+"""#520: what the support check leaves stays a readable list."""
+
+from __future__ import annotations
+
+import pytest
+
+from brain.answer import answer, tidy
+
+# The shape of the answer that began in the middle of a sentence.
+LATE = (
+    "1. **Samples.** Schedule risk accumulates; [1] special products need longer. [1]\n"
+    "2. Second item. [2]"
+)
+
+
+def _without(text: str, *dropped: str, quotes: dict[int, list[str]] | None = None) -> str:
+    slices = answer._support_slices(text)
+    shown = {i: s for i, (s, _) in enumerate(slices) if not any(d in s for d in dropped)}
+    return tidy.assemble(slices, shown, quotes or {}, answer._is_heading)
+
+
+def test_the_second_half_keeps_the_list_number_and_starts_with_a_capital() -> None:
+    assert _without(LATE, "Schedule risk") == (
+        "1. Special products need longer. [1]\n2. Second item. [2]"
+    )
+
+
+def test_a_first_half_left_alone_ends_with_a_stop() -> None:
+    assert _without(LATE, "special") == (
+        "1. **Samples.** Schedule risk accumulates. [1]\n2. Second item. [2]"
+    )
+
+
+def test_a_list_that_lost_items_is_numbered_again() -> None:
+    draft = "1. A one. [1]\n2. B two. [1]\n3. C three. [1]\n4. D four. [1]"
+    assert _without(draft, "A one", "C three") == "1. B two. [1]\n2. D four. [1]"
+
+
+def test_numbers_the_source_gives_are_kept() -> None:
+    draft = "1. A one. [1]\n2. B two. [1]\n3. C three. [1]"
+    quotes = {i: ["1. A one\n2. B two\n3. C three"] for i in range(9)}
+    assert _without(draft, "A one", quotes=quotes) == "2. B two. [1]\n3. C three. [1]"
+
+
+def test_a_heading_with_nothing_left_under_it_goes() -> None:
+    draft = "**1. Delays:**\n\nBody lost. [1]\n\n**2. Costs:**\n\nBody kept. [2]"
+    assert _without(draft, "Body lost") == "**1. Costs:**\n\nBody kept. [2]"
+
+
+def test_a_bullet_keeps_its_mark() -> None:
+    draft = "- first. [1]\n- second point. then more. [1]"
+    assert _without(draft, "second point") == "- first. [1]\n- Then more. [1]"
+
+
+@pytest.mark.parametrize("short", ["e.g.", "i.e.", "vs.", "approx."])
+def test_no_sentence_ends_at_an_abbreviation(short: str) -> None:
+    draft = f"Some take longer, {short} special products. [1]"
+    assert [s for s, _ in answer._support_slices(draft)] == [draft]
+
+
+@pytest.mark.parametrize(
+    "original,rewritten,guard",
+    [
+        ("Ship only after approval. [1]", "Ship it. [1]", "condition"),
+        ("Allow 12 days. [1]", "Allow time. [1]", "number"),
+        ("The rule is proposed. [1]", "The rule holds. [1]", "proposed"),
+        ("Allow time. [1]", "Allow time. [1]", None),
+    ],
+)
+def test_a_refused_rewrite_names_its_guard(
+    original: str, rewritten: str, guard: str | None
+) -> None:
+    assert answer._lost_limit(original, rewritten, ["Allow time."]) == guard

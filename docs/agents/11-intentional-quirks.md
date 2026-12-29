@@ -28,6 +28,15 @@ a complete answer" line and drops the model's own abstention text, and local/hyb
 searches map-wide when confidence is low or only `executive-company-wide`
 matched.
 
+What is left after a removal is only tidied (`brain/answer/tidy.py`, #520): a
+dropped first sentence hands its list number on, a list that lost an item is
+numbered again (unless the cited source gives those numbers), a heading left with
+no text goes, and a sentence that now opens a line starts with a capital. A
+semicolon still ends a sentence, so each half is checked against its own source.
+`e.g.`, `i.e.`, `vs.` and `approx.` are rejoined in the answer only: the shared
+splitter also cuts stored chunks and the private filter's lines. Each refused
+rewrite logs its guard as one word (`rewrite refused:`).
+
 Since #1920 each sentence goes check, rewrite and re-check on its own, in the same
 `SUPPORT_PARALLEL` workers, so one slow sentence does not hold the others' next
 step. The verdict rules and text order are unchanged. Above

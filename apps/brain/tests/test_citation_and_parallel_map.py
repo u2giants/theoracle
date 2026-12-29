@@ -129,7 +129,7 @@ def test_dropped_list_item_leaves_no_dangling_number(monkeypatch: pytest.MonkeyP
         get_settings(),
         {},
     )
-    assert result["answer_md"] == "2. Confirmed date [1]"
+    assert result["answer_md"] == "1. Confirmed date [1]"
     assert result["unknowns"] == ["Could not verify: 1. Unverified date"]
 
 
