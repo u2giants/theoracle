@@ -316,8 +316,10 @@ def test_what_is_kept_to_undo_goes_when_accepted_or_old(
     assert _run(db, _job(db, step="undo", of=joined)) == {"put_back": 0}
 
 
-@pytest.mark.parametrize("step", ["join", "move"])
-def test_a_cut_report_is_refused(db: Any, monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+@pytest.mark.parametrize(
+    ("step", "cut"), [("join", "same_name"), ("move", "same_name"), ("move", "first_name")]
+)
+def test_a_cut_report_is_refused(db: Any, step: str, cut: str) -> None:
     _twins(db)
     holder, chen = _person(db, "Amy Frank"), _person(db, "Amy Chen")
     for entity_id, name in ((holder, "amy"), (chen, "amy chen")):
@@ -325,9 +327,9 @@ def test_a_cut_report_is_refused(db: Any, monkeypatch: pytest.MonkeyPatch, step:
     source = _seed_text(db, "Amy wrote. Amy Chen", "one")
     _named(db, source, "Amy Chen", chen)
     _named(db, source, "Amy", holder)
-    monkeypatch.setattr(repair, "SAMPLE", 0)
-    count = _job(db)
-    _run(db, count)
+    report = _run(db, _job(db))
+    report[cut]["sample"] = []
+    count = _job(db, report=report)
     before = _state(db)
     with pytest.raises(ValueError, match="lists 0 of 1"):
         _run(db, _job(db, step=step, report=count))

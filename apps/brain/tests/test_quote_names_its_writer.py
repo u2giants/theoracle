@@ -82,6 +82,8 @@ def test_a_forwarded_mail_goes_on_in_the_next_passage() -> None:
     before = ("Ann Lee: See below.\nFrom: Bo Chan\nHello.", "Ann Lee: More.")
     assert _of(text, "The carton changed.", before[:1]) == NAMELESS
     assert _of(text, "The carton changed.", before) == NAMELESS
+    addressed = "Ann Lee: More details.\nAnn Lee: please confirm.\nThe carton changed."
+    assert _of(addressed, "The carton changed.", before) == NAMELESS
 
 
 @pytest.mark.parametrize("locator", [None, {"page": 3}, {"turn": 1}])
@@ -89,11 +91,12 @@ def test_other_places_stay_as_they_are(locator: object) -> None:
     assert certain_locator(locator, "Bo Chan: x", "x") == locator
 
 
-def test_packed_messages_name_only_the_first_senders_words() -> None:
-    turns = [Turn("Ann Lee", AT, "The carton is ready."), Turn("Bo Chan", AT, "It changed.")]
+@pytest.mark.parametrize("sender", ["Bo Chan", "bob"])
+def test_packed_messages_name_only_the_first_senders_words(sender: str) -> None:
+    turns = [Turn("Ann Lee", AT, "The carton is ready."), Turn(sender, AT, "It changed.")]
     [passage] = pack_turns(turns)
     assert certain_locator(passage.locator, passage.text, "The carton is ready.")["speaker"] == "Ann Lee"
-    assert "speaker" not in certain_locator(passage.locator, passage.text, "It changed.")
+    assert certain_locator(passage.locator, passage.text, "It changed.") == {"turn": 1}
 
 
 def test_the_source_page_follows_a_long_message() -> None:

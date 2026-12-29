@@ -696,7 +696,9 @@ _ABOUT_MATERIAL = re.compile(
 _LIMITS = tuple(
     (re.compile(rf"\b(?:{said})\b", re.I), re.compile(rf"\b(?:{kept})\b", re.I))
     for said, kept in (
-        (r"if|when(?:ever)?|once|provided that|as long as",
+        (r"if|when(?:ever)?|provided that|as long as",
+         r"if|unless|provided|when(?:ever)?|once|as long as"),
+        (r"once",
          r"if|unless|provided|when\w*|once|as long as|after|following|upon"),
         (r"unless|except(?:ions?)?|excluding|(?:aside|apart) from|other than",
          r"unless|except\w*|exclud\w*|(?:aside|apart) from|other than|only|solely|alone|without|until|if"),
@@ -717,7 +719,7 @@ _SPEAKER = re.compile(
     rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
 )
 _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
-_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?(?:(?:\*\*[^*]+\*\*:?|[A-Z][\w -]{1,30}:)\s*)?")
+_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?")
 
 
 def _loses_a_limit(
@@ -733,7 +735,7 @@ def _loses_a_limit(
     A ``supported`` sentence is rewritten only for its wording: its quotes hold all
     it says, so the second check misses nothing, and only a lost "proposed" counts.
     """
-    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1)
+    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1).replace("**", "")
     after = _MARKER.sub("", rewritten)
     if _PROPOSED.search(original) and not _PROPOSED.search(after):
         return True
@@ -744,8 +746,19 @@ def _loses_a_limit(
     speaker = _SPEAKER.search(before)
     if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
         return True
-    # A closing contrast ("not the whole order") only stresses what was said.
-    before = re.sub(r",(?: and)? (?:not|rather than)\b[^,;]*$", "", before.rstrip())
+    # Per-unit wording already rules out doing the whole lot at once.
+    before = re.sub(
+        r"(\bper \w+), not the whole \w+ at once[.!]?\s*$", r"\1", before, flags=re.I
+    )
+    # Check a closing exclusion separately so "except" can stand for "not" here.
+    contrast = re.search(r",(?: and)? (?:not|rather than)\b(?=[^,;]*$)", before, re.I)
+    if contrast:
+        if not re.search(
+            r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
+            f"{after}\n{seen}", re.I,
+        ):
+            return True
+        before = before[:contrast.start()] + "," + before[contrast.end():]
     if any(
         said.search(before) and not kept.search(after) and not kept.search(seen)
         for said, kept in _LIMITS
@@ -763,7 +776,7 @@ def _loses_a_limit(
     first = re.match(r"[A-Z]\w+", before)
     if first and re.search(rf"[\w:]\s{first[0]}\b", f"{titles}\n{seen}"):
         names.append(first[0])
-    known = f"{after}\n{seen}".casefold()
+    known = set(re.findall(r"\w+", f"{after}\n{seen}".casefold()))
     return any(
         words and not any(word in known for word in words)
         for name in names
@@ -1271,7 +1284,9 @@ def _fit_rewrite(original: str, rewritten: str) -> str:
     rewritten = re.sub(r"\s*[;,:]((?:\s*\[\d+\])+)\.?\s*$", r".\1", rewritten)
     marker = _LIST_PREFIX.match(original)
     if marker:
-        rewritten = marker[0] + _LIST_PREFIX.sub("", rewritten, count=1).lstrip()
+        if prefix := _LIST_PREFIX.match(rewritten):
+            rewritten = rewritten[prefix.end() :]
+        rewritten = marker[0] + rewritten.lstrip()
     return rewritten
 
 
@@ -2352,20 +2367,11 @@ def _name_lookup_ready(conn: Any) -> bool:
     return row is not None and int(row[0]) == len(lexical.NAME_LOOKUP_INDEXES)
 
 
-def _pool_distances_sql(conn: Any) -> str:
-    """Each candidate's distance to the question; from the narrow copy once full.
-
-    Only the distance comes from it: what may be shown is tested on cmap.entity.
-    """
-    if entity_vector.ready(conn):
-        return (
-            "SELECT e.entity_id AS id, e.embedding <=> %s::halfvec(1024) AS distance "
-            "FROM cmap.entity_vector e WHERE e.entity_id = ANY(%s::uuid[])"
-        )
-    return (
-        "SELECT e.id, e.embedding <=> %s::vector AS distance "
-        "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
-    )
+# Half precision can move a candidate across the floor or reverse close scores.
+_POOL_DISTANCES_SQL = (
+    "SELECT e.id, e.embedding <=> %s::vector AS distance "
+    "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
+)
 
 
 def _select_entities(
@@ -2496,7 +2502,7 @@ def _select_entities(
                 conn,
                 "entity_nearest",
                 "WITH near AS MATERIALIZED ("
-                + _pool_distances_sql(conn)
+                + _POOL_DISTANCES_SQL
                 + " ORDER BY distance"
                 ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
                 "e.mention_count, e.source_count "
@@ -3045,12 +3051,7 @@ def _graph_context(
     if seen:
         with get_pool().connection() as conn:
             sim_rows = conn.execute(
-                # #1920: the narrow copy reads one page per entity.
-                "SELECT entity_id::text, 1 - (embedding <=> %s::halfvec(1024)) "
-                "FROM cmap.entity_vector WHERE entity_id = ANY(%s::uuid[])"
-                if entity_vector.ready(conn)
-                else "SELECT id::text, 1 - (embedding <=> %s::vector) FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[])",
+                f"SELECT id::text, 1 - distance FROM ({_POOL_DISTANCES_SQL}) AS scored",
                 (vector_literal(vector), sorted(seen)),
             ).fetchall()
         for entity_id, sim in sim_rows:
@@ -5239,6 +5240,7 @@ def _say_search_cut(result: dict[str, Any]) -> dict[str, Any]:
     text = str(result.get("answer_md") or "")
     if not result.get("context_tokens"):
         text = ""  # nothing was read, so nothing can be said about the records
+        result["unknowns"] = []
     elif (
         result.get("answered", True)
         and not text.startswith(NOT_FULLY_ANSWERED)

@@ -5,7 +5,7 @@ to the versions before it. Some older ones lost that link, or their conversation
 and stayed open, so the private-talk check over conversations never reads them.
 
 ``check_private_messages`` with ``{"old_copies": true}`` sorts them out. One whose
-every message stands word for word in open current conversations is ``covered``:
+subject and every message match one open current conversation is ``covered``:
 it needs no question. The others get the same questions as any conversation.
 ``cut_private_messages`` then withdraws the covered ones, after proving it again
 and moving over the facts the other conversation lacks, and gives the others a
@@ -64,7 +64,7 @@ LISTED_SQL = (
     "ORDER BY s.created_at DESC, s.id DESC LIMIT %(n)s"
 )
 _CURRENT_SQL = (
-    "SELECT DISTINCT i.sent_at, s.id::text, s.storage_path FROM cmap.intake_item i "
+    "SELECT DISTINCT i.sent_at, s.id::text, s.storage_path, s.title FROM cmap.intake_item i "
     "JOIN cmap.intake_thread t ON t.origin = i.origin AND t.thread_key = i.thread_key "
     "JOIN cmap.source s ON s.id = t.source_id "
     "WHERE i.origin = %s AND i.sent_at = ANY(%s) AND t.verdict = 'kept' AND " + _OPEN
@@ -98,38 +98,32 @@ def _said(turns: list[Turn]) -> list[Said] | None:
     return out
 
 
-def covering(conn: Any, copies: list[tuple[str, str]]) -> dict[str, str]:
-    """The copies (id, origin) that say nothing the current conversations do not.
-
-    Each with the conversation that holds most of its lines. Sender, time and full
-    text of every message must be the same; anything else is not proof.
-    """
-    said: dict[str, tuple[str, list[Said]]] = {}
+def covering(conn: Any, copies: list[tuple[str, str, str | None]]) -> dict[str, str]:
+    """One current source must back the subject and every message of the copy."""
+    said: dict[str, tuple[str, str | None, list[Said]]] = {}
     times: dict[str, set[datetime]] = defaultdict(set)
-    for source_id, origin in copies:
+    for source_id, origin, title in copies:
         messages = _said(render(conn, origin, source_id))
         if messages:
-            said[source_id] = (origin, messages)
+            said[source_id] = (origin, title, messages)
             times[origin].update(at for _, at, _ in messages)
-    current: dict[tuple[str, datetime], dict[str, str]] = defaultdict(dict)
+    current: dict[tuple[str, str | None, datetime], dict[str, str]] = defaultdict(dict)
     for origin, wanted in times.items():
-        for at, other, path in conn.execute(_CURRENT_SQL, (origin, list(wanted))).fetchall():
-            current[(origin, at.astimezone(UTC))][other] = path
+        rows = conn.execute(_CURRENT_SQL, (origin, list(wanted))).fetchall()
+        for at, other, path, title in rows:
+            current[(origin, title, at.astimezone(UTC))][other] = path
     read: dict[str, set[Said]] = {}
     out = {}
-    for source_id, (origin, messages) in said.items():
+    for source_id, (origin, title, messages) in said.items():
         paths: dict[str, str] = {}
         for _, at, _ in messages:
-            paths |= current.get((origin, at), {})
-        for other, path in paths.items():
+            paths |= current.get((origin, title, at), {})
+        for other in sorted(paths):
             if other not in read:
-                read[other] = set(_said(_file(path)) or [])
-        if all(any(message in read[other] for other in paths) for message in messages):
-            lines = {
-                other: sum(m[2].count("\n") + 1 for m in messages if m in read[other])
-                for other in sorted(paths)
-            }
-            out[source_id] = max(lines, key=lines.__getitem__)
+                read[other] = set(_said(_file(paths[other])) or [])
+            if read[other].issuperset(messages):
+                out[source_id] = other
+                break
     return out
 
 
@@ -142,7 +136,7 @@ def sort_out(conn: Any, only: bool | list[str]) -> dict[str, Any]:
     covered: dict[str, str] = {}
     for start in range(0, len(ids), AT_ONCE):
         rows = conn.execute(
-            "SELECT id::text, origin FROM cmap.source WHERE id = ANY(%s::uuid[])",
+            "SELECT id::text, origin, title FROM cmap.source WHERE id = ANY(%s::uuid[])",
             (ids[start : start + AT_ONCE],),
         ).fetchall()
         covered |= covering(conn, rows)
@@ -181,10 +175,10 @@ def _still_there(conn: Any, source_id: str) -> bool:
 def _withdraw(conn: Any, source_id: str) -> str:
     if not _still_there(conn, source_id):
         return "gone"
-    origin = conn.execute(
-        "SELECT origin FROM cmap.source WHERE id = %s", (source_id,)
-    ).fetchone()[0]
-    new = covering(conn, [(source_id, origin)])
+    origin, title = conn.execute(
+        "SELECT origin, title FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()
+    new = covering(conn, [(source_id, origin, title)])
     if not new:  # the current conversation has changed since; the next check asks about it
         return "no_longer_covered"
     facts = missing_facts(conn, source_id, new[source_id])

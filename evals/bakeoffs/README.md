@@ -11,6 +11,9 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-28 | Meta savings | Direct lookup, priority ordering and duplicate descriptions | No proven background savings | [Record](2026-12-28-meta-savings.md) |
+| 2026-12-28 | Fresh business searches | Matched names and reports on vs off | +6.9 points, slower. No spending increase. | [Record](2026-12-28-fresh-search.md) |
+| 2026-12-28 | Business answer coverage | Full, without matched names, reduced | No spending change justified by draft scores | [Record](2026-12-28-map-value.md) |
 | 2026-12-27 | Asking a held report which of its lines say a removed private line | The line numbers alone against the numbers with two exact quotes, checked in code; Muse Ember 1.1 | Require both quotes: no miss on 118 made-up cases; 3 to 4 clearly wrong lines over 357 reports, against 55 of 56. | [Record](held-reports-2026-12.md) |
 | 2026-12-26 | A second look at the whole passage before a sentence is dropped | Dropping a sentence whose rewrite lost a limit against checking it once more with the whole passage | Look again: 167 of 196 come back, none of 14 wrong ones kept. Tested partly on the backup model; live proof is due. | [Record](2026-12-26-second-look-at-the-passage.md) |
 | 2026-12-26 | Showing the answer check a rule's section heading | The source line with and without the heading; one more instruction line | Heading shown: right sentences that need it 0 to 8 of 8, no false one let through. Extra line dropped. | [Record](2026-12-26-check-sees-rule-heading.md) |
