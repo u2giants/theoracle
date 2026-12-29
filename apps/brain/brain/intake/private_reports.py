@@ -99,6 +99,18 @@ def _queue(conn: Any) -> None:
         insert_job(conn, KIND, {})
 
 
+# A report's questions carry its title as their ``why`` and its entities. The
+# entity lists average 800 ids, some hundreds of thousands, 2 GB in all: compared
+# as a join key, every list was unpacked on every call (#1920). ``IS TRUE`` keeps
+# the planner from doing that; only rows whose ``why`` matched are compared
+# (``why`` has a hash index, sql/178: it is free text with no length limit).
+_SAME_ENTITIES = "(q.entity_ids = {h}.entity_ids) IS TRUE"
+_ASKED = (
+    "SELECT q.question FROM cmap.open_question q JOIN cmap.held_report h "
+    f"ON q.why = h.title AND {_SAME_ENTITIES.format(h='h')} WHERE h.community_id = %s"
+)
+
+
 def hold(
     conn: Any,
     replaced: Mapping[str, str],
@@ -159,7 +171,7 @@ def hold(
         "ARRAY(SELECT x FROM unnest(h.source_ids || COALESCE(h.rewrite_sources, '{}')) x "
         "WHERE x = ANY(%(old)s::uuid[])) AS old FROM cmap.held_report h "
         "WHERE h.source_ids && %(old)s::uuid[] OR h.rewrite_sources && %(old)s::uuid[]) r "
-        "WHERE q.why = r.title AND q.entity_ids = r.entity_ids",
+        f"WHERE q.why = r.title AND {_SAME_ENTITIES.format(h='r')}",
         {"old": old},
     )
     drop_reports_for_sources(conn, old)
@@ -640,11 +652,7 @@ def _texts(conn: Any, community_id: str) -> tuple[list[str], list[str]]:
         "SELECT title, report_md, findings FROM cmap.held_report WHERE community_id = %s",
         (community_id,),
     ).fetchone()
-    questions = conn.execute(
-        "SELECT q.question FROM cmap.open_question q JOIN cmap.held_report h "
-        "ON q.why = h.title AND q.entity_ids = h.entity_ids WHERE h.community_id = %s",
-        (community_id,),
-    ).fetchall()
+    questions = conn.execute(_ASKED, (community_id,)).fetchall()
     heads, lines = split_report(str(report_md))
     said = [str((f or {}).get("text") or "") for f in findings or [] if isinstance(f, dict)]
     # A finding or question no line shows is asked about as a line of its own.
