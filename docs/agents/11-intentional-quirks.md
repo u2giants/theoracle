@@ -286,6 +286,12 @@ permission stored beside them. Every question reads that whole table, so keep
 its rows narrow; the scheduler re-reads it each minute to keep it in memory.
 The other search arms still use the vector index.
 
+A linked search whose documents hold more than FEW_PASSAGES passages asks for the department tagged chunks once, as a hashed set (_FUNCTION_SET), instead of the per-passage EXISTS: the planner estimated a few dozen passages for 14 documents and looked 7,227 up one at a time, 6.1 of 6.7 s on live on 2026-12-29. With the set form 8 long cases returned the same texts in the same order, the slow one in 0.8 s warm and 3.3 s cold.
+
+Evidence: apps/brain/tests/test_passage_signatures.py
+
+<!-- kb-decision {"id":"oracle.long-linked-passage-search-a-long-linked-search-tests-the-department-against-the-set-1920","kind":"incident","scope":"long-linked-passage-search","authority":"application","date":"2026-12-29","status":"settled","source":"docs/agents/11-intentional-quirks.md#answer-searches-scope-is-tested-per-row-and-word-search-ranks-a-bounded-set-1920","terms":["passages_linked","chunk_function","FEW_PASSAGES","department scope"],"bindings":[],"includes":["A linked search whose documents hold more than FEW_PASSAGES passages asks for the department tagged chunks once, as a hashed set (_FUNCTION_SET), instead of the per-passage EXISTS: the planner estimated a few dozen passages for 14 documents and looked 7,227 up one at a time, 6.1 of 6.7 s on live on 2026-12-29. With the set form 8 long cases returned the same texts in the same order, the slow one in 0.8 s warm and 3.3 s cold."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
 ## Questions come before background reading (#1920)
 
 Code: `apps/brain/brain/questions.py`, `apps/brain/brain/db.py`, `brain_db_question_pool_size`, `apps/brain/brain/answer/answer.py`

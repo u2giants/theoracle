@@ -3296,6 +3296,23 @@ def _chunk_row(row: Any) -> dict[str, Any]:
     }
 
 
+# The department test, tried passage by passage as the planner sees fit, and the
+# same test against the department's whole tagged set, read once. The second is
+# for linked documents holding more passages than FEW_PASSAGES: the planner
+# expected a few dozen from 14 documents, and looked 7,000 up one at a time
+# (6 s of 7, #1920). ``IS TRUE`` keeps the set a hashed test, which needs
+# work_mem: 128 MB of hash holds about 3 million tagged rows (1.8M in 2026).
+_FUNCTION_EXISTS = (
+    "EXISTS (SELECT 1 FROM cmap.chunk_function cf "
+    "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
+    "AND cf.weight >= %s)"
+)
+_FUNCTION_SET = (
+    "(c.id IN (SELECT cf.chunk_id FROM cmap.chunk_function cf "
+    "WHERE cf.function_id = ANY(%s::uuid[]) AND cf.weight >= %s)) IS TRUE"
+)
+
+
 def _retrieval_filters(
     include_history: bool,
     function_ids: list[str] | None,
@@ -3319,11 +3336,7 @@ def _retrieval_filters(
     if function_ids is not None:
         # #768 C1-BR: POP business rules are company-wide policy, so the
         # routed-function scope never hides them.
-        where += (
-            " AND (s.origin = 'business_rules' OR EXISTS (SELECT 1 FROM cmap.chunk_function cf "
-            "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
-            "AND cf.weight >= %s))"
-        )
+        where += f" AND (s.origin = 'business_rules' OR {_FUNCTION_EXISTS})"
         params.extend([function_ids, FUNCTION_WEIGHT_FLOOR])
     return superseded_sql, where, params
 
@@ -3813,6 +3826,7 @@ def _ranked_linked_rows(
     started = time.monotonic()
     stop = min(deadline, started + SEARCH_QUERY_TIMEOUT_MS / 1000)
     linked_where = where + " AND c.source_id = ANY(%s::uuid[])"
+    listing_where = linked_where.replace(_CURRENT_CHUNK, "")
     rows, others = passage_index.search(
         _open_statements(conn, lambda: stop, strategies, "passages_linked"),
         vector,
@@ -3823,8 +3837,9 @@ def _ranked_linked_rows(
         scoped=True,
         floor=SIMILARITY_FLOOR,
         limit=CHUNKS_RESTRICTED,
-        listing_where=linked_where.replace(_CURRENT_CHUNK, ""),
+        listing_where=listing_where,
         within=sources,
+        long_listing_where=listing_where.replace(_FUNCTION_EXISTS, _FUNCTION_SET),
     )
     logger.info(
         "linked search ranked %d documents in %.1fs",
