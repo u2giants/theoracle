@@ -2367,11 +2367,21 @@ def _name_lookup_ready(conn: Any) -> bool:
     return row is not None and int(row[0]) == len(lexical.NAME_LOOKUP_INDEXES)
 
 
-# Half precision can move a candidate across the floor or reverse close scores.
-_POOL_DISTANCES_SQL = (
-    "SELECT e.id, e.embedding <=> %s::vector AS distance "
-    "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
-)
+# Half precision here is intended: do not score from cmap.entity again (11-intentional-quirks.md).
+def _pool_distances_sql(conn: Any) -> str:
+    """Each candidate's distance to the question; from the narrow copy once full.
+
+    Only the distance comes from it: what may be shown is tested on cmap.entity.
+    """
+    if entity_vector.ready(conn):
+        return (
+            "SELECT e.entity_id AS id, e.embedding <=> %s::halfvec(1024) AS distance "
+            "FROM cmap.entity_vector e WHERE e.entity_id = ANY(%s::uuid[])"
+        )
+    return (
+        "SELECT e.id, e.embedding <=> %s::vector AS distance "
+        "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])"
+    )
 
 
 def _select_entities(
@@ -2502,7 +2512,7 @@ def _select_entities(
                 conn,
                 "entity_nearest",
                 "WITH near AS MATERIALIZED ("
-                + _POOL_DISTANCES_SQL
+                + _pool_distances_sql(conn)
                 + " ORDER BY distance"
                 ") SELECT e.id::text, e.entity_type, e.canonical_name, e.description, "
                 "e.mention_count, e.source_count "
@@ -3051,7 +3061,12 @@ def _graph_context(
     if seen:
         with get_pool().connection() as conn:
             sim_rows = conn.execute(
-                f"SELECT id::text, 1 - distance FROM ({_POOL_DISTANCES_SQL}) AS scored",
+                # #1920: the narrow copy reads one page per entity.
+                "SELECT entity_id::text, 1 - (embedding <=> %s::halfvec(1024)) "
+                "FROM cmap.entity_vector WHERE entity_id = ANY(%s::uuid[])"
+                if entity_vector.ready(conn)
+                else "SELECT id::text, 1 - (embedding <=> %s::vector) FROM cmap.entity "
+                "WHERE id = ANY(%s::uuid[])",
                 (vector_literal(vector), sorted(seen)),
             ).fetchall()
         for entity_id, sim in sim_rows:
