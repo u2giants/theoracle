@@ -53,6 +53,33 @@ def _items(slices: list[tuple[str, str]]) -> dict[int, list[int]]:
     return items
 
 
+def _takers(
+    slices: list[tuple[str, str]],
+    items: dict[int, list[int]],
+    shown: dict[int, str],
+    is_heading: Callable[[str], bool],
+) -> dict[int, int]:
+    """For each item whose first sentence went: the sentence that takes its opening.
+
+    The next one shown in the item, before any item inside it. A dropped heading
+    passes nothing across a blank line: its number headed only itself.
+    """
+    takers: dict[int, int] = {}
+    for start, places in items.items():
+        if start in shown:
+            continue
+        heading = is_heading(slices[start][0])
+        for index in places[1:]:
+            if _ITEM.match(slices[index][0]):
+                break
+            if heading and _BLANK_LINE.search(slices[index - 1][1]):
+                break
+            if index in shown and not _STRAY_STOP.fullmatch(slices[index][0]):
+                takers[start] = index
+                break
+    return takers
+
+
 def _renumbered(
     slices: list[tuple[str, str]],
     items: dict[int, list[int]],
@@ -104,18 +131,21 @@ def assemble(
     """The answer from the sentences in ``shown``, by their place in ``slices``."""
     shown = dict(shown)
     items = _items(slices)
-    gone: set[int] = set()
-    for start, places in items.items():
+    for places in items.values():
         said = [i for i in places if not is_heading(slices[i][0])]
         # A heading whose whole text went says nothing: its item goes with it.
         if said and not any(i in shown for i in said):
             for i in places:
                 shown.pop(i, None)
-        if not any(i in shown for i in places):
-            gone.add(start)
+    takers = _takers(slices, items, shown, is_heading)
+    # An item whose number will not show is not counted.
+    gone = {start for start in items if start not in shown and start not in takers}
     openings = _renumbered(slices, items, gone, quotes)
+    handed = {
+        taker: openings.get(start, _ITEM.match(slices[start][0])[0])  # type: ignore[index]
+        for start, taker in takers.items()
+    }
     pieces: list[str] = []
-    waiting: tuple[int, str] | None = None  # an item whose first sentence went
     cut = False  # the sentence before this one was left out
     before = ""  # the separator before this sentence
     for index, (sentence, separator) in enumerate(slices):
@@ -126,15 +156,10 @@ def assemble(
             before = separator
             continue
         found = _ITEM.match(sentence)
-        if waiting and (found or index not in items[waiting[0]]):
-            waiting = None
         if found or _BLANK_LINE.search(before):
             cut = False
         text = shown.get(index)
         if text is None:
-            # A dropped heading passes nothing on: its number headed only itself.
-            if found and index not in gone and not is_heading(sentence):
-                waiting = index, openings.get(index, found[0])
             if pieces and not cut and "\n" not in before:
                 pieces[-1] = _LAST_SEMICOLON.sub(".", pieces[-1])
             if pieces and "\n" in separator:
@@ -143,11 +168,11 @@ def assemble(
         else:
             if found and index in openings:
                 text = openings[index] + text[len(found[0]):]
-            if waiting:
-                text = waiting[1] + _capital(text.lstrip())
+            if index in handed:
+                text = handed[index] + _capital(text.lstrip())
             elif cut:
                 text = _capital(text)
             pieces.append(text + separator)
-            waiting, cut = None, False
+            cut = False
         before = separator
     return "".join(pieces)

@@ -71,3 +71,19 @@ def test_a_refused_rewrite_names_its_guard(
     original: str, rewritten: str, guard: str | None
 ) -> None:
     assert answer._lost_limit(original, rewritten, ["Allow time."]) == guard
+
+
+@pytest.mark.parametrize(
+    "under",
+    ["\n   - sub stays. [1]", "\n\nBody stays. [1]\n"],
+)
+def test_a_number_that_cannot_show_is_not_counted(under: str) -> None:
+    draft = f"1. A. [1]\n2. Rework: (uncited){under}\n3. C. [1]"
+    assert _without(draft, "Rework").splitlines()[-1] == "2. C. [1]"
+
+
+def test_a_first_half_dropped_after_another_sentence_leaves_a_capital() -> None:
+    draft = "The PO arrives later. [5] Late changes are risky; [5] such changes are reported. [6]"
+    assert _without(draft, "Late changes") == (
+        "The PO arrives later. [5] Such changes are reported. [6]"
+    )
