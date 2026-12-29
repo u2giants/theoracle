@@ -347,7 +347,7 @@ def test_extracted_role_only_when_consistent(db: Any) -> None:
 
 
 def test_role_edges_read_by_their_index_give_the_same_lift(db: Any) -> None:
-    """#1920 (sql/176): the edge types are written into the query; nothing else changes."""
+    """#1920 (sql/177): the edge types are written into the query; nothing else changes."""
     seeded = _seed_flow_source(db, "edge-index", PROCESS, [STEP])
     chunk_id = db.execute(
         "SELECT id FROM cmap.chunk WHERE source_id = %s", (seeded["source_id"],)

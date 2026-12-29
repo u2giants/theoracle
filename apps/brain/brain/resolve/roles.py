@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 EXTRACTED_CONFIDENCE = 0.6
 ROLE_EDGE_TYPES = ("PERFORMS", "OWNS")
 # Written into the query, not passed as a parameter: the planner uses the small
-# index of these edges (sql/176) only when it can see no other edge is asked for.
+# index of these edges (sql/177) only when it can see no other edge is asked for.
 _ROLE_EDGES = (
     f"r.rel_type IN ({', '.join(repr(t) for t in ROLE_EDGE_TYPES)}) "
     "AND r.status = 'current'"
