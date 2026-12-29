@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 
 EXTRACTED_CONFIDENCE = 0.6
 ROLE_EDGE_TYPES = ("PERFORMS", "OWNS")
+# Written into the query, not passed as a parameter: the planner uses the small
+# index of these edges (sql/176) only when it can see no other edge is asked for.
+_ROLE_EDGES = (
+    f"r.rel_type IN ({', '.join(repr(t) for t in ROLE_EDGE_TYPES)}) "
+    "AND r.status = 'current'"
+)
 # A full lift reads about 1 GB (#1920), so the directory sync runs it only when
 # an input changed, and this often anyway for what the stamp below cannot see (an
 # entity renamed or retyped in place).
@@ -167,9 +173,8 @@ def _extracted_candidates(conn: Any) -> dict[str, str]:
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
         "JOIN cmap.entity fe ON fe.id = fm.entity_id AND fe.entity_type = 'Person' "
         "JOIN cmap.entity te ON te.id = tm.entity_id AND te.entity_type = 'Role' "
-        "WHERE r.rel_type = ANY(%s) AND r.status = 'current' "
-        "GROUP BY fm.entity_id",
-        (list(ROLE_EDGE_TYPES),),
+        f"WHERE {_ROLE_EDGES} "
+        "GROUP BY fm.entity_id"
     ).fetchall()
     return {str(p): str(roles[0]) for p, roles in rows if roles and len(roles) == 1}
 
