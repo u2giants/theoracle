@@ -835,6 +835,8 @@ def _gone(body: list[str], lines: list[str], **kw: Any) -> list[str] | None:
     [
         (SIGNATURE, "Alice (Senior Merchandiser) sends artwork.", False),
         (SHORT_FACT, "Pat fired; Ling follows up.", True),
+        # Three words, but too short for the word-for-word rule to see.
+        ("Ann: is on leave", "Pat is on leave until May.", False),
     ],
 )
 def test_a_short_repeat_is_confirmed_before_it_is_cut(

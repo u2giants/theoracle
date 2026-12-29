@@ -497,13 +497,14 @@ def _judged(
     of sources closed as private: a report line named with one goes without a
     second question, which asks only about private talk and would keep what a
     paper left out whole says about the company (Q126). A repeat of fewer than
-    ``EXACT_WORDS`` words from any other source only names the line, and the
-    question written for repeats decides it.
+    ``EXACT_WORDS`` words or ``EXACT_CHARS`` characters from any other source
+    only names the line, and the question written for repeats decides it.
     """
     texts = [*heads, *body]
     short = [
         line for line in lines
-        if line not in whole and count_units(_sentence(line)) < EXACT_WORDS
+        if line not in whole
+        and (count_units(one := _sentence(line)) < EXACT_WORDS or len(one) < EXACT_CHARS)
     ]
     sure = [line for line in lines if line not in set(short)]
     # A removed sentence word for word needs no model to say so.

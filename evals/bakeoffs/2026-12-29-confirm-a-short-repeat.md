@@ -10,6 +10,8 @@ read-when: changing confirm_repeat.md, the word-for-word rule of held reports, o
 A live check cut 7 report lines, all wrongly: each repeated a one- or two-word piece of an
 email signature or quoted history that the rebuild had dropped. The release owner asked for
 a repeat of fewer than three words to name the line only, and go to a confirming question.
+A repeat of three words or more but under 12 characters does the same (added in review,
+same prompt, no new model run).
 It ships only if no true case is lost.
 
 Model: the private-talk seat's Muse Ember 1.1, low effort, through OpenRouter, two runs of
