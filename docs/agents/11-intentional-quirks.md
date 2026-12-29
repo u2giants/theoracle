@@ -501,6 +501,8 @@ Code: `_pool_distances_sql`, `_graph_context`, `apps/brain/brain/entity_vector.p
 
 ## Report questions are matched on why first, entity lists after (#1920)
 
+Code: `_SAME_ENTITIES`, `_ASKED`, `apps/brain/brain/intake/private_reports.py`
+
 cmap.open_question.entity_ids lists are large (about 2 GB in all on 2026-12-29), so a report join compares them as (q.entity_ids = h.entity_ids) IS TRUE after why has matched; a plain equality makes it a join key and every list is unpacked on every call. why has a hash index (sql/178) because it is free text that can outgrow a btree. Measured on live: one lookup 14.6 s and 2,066 MB read as a join key, 0.24 s and 8 MB with IS TRUE before the index.
 
 Evidence: apps/brain/brain/sql/178_open_question_why_idx.sql
