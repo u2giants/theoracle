@@ -49,14 +49,21 @@ def test_the_mildest_difference_is_named(a: str, b: str, kind: str) -> None:
 @pytest.mark.parametrize(
     ("a", "b", "same"),
     [
-        ("see <https://t1.co/abc> now", "see  <HTTP://t2.co/xyz?u=9>\r\nnow", True),
+        ("see <https://t1.co/abc> now", "see  <HTTP://t2.co/xyz?u=9>\r\nnow", False),
+        ("see <https://t.co/a> now", "see  <https://t.co/a?utm_source=b>\r\nnow", True),
+        ("https://t.co/invoice/1", "https://t.co/invoice/2", False),
+        ("https://t.co/pay?id=1&utm_medium=a", "https://t.co/pay?id=2&utm_medium=b", False),
+        ("https://t.co/doc#one", "https://t.co/doc#two", False),
+        ("https://a.co/x", "https://b.co/x", False),
+        ("https://t.co/a https://t.co/b", "https://t.co/b https://t.co/a", False),
         ("see <https://t.co/a>now", "see <https://t.co/b>never", False),
         ("see https://t.co/a", "see", False),
+        (f"use {mail_copies.PASSWORD_REMOVED} now", "use https://t.co/a now", False),
         ("pay 100", "pay 900", False),
         ("Pay", "pay", False),
     ],
 )
-def test_only_a_link_address_may_differ(a: str, b: str, same: bool) -> None:
+def test_only_a_link_tracking_parameter_may_differ(a: str, b: str, same: bool) -> None:
     assert mail_copies.same_text(a, b) is mail_copies.same_text(b, a) is same
 
 
@@ -87,9 +94,11 @@ def _copy(db: Any, name: str, box: str, text: str, history: str | None = None) -
 @pytest.mark.parametrize(
     ("text", "history", "held"),
     [
-        ("zebra https://t2.co/b", "all https://t2.co/b", False),
-        ("zebra changed https://t2.co/b", "all https://t2.co/b", True),
-        ("zebra https://t2.co/b", "all changed https://t2.co/b", True),
+        ("zebra https://t1.co/a?utm_source=b", "all https://t1.co/a?utm_source=b", False),
+        ("zebra https://t1.co/b", "all https://t1.co/a", True),
+        ("zebra https://t1.co/a", "all https://t1.co/b", True),
+        ("zebra changed https://t1.co/a?utm_source=b", "all https://t1.co/a?utm_source=b", True),
+        ("zebra https://t1.co/a?utm_source=b", "all changed https://t1.co/a?utm_source=b", True),
     ],
 )
 def test_a_copy_with_its_own_tracking_links_is_not_a_conflict(
@@ -191,7 +200,7 @@ def _held(db: Any, name: str, boxes: list[str], history: str | None = None) -> s
     """One conversation whose only message is held and whose source went with it."""
     item = ""
     for box in boxes:
-        item = _copy(db, name, box, "zebra <https://t1.co/a>", history)
+        item = _copy(db, name, box, "zebra <https://t1.co/z?utm_source=a>", history)
     db.execute(
         "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
         "VALUES ('email', %s, 'kept', 1)",
@@ -243,11 +252,13 @@ def test_only_an_email_whose_every_copy_matches_is_released(
 ) -> None:
     good = [
         _held(db, "good", ["a", "b"]),
-        _held(db, "full", ["a", "b"], "zebra <https://t1.co/a> history"),
+        _held(db, "full", ["a", "b"], "zebra <https://t1.co/z?utm_source=a> history"),
     ]
     bad = {
         _held(db, "words", ["a", "words"]): ["text:more_after"],
-        _held(db, "whole", ["a", "longer"], "zebra <https://t1.co/a> history"): ["full:words_50"],
+        _held(db, "whole", ["a", "longer"], "zebra <https://t1.co/z?utm_source=a> history"): [
+            "full:words_50"
+        ],
         _held(db, "sender", ["a", "renamed"]): ["sender"],
         _held(db, "gone", ["a", "gone"]): ["unreadable"],
         _held(db, "broken", ["a", "broken"]): ["unreadable"],
@@ -260,10 +271,10 @@ def test_only_an_email_whose_every_copy_matches_is_released(
         _held(db, "nomark", ["a", "unmarked"]): ["mark_unknown"],
         _held(db, "histories", ["a", "longer"]): ["full:copies_words_50"],
         _held(db, "unsent", ["a", "draft"]): ["draft"],
-        _held(db, "site", ["a", "othersite"]): ["links_other_site"],
-        _held(db, "tails", ["a", "othertail"]): ["links_other_site"],
-        _held(db, "tail", ["a", "othertail"], "zebra <https://t1.co/a> history"): [
-            "links_other_site"
+        _held(db, "site", ["a", "othersite"]): ["links_other_site", "text:links"],
+        _held(db, "tails", ["a", "othertail"]): ["full:copies_links"],
+        _held(db, "tail", ["a", "othertail"], "zebra <https://t1.co/z?utm_source=a> history"): [
+            "full:links", "links_other_site"
         ],
     }
     withdrawn = _held(db, "withdrawn", ["a"])
@@ -417,7 +428,7 @@ def test_an_email_the_hold_withdrew_comes_back_only_when_told_to(
         "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
         "VALUES ('email', 'w', 'kept', 1)"
     )
-    item = _copy(db, "w", "a", "zebra <https://t1.co/a>")
+    item = _copy(db, "w", "a", "zebra <https://t1.co/z?utm_source=a>")
     ingest.ingest_thread(db, "email", "w", "t", T0)
     db.commit()
     assert _copy(db, "w", "b", "zebra other words") == item  # held and withdrawn
@@ -463,7 +474,7 @@ def test_an_email_withdrawn_while_it_was_read_is_read_again_after_its_restore(
         "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count) "
         "VALUES ('email', 'w', 'kept', 1)"
     )
-    item = _copy(db, "w", "a", "zebra <https://t1.co/a>")
+    item = _copy(db, "w", "a", "zebra <https://t1.co/z?utm_source=a>")
     ingest.ingest_thread(db, "email", "w", "t", T0)
     old = db.execute(
         "UPDATE cmap.source SET read_state = 'extracting' RETURNING id::text"
@@ -833,7 +844,7 @@ def test_undo_reaches_a_restored_email_that_lost_its_last_copy(
     db.commit()
     _run(mode="restore_undo", act=True, ids=[item])
     assert _saved(db, "restore_undo")["undone"] == [item]
-    _copy(db, "x", "a", "zebra <https://t1.co/a>")
+    _copy(db, "x", "a", "zebra <https://t1.co/z?utm_source=a>")
     db.commit()
     assert _still_held(db) == {item}
     for mode in ("held_copy_release", "withdrawn_copy_release"):

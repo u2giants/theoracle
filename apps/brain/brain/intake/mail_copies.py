@@ -177,17 +177,27 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
     return bool(captured)
 
 
-def same_text(a: str | None, b: str | None) -> bool:
-    """True when two copies read the same, whatever address each link leads to.
+LINKS = re.compile(r'https?://[^\s<>"]+', re.I)
 
-    Bulk senders give every recipient their own tracking address for one link
-    (#2271). A link that only one copy has is still a difference. A password
-    already removed from one copy is not; one run of characters may stand for it.
-    """
-    first, second = (
-        " ".join(re.sub(r"https?://[^\s<>\"]+", "<link>", text or "", flags=re.I).split())
-        for text in (a, b)
-    )
+
+def _destination(url: str) -> str:
+    """Ignore only known campaign fields, preserving paths, fragments and opaque values."""
+    base, mark, fragment = url.partition("#")
+    path, _, query = base.partition("?")
+    fields = [
+        field for field in query.split("&")
+        if not re.fullmatch(r"utm_(source|medium|campaign|term|content)=[^;]*", field)
+    ]
+    return path + ("?" + "&".join(fields) if query and fields else "") + mark + fragment
+
+
+def same_text(a: str | None, b: str | None) -> bool:
+    """Compare destinations separately so a password wildcard cannot hide a link."""
+    first, second = (" ".join((text or "").split()) for text in (a, b))
+    destinations = [[_destination(url) for url in LINKS.findall(t)] for t in (first, second)]
+    if destinations[0] != destinations[1]:
+        return False
+    first, second = (LINKS.sub("<link>", text) for text in (first, second))
     return first == second or any(
         PASSWORD_REMOVED in cut
         and re.fullmatch(r"\S{4,200}?".join(map(re.escape, cut.split(PASSWORD_REMOVED))), whole)
