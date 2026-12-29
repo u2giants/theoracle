@@ -27,6 +27,7 @@ from brain.intake.held_copies import (
     _rebuild_soon,
 )
 from brain.intake.ingest import _items
+from brain.intake.mail_copies import LINK
 from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
@@ -74,6 +75,13 @@ def _matching_copy(
             found.add("unreadable")
             continue
         differs = _message_differences(m, stored, history, sender)
+        # Recovery replaces the stored text, so even tracking links must be identical.
+        if not differs and any(
+            LINK.findall((raw.get(key) or {}).get("content") or "")
+            != LINK.findall((m.get(key) or {}).get("content") or "")
+            for key in ("uniqueBody", "body")
+        ):
+            differs.add("links_changed")
         if not differs:
             return m, set()
         found |= differs

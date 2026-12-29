@@ -13,7 +13,7 @@ from tests.test_held_copies import boxes as boxes
 from tests.test_held_copies import privacy_checks as privacy_checks
 from tests.test_intake_screen import T0
 
-CUT = f"{PASSWORD_REMOVED} <https://t1.co/a>"
+CUT = f"{PASSWORD_REMOVED} <https://t1.co/z>"
 WHOLE = "zebra <https://t1.co/z>"  # what the mailbox answers
 
 
@@ -55,6 +55,8 @@ def test_only_the_named_email_gets_its_number_back(db: Any, boxes: dict[str, Any
     ("box", "text", "why"),
     [
         ("words", CUT, "text:"),
+        ("a", CUT.replace("/z>", "/a>"), "text:"),
+        ("a", CUT.replace("/z>", "/z?utm_source=a>"), "links_changed"),
         ("trash", CUT, "deleted_by_someone"),
         ("gone", CUT, "unreadable"),
         ("secretly", CUT, "marked_private"),
