@@ -434,6 +434,21 @@ class _ContentHashIndex:
     disagreements: Mapping[str, Iterable[str]] = dataclasses.field(default_factory=dict)
 
 
+# One row per relation with a resolved end. #1920: mention is the largest table;
+# read it once, not once for each end of a relation.
+_CONTENT_HASH_RELATIONS = (
+    "SELECT r.id::text, r.updated_at::text, "
+    "max(m.entity_id::text) FILTER (WHERE e.is_from), "
+    "max(m.entity_id::text) FILTER (WHERE NOT e.is_from) "
+    "FROM cmap.relation r "
+    "CROSS JOIN LATERAL (VALUES (r.from_mention_id, true), (r.to_mention_id, false)) "
+    "AS e(mention_id, is_from) "
+    "JOIN cmap.mention m ON m.id = e.mention_id "
+    "WHERE m.entity_id IS NOT NULL "
+    "GROUP BY r.id"
+)
+
+
 def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
     """Load entity/relation timestamps and function links in three bulk queries."""
     with bulk_read(conn):
@@ -447,13 +462,7 @@ def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
         # A server-side cursor: a million rows are not held twice.
         with conn.cursor(name="content_hash_relations") as cursor:
             cursor.itersize = 10_000
-            cursor.execute(
-                "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
-                "FROM cmap.relation r "
-                "LEFT JOIN cmap.mention fm ON fm.id = r.from_mention_id AND fm.entity_id IS NOT NULL "
-                "LEFT JOIN cmap.mention tm ON tm.id = r.to_mention_id AND tm.entity_id IS NOT NULL "
-                "WHERE fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL"
-            )
+            cursor.execute(_CONTENT_HASH_RELATIONS)
             for rid, rstamp, feid, teid in cursor:
                 entry = (
                     str(rid),
