@@ -487,3 +487,12 @@ Code: `relation_ids_touching`, `apps/brain/brain/relation_lookup.py`, `MAX_NEIGH
 - An `OR` across `fm.entity_id` and `tm.entity_id` cannot use `mention_entity_chunk_idx` with `relation_from_mention_idx` / `relation_to_mention_idx`. `relation_ids_touching` looks up each side separately and combines them with `UNION` (never `UNION ALL`, so self-relations appear once).
 - `get_entity` filters with `source_visible_sql` inside `visible_rels` before counting `neighbour_totals` or ranking with `MAX_NEIGHBOURS_PER_REL_TYPE` (50 neighbours per relation type, most supporting sources first) and `MAX_QUOTES_PER_NEIGHBOUR` (5 quotes per neighbour, `r.id` last so ties never swap). Hidden documents are neither shown nor counted.
 - `entity-panel.tsx` shows `"showing X of Y"` whenever a relation type's returned list is shorter than its total.
+
+## Entity scoring reads the half-precision copy on purpose (#1920, #2614)
+
+Code: `_pool_distances_sql`, `_graph_context`, `apps/brain/brain/entity_vector.py`
+
+- Looks like: `_select_entities` and `_graph_context` rank and apply the 0.25 floor on `cmap.entity_vector` (halfvec), so a score is not exact.
+- Actually: measured on live, half against full precision over 30 questions: the same entities were chosen in 30 of 30; 6 entities crossed the floor, each within 0.00001; the largest score difference was 0.000037.
+- Why: scoring by id on `cmap.entity` reads the vector out of line. Before the copy, 4,245 entities took 6.1 s and about 44,000 pages. Read with a cold cache on 2026-12-29, about 4,400 entities took 4.2 and 7.0 s from `cmap.entity` against 0.9 and 2.6 s from the copy, enough to decide whether the graph step finishes in time.
+- Do not change: do not move these two reads back to `cmap.entity` to make scores exact. That was done once as an automatic review fix (#2919, finding #2629) and reverted. Permissions and visibility are still decided on `cmap.entity`.

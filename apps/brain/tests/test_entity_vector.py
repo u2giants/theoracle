@@ -160,34 +160,35 @@ def test_two_writers_in_opposite_order_wait_only_on_the_entity_rows(db: Any) -> 
     assert _copies(db) == {first: True, second: True}
 
 
-def test_ranking_uses_original_vectors_even_once_the_copy_is_complete(db: Any) -> None:
+def test_readers_use_the_copy_only_once_complete(db: Any) -> None:
     near, far = _entity(db, "near", 0.1), _entity(db, "far", math.pi / 2)
+    before = answer_mod._pool_distances_sql(db)
+    assert "cmap.entity e" in before
+    _fill(db)
+    after = answer_mod._pool_distances_sql(db)
+    assert "cmap.entity_vector" in after
     question = vector_literal(_direction(0.0))
     results = []
-    for complete in (False, True):
-        if complete:
-            _fill(db)
-        sql = answer_mod._POOL_DISTANCES_SQL
-        assert "cmap.entity e" in sql
+    for sql in (before, after):
         rows = db.execute(sql + " ORDER BY distance", (question, [near, far]))
         results.append([(str(key), round(float(d), 3)) for key, d in rows.fetchall()])
     db.commit()
     assert results[0] == results[1]
 
 
-def test_an_entity_without_a_vector_is_treated_the_same_after_backfill(
+def test_an_entity_without_a_vector_is_treated_the_same_from_either_table(
     db: Any,
 ) -> None:
     near, none = _entity(db, "near", 0.1), _entity(db, "none", None)
+    before = answer_mod._pool_distances_sql(db)
+    _fill(db)
     question = vector_literal(_direction(0.0))
-    for complete in (False, True):
-        if complete:
-            _fill(db)
-        sql = answer_mod._POOL_DISTANCES_SQL
+    for sql in (before, answer_mod._pool_distances_sql(db)):
         rows = db.execute(sql, (question, [near, none])).fetchall()
         far = {str(key): distance for key, distance in rows}
         db.commit()
-        # A NULL distance cannot clear the similarity floor.
+        # The name search keeps a candidate only above the floor: the old table
+        # gave a NULL distance, the copy gives no row. Either way it is out.
         assert [
             key
             for key, d in far.items()
