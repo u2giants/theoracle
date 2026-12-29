@@ -3,6 +3,8 @@
 A conversation stored again with private lines cut withdraws its older versions.
 A report that used one is not thrown away at once: ``hold`` takes it off view and
 job ``check_held_reports`` asks which of its lines say or imply a removed line.
+Each line it names is asked about again, alone with that removed line, and stays
+on a clear no.
 It comes back without those lines, citing the cut version and marked for
 rewriting. It stays blank, as after any other withdrawal, when the title or
 summary says it, or when the answer cannot be read, a check fails or there is no
@@ -25,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -56,6 +59,7 @@ KIND = "check_held_reports"
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "private_report.md"
 DELETED_PATH = PROMPT_PATH.with_name("removed_report.md")
 ELSEWHERE_PATH = PROMPT_PATH.with_name("removed_elsewhere.md")
+CONFIRM_PATH = PROMPT_PATH.with_name("confirm_line.md")
 # Removed lines shown in one question; more than this takes further questions.
 LINE_CHARS = 40_000
 # Asked about a whole report at once, the model missed lines it repeated word for
@@ -202,6 +206,11 @@ def _said(conn: Any, source_id: str) -> tuple[str | None, list[tuple[str, str]]]
     return title, _sentences(turns)
 
 
+def _subject(title: str | None) -> str:
+    """The subject without its reply marks: "RE: x", "Re: x" and "x" are one."""
+    return re.sub(r"^(\s*re\s*:)+\s*", "", title or "", flags=re.IGNORECASE).strip()
+
+
 def removed_lines(conn: Any, old_ids: list[str], new_id: str) -> list[str]:
     """Every line of the versions ``old_ids`` that the cut version ``new_id`` lacks.
 
@@ -213,7 +222,7 @@ def removed_lines(conn: Any, old_ids: list[str], new_id: str) -> list[str]:
     gone: dict[str, None] = {}
     for old_id in old_ids:
         old_title, old_said = _said(conn, old_id)
-        if old_title and old_title != title:
+        if old_title and _subject(old_title) != _subject(title):
             gone[f"Subject: {old_title}"] = None
         for speaker, sentence in old_said:
             if (speaker, sentence) not in kept:
@@ -397,6 +406,37 @@ def _rests_on_deleted(
     return gone
 
 
+def confirms(cfg: Settings, removed: str, line: str) -> tuple[bool | None, float]:
+    """Ask once whether the one report ``line`` tells the private fact in ``removed``.
+
+    None when the reply cannot be read.
+    """
+    head, tail = CONFIRM_PATH.read_text(encoding="utf-8").split("{{removed}}")
+    middle, end = tail.split("{{line}}")
+    body, usd = _model(cfg, head + removed + middle + line + end)
+    try:
+        said = parse_json_reply(message_content(body))["tells"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None, usd
+    return (said if isinstance(said, bool) else None), usd
+
+
+def _confirmed(cfg: Settings, removed: str, line: str, stored: bool) -> bool:
+    """Whether a named line goes: everything but a clear no, within the money limits."""
+    try:
+        said = _cached(
+            ["confirm", CONFIRM_PATH.read_text(encoding="utf-8"), removed, line],
+            stored,
+            lambda: confirms(cfg, removed, line),
+        )
+    except Exception as exc:  # a failed question cuts the line, as before it was asked
+        if is_billing_refusal(exc):
+            raise
+        logger.warning("%s: a confirming question failed: %s", KIND, type(exc).__name__)
+        return True
+    return said is not False
+
+
 def _judged(
     cfg: Settings,
     heads: list[str],
@@ -405,10 +445,14 @@ def _judged(
     stored: bool,
     deleted: Sequence[str] = (),
     remaining: Mapping[str, list[str]] | None = None,
+    whole: frozenset[str] = frozenset(),
 ) -> list[str] | None:
     """The lines to leave out so the report may come back; None when it may not.
 
-    ``heads`` (title and summary) cannot be left out.
+    ``heads`` (title and summary) cannot be left out. ``whole`` are the ``lines``
+    of sources closed as private: a report line named with one goes without a
+    second question, which asks only about private talk and would keep what a
+    paper left out whole says about the company (Q126).
     """
     texts = [*heads, *body]
     # A removed sentence word for word needs no model to say so.
@@ -423,10 +467,17 @@ def _judged(
     if asks:
         with ThreadPoolExecutor(min(PIECE_THREADS, len(asks))) as pool:
             answers = list(pool.map(lambda a: _asked(cfg, a[1], a[2], stored), asks))
-        for (numbers, _, _), found in zip(asks, answers, strict=True):
-            if found is None:
-                return None
-            bad |= {numbers[n] for n, _ in found}
+            named: list[tuple[int, str, str]] = []
+            for (numbers, shown, stretch), found in zip(asks, answers, strict=True):
+                if found is None:
+                    return None
+                named += [(numbers[n], stretch[r], shown[n]) for n, r in found]
+            # Asked again, one line and one removed line: the first question often
+            # names a line that only shares its business (#1921).
+            told = pool.map(
+                lambda one: one[1] in whole or _confirmed(cfg, one[1], one[2], stored), named
+            )
+            bad |= {one[0] for one, goes in zip(named, told, strict=True) if goes}
     if any(n < len(heads) for n in bad):
         return None
     # A removed sentence that runs over two of the lines left.
@@ -768,6 +819,7 @@ def _check(cfg: Settings, community_id: str) -> str:
         lines: dict[str, None] = {}
         deleted: dict[str, None] = {}
         remaining: dict[str, list[str]] = {}
+        whole: set[str] = set()  # the lines of sources closed as private
         with get_pool().connection() as conn:
             closed = {
                 str(r[0])
@@ -792,11 +844,15 @@ def _check(cfg: Settings, community_id: str) -> str:
             if deleted:
                 remaining = _remaining(conn, community_id, final, sorted(rebuilt))
             for target in sorted(closed):
-                lines.update(dict.fromkeys(_private_lines(conn, target)))
+                private = _private_lines(conn, target)
+                whole.update(private)
+                lines.update(dict.fromkeys(private))
             heads, body = _texts(conn, community_id)
         # No connection is held while the model answers: the job pool is shared.
         gone = (
-            _judged(cfg, heads, body, list(lines), stored, list(deleted), remaining)
+            _judged(
+                cfg, heads, body, list(lines), stored, list(deleted), remaining, frozenset(whole)
+            )
             if targets
             else None
         )

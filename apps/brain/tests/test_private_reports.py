@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
@@ -28,11 +29,17 @@ ORDINARY = "PO 4471 ships Friday."
 RETOLD = "Pat is away for some weeks."
 
 
+def _told(tells: Any) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": json.dumps({"tells": tells})}}]}
+
+
 def _named(prompt: str, says: Any, **quotes: Any) -> dict[str, Any]:
     """A reply that names the shown report lines ``says`` picks.
 
     Each is quoted whole from both sides; ``quotes`` replaces or (None) drops one.
     """
+    if "\nREMOVED SENTENCE:\n" in prompt:  # the confirming question about a named line
+        return _told(True)
     removed = prompt.split("\nREMOVED LINES:\n")[1].split("\n")[1].split("] ", 1)[1]
     shown = prompt.split("\nREPORT LINES:\n")[1].split("\n")
     found = []
@@ -513,6 +520,19 @@ def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
     assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == once
 
 
+def test_a_line_named_with_a_closed_source_goes_without_a_second_question(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked_again = _confirming(monkeypatch, lambda: _told(False))
+    key, _ = chat
+    report, _source = _closed_by_hand(db, key, _laid_out(ORDINARY, "Pat is away."))
+    _ask_closed_job(db, write=True)
+    shown = _shown(db, report)[0]
+    assert "Pat is away" not in shown and ORDINARY in shown
+    assert asked_again == [] and _waiting(db) == 0
+
+
 def _cards() -> list[str]:
     """The reports the map's department cards show."""
     found = map_api.get_function_cards(None)["functions"]
@@ -722,3 +742,67 @@ def test_an_answer_saved_in_the_old_shape_is_asked_again_and_does_not_blank(
     db.commit()
     assert private_reports._judged(get_settings(), [], body, lines, False) == []
     assert len(judge) == 1
+
+
+def _confirming(monkeypatch: pytest.MonkeyPatch, answer: Callable[[], dict[str, Any]]) -> list[str]:
+    """A model that names every line that says Pat, then answers as told."""
+    asked_again: list[str] = []
+
+    def chat_(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        if "\nREMOVED SENTENCE:\n" not in prompt:
+            return _named(prompt, lambda line: "Pat is away" in line)
+        asked_again.append(prompt)
+        return answer()
+
+    monkeypatch.setattr(private_reports, "stage_chat", chat_)
+    return asked_again
+
+
+def _fail() -> dict[str, Any]:
+    raise RuntimeError("no reply")
+
+
+@pytest.mark.parametrize(
+    ("answer", "goes"),
+    [
+        (lambda: _told(False), False),
+        (lambda: _told(True), True),
+        (lambda: _told("no"), True),  # not a yes or no
+        (lambda: {"choices": [{"message": {"content": "not json"}}]}, True),
+        (_fail, True),
+    ],
+)
+def test_a_named_line_stays_only_on_a_clear_no(
+    db: Any, monkeypatch: pytest.MonkeyPatch, answer: Callable[[], dict[str, Any]], goes: bool
+) -> None:
+    asked_again = _confirming(monkeypatch, answer)
+    lines = [f"Kim: {PRIVATE} {uuid4()}"]
+    body = [f"- {ORDINARY} {uuid4()}", f"- {RETOLD} {uuid4()}"]
+    gone = private_reports._judged(get_settings(), [], body, lines, False)
+    assert gone == ([body[1]] if goes else [])
+    # One question, about the named line and the removed line it was named with.
+    assert len(asked_again) == 1
+    assert lines[0] in asked_again[0] and body[1] in asked_again[0]
+    assert body[0] not in asked_again[0]
+
+
+def test_a_wrongly_named_summary_no_longer_blanks(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _confirming(monkeypatch, lambda: _told(False))
+    lines = [f"Kim: {PRIVATE} {uuid4()}"]
+    gone = private_reports._judged(get_settings(), [f"{RETOLD} {uuid4()}"], [ORDINARY], lines, False)
+    assert gone == []
+
+
+@pytest.mark.parametrize(
+    ("was", "removed"),
+    [("Re: Lunch", []), ("RE: RE: Lunch", []), ("re : Lunch", []), ("Fw: Lunch", ["Subject: Fw: Lunch"])],
+)
+def test_a_subject_that_differs_only_in_reply_marks_is_not_a_removed_line(
+    monkeypatch: pytest.MonkeyPatch, was: str, removed: list[str]
+) -> None:
+    said = {"old": (was, [("Ann", "Hello.")]), "new": ("RE: Lunch", [("Ann", "Hello.")])}
+    monkeypatch.setattr(private_reports, "_said", lambda _conn, source_id: said[source_id])
+    assert private_reports.removed_lines(None, ["old"], "new") == removed
