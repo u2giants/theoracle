@@ -3427,6 +3427,31 @@ def _wait_for_held(conn: psycopg.Connection, row_ids: list[str]) -> None:
         logger.info("communities: waited %.0f s for held reports, %d left", waited, row[0])
 
 
+def _keep_returning_topics(
+    conn: psycopg.Connection, graph_version: int, row_ids: list[str]
+) -> list[str]:
+    """Move topics held for a check, or back from it, to this version (#1921).
+
+    The build read them while blank, so it kept none of them. Moved back or
+    blanked at the end, their checked text is lost or never read. Text resting
+    on a source now gone, or closed and not asked about, does not count.
+    """
+    return [
+        str(row[0])
+        for row in conn.execute(
+            "UPDATE cmap.community c SET graph_version = %s "
+            "WHERE c.id = ANY(%s::uuid[]) AND ("
+            "EXISTS (SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id) "
+            "OR (c.report_md IS NOT NULL AND c.source_ids IS NOT NULL AND NOT EXISTS ("
+            "SELECT 1 FROM unnest(c.source_ids) x "
+            "WHERE NOT x = ANY(COALESCE(c.cleared_ids, '{}')) AND NOT EXISTS ("
+            f"SELECT 1 FROM cmap.source s WHERE s.id = x AND {TRACKED_SOURCE_SQL})))) "
+            "RETURNING c.id::text",
+            (graph_version, row_ids),
+        ).fetchall()
+    ]
+
+
 def run_communities(  # noqa: C901 - over the limit before the check existed
     settings: Settings | None = None, *, build_since: str | None = None
 ) -> dict[str, Any]:
@@ -4641,17 +4666,28 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         except FrontierCapReached as exc:
             conn.rollback()
             logger.warning("communities: open-question refresh skipped: %s", exc)
+        returning = _keep_returning_topics(
+            conn,
+            graph_version,
+            [
+                cluster["row_id"]
+                for cluster in clusters
+                if cluster["row_id"]
+                and not cluster["kept"]
+                and (cluster["selected"] or cluster["reuse"])
+            ],
+        )
         if cfg.brain_community_prune_enabled and company_row:
             selected = [
                 cluster["row_id"]
                 for cluster in clusters
                 if cluster["kept"] and cluster["row_id"]
             ]
-            selected += [*level1_rows.values(), company_row]
+            selected += [*returning, *level1_rows.values(), company_row]
             stats["communities_pruned"] = prune_old_versions(
                 conn, graph_version, selected
             )
-            commit_report([])
+        commit_report([])
         if not stats.get("l0_deferred"):
             conn.execute("DELETE FROM cmap.community_clustering")
             conn.commit()
