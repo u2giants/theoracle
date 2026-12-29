@@ -294,6 +294,10 @@ def test_a_stored_chat_gets_a_clean_version_and_the_old_one_is_withdrawn(
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
     live = "SELECT count(*) FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL"
     assert db.execute(live, (key,)).fetchone()[0] == 2
+
+    # A whole-conversation exclusion must also withdraw both previously cut versions.
+    assert ingest.ingest_thread(db, "teams_chat", key, ALL_PRIVATE, T0) == ("empty", 0)
+    assert db.execute(live, (key,)).fetchone()[0] == 0
     db.rollback()
 
 
@@ -1118,6 +1122,15 @@ def test_money_stop_leaves_zero_open_connections(monkeypatch: pytest.MonkeyPatch
     assert private_talk.business_of_page(None, ["PO 4471 ships."]) is None
     assert pool.open == 0
     assert ingest.ingest_thread(None, "teams_chat", "k1", "t", T0) == ("waiting", 0)
+    assert pool.open == 0
+
+    # The line answer is cached, but the whole-conversation question still costs money.
+    turns = _turns(PRIVATE, "PO 4471 ships.")
+    cached = {questions(turns, "email")[0].sha: {0: "health"}}
+    monkeypatch.setattr(private_talk, "kept_answers", lambda *_: cached)
+    monkeypatch.setattr(private_talk, "_stopped_at", None)
+    assert drop_private(None, turns, "email") is None
+    assert drop_private(_Conn(), turns, "email") is None
     assert pool.open == 0
     assert chat_calls == []
     assert private_talk.money_stop()
