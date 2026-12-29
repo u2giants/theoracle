@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-29 | Which report lines rest only on a deleted message | Muse Ember 1.1, two questions, made-up cases | Ship: 0 of 360 deleted-only lines stayed; 7 of 120 said elsewhere cut. | [Record](2026-12-29-deleted-mail-lines.md) |
 | 2026-12-28 | Meta savings | Direct lookup, priority ordering and duplicate descriptions | No proven background savings | [Record](2026-12-28-meta-savings.md) |
 | 2026-12-28 | Fresh business searches | Matched names and reports on vs off | +6.9 points, slower. No spending increase. | [Record](2026-12-28-fresh-search.md) |
 | 2026-12-28 | Business answer coverage | Full, without matched names, reduced | No spending change justified by draft scores | [Record](2026-12-28-map-value.md) |

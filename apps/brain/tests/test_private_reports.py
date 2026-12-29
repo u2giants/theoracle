@@ -643,7 +643,7 @@ SHAPES = [
 SHOWN = ["Notes wait because Dev is away until next week.", "Licensor notes are still awaited."]
 
 
-def _reply(monkeypatch: pytest.MonkeyPatch, **one: Any) -> list[int] | None:
+def _reply(monkeypatch: pytest.MonkeyPatch, **one: Any) -> list[tuple[int, int]] | None:
     content = json.dumps({"found": [{"line": 1, "removed": 1} | one]})
     body = {"choices": [{"message": {"content": content}}]}
     monkeypatch.setattr(private_reports, "stage_chat", lambda *_a, **_k: body)
@@ -660,7 +660,7 @@ def _reply(monkeypatch: pytest.MonkeyPatch, **one: Any) -> list[int] | None:
 def test_a_line_is_named_with_both_quotes_really_there(
     monkeypatch: pytest.MonkeyPatch, private: str, repeats: str
 ) -> None:
-    assert _reply(monkeypatch, private=private, repeats=repeats) == [0]
+    assert _reply(monkeypatch, private=private, repeats=repeats) == [(0, 0)]
 
 
 @pytest.mark.parametrize(
