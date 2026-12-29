@@ -2868,6 +2868,11 @@ def test_a_topic_returned_after_the_build_is_read(
     row_id, replaced = _build_holding_a_topic(monkeypatch, db)
     _return_topic(db, row_id, replaced)
     assert _topic(db, row_id) == (True, True)
+    assert db.execute(
+        "SELECT 1 FROM cmap.community c JOIN cmap.function f ON f.id = c.parent_id "
+        "WHERE c.id = %s AND f.key = 'licensing'",
+        (row_id,),
+    ).fetchone()
 
 
 def test_a_topic_still_held_stands_in_the_new_version(
@@ -2877,14 +2882,21 @@ def test_a_topic_still_held_stands_in_the_new_version(
     assert _topic(db, row_id) == (False, True)
 
 
+@pytest.mark.parametrize("cleared", [False, True])
 def test_a_returned_topic_whose_source_is_gone_is_not_chosen(
-    monkeypatch: pytest.MonkeyPatch, db: Any
+    monkeypatch: pytest.MonkeyPatch, db: Any, cleared: bool
 ) -> None:
     def returned_then_dead(row_id: str, replaced: dict[str, str]) -> None:
         _return_topic(db, row_id, replaced)
+        source = next(iter(replaced.values()))
+        if cleared:
+            db.execute(
+                "UPDATE cmap.community SET cleared_ids = ARRAY[%s::uuid] WHERE id = %s",
+                (source, row_id),
+            )
         db.execute(
             "UPDATE cmap.source SET retracted_at = now() WHERE id = %s",
-            (next(iter(replaced.values())),),
+            (source,),
         )
         db.commit()
 

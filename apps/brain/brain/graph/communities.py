@@ -3429,14 +3429,14 @@ def _wait_for_held(conn: psycopg.Connection, row_ids: list[str]) -> None:
 
 def _keep_returning_topics(
     conn: psycopg.Connection, graph_version: int, row_ids: list[str]
-) -> list[str]:
+) -> set[str]:
     """Move topics held for a check, or back from it, to this version (#1921).
 
     The build read them while blank, so it kept none of them. Moved back or
     blanked at the end, their checked text is lost or never read. Text resting
     on a source now gone, or closed and not asked about, does not count.
     """
-    return [
+    return {
         str(row[0])
         for row in conn.execute(
             "UPDATE cmap.community c SET graph_version = %s "
@@ -3444,12 +3444,13 @@ def _keep_returning_topics(
             "EXISTS (SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id) "
             "OR (c.report_md IS NOT NULL AND c.source_ids IS NOT NULL AND NOT EXISTS ("
             "SELECT 1 FROM unnest(c.source_ids) x "
-            "WHERE NOT x = ANY(COALESCE(c.cleared_ids, '{}')) AND NOT EXISTS ("
-            f"SELECT 1 FROM cmap.source s WHERE s.id = x AND {TRACKED_SOURCE_SQL})))) "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = x "
+            "AND s.retracted_at IS NULL AND (s.visibility_scope = 'workspace' "
+            "OR x = ANY(COALESCE(c.cleared_ids, '{}'))))))) "
             "RETURNING c.id::text",
             (graph_version, row_ids),
         ).fetchall()
-    ]
+    }
 
 
 def run_communities(  # noqa: C901 - over the limit before the check existed
@@ -4627,6 +4628,21 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             break
         stats["reports"] += 1
 
+        returning = _keep_returning_topics(
+            conn,
+            graph_version,
+            [
+                cluster["row_id"]
+                for cluster in clusters
+                if cluster["row_id"]
+                and not cluster["kept"]
+                and (cluster["selected"] or cluster["reuse"])
+            ],
+        )
+        for cluster in clusters:
+            if cluster["row_id"] in returning:
+                cluster["kept"] = True
+
         # Wire the tree: level 0 under its function report (unassigned
         # clusters straight under the company), functions under the company.
         for function_id, parent_row in level1_rows.items():
@@ -4666,24 +4682,13 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         except FrontierCapReached as exc:
             conn.rollback()
             logger.warning("communities: open-question refresh skipped: %s", exc)
-        returning = _keep_returning_topics(
-            conn,
-            graph_version,
-            [
-                cluster["row_id"]
-                for cluster in clusters
-                if cluster["row_id"]
-                and not cluster["kept"]
-                and (cluster["selected"] or cluster["reuse"])
-            ],
-        )
         if cfg.brain_community_prune_enabled and company_row:
             selected = [
                 cluster["row_id"]
                 for cluster in clusters
                 if cluster["kept"] and cluster["row_id"]
             ]
-            selected += [*returning, *level1_rows.values(), company_row]
+            selected += [*level1_rows.values(), company_row]
             stats["communities_pruned"] = prune_old_versions(
                 conn, graph_version, selected
             )
