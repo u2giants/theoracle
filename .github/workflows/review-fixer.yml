@@ -43,7 +43,7 @@ jobs:
     uses: popcre/ai-devops/.github/workflows/review-fixer.yml@ci-stable
     with:
       issue: ${{ github.event.issue.number || inputs.issue }}
-      runner_labels: '["self-hosted", "edge-dev4"]'
+      runner_labels: '["self-hosted", "ai-devops-ai"]'
     permissions:
       contents: read
       issues: write
