@@ -520,6 +520,19 @@ def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
     assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == once
 
 
+def test_a_line_named_with_a_closed_source_goes_without_a_second_question(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked_again = _confirming(monkeypatch, lambda: _told(False))
+    key, _ = chat
+    report, _source = _closed_by_hand(db, key, _laid_out(ORDINARY, "Pat is away."))
+    _ask_closed_job(db, write=True)
+    shown = _shown(db, report)[0]
+    assert "Pat is away" not in shown and ORDINARY in shown
+    assert asked_again == [] and _waiting(db) == 0
+
+
 def _cards() -> list[str]:
     """The reports the map's department cards show."""
     found = map_api.get_function_cards(None)["functions"]

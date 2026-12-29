@@ -445,10 +445,14 @@ def _judged(
     stored: bool,
     deleted: Sequence[str] = (),
     remaining: Mapping[str, list[str]] | None = None,
+    whole: frozenset[str] = frozenset(),
 ) -> list[str] | None:
     """The lines to leave out so the report may come back; None when it may not.
 
-    ``heads`` (title and summary) cannot be left out.
+    ``heads`` (title and summary) cannot be left out. ``whole`` are the ``lines``
+    of sources closed as private: a report line named with one goes without a
+    second question, which asks only about private talk and would keep what a
+    paper left out whole says about the company (Q126).
     """
     texts = [*heads, *body]
     # A removed sentence word for word needs no model to say so.
@@ -470,7 +474,9 @@ def _judged(
                 named += [(numbers[n], stretch[r], shown[n]) for n, r in found]
             # Asked again, one line and one removed line: the first question often
             # names a line that only shares its business (#1921).
-            told = pool.map(lambda one: _confirmed(cfg, one[1], one[2], stored), named)
+            told = pool.map(
+                lambda one: one[1] in whole or _confirmed(cfg, one[1], one[2], stored), named
+            )
             bad |= {one[0] for one, goes in zip(named, told, strict=True) if goes}
     if any(n < len(heads) for n in bad):
         return None
@@ -813,6 +819,7 @@ def _check(cfg: Settings, community_id: str) -> str:
         lines: dict[str, None] = {}
         deleted: dict[str, None] = {}
         remaining: dict[str, list[str]] = {}
+        whole: set[str] = set()  # the lines of sources closed as private
         with get_pool().connection() as conn:
             closed = {
                 str(r[0])
@@ -837,11 +844,15 @@ def _check(cfg: Settings, community_id: str) -> str:
             if deleted:
                 remaining = _remaining(conn, community_id, final, sorted(rebuilt))
             for target in sorted(closed):
-                lines.update(dict.fromkeys(_private_lines(conn, target)))
+                private = _private_lines(conn, target)
+                whole.update(private)
+                lines.update(dict.fromkeys(private))
             heads, body = _texts(conn, community_id)
         # No connection is held while the model answers: the job pool is shared.
         gone = (
-            _judged(cfg, heads, body, list(lines), stored, list(deleted), remaining)
+            _judged(
+                cfg, heads, body, list(lines), stored, list(deleted), remaining, frozenset(whole)
+            )
             if targets
             else None
         )

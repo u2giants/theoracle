@@ -50,6 +50,12 @@ Ship, for named lines only. A clear no keeps the line; a yes, an unreadable repl
 failed call cuts it, as before. The deleted-mail question is not confirmed. About $0.0002
 a named line. Not yet tried on a live check.
 
+## Limits
+
+Every set here holds sentences cut from conversations. Nothing was measured for a source
+closed as private, such as a payroll or retirement paper left out whole (Q126), so a line
+named with one of its lines is cut without the second question.
+
 ## Evidence archive
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-29-confirm-a-named-line.zip` (21 files, SHA-256
