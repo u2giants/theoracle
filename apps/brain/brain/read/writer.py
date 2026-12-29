@@ -47,13 +47,16 @@ def _may_be_another(line: str) -> bool:
 def _states(speaker: str, text: str, own: bool) -> list[tuple[int, int, bool, bool]]:
     """Per line: start, end, surely the speaker's, still in the first message."""
     lines: list[tuple[int, int, bool, bool]] = []
-    label, first, start, quoted = f"{speaker}: ", True, 0, False
+    label, first, start = f"{speaker}: ", True, 0
+    # Earlier passages continue the same turn. A label cannot undo uncertainty there.
+    can_restore = own
     for number, line in enumerate(text.split("\n")):
         said = line.removeprefix(label)
         # Inside a quoted mail the same words may only address the speaker.
-        if number and said != line and not quoted:
+        if number and said != line and can_restore:
             own, first = True, False
-        quoted = quoted or bool(_OTHER.match(said))
+        if _OTHER.match(said):
+            can_restore = False
         if _may_be_another(said):
             own = False
         lines.append((start, start + len(line), own, first))
