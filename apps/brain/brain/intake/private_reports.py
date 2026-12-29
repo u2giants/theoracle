@@ -31,6 +31,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,7 @@ from brain.intake.private_talk import (
 from brain.llm import is_billing_refusal, message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.text_util import split_sentences
+from brain.text_util import count_units, split_sentences
 from brain.visibility import PRIVATE_PAPER
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "private_report.
 DELETED_PATH = PROMPT_PATH.with_name("removed_report.md")
 ELSEWHERE_PATH = PROMPT_PATH.with_name("removed_elsewhere.md")
 CONFIRM_PATH = PROMPT_PATH.with_name("confirm_line.md")
+REPEAT_PATH = PROMPT_PATH.with_name("confirm_repeat.md")
 # Removed lines shown in one question; more than this takes further questions.
 LINE_CHARS = 40_000
 # Asked about a whole report at once, the model missed lines it repeated word for
@@ -67,6 +69,11 @@ LINE_CHARS = 40_000
 PIECE_CHARS = 2500
 # A removed sentence this long found word for word needs no model to say so.
 EXACT_CHARS = 12
+# One of fewer words than this is often a name or a job title in a signature, so it
+# is confirmed first; it can also be the private fact itself (a pay figure).
+EXACT_WORDS = 3
+# A shorter one this long names a line that repeats it as whole words.
+NAMED_CHARS = 4
 THREADS = 2  # reports at a time
 PIECE_THREADS = 6  # questions at a time for each
 RULE = "report"  # in cmap.private_check
@@ -313,11 +320,32 @@ def _plain(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
+def _sentence(line: str) -> str:
+    """A removed line without its speaker."""
+    return _plain(line.split(": ", 1)[-1])
+
+
 def _repeated(report: str, lines: list[str]) -> bool:
     """Whether the report holds a removed sentence word for word."""
     plain = _plain(report)
-    said = (_plain(line.split(": ", 1)[-1]) for line in lines)
-    return any(len(sentence) >= EXACT_CHARS and sentence in plain for sentence in said)
+    return any(len(one) >= EXACT_CHARS and one in plain for one in map(_sentence, lines))
+
+
+def _named(report: str, lines: list[str]) -> list[str]:
+    """The short removed sentences the report repeats, which name it for a question."""
+    plain = _plain(report)
+    out: list[str] = []
+    for line in lines:
+        one = _sentence(line)
+        if len(one) >= EXACT_CHARS:
+            found = one in plain
+        else:
+            found = len(one) >= NAMED_CHARS and bool(
+                re.search(rf"(?<!\w){re.escape(one)}(?!\w)", plain)
+            )
+        if found:
+            out.append(line)
+    return out
 
 
 def _pieces(report: str) -> list[str]:
@@ -418,12 +446,14 @@ def _rests_on_deleted(
     return gone
 
 
-def confirms(cfg: Settings, removed: str, line: str) -> tuple[bool | None, float]:
+def confirms(
+    cfg: Settings, removed: str, line: str, path: Path = CONFIRM_PATH
+) -> tuple[bool | None, float]:
     """Ask once whether the one report ``line`` tells the private fact in ``removed``.
 
     None when the reply cannot be read.
     """
-    head, tail = CONFIRM_PATH.read_text(encoding="utf-8").split("{{removed}}")
+    head, tail = path.read_text(encoding="utf-8").split("{{removed}}")
     middle, end = tail.split("{{line}}")
     body, usd = _model(cfg, head + removed + middle + line + end)
     try:
@@ -433,13 +463,15 @@ def confirms(cfg: Settings, removed: str, line: str) -> tuple[bool | None, float
     return (said if isinstance(said, bool) else None), usd
 
 
-def _confirmed(cfg: Settings, removed: str, line: str, stored: bool) -> bool:
+def _confirmed(
+    cfg: Settings, removed: str, line: str, stored: bool, path: Path = CONFIRM_PATH
+) -> bool:
     """Whether a named line goes: everything but a clear no, within the money limits."""
     try:
         said = _cached(
-            ["confirm", CONFIRM_PATH.read_text(encoding="utf-8"), removed, line],
+            ["confirm", path.read_text(encoding="utf-8"), removed, line],
             stored,
-            lambda: confirms(cfg, removed, line),
+            lambda: confirms(cfg, removed, line, path),
         )
     except Exception as exc:  # a failed question cuts the line, as before it was asked
         if is_billing_refusal(exc):
@@ -464,37 +496,58 @@ def _judged(
     ``heads`` (title and summary) cannot be left out. ``whole`` are the ``lines``
     of sources closed as private: a report line named with one goes without a
     second question, which asks only about private talk and would keep what a
-    paper left out whole says about the company (Q126).
+    paper left out whole says about the company (Q126). A repeat of fewer than
+    ``EXACT_WORDS`` words from any other source only names the line, and the
+    question written for repeats decides it.
     """
     texts = [*heads, *body]
+    short = [
+        line for line in lines
+        if line not in whole and count_units(_sentence(line)) < EXACT_WORDS
+    ]
+    sure = [line for line in lines if line not in set(short)]
     # A removed sentence word for word needs no model to say so.
-    bad = {n for n, text in enumerate(texts) if _repeated(text, lines)}
+    bad = {n for n, text in enumerate(texts) if _repeated(text, sure)}
     if any(n < len(heads) for n in bad):
         return None
+    named = [
+        (n, line, text, REPEAT_PATH)
+        for n, text in enumerate(texts)
+        if n not in bad
+        for line in _named(text, short)
+    ]
     asks = [
         (numbers, shown, stretch)
         for numbers, shown in _questions(texts, bad)
         for stretch in _stretches(lines)
     ]
-    if asks:
-        with ThreadPoolExecutor(min(PIECE_THREADS, len(asks))) as pool:
+    if asks or named:
+        with ThreadPoolExecutor(PIECE_THREADS) as pool:
             answers = list(pool.map(lambda a: _asked(cfg, a[1], a[2], stored), asks))
-            named: list[tuple[int, str, str]] = []
             for (numbers, shown, stretch), found in zip(asks, answers, strict=True):
                 if found is None:
                     return None
-                named += [(numbers[n], stretch[r], shown[n]) for n, r in found]
+                named += [(numbers[n], stretch[r], shown[n], CONFIRM_PATH) for n, r in found]
             # Asked again, one line and one removed line: the first question often
             # names a line that only shares its business (#1921).
             told = pool.map(
-                lambda one: one[1] in whole or _confirmed(cfg, one[1], one[2], stored), named
+                lambda one: one[1] in whole or _confirmed(cfg, one[1], one[2], stored, one[3]), named
             )
             bad |= {one[0] for one, goes in zip(named, told, strict=True) if goes}
     if any(n < len(heads) for n in bad):
         return None
     # A removed sentence that runs over two of the lines left.
-    if _repeated("\n".join(t for n, t in enumerate(texts) if n not in bad), lines):
+    left = [t for n, t in enumerate(texts) if n not in bad and t.strip()]
+    if _repeated("\n".join(left), sure):
         return None
+    for first, second in pairwise(left):
+        both = f"{first}\n{second}"
+        for line in _named(both, short):
+            # One inside either line was asked about above.
+            if _named(first, [line]) or _named(second, [line]):
+                continue
+            if _confirmed(cfg, line, both, stored, REPEAT_PATH):
+                return None
     if deleted:
         more = _rests_on_deleted(cfg, texts, list(deleted), remaining or {}, stored)
         if more is None:

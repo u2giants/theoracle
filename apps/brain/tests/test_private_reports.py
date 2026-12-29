@@ -806,3 +806,63 @@ def test_a_subject_that_differs_only_in_reply_marks_is_not_a_removed_line(
     said = {"old": (was, [("Ann", "Hello.")]), "new": ("RE: Lunch", [("Ann", "Hello.")])}
     monkeypatch.setattr(private_reports, "_said", lambda _conn, source_id: said[source_id])
     assert private_reports.removed_lines(None, ["old"], "new") == removed
+
+
+SIGNATURE = "Ann: Senior Merchandiser"
+SHORT_FACT = "Ann: Pat fired"
+
+
+@pytest.fixture()
+def repeats(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
+    """``_judged`` with a silent first question; the confirming ones it was asked."""
+    asked_about: list[tuple[str, str, str]] = []
+
+    def confirmed(_cfg: Any, removed: str, line: str, _stored: bool, path: Any) -> bool:
+        asked_about.append((removed, line, path.name))
+        return "fired" in removed or "lymphoma" in removed
+
+    monkeypatch.setattr(private_reports, "_asked", lambda *_a, **_k: [])
+    monkeypatch.setattr(private_reports, "_confirmed", confirmed)
+    return asked_about
+
+
+def _gone(body: list[str], lines: list[str], **kw: Any) -> list[str] | None:
+    return private_reports._judged(None, ["Sampling"], body, lines, False, **kw)
+
+
+@pytest.mark.parametrize(
+    "removed,line,goes",
+    [
+        (SIGNATURE, "Alice (Senior Merchandiser) sends artwork.", False),
+        (SHORT_FACT, "Pat fired; Ling follows up.", True),
+    ],
+)
+def test_a_short_repeat_is_confirmed_before_it_is_cut(
+    repeats: list[tuple[str, str, str]], removed: str, line: str, goes: bool
+) -> None:
+    assert _gone([ORDINARY, line], [removed]) == ([line] if goes else [])
+    assert repeats == [(removed, line, "confirm_repeat.md")]
+
+
+def test_a_short_repeat_names_whole_words_only(repeats: list[tuple[str, str, str]]) -> None:
+    assert _gone(["The kiln was misfired."], [SHORT_FACT, "Ann: fired"]) == []
+    assert repeats == []
+
+
+def test_a_longer_repeat_and_a_closed_source_need_no_question(
+    repeats: list[tuple[str, str, str]],
+) -> None:
+    line = "Alice (Senior Merchandiser) sends artwork."
+    assert _gone([line], ["Ann: Alice (Senior Merchandiser) sends"]) == [line]
+    assert _gone([line], [SIGNATURE], whole=frozenset({SIGNATURE})) == [line]
+    assert repeats == []
+
+
+@pytest.mark.parametrize("fact,blank", [("Ann: lymphoma results", True), ("Ann: offer sheet", False)])
+def test_a_short_repeat_over_two_lines_is_asked_about(
+    repeats: list[tuple[str, str, str]], fact: str, blank: bool
+) -> None:
+    first, second = fact.split(": ")[1].split()
+    body = [f"Waiting on {first}", f"{second} for the file."]
+    assert _gone(body, [fact]) == (None if blank else [])
+    assert [name for _, _, name in repeats] == ["confirm_repeat.md"]
