@@ -17,6 +17,18 @@ _ITEM = re.compile(
 )
 # A numbered heading keeps the unindented paragraphs under it.
 _HEADED = re.compile(r"[ \t]*(?:#|\*\*)")
+# What dresses a heading's number: not handed to a body sentence.
+_DRESSING = re.compile(r"#{1,6}[ \t]+|\*\*")
+# "item 3", "steps 2 and 4", "#3": words that point at a list's numbers.
+_REFERENCE = re.compile(
+    r"(?:\b(?:item|step|point|cause|reason|number)s?[ \t]+#?|#)"
+    r"(\d{1,9}(?:[ \t]*(?:,|and|or|&|-|–)[ \t]*\d{1,9})*)",
+    re.I,
+)
+# A leading list mark, with the bold that opens before its number.
+_MARK = re.compile(
+    r"^[ \t]*(?:[-+*][ \t]+)?(?:#{1,6}[ \t]+)?(\*\*)?(?:\d{1,9}[.)][ \t]+)?"
+)
 _BLANK_LINE = re.compile(r"\n[ \t]*\r?\n")
 _SMALL_START = re.compile(
     r"^((?:[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+)?[*_\"“']*)([a-z])(?=[a-z]*(?:[\s,;:.]|$))"
@@ -24,6 +36,11 @@ _SMALL_START = re.compile(
 # The stop after a citation that closed its sentence already: no sentence.
 _STRAY_STOP = re.compile(r"[\s.,;:!?]+")
 _LAST_SEMICOLON = re.compile(r";(?=(?:[ \t]*\[\d+\])*\s*$)")
+
+
+def unmarked(text: str) -> str:
+    """``text`` without the list mark it opens with."""
+    return _MARK.sub(r"\1", text)
 
 
 def _capital(text: str) -> str:
@@ -85,10 +102,12 @@ def _renumbered(
     items: dict[int, list[int]],
     gone: set[int],
     quotes: dict[int, list[str]],
+    referred: set[int],
 ) -> dict[int, str]:
     """New openings for the numbered items of a list that lost an item.
 
-    A list whose numbers its own source gives keeps them.
+    A list whose numbers its own source gives, or ``referred`` to in words, keeps
+    them.
     """
     lists: list[list[tuple[int, re.Match[str]]]] = []
     latest: dict[int, tuple[int, int]] = {}  # indent -> (last number, its list)
@@ -106,6 +125,8 @@ def _renumbered(
     out: dict[int, str] = {}
     for members in lists:
         if not any(start in gone for start, _ in members):
+            continue
+        if referred & {int(found[2]) for _, found in members}:
             continue
         if any(
             re.search(rf"(?m)^[ \t]*{found[2]}[.)][ \t]", quote)
@@ -140,11 +161,20 @@ def assemble(
     takers = _takers(slices, items, shown, is_heading)
     # An item whose number will not show is not counted.
     gone = {start for start in items if start not in shown and start not in takers}
-    openings = _renumbered(slices, items, gone, quotes)
-    handed = {
-        taker: openings.get(start, _ITEM.match(slices[start][0])[0])  # type: ignore[index]
-        for start, taker in takers.items()
+    referred = {
+        int(number)
+        for text in shown.values()
+        for found in _REFERENCE.finditer(text)
+        for number in re.findall(r"\d+", found[1])
     }
+    openings = _renumbered(slices, items, gone, quotes, referred)
+    handed: dict[int, str] = {}
+    for start, taker in takers.items():
+        opening = openings.get(start, _ITEM.match(slices[start][0])[0])  # type: ignore[index]
+        # An even count: the sentence taking over closes no bold of the old one.
+        if shown[taker].count("**") % 2 == 0:
+            opening = _DRESSING.sub("", opening)
+        handed[taker] = opening
     pieces: list[str] = []
     cut = False  # the sentence before this one was left out
     before = ""  # the separator before this sentence

@@ -87,3 +87,45 @@ def test_a_first_half_dropped_after_another_sentence_leaves_a_capital() -> None:
     assert _without(draft, "Late changes") == (
         "The PO arrives later. [5] Such changes are reported. [6]"
     )
+
+
+@pytest.mark.parametrize(
+    "opening,gap,left",
+    [
+        ("**1. ", " ", "1. Body one. [1]"),
+        ("**1. ", "\n\n", "1. Body one. [1]"),
+        ("## 1. ", " ", "1. Body one. [1]"),
+        # A "##" line is a heading: across a blank line its number goes with it.
+        ("## 1. ", "\n\n", "Body one. [1]"),
+    ],
+)
+def test_a_body_sentence_takes_the_number_without_the_heading_marks(
+    opening: str, gap: str, left: str
+) -> None:
+    assert _without(f"{opening}First thing late. [1]{gap}Body one. [1]", "First thing") == left
+
+
+def test_a_sentence_that_closes_the_bold_keeps_it_open() -> None:
+    draft = "**1. Delays run long. Samples slip.** [1]"
+    assert _without(draft, "Delays run") == "**1. Samples slip.** [1]"
+
+
+@pytest.mark.parametrize("says", ["item 3", "steps 1 and 3", "#3"])
+def test_a_list_referred_to_by_number_keeps_its_numbers(says: str) -> None:
+    draft = f"1. A. [1]\n2. B. [1]\n3. C. [1]\n4. D, which causes {says}. [1]"
+    assert _without(draft, "B.").splitlines()[1] == "3. C. [1]"
+
+
+@pytest.mark.parametrize(
+    "marked,plain",
+    [
+        ("4. Rework is late", "Rework is late"),
+        ("- Shipping time", "Shipping time"),
+        ("**4. Title**", "**Title**"),
+        ("4. **Rework:** late", "**Rework:** late"),
+        ("**Total: $300**", "**Total: $300**"),
+        ("1.5 days are needed", "1.5 days are needed"),
+    ],
+)
+def test_the_left_out_line_carries_no_list_mark(marked: str, plain: str) -> None:
+    assert tidy.unmarked(marked) == plain

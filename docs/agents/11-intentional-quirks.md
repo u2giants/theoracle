@@ -29,8 +29,9 @@ searches map-wide when confidence is low or only `executive-company-wide`
 matched.
 
 What is left after a removal is only tidied (`brain/answer/tidy.py`, #520): a
-dropped first sentence hands its list number on, a list that lost an item is
-numbered again (unless the cited source gives those numbers), a heading left with
+dropped first sentence hands its list number on (without its `##` or unclosed
+bold), a list that lost an item is numbered again (unless the cited source gives
+those numbers or the answer refers to one, as in "item 3"), a heading left with
 no text goes, and a sentence that now opens a line starts with a capital. A
 semicolon still ends a sentence, so each half is checked against its own source.
 `e.g.`, `i.e.`, `vs.` and `approx.` are rejoined in the answer only: the shared

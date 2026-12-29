@@ -1669,7 +1669,7 @@ def _verify_support_inner(
                 sentence.removesuffix(UNCITED_TAG).strip().strip("*_# ")
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
-                unknowns.append(_unknown_line(topic))
+                unknowns.append(_unknown_line(tidy.unmarked(topic)))
         elif index in calc_ok:
             kept_calc_ids.extend(calc.CALC_MARKER.findall(sentence))
             out[index] = calc.CALC_MARKER.sub(calc.CALC_TAG, sentence)
