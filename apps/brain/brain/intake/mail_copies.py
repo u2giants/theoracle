@@ -378,16 +378,22 @@ def remove_occurrence(
     # before a version without it exists, so the reports wait for that version.
     # Lost access and erasure never wait.
     junked = reason == "folder_removal" and evidence.get("folder") == "junk_or_deleted"
+    shared: frozenset[str] = frozenset()
     if not live:
         versions = _thread_versions(conn, item_id)
         if junked:
+            shared = _shared_files(conn, item_id, [sid for sid, _ in versions])
             from brain.intake.private_reports import hold_removed  # noqa: PLC0415
 
             hold_removed(conn, [sid for sid, stands in versions if stands])
         else:
             _forget_waiting(conn, [sid for sid, _ in versions])
     _invalidate_item_sources(
-        conn, item_id, explicit_revocation=(reason != "folder_removal"), keep_held=junked
+        conn,
+        item_id,
+        explicit_revocation=(reason != "folder_removal"),
+        keep_held=junked,
+        spare=shared,
     )
     if live and reason != "mandatory_erasure":
         return "copy_removed"
@@ -439,6 +445,38 @@ def _thread_versions(conn: Any, item_id: str) -> list[tuple[str, bool]]:
         "SELECT id::text, retracted_at IS NULL FROM cmap.source WHERE id = ANY(%s::uuid[])",
         (thread_source_ids(conn, ORIGIN, key),),
     ).fetchall()
+
+
+def _shared_files(conn: Any, item_id: str, versions: list[str]) -> frozenset[str]:
+    """The message's files that another live message still carries (#1921).
+
+    Deleting one email takes nothing from them, so reports resting on them stand.
+    Live means strictly: not withdrawn, restricted or held as secret, for mail a
+    usable copy, and a conversation other than this one, standing and open to the
+    company. ``versions`` are this conversation's sources.
+    """
+    rows = conn.execute(
+        "SELECT DISTINCT mine.source_id::text FROM cmap.intake_item i "
+        "JOIN cmap.source_parent_link mine ON mine.parent_type = 'message' "
+        "AND mine.origin = i.origin AND mine.parent_id = i.external_id "
+        "JOIN cmap.source s ON s.id = mine.source_id AND s.retracted_at IS NULL "
+        "AND s.visibility_scope = 'workspace' AND NOT s.id = ANY(%(versions)s::uuid[]) "
+        "WHERE i.id = %(item)s AND EXISTS (SELECT 1 FROM cmap.source_parent_link l "
+        "JOIN cmap.intake_item j ON j.origin = l.origin AND j.external_id = l.parent_id "
+        "AND j.retracted_at IS NULL AND NOT j.restricted_review "
+        "AND j.drop_reason IS DISTINCT FROM 'secret' "
+        "JOIN cmap.intake_thread t ON t.origin = j.origin AND t.thread_key = j.thread_key "
+        "JOIN cmap.source ts ON ts.id = t.source_id AND ts.retracted_at IS NULL "
+        "AND ts.visibility_scope = 'workspace' AND NOT ts.id = ANY(%(versions)s::uuid[]) "
+        "WHERE l.source_id = s.id AND l.parent_type = 'message' AND l.retracted_at IS NULL "
+        "AND (j.origin, j.thread_key) IS DISTINCT FROM (i.origin, i.thread_key) "
+        "AND (j.origin <> 'email' OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+        "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
+        "AND f.mailbox = o.mailbox WHERE o.intake_item_id = j.id AND o.removed_at IS NULL "
+        "AND COALESCE(f.state, 'fresh') <> 'denied')))",
+        {"item": item_id, "versions": versions},
+    ).fetchall()
+    return frozenset(r[0] for r in rows)
 
 
 def _forget_waiting(conn: Any, source_ids: list[str]) -> None:
@@ -694,9 +732,10 @@ def invalidate_items_sources(
     *,
     explicit_revocation: bool = False,
     keep_held: bool = False,
+    spare: frozenset[str] = frozenset(),
 ) -> bool:
     rows = _item_sources(conn, item_ids)
-    live_rows = [(sid, is_map) for sid, is_map, is_live in rows if is_live]
+    live_rows = [(sid, is_map) for sid, is_map, is_live in rows if is_live and sid not in spare]
     if not live_rows and not explicit_revocation:
         return False
     live_all_ids = sorted({sid for sid, _ in live_rows})
@@ -720,10 +759,19 @@ def invalidate_items_sources(
 
 
 def _invalidate_item_sources(
-    conn: Any, item_id: str, *, explicit_revocation: bool = False, keep_held: bool = False
+    conn: Any,
+    item_id: str,
+    *,
+    explicit_revocation: bool = False,
+    keep_held: bool = False,
+    spare: frozenset[str] = frozenset(),
 ) -> bool:
     return invalidate_items_sources(
-        conn, [item_id], explicit_revocation=explicit_revocation, keep_held=keep_held
+        conn,
+        [item_id],
+        explicit_revocation=explicit_revocation,
+        keep_held=keep_held,
+        spare=spare,
     )
 
 

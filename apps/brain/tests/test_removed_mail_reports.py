@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 
+from brain import visibility
 from brain.intake import ingest, mail_copies, private_reports
 from brain.intake.private_talk import PrivateTalkError
 from tests.test_intake_screen import T0
@@ -314,3 +315,109 @@ def test_lost_access_and_erasure_never_wait(
     # After a deletion, losing one of two copies withdraws nothing more.
     if not after_junk or reason == "mandatory_erasure":
         assert _waiting(db) == 0
+
+
+def _attach(db: Any, *keys: str) -> str:
+    """One file the first message of each conversation carries."""
+    file_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, bytes, "
+        "origin, provider_item_type) VALUES ('pdf', 'attachment', 'a.pdf', %s, %s, 1, 'email', "
+        "'attachment') RETURNING id::text",
+        (f"test/{uuid4()}", str(uuid4())),
+    ).fetchone()[0]
+    for key in keys:
+        db.execute(
+            "INSERT INTO cmap.source_parent_link (source_id, origin, workspace_id, parent_type, "
+            "parent_id, surface) SELECT %s::uuid, 'email', 'graph', 'message', external_id, "
+            "'email_attachment' FROM cmap.intake_item WHERE thread_key = %s "
+            "ORDER BY external_id LIMIT 1",
+            (file_id, key),
+        )
+    db.commit()
+    return file_id
+
+
+def _file_report(db: Any, file_id: str) -> str:
+    """A topic report that cites only the file."""
+    row = db.execute(
+        "INSERT INTO cmap.community (level, title, report_md, findings, entity_ids, "
+        "graph_version, content_hash, source_ids) "
+        "VALUES (0, 'Sheet', %s, '[]'::jsonb, '{}', 1, 'h', %s::uuid[]) RETURNING id::text",
+        (STAYS, [file_id]),
+    ).fetchone()[0]
+    db.commit()
+    return row
+
+
+def test_a_file_another_message_still_carries_keeps_its_reports(
+    db: Any, store: None, judge: list[str]
+) -> None:
+    gone, kept = _conversation(db, ONLY), _conversation(db, STAYS)
+    report = _file_report(db, _attach(db, gone, kept))
+    _junk(db, gone, "0")
+    assert _shown(db, report) == STAYS
+
+
+def _also_junked(db: Any, key: str) -> None:
+    _junk(db, key, "0")
+
+
+def _closed_as_private(db: Any, key: str) -> None:
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false "
+        "WHERE id = %s",
+        (_current(db, key),),
+    )
+    db.commit()
+
+
+def _access_lost(db: Any, key: str) -> None:
+    db.execute(
+        "UPDATE cmap.mail_occurrence SET removed_at = now(), removal_reason = 'permission_loss' "
+        "WHERE provider_id LIKE %s",
+        (f"{key}-%",),
+    )
+    db.commit()
+
+
+@pytest.mark.parametrize("before", [_also_junked, _closed_as_private, _access_lost])
+def test_a_file_whose_other_message_is_not_live_blanks_as_before(
+    db: Any, store: None, judge: list[str], before: Any
+) -> None:
+    gone, other = _conversation(db, ONLY), _conversation(db, STAYS)
+    file_id = _attach(db, gone, other)
+    before(db, other)
+    report = _file_report(db, file_id)
+    _junk(db, gone, "0")
+    assert _shown(db, report) is None
+
+
+def test_a_file_only_the_deleted_message_carries_blanks_as_before(
+    db: Any, store: None, judge: list[str]
+) -> None:
+    gone = _conversation(db, ONLY)
+    report = _file_report(db, _attach(db, gone))
+    _junk(db, gone, "0")
+    assert _shown(db, report) is None
+
+
+def test_a_shared_file_narrowed_afterwards_still_blanks(
+    db: Any, store: None, judge: list[str]
+) -> None:
+    gone, kept = _conversation(db, ONLY), _conversation(db, STAYS)
+    file_id = _attach(db, gone, kept)
+    report = _file_report(db, file_id)
+    _junk(db, gone, "0")
+    visibility.close_private_paper(db, file_id)
+    db.commit()
+    assert _shown(db, report) is None
+
+
+@pytest.mark.parametrize("reason", ["permission_loss", "mandatory_erasure"])
+def test_lost_access_and_erasure_still_blank_a_shared_file(
+    db: Any, store: None, judge: list[str], reason: str
+) -> None:
+    gone, kept = _conversation(db, ONLY), _conversation(db, STAYS)
+    report = _file_report(db, _attach(db, gone, kept))
+    _junk(db, gone, "0", reason=reason)
+    assert _shown(db, report) is None
