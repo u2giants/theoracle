@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 
+from brain.config import get_settings
 from brain.intake import ingest, mail_copies, private_reports
 from brain.intake.private_talk import PrivateTalkError
 from tests.test_intake_screen import T0
@@ -314,3 +315,60 @@ def test_lost_access_and_erasure_never_wait(
     # After a deletion, losing one of two copies withdraws nothing more.
     if not after_junk or reason == "mandatory_erasure":
         assert _waiting(db) == 0
+
+
+def test_report_citing_an_earlier_version_is_checked_after_rebuild(
+    db: Any, store: None, judge: list[str]
+) -> None:
+    key = _conversation(db, STAYS, ONLY)
+    report = _report(db, STAYS, ONLY)
+    old = _current(db, key)
+    _mail(db, key, "2", TOLD_TWICE)
+    _rebuild(db, key)
+    assert _current(db, key) != old
+    _junk(db, key, "1")
+    assert _waiting(db) == 1
+    _rebuild(db, key)
+    assert _run(db) == {"cut": 1}
+    text = _shown(db, report)
+    assert text and STAYS in text and ONLY not in text
+
+
+def test_mailbox_denial_after_deletion_drops_waiting_report(db: Any, store: None) -> None:
+    key = _conversation(db, STAYS, ONLY)
+    report = _report(db, STAYS)
+    _junk(db, key, "1")
+    assert _waiting(db) == 1
+    mail_copies.record_failure(db, TENANT, BOX_A, kind="grant_lost", at=T0)
+    assert _waiting(db) == 0 and _shown(db, report) is None
+
+
+def test_only_conversation_sources_are_exempt_from_cleanup(db: Any, store: None) -> None:
+    key = _conversation(db, STAYS, ONLY)
+    conversation = _current(db, key)
+    attachment = str(uuid4())
+    _report(db, STAYS)
+    mixed = _report(db, ONLY, others={ONLY: attachment})
+    private_reports.hold_removed(db, [conversation])
+    assert _waiting(db) == 2
+    mail_copies.invalidate_reports(
+        db, source_ids=[conversation, attachment], keep_held=[conversation]
+    )
+    assert _waiting(db) == 1
+    assert not db.execute(
+        "SELECT 1 FROM cmap.held_report WHERE community_id = %s", (mixed,)
+    ).fetchone()
+
+
+def test_number_only_cache_is_not_read_as_line_pairs(
+    db: Any, store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report, lines = [str(uuid4())], [ONLY]
+    legacy = [
+        private_reports.PROMPT_PATH.read_text(encoding="utf-8"),
+        private_reports._numbered(lines),
+        private_reports._numbered(report),
+    ]
+    private_reports._cached(legacy, False, lambda: ([0], 0.0))
+    monkeypatch.setattr(private_reports, "names", lambda *_: ([(0, 0)], 0.0))
+    assert private_reports._asked(get_settings(), report, lines, False) == [(0, 0)]
