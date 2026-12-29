@@ -2904,6 +2904,26 @@ def test_a_returned_topic_whose_source_is_gone_is_not_chosen(
     assert _topic(db, row_id) == (False, False)
 
 
+def test_a_returned_topic_on_a_cleared_closed_source_is_still_chosen(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    def returned_then_closed(row_id: str, replaced: dict[str, str]) -> None:
+        _return_topic(db, row_id, replaced)
+        source = next(iter(replaced.values()))
+        db.execute(
+            "UPDATE cmap.community SET cleared_ids = ARRAY[%s::uuid] WHERE id = %s",
+            (source, row_id),
+        )
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s",
+            (source,),
+        )
+        db.commit()
+
+    row_id, _ = _build_holding_a_topic(monkeypatch, db, returned_then_closed)
+    assert _topic(db, row_id) == (True, True)
+
+
 def test_an_unchosen_topic_waiting_for_a_rewrite_is_still_blanked(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
