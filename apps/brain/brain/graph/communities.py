@@ -3410,6 +3410,9 @@ def _wait_for_held(conn: psycopg.Connection, row_ids: list[str]) -> None:
         row = conn.execute(
             "SELECT count(*) FROM cmap.held_report "
             "WHERE community_id = ANY(%s::uuid[]) "
+            # Waiting for a conversation not rebuilt yet: no run can answer it.
+            "AND NOT EXISTS (SELECT 1 FROM unnest(removed) r "
+            "WHERE replaced->>r::text = r::text) "
             "AND EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'check_held_reports' "
             "AND (state = 'running' OR (state = 'queued' AND run_after <= now() AND %s))) "
             "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false)",

@@ -5,6 +5,7 @@ Every line here is invented.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 from uuid import uuid4
@@ -643,7 +644,7 @@ SHAPES = [
 SHOWN = ["Notes wait because Dev is away until next week.", "Licensor notes are still awaited."]
 
 
-def _reply(monkeypatch: pytest.MonkeyPatch, **one: Any) -> list[int] | None:
+def _reply(monkeypatch: pytest.MonkeyPatch, **one: Any) -> list[tuple[int, int]] | None:
     content = json.dumps({"found": [{"line": 1, "removed": 1} | one]})
     body = {"choices": [{"message": {"content": content}}]}
     monkeypatch.setattr(private_reports, "stage_chat", lambda *_a, **_k: body)
@@ -660,7 +661,7 @@ def _reply(monkeypatch: pytest.MonkeyPatch, **one: Any) -> list[int] | None:
 def test_a_line_is_named_with_both_quotes_really_there(
     monkeypatch: pytest.MonkeyPatch, private: str, repeats: str
 ) -> None:
-    assert _reply(monkeypatch, private=private, repeats=repeats) == [0]
+    assert _reply(monkeypatch, private=private, repeats=repeats) == [(0, 0)]
 
 
 @pytest.mark.parametrize(
@@ -701,3 +702,23 @@ def test_a_report_named_without_quotes_comes_back_whole(
     _run(db)
     assert _shown(db, report)[0] == ORDINARY
     assert _waiting(db) == 0
+
+
+def test_an_answer_saved_in_the_old_shape_is_asked_again_and_does_not_blank(
+    db: Any, judge: list[str]
+) -> None:
+    """Before deleted mail, the saved answer was the report line numbers alone."""
+    lines, body = [f"Kim: {PRIVATE} {uuid4()}"], [f"- {ORDINARY}"]
+    parts = [
+        private_reports.PROMPT_PATH.read_text(encoding="utf-8"),
+        private_reports._numbered(lines),
+        private_reports._numbered(body),
+    ]
+    db.execute(
+        "INSERT INTO cmap.private_check (question_sha256, rule, marks, usd, stored) "
+        "VALUES (%s, 'report', '{\"found\": [0]}', 0, false)",
+        (hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest(),),
+    )
+    db.commit()
+    assert private_reports._judged(get_settings(), [], body, lines, False) == []
+    assert len(judge) == 1
