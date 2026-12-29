@@ -238,6 +238,13 @@ def _private_lines(conn: Any, source_id: str) -> list[str]:
     ]
 
 
+# Typing a model changes when it copies: curly quotes, long dashes, emphasis marks.
+_TYPED = str.maketrans(
+    {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-",
+     "*": None, "_": None, "`": None}
+)
+
+
 def _plain(text: str) -> str:
     return " ".join(text.casefold().split())
 
@@ -353,10 +360,21 @@ def _numbered(texts: list[str]) -> str:
     return "".join(f"[{n}] {text}\n" for n, text in enumerate(texts, 1))
 
 
+def _quoted(quote: Any, text: str) -> bool:
+    """Whether ``text`` really holds ``quote``, however either one is typed."""
+    if not isinstance(quote, str):
+        return False
+    said = _plain(quote.translate(_TYPED)).strip(" .,;:!?\"'()")
+    return bool(said) and said in _plain(text.translate(_TYPED))
+
+
 def names(cfg: Settings, report: list[str], lines: list[str]) -> tuple[list[int] | None, float]:
     """Ask once which report lines say a removed line: their places in ``report``.
 
-    None when the reply cannot be read or names a line that was not shown.
+    A line is named only with the private words quoted from the removed line and
+    the words quoted from the report line that repeat them; without both, really
+    there, it stays. Neither quote is logged or stored. None when the reply cannot
+    be read or names a line that was not shown.
     """
     template = PROMPT_PATH.read_text(encoding="utf-8")
     before, after = template.split("{{lines}}")
@@ -381,7 +399,9 @@ def names(cfg: Settings, report: list[str], lines: list[str]) -> tuple[list[int]
             line, removed = int(one["line"]), int(one["removed"])
             if not (1 <= line <= len(report) and 1 <= removed <= len(lines)):
                 return None, usd
-            found.add(line - 1)
+            private, repeats = one.get("private"), one.get("repeats")
+            if _quoted(private, lines[removed - 1]) and _quoted(repeats, report[line - 1]):
+                found.add(line - 1)
     except (ValueError, KeyError, TypeError, AttributeError):
         return None, usd
     return sorted(found), usd
