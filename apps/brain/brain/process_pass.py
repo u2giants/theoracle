@@ -670,10 +670,9 @@ def _add_repeats(
     """Give a step that is there already its new proof; return the steps left to place.
 
     A standing rule is printed under many emails. Its steps often have no Step entity
-    to match by, and each email added them again (#520). A stored step that quotes
-    the same sentence is the same step; a sentence that says more may hold a new one.
-    Several steps may rest on one sentence, so one that took nothing yet from this
-    source goes first.
+    to match by, and each email added them again (#520). Reserve entity matches
+    for _merge_steps. Several steps may quote the same sentence, so match each
+    remaining row at most once, by whole normalized quotes only.
     """
     named = {draft.step_entity_id for draft in new if draft.step_entity_id}
     said = [
@@ -687,16 +686,17 @@ def _add_repeats(
         mine = {quotes[v] for v in draft.evidence_ids if v in quotes}
         best = max(
             (
-                (sum(any(q in s for s in said[n]) for q in mine), n not in taken, -n)
-                for n in range(len(existing))
+                (len(mine & said[n]), -n)
+                for n, row in enumerate(existing)
+                if n not in taken and not (draft.step_entity_id and row.get("step_entity_id"))
             ),
-            default=(0, False, 0),
+            default=(0, 0),
         )
         if not best[0] or draft.step_entity_id in stored:
             rest.append(draft)
             continue
-        row = existing[-best[2]]
-        taken.add(-best[2])
+        row = existing[-best[1]]
+        taken.add(-best[1])
         held = [str(value) for value in row.get("evidence_relation_ids") or []]
         evidence = [*held, *draft.evidence_ids]
         if not any(row.get(name) for name in STEP_WORDS):
