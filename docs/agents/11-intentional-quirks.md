@@ -380,7 +380,7 @@ refused files again and keeps only a yes. With `--by-hand` it allows a file a pe
   without passages instead of refused; `--pass ID` reads it after a person has looked. Do not limit this to staff names:
   freelancers and first names count too.
 - The recovery (`recover_days`) parks mail sent before `PARK_BEFORE` in the statement that marks it: `files_scanned_at`
-  is 2000-01-01, which means "has files, never opened". Do not mark first and park later: the next ordinary run would
+  is 2000-01-01, which means "parked on Q151, not opened". It is not a scan date. Do not mark first and park later: the next ordinary run would
   open up to 100 of them. A batch is released by setting the field back to `NULL`.
 - `python -m brain.intake.held_files --sheets ID NAME ...` reads only the sheets of a workbook that a person chose
   (#2586); the rest never becomes passages. The choice is kept as `read_sheets` on the file's links and a later look at

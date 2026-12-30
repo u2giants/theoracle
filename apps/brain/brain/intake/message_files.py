@@ -1639,7 +1639,8 @@ def count_file_access(
 
 # Older mail is a paid catch-up released in batches (owner ruling Q151, #2047): the recovery
 # sets it aside in the same statement that marks it, so no ordinary run can open it first.
-PARKED_AT = "2000-01-01T00:00:00Z"  # cmap.intake_item.files_scanned_at: never opened
+# In files_scanned_at this value means "parked on Q151, not opened". It is not a scan date.
+PARKED_AT = "2000-01-01T00:00:00Z"
 PARK_BEFORE = "2026-11-25T05:56:00Z"  # mail from here on was marked on December 25, 2026
 
 
