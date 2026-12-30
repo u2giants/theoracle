@@ -15,6 +15,7 @@ from brain.flow_words import (
     forget_flow_words,
     still_shared,
 )
+from brain.intake.finish_closing import handle_finish_closing
 from brain.intake.graph_mail import exchange_conversation_key
 from brain.intake.retract import retract_or_delete_source_data
 from brain.visibility import _set_visibility
@@ -241,6 +242,43 @@ def _rebuild(
     )
     db.commit()
     return new
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_closing_checks_the_published_quote_even_when_the_original_keeps_it(
+    db: Any, published: bool
+) -> None:
+    flow = _conversation(db)  # m1 still holds QUOTE even when the private line was cut.
+    new = _rebuild(db, "thread-a", QUOTE if published else "Another synthetic message.")
+    handle_finish_closing({"id": None, "payload": {"source_ids": [flow["source"]], "act": True}})
+    _, evidence = _stored(db)
+    assert [row[2] for row in evidence] == ([new] if published else [])
+
+
+def test_closing_moves_only_validated_withdrawals_in_range(db: Any) -> None:
+    old = _conversation(db)
+    _rebuild(db, "thread-a", QUOTE)
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = '2026-11-30' WHERE id = %s", (old["source"],)
+    )
+    recent = source(db, "Recent conversation", kind="transcript")
+    db.execute(
+        "UPDATE cmap.source SET origin = 'email', external_ref = 'recent' WHERE id = %s",
+        (recent,),
+    )
+    make_flow(db, "Recent filing", [{"name": QUOTE[:-1]}], source_id=recent)
+    new = _rebuild(db, "recent", QUOTE)
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = '2026-12-01' WHERE id = %s", (recent,)
+    )
+    db.commit()
+    before = _stored(db)
+    payload = {"withdrawn_since": "2026-12-01", "act": True}
+    with pytest.raises(ValueError, match="give one of"):
+        handle_finish_closing({"id": None, "payload": {**payload, "private": True}})
+    assert _stored(db) == before
+    handle_finish_closing({"id": None, "payload": payload})
+    assert {row[2] for row in _stored(db)[1]} == {old["source"], new}
 
 
 def _stored(db: Any) -> tuple[list[Any], list[Any]]:

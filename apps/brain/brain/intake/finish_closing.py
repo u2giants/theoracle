@@ -148,7 +148,7 @@ def count(conn: Any, found: list[tuple[str, bool]]) -> dict[str, Any]:
 def finish(conn: Any, source_id: str) -> str:
     """Finish one document in the caller's transaction, which the caller commits."""
     look = (
-        "SELECT s.retracted_at IS NOT NULL, s.origin, s.external_ref "
+        "SELECT s.retracted_at IS NOT NULL "
         f"FROM cmap.source s WHERE s.id = %s AND {_TO_FINISH}"
     )
     row = conn.execute(look, (source_id,)).fetchone()
@@ -159,17 +159,10 @@ def finish(conn: Any, source_id: str) -> str:
     row = conn.execute(look + " FOR UPDATE OF s", (source_id,)).fetchone()
     if row is None:
         return "open"
-    withdrawn, origin, ref = row
-    if withdrawn:
-        # A step stays while a live message of its conversation still says it.
-        threads = conn.execute(
-            "SELECT t.origin, t.thread_key FROM cmap.intake_thread t "
-            "JOIN cmap.source l ON l.id = t.source_id AND l.retracted_at IS NULL "
-            "AND l.visibility_scope = 'workspace' "
-            "WHERE t.origin = %s AND t.thread_key = %s AND t.verdict = 'kept'",
-            (origin, ref),
-        ).fetchall()
-        forget_flow_words(conn, [source_id], threads)
+    if row[0]:
+        # Only quotes moved to the published conversation may survive. Stored
+        # messages still contain the private lines removed under Q126.
+        forget_flow_words(conn, [source_id])
     else:
         forget_closed(conn, source_id, keep_known=True)
     conn.execute(
@@ -184,16 +177,16 @@ def handle_finish_closing(job: dict[str, Any]) -> None:
     """Count, and with ``act`` finish, the documents of one payload."""
     payload = job.get("payload") or {}
     act = payload.get("act") is True
-    if act and payload.get("withdrawn_since"):
-        # First, as in the process pass: steps that the rebuilt conversation still
-        # says move to it, word for word and without a model, and are kept.
-        while follow_rebuilt_conversations():
-            pass
     with get_pool().connection() as conn:
         found = _find(conn, payload)
         taken = found[:PER_RUN] if act else found
         report: dict[str, Any] = {"documents": len(found), "rows": count(conn, taken)}
-        conn.commit()
+    if act:
+        withdrawn = [source_id for source_id, gone in taken if gone]
+        if withdrawn:
+            while follow_rebuilt_conversations(source_ids=withdrawn):
+                pass
+    with get_pool().connection() as conn:
         if act:
             outcomes = {"finished": 0, "open": 0, "busy": 0}
             done: set[str] = set()
