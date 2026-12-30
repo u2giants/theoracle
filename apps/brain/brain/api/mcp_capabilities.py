@@ -19,7 +19,7 @@ from uuid import UUID
 
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
-from brain.flow_understanding import closed_steps
+from brain.flow_understanding import closed_steps, flow_named_by_open
 from brain.questions import answering
 from brain.relation_lookup import relation_ids_touching
 
@@ -328,6 +328,8 @@ def get_process_flow(args: dict[str, Any]) -> dict[str, Any]:
             ).fetchone()
         if flow is None:
             raise CapabilityError("no such process flow")
+        if not flow_named_by_open(conn, flow[0]):
+            flow = (flow[0], "(name not shown)", None, None, *flow[4:])
         steps = conn.execute(
             "SELECT s.ordinal, st.canonical_name, pe.canonical_name, sy.canonical_name, "
             "s.input, s.output, s.decision, s.branch_of, s.evidence_relation_ids::text[] "
@@ -433,6 +435,9 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
         if row is None:
             raise CapabilityError("no such entity")
         eid = row[0]
+        # As on the name's page: nothing of a name no open document mentions.
+        if not _entity_refs(conn, eid, 1):
+            raise CapabilityError("no such entity")
         rel_sql, rel_params = relation_ids_touching(eid)
         relations = conn.execute(
             f"WITH touched AS ({rel_sql}) "

@@ -368,6 +368,22 @@ def closed_steps(
     return {key for key, evidence_id in first.items() if evidence_id not in may_read}
 
 
+def flow_named_by_open(conn: Any, flow_id: str, employee_id: str | None = None) -> bool:
+    """Whether this employee may read a process's own title, trigger and outcome.
+
+    They come from its first document. A process without documents is nobody's words.
+    """
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
+    return bool(
+        conn.execute(
+            "SELECT NOT EXISTS (SELECT 1 FROM cmap.process_flow f WHERE f.id = %s "
+            "AND f.sources[1] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cmap.source s "
+            f"WHERE s.id = f.sources[1] AND {vis_sql}))",
+            [flow_id, *vis_params],
+        ).fetchone()[0]
+    )
+
+
 def load_main_flows(
     conn: Any,
     employee_id: str | None = None,

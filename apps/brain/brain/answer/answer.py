@@ -93,6 +93,7 @@ from brain.feedback import disputed_statements, same_statement
 from brain.flow_understanding import (
     STALE_DAYS,
     closed_steps,
+    flow_named_by_open,
     load_main_flows,
     main_flow_lines,
 )
@@ -5057,8 +5058,8 @@ def _flow_items(
     #768 Step 3.2: deprecated and superseded flows are left out of current
     answers; a history question keeps them, labelled.
 
-    #2263: a step is given only when this reader may open the document its
-    words come from.
+    #2263: a step, and the title, trigger and outcome, are given only when this
+    reader may open the document the words come from.
     """
     lifecycle = (
         ""
@@ -5102,6 +5103,8 @@ def _flow_items(
             if flow_id in main or (flow_id in single_jobs and not include_history):
                 continue
             label = _FLOW_LIFECYCLE_LABELS.get(str(state or ""), "")
+            if not flow_named_by_open(conn, flow_id, _EMPLOYEE_ID.get()):
+                title, trigger, outcome = "(name not shown)", None, None
             items.append(
                 f"{label}FLOW {title} (trigger: {trigger or '?'} → outcome: {outcome or '?'})"
             )
