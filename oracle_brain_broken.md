@@ -44,12 +44,18 @@ Levels 1 to 4 are proven; level 5 is my reading.
 
 **Test of December 30** (196 passages, [#3070](https://github.com/u2giants/theoracle/issues/3070)). The reader was told what Oracle is for, with no word about numbers. Bare numbers taken for things fell from 194 to 11. The rule "pay only when there is a recorded fact" still left 164. So the missing purpose is a cause, and the fact rule treats a symptom. The new wording is not ready: beyond chance it also loses about 15 of 100 useful names.
 
+**Second wording, same day.** On 84 passages never used before, bare numbers fell from 98 to 6, and none of 52 staff questions lost an answer. It still left out 104 of 469 useful names, against 27 between two runs of today's reader, and list choices did not fall (53 against 45). Giving "Metric" a meaning that follows from the purpose helped: 346 useful names kept instead of 306, of 430 at the reading step. So the missing purpose is a cause, but a better instruction alone is not the cure. (Chat "Oracle pays for useless names (#3070)", December 30.)
+
 ## 2. The core problems
 
 ### A. What it reads for
 
 **1. Oracle does not know its job. Proven.**
 The purpose is written in [AGENTS.md section 0](AGENTS.md), for the people and AIs who build Oracle. It is missing from the three instructions behind the most work: read, match, describe. Numbers, file names, half sentences and drop-down choices become things for the same reason. 40% of all things were seen exactly once.
+
+*How it got this far. Proven, except the last sentence.* The reader was written on October 28 as a stand-in for an outside labelling service, so its instruction copied that service's job: label the passage and list the names. On December 1 that service was removed and the stand-in became the main reader ([1da86e1c](https://github.com/u2giants/theoracle/commit/1da86e1c)). Its instruction has not changed since then. Readers were chosen by how many names they found (96% against 61% in [November](evals/bakeoffs/pm-intake-2026-11/2026-11-19-pm-intake-flat-extraction.md)), and a second look asked whether a name was right, not whether anybody needs it. So a reader that lists everything scores best, and the tests could not show this fault.
+
+*It is not only the reader. Counted.* 40 of the 57 instruction files never say what POP is or does; some are small checks that may not need it. Among them are nearly all the steps that build the map: read, find facts in documents, match, describe, compare statements, sort by department, find processes, write reports. The steps that talk to people mostly do say it: answers, interviews, meetings. So Oracle sounds as if it knows POP, while the map under it was built by steps that do not. (Chat "Oracle pays for useless names (#3070)", December 30.)
 
 **2. Nobody defined what Oracle must know. Partly proven.**
 No list says "to run licensing, Oracle must know these things". So no step can say "this is not my job" or "this is still missing". Everything is equally worth reading, matching and paying for. The carried-over list of kinds is proven; that this lets the noise in is my reading.
@@ -72,6 +78,15 @@ Albert, December 30: three simple questions should be answered by decision model
 | Which domain? | A decision model (D1.3 Ultra) does choose up to 3 of 13 business areas for each passage. But this runs after the names were read and matched, so all the expensive work is already done |
 
 So the sorting does not steer the reading: a licensing passage and a freight passage get the same instruction, and neither is told what matters in its area. The areas serve later steps, such as answers, reports and decisions. (Chat "Coordinate theoracle handoff tasks", December 30.)
+
+**32. No step learns from the next one what was worth doing. The counts are proven; that this keeps the noise alive is my reading.**
+Each step takes everything the step before it made and passes everything on. Nothing travels back: not from facts to names, and not from answers to reading.
+
+- Facts are found before names are matched and described, but those two steps do not look at them. In a sample, 41% of the paid matching calls and 44% of the descriptions were for names about which Oracle had recorded no fact.
+- Since December 14, all 8,845 pieces of evidence kept for answers were passages, points or a report. None was an entry for a thing, although matching and describing those entries is the largest cost. *Against:* entries do go into an answer as background, the record does not show which ones, and only about 16 different questions were asked in the part I read.
+- No step gets a sign that something was never used, so the useless and the vital are kept up with the same effort.
+
+(Chat "Oracle pays for useless names (#3070)", December 30.)
 
 ### B. What it makes of it
 
