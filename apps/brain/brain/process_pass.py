@@ -669,17 +669,22 @@ def _plain_quotes(
 def _likeness(row: dict[str, Any], draft: FlowStepDraft) -> float:
     """How much of what two steps take in, give out and decide is the same, 0 to 1."""
     one, two = (
-        {
-            word[:6].rstrip("s")
-            for word in re.findall(r"\w+", " ".join(str(v or "") for v in values).casefold())
-            if len(word) > 3
-        }
+        _word_parts(" ".join(str(v or "") for v in values).casefold())
         for values in (
             [row.get(name) for name in STEP_WORDS[:3]],
             [getattr(draft, name) for name in STEP_WORDS[:3]],
         )
     )
     return 2 * len(one & two) / ((len(one) + len(two)) or 1)
+
+
+def _word_parts(text: str) -> set[str]:
+    """The starts of the longer words, and Chinese, which has no spaces, by pairs."""
+    chinese = re.findall(r"[\u3400-\u9fff]+", text)
+    pairs = {run[i : i + 2] for run in chinese for i in range(max(1, len(run) - 1))}
+    words = re.findall(r"\w+", re.sub(r"[\u3400-\u9fff]+", " ", text))
+    longer = {word[:6].rstrip("s") for word in words if len(word) > 3}
+    return pairs | longer or set(words)
 
 
 def _add_repeats(
