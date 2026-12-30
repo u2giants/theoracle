@@ -20,6 +20,7 @@ from brain.config import get_settings
 from brain.consultant import handle_consultant_refresh, maybe_queue_consultant_refresh
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
+from brain.daily_spending import check_daily_spending
 from brain.db import (
     INTAKE_LANE,
     MAIN_LANE,
@@ -937,6 +938,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("interview conversation sweep", conversation_mod.sweep_conversations),
         ("name repair undo expiry", forget_old_repairs),
         ("passage signature caching", keep_signatures_cached),
+        ("daily spending limit", check_daily_spending),
     )
     for label, fn in steps:
         if stop is not None and stop.is_set():

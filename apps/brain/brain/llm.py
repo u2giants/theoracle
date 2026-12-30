@@ -999,7 +999,7 @@ def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], dateti
             return (*OLD_WORK_KINDS, *NEW_MESSAGE_KINDS), reset
         return OLD_WORK_KINDS, reset
     limit = settings.brain_old_work_daily_limit_usd
-    if limit is not None and ai_cost.all_ai_today() >= limit:
+    if limit is not None and ai_cost.all_ai_today() >= max(limit, ai_cost.allowed_today()):
         kinds = DAILY_LIMIT_KINDS
     elif decisions_wait_for_midnight(settings):
         kinds = MUSE_OLD_WORK_KINDS
