@@ -30,6 +30,8 @@ _MARK = re.compile(
     r"^[ \t]*(?:[-+*][ \t]+)?(?:#{1,6}[ \t]+)?(\*\*)?(?:\d{1,9}[.)][ \t]+)?"
 )
 _BLANK_LINE = re.compile(r"\n[ \t]*\r?\n")
+# A heading, a table row or a quote: a line that is no wrap of the one above.
+_NEW_BLOCK = re.compile(r"[ \t]*[#|>]")
 _SMALL_START = re.compile(
     r"^((?:[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+)?[*_\"“']*)([a-z])(?=[a-z]*(?:[\s,;:.]|$))"
 )
@@ -61,7 +63,13 @@ def _items(slices: list[tuple[str, str]]) -> dict[int, list[int]]:
         found = _ITEM.match(sentence)
         if found:
             indent = len(found[1])
-            open_items = [(i, start) for i, start in open_items if i < indent]
+            # A bullet level with a numbered heading is under it, not after it (#2987).
+            open_items = [
+                (i, start)
+                for i, start in open_items
+                if i < indent
+                or (i == indent and not found[2] and _HEADED.match(slices[start][0]))
+            ]
             open_items.append((indent, index))
             items[index] = []
         elif blank and not sentence.startswith((" ", "\t")):
@@ -86,7 +94,13 @@ def _split_bold(slices: list[tuple[str, str]]) -> list[tuple[int, int]]:
             if opened != index:
                 pairs.append((opened, index))
             opened = None
-        if "\n" in separator:
+        # Bold runs on over a wrapped line, never into another block (#2987).
+        following = slices[index + 1][0] if index + 1 < len(slices) else ""
+        if "\n" in separator and (
+            _BLANK_LINE.search(separator)
+            or _ITEM.match(following)
+            or _NEW_BLOCK.match(following)
+        ):
             opened = None
     return pairs
 
