@@ -740,6 +740,41 @@ def test_one_shared_sentence_does_not_make_two_steps_one() -> None:
     assert left({}, other) == (0, ["new", "old"])
 
 
+def test_quote_matches_preserve_extra_steps_and_opposite_instructions() -> None:
+    def draft(identity: str | None, proof: str) -> process_pass_mod.FlowStepDraft:
+        return process_pass_mod.FlowStepDraft(
+            ordinal=1, model_ordinal=1, step_entity_id=identity, performer_entity_id=None,
+            system_entity_id=None, input="Carton for dispatch", output=proof, decision="",
+            branch_of=None, typical_duration="", evidence_ids=[proof],
+        )
+
+    rule = "weigh the carton and sign for it"
+    quotes = {"old": rule, "weigh": rule, "sign": rule}
+    row: dict[str, Any] = {
+        "step_entity_id": "weigh", "input": "Carton for dispatch", "output": "weigh",
+        "evidence_relation_ids": ["old"],
+    }
+    repeat, extra = draft("weigh", "weigh"), draft("sign", "sign")
+    match = process_pass_mod._add_repeats
+    assert match([row], [extra], quotes) == [extra]
+    assert match([row], [repeat, extra], quotes) == [repeat, extra]  # Entity merge follows.
+    assert row["evidence_relation_ids"] == ["old"]
+
+    unnamed = {**row, "step_entity_id": None}
+    assert match([unnamed], [repeat], quotes) == []
+    assert unnamed["step_entity_id"] == "weigh"
+    assert match([unnamed], [extra], quotes) == [extra]
+
+    row["step_entity_id"] = repeat.step_entity_id = extra.step_entity_id = None
+    assert match([row], [repeat, extra], quotes) == [extra]
+    assert row["evidence_relation_ids"] == ["old", "weigh"]
+
+    release = "release the shipment immediately"
+    row["evidence_relation_ids"] = ["hold"]
+    assert match([row], [repeat], {"hold": "do not " + release, "weigh": release}) == [repeat]
+    assert row["evidence_relation_ids"] == ["hold"]
+
+
 # ----------------------------------------- contradiction FK guard (#752)
 
 
@@ -962,7 +997,7 @@ def test_one_bad_document_does_not_stop_the_process_pass(
     db.commit()
     bad.update("0123")
     asked = len(fake.prompts)
-    monkeypatch.setenv("BRAIN_PROCESS_PASS_PARALLEL", "8")
+    monkeypatch.setenv("BRAIN_PROCESS_PASS_PARALLEL", "3")
     get_settings.cache_clear()
     with pytest.raises(process_pass_mod.ProcessPassError):
         process_pass_mod.run_process_pass()
