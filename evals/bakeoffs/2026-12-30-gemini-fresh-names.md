@@ -1,5 +1,5 @@
 ---
-summary: "Gemini Decision 2 on 300 fresh names, and other ways to ask it. Fewer wrong joins than DeepSeek, more than in the first test; adding up duplicate entries at a 0.9 cutoff cuts them to 2."
+summary: "Gemini Decision 2 on fresh names, and other ways to ask it. Clearer wording, duplicates added together and a 0.9 cutoff: 2 wrong joins on 293 proof names against 18 for DeepSeek."
 kind: decision
 status: current
 read-when: changing the wording, context or cutoff of name matching
@@ -12,8 +12,13 @@ Gemini's misses ([#3071](https://github.com/u2giants/theoracle/issues/3071)).
 
 ## Decision
 
-- Proposed, waiting for an answer: clearer wording, the certainty of all listed things added together, join to the
-  largest at 0.9. It changes the ruling's 70% (Q215).
+- **Name matching asks Gemini with the clearer wording, adds the certainty of all listed things together and joins to
+  the largest at 0.9** (the coordinating session, 2026-12-30, under Albert's Q215 rule that wrong joins matter more).
+  It replaces 0.7, which was our reading of the first test and not Albert's number.
+- DeepSeek 1214, then Ember, answer what Gemini refuses or fails.
+- Two entries that share the certainty (0.2 or more each, 0.7 together) are noted as a possible double and not joined.
+  In the first two samples 4 of 8 such pairs were judged the same thing.
+- Not now: DeepSeek as a second opinion between 0.8 and 0.9. Unsure names keep Gemini's best guess, so it can be tried.
 - Rejected: longer descriptions with known spellings (more wrong joins than DeepSeek), one yes/no question per
   candidate, and passing unsure names to DeepSeek.
 
@@ -29,7 +34,7 @@ Gemini's misses ([#3071](https://github.com/u2giants/theoracle/issues/3071)).
 ## Models and routes
 
 `google/gemini-decision-2` through OpenRouter `/api/alpha/decisions`; DeepSeek 1214 on the production fp8 route.
-No call failed in the 2,700 calls of the five ways of asking. Total cost about $0.59.
+No call failed in the 2,700 calls of the five ways of asking. Total cost, with the proof, about $0.74.
 
 ## Results
 
@@ -51,6 +56,20 @@ Wrong joins / misses.
 
 Added together: when the map holds one thing twice, Gemini splits its certainty between the two entries.
 
+## Proof of the chosen way
+
+300 other live names, frozen after the rule was fixed and answered through the code that ships. One example in the
+wording changed before this run. Two blind AI judges read 134 of them and disagreed on 7, so 293 count. Of 30 names that nobody joined, none had
+a match.
+
+| Setup | Wrong joins | Misses | Cost per 1,000 | Median / p95 seconds |
+| --- | --- | --- | --- | --- |
+| Gemini, the chosen way | 2 | 11 | $0.149 | 0.7 / 1.0 |
+| DeepSeek 1214 | 18 | 4 | $0.342 | 1.8 / 4.8 |
+
+Neither failed a call. Of the 7 disputed names Gemini joined 3 and DeepSeek 6. These times include a new connection for each
+call.
+
 ## Limits
 
 - The counts are small; 2 against 3 wrong joins is no difference.
@@ -60,5 +79,5 @@ Added together: when the map holds one thing twice, Gemini splits its certainty 
 
 ## Evidence archive
 
-`Dropbox/ai/bake-offs/theoracle/2026-12-30-gemini-fresh-names.zip`: 31 files, SHA-256 starts `0f92b78ad6e9408f`.
+`Dropbox/ai/bake-offs/theoracle/2026-12-30-gemini-fresh-names.zip`: 47 files, SHA-256 starts `75c757ede51dab4c`.
 Holds company text; kept out of this repository.
