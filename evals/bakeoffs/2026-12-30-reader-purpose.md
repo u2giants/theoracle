@@ -58,13 +58,53 @@ C is not ready: beyond the run-to-run difference it loses about 15 in 100 useful
 - Message facts had one pass; live has three and knows the people. Matching was not replayed.
 - Only names have a run-to-run figure. A gap of 3 or 4 answer points may be chance.
 
+## Round 2: one more wording
+
+The new wording says why the lost names matter: staff ask by the people, companies, items and orders that take part in the work.
+84 passages nobody had used before, two runs of today's reader beside it, the same 52 questions, blind judges.
+
+| | Today | Today again | New wording |
+| --- | --- | --- | --- |
+| Bare numbers as things | 98 | - | 6 |
+| Item numbers found, of 161 | 155 | - | 138 |
+| Order, invoice and purchase order numbers found, of 69 | 37 | - | 60 |
+| Useful names left out (45 passages, of 469) | 0 | 27 | **104** |
+| Useful customers, factories, licensors, items, orders and people without a fact, left out (of 68) | 0 | 1 | **26** |
+| List choices, code tables, headings (45 passages) | 45 | - | 53 |
+| Answer points with passages, two judges (of 157 / 160) | 111 / 112 | 110 / 111 | 114 / 115 |
+| Answers lost, of 52 | - | 0 | 0 |
+| Answer points from names and facts alone | 103 / 105 | - | 97 / 99 |
+
+- **It misses the bar.** No answer is lost, but useful names go far beyond chance. No further wording was tried.
+- Facts that matter: about 70 only today, about 45 only with the new wording.
+- The losses have this in common: people who are only copied in, the second code of a customer already named, colour codes and
+  product lists of a contract or price list. Some of these staff do need, above all the products a contract allows.
+- "Metric" as "a measure the business steers by" helped: reading step only, 346 useful names kept instead of 306, of 430
+  (today again 404), and 2 bare numbers instead of 6. Its facts and answers were not tested.
+- Today's reader gave no usable reply on 8 of the 93 new passages (length limit), the new wording on 1. Those are left out of the table.
+
+## A cheaper repair of the stored entries
+
+Rereading only passages with a useless entry saves little: 70 of 90 hold one. Instead, stored entries were shown to the same model
+in batches of 40, with kind, name and one quote, and it said which cannot be a thing in POP's work.
+
+| 1,273 judged entries | Marked useless |
+| --- | --- |
+| Bare numbers | 170 of 172 |
+| Loose pieces of text | 66 of 94 |
+| List choices, code tables, headings | 49 of 92 |
+| Useful entries, marked by mistake | 81 of 915 |
+
+About $11 for all 536,000 entries, against $700 to $1,200 for reading everything again. The mistakes are too many to act on alone.
+
 ## What must change to adopt it
 
 A wording that keeps people, customers and items at today's level, on passages not used here, with bare numbers still near zero.
 
-Spent: $1.72.
+Spent: $2.84 in both rounds.
 
 ## Evidence archive
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-30-reader-purpose.zip`: 36 files, SHA-256 starts `acb0449891515f18`.
-Holds company text; kept out of this repository.
+Round 2: `Dropbox/ai/bake-offs/theoracle/2026-12-30-reader-purpose-round-2.zip`, 63 files, SHA-256 starts `6c50e51f213f4f4a`.
+Both hold company text; kept out of this repository.

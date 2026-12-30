@@ -145,6 +145,24 @@ def test_the_job_ends_where_the_app_ends(db: Any) -> None:
     assert "open words" in str(after["steps"]) and ("T open", "# words") in after["reports"]
 
 
+def test_a_count_in_parts_is_the_count_at_once(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = _seed(db, "Parts")
+    db.execute(
+        "UPDATE cmap.entity SET description_sources = ARRAY[%s::uuid] "
+        "WHERE canonical_name = 'Parts check'",  # both documents mention it
+        (one,),
+    )
+    for source_id in (one, two):
+        _close_by_sql(db, source_id)
+    ask = {"source_ids": [one, two]}
+    at_once = _run(db, ask)["rows"]
+    monkeypatch.setattr(finish_closing, "PER_RUN", 1)
+    assert _run(db, ask)["rows"] == at_once
+    assert (at_once["entity"], at_once["entity_stays"], at_once["flow_step"]) == (3, 0, 3)
+
+
 def test_an_open_document_is_never_touched(db: Any) -> None:
     closing, _ = _seed(db, "Reopened")
     before = _state(db, "Reopened")
