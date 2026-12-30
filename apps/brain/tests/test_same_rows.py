@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from brain.extract.structured import parse_markdown_table
 from brain.extract.tables import is_wordless
 from brain.intake.private_papers import PART_CHARS, named_amounts
 from brain.read.office import read_delimited
@@ -63,3 +64,13 @@ def test_repeated_pay_rows_are_still_seen_by_the_private_check() -> None:
     rows = _csv(["Name,Note,Amount", *filler, *(["Sam Doe,,1250.00"] * 3), "end,,1"])
     found = named_amounts([chunk.text for chunk in rows])
     assert "| Sam Doe |  | 1250.00 |" in found
+
+
+def test_a_mapped_table_still_counts_every_equal_row() -> None:
+    row = "9,MUG-1,24"
+    _header, rows = parse_markdown_table(
+        _csv(["PO,Item,Qty", *[row] * 4, "10,MUG-2,6"])[0].text
+    )
+    assert [cells for _line, cells in rows] == [["9", "MUG-1", "24"]] * 4 + [
+        ["10", "MUG-2", "6"]
+    ]
