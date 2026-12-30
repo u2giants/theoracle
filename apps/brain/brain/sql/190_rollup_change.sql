@@ -20,7 +20,6 @@ CREATE TABLE IF NOT EXISTS cmap.rollup_change (
   function_id uuid,
   weight real
 );
-ALTER TABLE cmap.rollup_change ENABLE ROW LEVEL SECURITY;
 
 CREATE OR REPLACE FUNCTION cmap.rollup_mark_mention() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -146,9 +145,27 @@ $$;
 DO $$
 DECLARE
   t record;
+  lock_wait text := current_setting('lock_timeout');
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'rollup_mention_insert'
                  AND tgrelid = 'cmap.mention'::regclass) THEN
+    -- A job of the container being replaced may still be writing. Take every
+    -- table or none: give up before the deadlock check (1 s) would end that
+    -- job, let go of all of them and try again. The start-up's statement limit
+    -- (15 min) bounds this; past it the old container keeps serving.
+    PERFORM set_config('lock_timeout', '500ms', true);
+    LOOP
+      BEGIN
+        LOCK TABLE cmap.source, cmap.chunk, cmap.mention, cmap.chunk_function,
+          cmap.source_function, cmap.entity_function IN SHARE ROW EXCLUSIVE MODE;
+        EXIT;
+      EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+        PERFORM pg_sleep(1);
+      END;
+    END LOOP;
+    PERFORM set_config('lock_timeout', lock_wait, true);
+    ALTER TABLE cmap.rollup_change ENABLE ROW LEVEL SECURITY;
+
     CREATE TRIGGER rollup_mention_insert AFTER INSERT ON cmap.mention
       REFERENCING NEW TABLE AS new_rows
       FOR EACH STATEMENT EXECUTE FUNCTION cmap.rollup_mark_mention();

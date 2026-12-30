@@ -163,7 +163,7 @@ def _clean_cmap() -> None:
             "cmap.openai_batch_item, cmap.flex_result_cache, cmap.model_route_guard, "
             "cmap.email_conversation_alias, cmap.community_clustering, "
             "cmap.entity_recount, cmap.entity_repair, cmap.ai_cost_daily, "
-            "cmap.rollup_change CASCADE"
+            "cmap.google_free_day, cmap.rollup_change CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by, private_talk_since) "

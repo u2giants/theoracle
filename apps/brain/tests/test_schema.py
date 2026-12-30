@@ -122,6 +122,7 @@ EXPECTED_TABLES = {
     "commitment",  # added by #520 I7 (sql/134_meeting_commitments.sql)
     "sample_delay",  # added by #2197 (sql/121_sample_delay.sql)
     "ai_cost_daily",  # added by #520 H5 (sql/125_ai_cost_daily.sql)
+    "google_free_day",  # added by #3071 (sql/189_google_free_day.sql)
     "gap",  # added by #520 F1 (sql/103_gaps.sql)
     "function_coverage",  # added by #520 F6 (sql/103_gaps.sql)
     "conversation",  # added by #520 H4 (sql/104_conversations.sql)

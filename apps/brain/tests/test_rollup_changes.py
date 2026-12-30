@@ -8,6 +8,9 @@ transaction.
 from __future__ import annotations
 
 import random
+import threading
+import time
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -15,6 +18,8 @@ import pytest
 
 from brain import function_assign as fa
 from brain.config import get_settings
+from brain.db import run_sql
+from brain.migrate import SQL_DIR
 from tests.test_functions import _seed_chunk, _seed_entity, _seed_mention, _seed_source
 from tests.test_functions import seeded as seeded  # noqa: PLC0414 - the fixture
 
@@ -230,6 +235,52 @@ def test_too_many_changes_become_one_full_recount(
     _narrow(db)
     assert db.execute("SELECT count(*) FROM cmap.rollup_change").fetchone()[0] == 0
     _same_as_full(db)
+
+
+def test_the_full_recount_is_queued_once_a_week(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monday = datetime(2027, 1, 4, 2, 0)
+    saturday = datetime(2027, 1, 9, 2, 0)
+    monkeypatch.setattr(fa, "_new_york_now", lambda: monday)
+    assert not fa.queue_weekly_recount(db)
+    monkeypatch.setattr(fa, "_new_york_now", lambda: saturday)
+    assert fa.queue_weekly_recount(db)
+    assert not fa.queue_weekly_recount(db)
+    jobs = db.execute("SELECT payload FROM cmap.job WHERE kind = 'function_assign'").fetchall()
+    assert jobs == [({"full": True},)]
+
+
+def test_setup_waits_for_a_writer_without_deadlocking_it(db: Any, world: dict[str, str]) -> None:
+    """A job still running writes one table, then another, while setup adds its triggers."""
+    for table, name in db.execute(
+        "SELECT tgrelid::regclass::text, tgname FROM pg_trigger WHERE tgname LIKE 'rollup%'"
+    ).fetchall():
+        db.execute(f'DROP TRIGGER "{name}" ON {table}')
+    db.commit()
+    failed: list[BaseException] = []
+
+    def set_up() -> None:
+        try:
+            run_sql(SQL_DIR / "190_rollup_change.sql")
+        except BaseException as exc:
+            failed.append(exc)
+
+    writer = psycopg.connect(get_settings().database_url)
+    setup = threading.Thread(target=set_up)
+    try:
+        writer.execute("UPDATE cmap.chunk_function SET weight = weight")
+        setup.start()
+        time.sleep(2)
+        assert setup.is_alive()
+        writer.execute("UPDATE cmap.mention SET surface_name = surface_name")
+        writer.commit()
+    finally:
+        writer.close()
+        setup.join(60)
+    assert not setup.is_alive() and not failed
+    count = db.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'rollup%'").fetchone()[0]
+    assert count == 15
 
 
 def test_a_failed_roll_up_keeps_its_changes(

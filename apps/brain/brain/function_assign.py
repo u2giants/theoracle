@@ -30,8 +30,10 @@ import random
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Json
 
@@ -837,6 +839,32 @@ def _store_entity_counts(conn: Any) -> None:
             "UPDATE cmap.function SET entity_counts = %s WHERE id = %s",
             (Json(counts.get(function_id, {})), function_id),
         )
+
+
+def _new_york_now() -> datetime:
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
+def queue_weekly_recount(conn: Any) -> bool:
+    """Queue this week's full recount once, in the night to Saturday, New York time.
+
+    It puts right what the narrow recount can miss (sql/190). It is an ordinary
+    ``function_assign`` job: the one whole-map worker runs it, so it never runs
+    beside a report build.
+    """
+    now = _new_york_now()
+    if now.isoweekday() != 6 or now.hour not in range(1, 6):
+        return False
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('function_recount'))")
+    row = conn.execute(
+        "INSERT INTO cmap.job (kind, payload) "
+        "SELECT 'function_assign', '{\"full\": true}'::jsonb "
+        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'function_assign' "
+        "AND payload @> '{\"full\": true}' "
+        "AND created_at > now() - interval '12 hours') RETURNING id"
+    ).fetchone()
+    conn.commit()
+    return row is not None
 
 
 def run_function_assign(
