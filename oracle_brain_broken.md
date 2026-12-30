@@ -70,6 +70,8 @@ The same happened to Albert's own example: 3D sampling is budgeted at 15 days an
 **6. It has no sense of how things move on. Partly proven.**
 An order that was "waiting" on Monday and "shipped" on Friday is normal life. Oracle stores two loose statements and compares them. Of 339,000 stored comparisons, 97% say "changed over time" and about 0.05% are true contradictions. The search compares each statement about a name with every other one and never ends ([#3004](https://github.com/u2giants/theoracle/issues/3004)).
 
+Nobody read those 97%. A rule in the code ([contradictions.py](apps/brain/brain/contradictions.py), `_changed_over_time`) decides them: two statements about the same name with different dates are stored as "the claim changed over time". Only a rule against a practice is still read by a model. So two unrelated remarks become a "change", and a real disagreement between two dates is never noticed. Of 338,698 stored comparisons, 330,230 are of this kind and 73 are open disagreements between statements. Proven in the code and by count. (Chat "Task 8: name linking after the release (#768)", December 30.)
+
 **7. It cannot tell the rule from the noise. Partly proven.**
 99.9% of the sources are marked "what people do" and 0.07% "how it should be done". Without the wanted way, Oracle can rarely say that something is going wrong. Answers are told to put rules first, but the map itself is mostly volume.
 
@@ -102,6 +104,12 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
+
+**13. It does not take back its own conclusions. Proven for its findings about disagreements and loops; that it holds elsewhere is my reading.**
+A stored finding does not record which version of the rules made it, and almost no step judges it again when the rules improve (the exception is links that allow only one target, [bitemporal.py](apps/brain/brain/resolve/bitemporal.py)). Otherwise it goes only when its source is withdrawn, when a person corrects it, or when somebody writes a one-time clean-up by hand (such as [139](apps/brain/brain/sql/139_false_disagreements.sql) and [152](apps/brain/brain/sql/152_gaps_about_different_things.sql)). Each repair therefore stops new mistakes and leaves the old ones standing. Example: under today's rules about 109 of 348 stored loops would not be written ([#2857](https://github.com/u2giants/theoracle/issues/2857)), yet they stay open, as do 281 questions for staff that came from loops. (Chat "Task 8: name linking after the release (#768)", December 30.)
+
+**14. Each new piece makes it go through the whole pile again. The times are proven; the cause is partly proven.**
+The steps after reading (map, departments, reports, contradictions, recommendations) mostly work on the whole map instead of on what is new. In the two days to December 30, 1:15 PM EST, they kept their one worker busy for about 2,370 of 2,880 minutes. Ten report builds took two hours each on average. Fifteen contradiction scans took 717 minutes, and the last four found 3 to 5 conflicts each ([#3004](https://github.com/u2giants/theoracle/issues/3004)). A step waits up to six hours for their turn, and the disk reading competes with staff questions. So the cost grows with everything ever collected, not with what POP learned today. (Chat "Task 8: name linking after the release (#768)", December 30.)
 
 ## 3. Known faults that are only symptoms
 
