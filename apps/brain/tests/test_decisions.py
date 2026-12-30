@@ -707,6 +707,50 @@ def test_a_decision_is_dated_by_the_message_that_first_said_it(
     assert _dates(db) == [expected]
 
 
+def test_other_spaces_and_quote_marks_are_the_same_words(models, db, monkeypatch) -> None:
+    said = APPROVAL.replace("size for", "size\nfor").replace("lamp", "\u2018lamp\u2019")
+    sid, _ = _conversation(db, ("Ann Lee", JAN, "Any news?"), ("Bo Chan", FEB, said))
+    quote = APPROVAL.replace("lamp", "'lamp'")
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=quote)]))
+    dec.extract_source(sid)
+    assert _dates(db) == [(FEB, "timestamp")]
+
+
+@pytest.mark.parametrize(
+    ("first", "expected"),
+    [
+        ("Any news?", (FEB, "timestamp")),
+        ("Is it approved as submitted?", ("2026-01-05T00:00:00+00:00", "date_only")),
+    ],
+)
+def test_a_short_quote_counts_only_when_one_message_has_it(
+    models, db, monkeypatch, first, expected
+) -> None:
+    sid, _ = _conversation(
+        db, ("Ann Lee", JAN, first), ("Bo Chan", FEB, "It is approved as submitted")
+    )
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote="approved as submitted")]))
+    dec.extract_source(sid)
+    assert _dates(db) == [expected]
+
+
+def test_dating_again_takes_the_decider_off_a_system_message(models, db) -> None:
+    sid, cid = _conversation(db, ("Ann Lee", JAN, "Any news?"), ("Notifications", FEB, APPROVAL))
+    person = _person(db, "Bo Chan")
+    _record(db, sid, cid, decided_at=FEB)
+    db.execute(
+        "UPDATE cmap.decision_record SET quote = %s, subject_text = '', decider_text = 'Bo Chan', "
+        "decider_person_entity_id = %s",
+        (APPROVAL, person),
+    )
+    db.commit()
+    dec.handle_decisions({"payload": {"redate": True}})
+    assert db.execute(
+        "SELECT decider_text, decider_person_entity_id::text, "
+        "context_snapshot->'redated_from'->'decider' FROM cmap.decision_record"
+    ).fetchone() == ("", None, ["Bo Chan", person, None])
+
+
 def test_a_quote_in_no_stored_message_uses_its_passage(models, db, monkeypatch) -> None:
     sid, _ = _conversation(db, ("Ann Lee", FEB, "Any news?"), ("Bo Chan", MAR, APPROVAL))
     db.execute("UPDATE cmap.intake_item SET body_text = '' WHERE body_text = %s", (APPROVAL,))
