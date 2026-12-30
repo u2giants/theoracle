@@ -129,3 +129,18 @@ def test_a_list_referred_to_by_number_keeps_its_numbers(says: str) -> None:
 )
 def test_the_left_out_line_carries_no_list_mark(marked: str, plain: str) -> None:
     assert tidy.unmarked(marked) == plain
+
+
+@pytest.mark.parametrize(
+    ("draft", "lost", "left"),
+    [
+        ("**1. Delays run long. Samples slip.** [1]", "Samples slip", "**1. Delays run long.**"),
+        ("**Delays run long. Samples slip.** [1]", "Delays run", "**Samples slip.** [1]"),
+        ("**Delays run long. Samples slip.** [1]", "Samples slip", "**Delays run long.**"),
+        ("- **Late; samples slip.** [1]", "samples slip", "- **Late.**"),
+        ("**1. Late. Slips. Costs.** [1]", "Late", "1. **Slips. Costs.** [1]"),
+        ("**1. Late. Slips. Costs.** [1]", "Costs", "**1. Late. Slips.**"),
+    ],
+)
+def test_bold_that_lost_one_end_is_not_left_as_stars(draft: str, lost: str, left: str) -> None:
+    assert _without(draft, lost).rstrip() == left
