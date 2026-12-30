@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | A second look at lines the deleted-mail question names | Muse Ember 1.1; with and without asking each named line again | Ship: 0 deleted-only lines stayed; 33 and 32 of 34 real wrong lines kept. | [Record](2026-12-30-deleted-mail-second-look.md) |
 | 2026-12-29 | A short sentence repeated word for word | Muse Ember 1.1; the confirming question against one written for repeats; repeats from 12 or from 4 characters | Ship the repeat question from 4 characters: 0 of 68 true lines lost; 1 of 7 real wrong lines still cut. | [Record](2026-12-29-confirm-a-short-repeat.md) |
 | 2026-12-29 | Confirming a line the private-line question names | Muse Ember 1.1, one line with one removed line, two wordings | Ship the second wording: 0 of 125 frozen cases lost; most wrong cuts gone. | [Record](2026-12-29-confirm-a-named-line.md) |
 | 2026-12-29 | Which report lines rest only on a deleted message | Muse Ember 1.1, two questions, made-up cases | Ship: 0 of 360 deleted-only lines stayed; 7 of 120 said elsewhere cut. | [Record](2026-12-29-deleted-mail-lines.md) |
