@@ -511,15 +511,20 @@ _STAGE_RUNNER_UPS["resolve"] = {
     "gpt-6-luna": "meta-direct/muse-ember-1.1",
     "muse-ember-1.1": "straitly-direct/openai/gpt-5-nano",
 }
-# Owner, 2026-12-30 (Q208): DeepSeek 1214 matches names, Ember stands in for it.
+# Owner, 2026-12-30 (Q208, Q215): Gemini Decision 2 matches names, DeepSeek 1214
+# stands in for it, and Ember for DeepSeek.
 _STAGE_RUNNER_UPS["resolve_match"] = {
     **_STAGE_RUNNER_UPS["resolve"],
+    "google/gemini-decision-2": "openrouter/deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4.1-flash-1214": "meta-direct/muse-ember-1.1",
 }
 for _stage in ("answer", "converse", "interview_clarify"):
     _STAGE_RUNNER_UPS[_stage] = {"claude-haiku-5-5": "meta-direct/muse-ember-1.1"}
 for _stage in ("answer_global", "interview_helper"):
     _STAGE_RUNNER_UPS[_stage] = {"muse-ember-1.1": "anthropic-direct/claude-haiku-5-5"}
+# Owner, 2026-12-30 (Q168): Drex checks an answer's sentences when the flat model
+# cannot be reached. It only picks from a list, so rewriting keeps the backup above.
+SUPPORT_CHECK_BACKUP = "nace/drex-max-v2.5"
 _GENERIC_RUNNER_UPS = {
     "gpt-6-luna": "meta-direct/muse-ember-1.1",
     "muse-ember-1.1": "openai-direct/gpt-6-luna",

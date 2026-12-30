@@ -85,6 +85,7 @@ from brain.resolve.index import (
     fetch_mention_vectors,
     get_entity_vector_cache,
 )
+from brain.resolve.match_decision import MatchQuestion, decide, is_match_decision_model
 from brain.resolve.waiting import (
     MENTION_DUE,
     MENTION_WAITS,
@@ -96,7 +97,7 @@ from brain.resolve.waiting import (
     unclear_numbers,
     waiting_count,
 )
-from brain.seats import stage_model
+from brain.seats import stage_fallback_model, stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import simplified_fold
 from brain.translate import upsert_translation
@@ -324,16 +325,38 @@ class _Frontier:
         with self._lock:
             return max(cap - self.usage.get("frontier_calls", 0), 0)
 
-    def judge(self, prompt: str) -> dict[str, Any]:
+    def judge(self, question: MatchQuestion) -> dict[str, Any]:
         """One "same name?" answer, from the model chosen for matching names."""
-        return self.ask(prompt, stage="resolve_match")
+        model = stage_model(self.settings, "resolve_match")
+        if not model or not is_match_decision_model(model):
+            return self.ask(build_judge_prompt(question), stage="resolve_match")
+        backup = stage_fallback_model(self.settings, "resolve_match", primary_model=model)
+        self._take_call()
+        try:
+            verdict, tokens = decide(
+                question, model, self.settings, error_cls=ResolveError, backup=backup
+            )
+        except (ResolveError, httpx.HTTPError) as exc:
+            self._count("frontier_calls", -1)  # it decided nothing; the backup is counted
+            if backup is None or is_match_decision_model(backup):
+                raise
+            logger.warning("matching: %s failed, asking %s: %s", model, backup, str(exc)[:200])
+            return self.ask(build_judge_prompt(question), stage="resolve_match", model=backup)
+        self._count("frontier_tokens", tokens)
+        return verdict
 
-    def ask(self, prompt: str, *, stage: str | None = None) -> dict[str, Any]:
+    def _count(self, name: str, amount: int) -> None:
+        with self._lock:
+            self.usage[name] = self.usage.get(name, 0) + amount
+
+    def ask(
+        self, prompt: str, *, stage: str | None = None, model: str | None = None
+    ) -> dict[str, Any]:
         """One JSON answer, retrying transient provider failures."""
         last_error: Exception | None = None
         for attempt in range(ASK_ATTEMPTS):
             try:
-                return self._ask_once(prompt, stage or self.stage)
+                return self._ask_once(prompt, stage or self.stage, model)
             except FrontierCapReached:
                 raise
             except (ResolveError, httpx.HTTPError) as exc:
@@ -350,7 +373,8 @@ class _Frontier:
                     time.sleep(0.5 * (2**attempt) * (0.5 + random.random() / 2))
         raise last_error if last_error is not None else ResolveError("no attempt")
 
-    def _ask_once(self, prompt: str, stage: str) -> dict[str, Any]:
+    def _take_call(self) -> None:
+        """Count one call, or raise once the per-job cap is reached."""
         cap = self.settings.brain_max_frontier_calls_per_job
         if cap is None:
             cap = DEFAULT_MAX_FRONTIER_CALLS
@@ -362,10 +386,13 @@ class _Frontier:
                     "rerun the resolve job to continue (resolved mentions are skipped)"
                 )
             self.usage["frontier_calls"] = used + 1
+
+    def _ask_once(self, prompt: str, stage: str, model: str | None = None) -> dict[str, Any]:
+        self._take_call()
         settings, max_tokens = self.settings, self.max_tokens
         if stage != self.stage:
             settings = settings.model_copy(
-                update={"brain_frontier_model": stage_model(settings, stage)}
+                update={"brain_frontier_model": model or stage_model(settings, stage)}
             )
             max_tokens = STAGE_MAX_TOKENS.get(stage, MAX_TOKENS)
         token = _FRONTIER_STAGE.set(stage)
@@ -1117,24 +1144,21 @@ def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) 
 # ------------------------------------------------------------------------ judge
 
 
-def build_judge_prompt(
+def match_question(
     conn: psycopg.Connection | None,
     mention: Mention,
     candidates: list[Candidate],
     *,
     sample_quotes: dict[str, list[str]] | None = None,
-) -> str:
-    mention_json = json.dumps(
-        {
+) -> MatchQuestion:
+    return MatchQuestion(
+        mention={
             "name": mention.surface_name,
             "type": mention.entity_type,
             "quote": mention.quote,
             "source_title": mention.source_title,
         },
-        ensure_ascii=False,
-    )
-    candidates_json = json.dumps(
-        [
+        candidates=[
             {
                 "id": item.id,
                 "canonical_name": item.canonical_name,
@@ -1147,13 +1171,28 @@ def build_judge_prompt(
             }
             for item in candidates
         ],
-        ensure_ascii=False,
     )
+
+
+def build_judge_prompt(question: MatchQuestion) -> str:
+    """The question as the chat models read it."""
     return (
         _cached_prompt(JUDGE_PROMPT_PATH)
-        .replace("{{mention_json}}", mention_json)
-        .replace("{{candidates_json}}", candidates_json)
+        .replace("{{mention_json}}", json.dumps(question.mention, ensure_ascii=False))
+        .replace("{{candidates_json}}", json.dumps(question.candidates, ensure_ascii=False))
     )
+
+
+def _chosen(verdict: dict[str, Any], fresh: list[Candidate]) -> tuple[str | None, str]:
+    """The candidate a verdict joins the name to, or None, and its reason."""
+    try:
+        confidence = float(verdict.get("confidence") or 0)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    same_as = verdict.get("same_as")
+    sure = confidence >= verdict.get("cutoff", JUDGE_MIN_CONFIDENCE)
+    chosen = next((item.id for item in fresh if sure and item.id == same_as), None)
+    return chosen, str(verdict.get("reason") or "")
 
 
 def _judge(
@@ -1178,18 +1217,9 @@ def _judge(
     fresh = [item for item in candidates if item.id not in past][:JUDGE_MAX_CANDIDATES]
     if not fresh:
         return None
-    verdict = frontier.judge(build_judge_prompt(conn, mention, fresh))
-    same_as = verdict.get("same_as")
-    reason = str(verdict.get("reason") or "")
-    try:
-        confidence = float(verdict.get("confidence") or 0)
-    except (TypeError, ValueError):
-        confidence = 0.0
-    chosen: str | None = None
+    chosen, reason = _chosen(frontier.judge(match_question(conn, mention, fresh)), fresh)
     for candidate in fresh:
-        same = candidate.id == same_as and confidence >= JUDGE_MIN_CONFIDENCE
-        if same:
-            chosen = candidate.id
+        same = candidate.id == chosen
         conn.execute(
             "INSERT INTO cmap.resolve_decision (mention_id, candidate_entity_id, decided_same, reason) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT (mention_id, candidate_entity_id) DO NOTHING",
@@ -2460,7 +2490,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                         quotes_by_cid[str(cid)].append(str(qtext))
 
                     to_judge: list[
-                        tuple[Mention, list[Mention], list[Candidate], str]
+                        tuple[Mention, list[Mention], list[Candidate], MatchQuestion]
                     ] = []
                     for leader, followers, band in needs_judge:
                         past = past_by_mid.get(leader.id, {})
@@ -2478,13 +2508,13 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                         if not fresh:
                             wave_new.append((leader, followers))
                             continue
-                        prompt = build_judge_prompt(
+                        question = match_question(
                             None,
                             leader,
                             fresh,
                             sample_quotes=quotes_by_cid,
                         )
-                        to_judge.append((leader, followers, fresh, prompt))
+                        to_judge.append((leader, followers, fresh, question))
 
                     if to_judge:
                         left = frontier.calls_left()
@@ -2505,14 +2535,14 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                             ]
                         ] = []
                         if len(to_judge) == 1:
-                            leader, followers, fresh, prompt = to_judge[0]
+                            leader, followers, fresh, question = to_judge[0]
                             try:
                                 verdicts.append(
                                     (
                                         leader,
                                         followers,
                                         fresh,
-                                        frontier.judge(prompt),
+                                        frontier.judge(question),
                                     )
                                 )
                             except FrontierCapReached as exc:
@@ -2544,22 +2574,10 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                                             cap_exc = exc
 
                         for leader, followers, fresh, verdict in verdicts:
-                            same_as = verdict.get("same_as")
-                            reason = str(verdict.get("reason") or "")
-                            try:
-                                confidence = float(verdict.get("confidence") or 0)
-                            except (TypeError, ValueError):
-                                confidence = 0.0
-                            chosen: str | None = None
+                            chosen, reason = _chosen(verdict, fresh)
                             for candidate in fresh:
-                                same = (
-                                    candidate.id == same_as
-                                    and confidence >= JUDGE_MIN_CONFIDENCE
-                                )
-                                if same:
-                                    chosen = candidate.id
                                 wave_decisions.append(
-                                    (leader.id, candidate.id, same, reason)
+                                    (leader.id, candidate.id, candidate.id == chosen, reason)
                                 )
                             with frontier._lock:
                                 frontier.usage["judge_calls"] = (

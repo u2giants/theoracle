@@ -66,7 +66,7 @@ from psycopg.errors import QueryCanceled
 from psycopg_pool import PoolTimeout
 
 from brain import entity_vector, passage_index
-from brain.answer import calc, lexical, tidy
+from brain.answer import calc, check_backup, lexical, tidy
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.answer.numbers import (
@@ -623,8 +623,13 @@ _EMPTY_REPLIES: contextvars.ContextVar[list[str] | None] = contextvars.ContextVa
 )
 
 
-def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, int]:
-    """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure."""
+def _flat_ask(
+    prompt: str, settings: Settings, field: str, *, stop_on_failure: bool = False
+) -> tuple[str | None, int]:
+    """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure.
+
+    ``stop_on_failure`` gives up at the first failed call, for a caller with a backup.
+    """
     total = 0
     empty = _EMPTY_REPLIES.get()
     for _attempt in range(SUPPORT_ATTEMPTS):
@@ -634,6 +639,8 @@ def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, 
             body = _post_flat([{"role": "user", "content": prompt}], settings)
         except (AnswerError, httpx.HTTPError) as exc:
             logger.warning("flat support call failed: %s", exc)
+            if stop_on_failure:
+                break
             continue
         tokens = (body.get("usage") or {}).get("total_tokens")
         if isinstance(tokens, int):
@@ -730,7 +737,12 @@ _SPEAKER = re.compile(
     rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
 )
 _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
-_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?")
+# A label counts only with its colon: "**Only sourcing** sees it" is no lead-in.
+# One that limits the sentence ("Except for Ross:") stays; ", not measured" does not.
+_LEAD_IN = re.compile(
+    r"\s*(?:[-*+]\s+)?(?:(?![^:]*(?<!, )\b(?i:only|except\w*|unless|if|not|before|after|until|when|once|without)\b[^:]*:)"
+    r"(?:\*\*[^*]+(?:\*\*:|:\*\*)|[A-Z][\w -]{1,30}:)\s*)?"
+)
 
 
 def _lost_limit(
@@ -757,19 +769,20 @@ def _lost_limit(
     speaker = _SPEAKER.search(before)
     if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
         return "speaker"
-    # Per-unit wording already rules out doing the whole lot at once.
-    before = re.sub(
-        r"(\bper \w+), not the whole \w+ at once[.!]?\s*$", r"\1", before, flags=re.I
-    )
-    # Check a closing exclusion separately so "except" can stand for "not" here.
-    contrast = re.search(r",(?: and)? (?:not|rather than)\b(?=[^,;]*$)", before, re.I)
+    # A closing contrast only stresses what was said ("per line, not the whole order"),
+    # unless it takes something out ("all samples, not ..."; "not those on hold").
+    # There "except" can stand for "not".
+    contrast = re.search(r",(?: and)? (?:not|rather than)\b[^,;]*$", before, re.I)
     if contrast:
-        if not re.search(
+        takes_out = re.search(r"\b(?:all|every|any|each)\b", before[:contrast.start()], re.I) or re.search(
+            r"\b(?:not|than) (?:those|the ones|any|if|when)\b", contrast[0], re.I
+        )
+        if takes_out and not re.search(
             r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
             f"{after}\n{seen}", re.I,
         ):
             return "contrast"
-        before = before[:contrast.start()] + "," + before[contrast.end():]
+        before = before[:contrast.start()]
     if any(
         said.search(before) and not kept.search(after) and not kept.search(seen)
         for said, kept in _LIMITS
@@ -878,11 +891,24 @@ def _support_verdict(
     prompt = _render_support(
         SUPPORT_CHECK_PROMPT_PATH.read_text(encoding="utf-8"), sentence, quotes
     )
+    used = 0
+    if _ALLOW_MODEL_FALLBACK.get() and check_backup.available(settings):
+        # Q168: the flat model first, then the decision model, then the usual backup.
+        token = _ALLOW_MODEL_FALLBACK.set(False)
+        try:
+            raw, used = _flat_ask(prompt, settings, "support", stop_on_failure=True)
+        finally:
+            _ALLOW_MODEL_FALLBACK.reset(token)
+        verdict = (raw or "").strip().casefold()
+        if verdict in SUPPORT_VERDICTS:
+            return verdict, used
+        backup, tokens = check_backup.ask(sentence, quotes, settings, time_left=_time_left())
+        used += tokens
+        if backup:
+            return backup, used
     raw, tokens = _flat_ask(prompt, settings, "support")
     verdict = (raw or "").strip().casefold()
-    if verdict in SUPPORT_VERDICTS:
-        return verdict, tokens
-    return None, tokens
+    return (verdict if verdict in SUPPORT_VERDICTS else None), used + tokens
 
 
 def _rewrite_sentence(
@@ -905,7 +931,7 @@ _HEADING_NUMBER = (
 )
 _BLOCK_PREFIX = re.compile(rf"{_HEADING_NUMBER}|{_LIST_MARKER}", re.MULTILINE)
 # The break before a table row; _rejoined takes it back under a header's divider line.
-_ROW_BREAK = r"\r?\n(?=[ \t]*\|)(?![ \t]*\|[ \t]*:?-)"
+_ROW_BREAK = rf"\r?\n(?=[ \t]*\|)(?!{tidy.TABLE_DIVIDER}\r?$)"
 _MARKDOWN_BOUNDARY = re.compile(
     rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_HEADING_NUMBER}|{_LIST_MARKER})|{_ROW_BREAK})",
     re.MULTILINE,
@@ -913,7 +939,7 @@ _MARKDOWN_BOUNDARY = re.compile(
 # "| 10." at the start of a table cell is its number, not a sentence.
 _CELL_NUMBER = re.compile(r"\|[ \t]*(?:\*\*)?\d{1,3}\.$")
 # A table's divider line: the header above it stays with the first row under it.
-_DIVIDER_END = re.compile(r"(?:^|\n)(?=[^\n]*\|)[ \t]*\|?[ \t]*:?-+[-:| \t]*$")
+_DIVIDER_END = re.compile(rf"(?:^|\n){tidy.TABLE_DIVIDER}$")
 
 
 def _has_factual_content(text: str) -> bool:
