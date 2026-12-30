@@ -62,6 +62,17 @@ On December 17 Albert said the system must understand "who is asking the questio
 
 The same happened to Albert's own example: 3D sampling is budgeted at 15 days and takes 21, so suggest changing the stage. The step that compares planned with actual time also has to be started by hand. Its 27 findings of December 17 appear on no page and in no answer.
 
+**30. It does not sort before it reads. The set-up is proven; the effect is my reading.**
+Albert, December 30: three simple questions should be answered by decision models (small models that only choose an answer): does this contain personal, health, time-off or pay content, yes or no; is it about the operations of a wholesale importing company (sales, production, sourcing, logistics, design, licensing), yes or no; and which data domain does each piece belong to, by multiple choice. Oracle does parts of this, with the wrong tool or at the wrong moment:
+
+| Question | Today |
+| --- | --- |
+| Is it private? | Files: a decision model (D1.3 Ultra), about 2 cents a day. Emails, chats and ClickUp: a normal model (Muse Ember) reads every line, about $3 a day |
+| Is it about the work? | New conversations: a normal model (GPT-6 Luna) chooses one of four groups. Each passage: a decision model labels it, but only "chatter" is skipped. A passage is never asked whether it is about POP's operations |
+| Which domain? | A decision model (D1.3 Ultra) does choose up to 3 of 13 business areas for each passage. But this runs after the names were read and matched, so all the expensive work is already done |
+
+So the sorting does not steer the reading: a licensing passage and a freight passage get the same instruction, and neither is told what matters in its area. The areas serve later steps, such as answers, reports and decisions. (Chat "Coordinate theoracle handoff tasks", December 30.)
+
 ### B. What it makes of it
 
 **5. The links say almost nothing. Proven.**
@@ -69,6 +80,7 @@ The same happened to Albert's own example: 3D sampling is budgeted at 15 days an
 
 **6. It has no sense of how things move on. Partly proven.**
 An order that was "waiting" on Monday and "shipped" on Friday is normal life. Oracle stores two loose statements and compares them. Of 339,000 stored comparisons, 97% say "changed over time" and about 0.05% are true contradictions. The search compares each statement about a name with every other one and never ends ([#3004](https://github.com/u2giants/theoracle/issues/3004)).
+*Correction, same day:* the 97% is mostly a shortcut, not a finding. Two statements with different dates get this label without anyone judging the content ([code](apps/brain/brain/contradictions.py)), so the 0.05% is not a real rate either.
 
 **7. It cannot tell the rule from the noise. Partly proven.**
 99.9% of the sources are marked "what people do" and 0.07% "how it should be done". Without the wanted way, Oracle can rarely say that something is going wrong. Answers are told to put rules first, but the map itself is mostly volume.
@@ -113,6 +125,50 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
+### S. Found in the second search (December 30, code and live counts; chat "Overspending Oracle job misunderstanding, issues 3070 and 3071")
+
+**S1. It guesses who and what things are, although POP's records already say so. Proven.**
+A "thing" has a kind, a name and a description, but no field for the item number, customer code or employee record it stands for. So a match can never be checked, only guessed better. Oracle holds 21,457 "customers", 16,838 "licensors" and 105,413 "products"; the orders it reads name 29 customer codes. One of POP's largest customers is two things with the same name, seen 87,812 and 45,716 times. The records of orders, tasks and licensing are read, but none of their roughly 200,000 event entries points to a thing in the map. The table meant to load master lists is empty. Kinds are off as well: a licensed character is a "Licensor", beside the company that owns it.
+*Against:* emails also name people and companies on no list, and most mentions belong to a few well-known names.
+*More proof, for people:* most mail says exactly who somebody is, because one address belongs to one person. Oracle keeps that list: 4,564 people and mailboxes by address. Only 9 of them lead to a person in the map, and the step that matches names ([resolve.py](apps/brain/brain/resolve/resolve.py)) never looks at it. Five people checked by hand on December 30 stand in the map twice, and each time both entries hold the same address. *(Task 7: double names and misplaced first names, December 30, 2026)*
+
+**S2. Daily work has no proper place in it. Proven; this explains problem 5.**
+The kinds of links have nothing for a request, a promise, an event or a state. So the [message instruction](apps/brain/brain/prompts/relations_messages.md) orders requests, questions, proposals and status updates to be filed under "applies to". The [list of links](apps/brain/brain/prompts/relations_types.txt) says that the same link is "never for general relevance". The empty links are made on purpose.
+
+**S3. Rules, records and talk are kept apart. Proven in the code; the effect is my reading.**
+POP's rule library and the order records are stored outside the map, so the steps that find facts, links and work processes never see them. Some records reach the insights as summaries, and an answer can put all three side by side. But no background step lays the rule beside what really happened, so Oracle does not notice by itself that "the rule says X and we do Y".
+
+**S4. It counts only what somebody wrote as knowledge. Proven in the code; how much is lost is not measured.**
+Every fact needs an exact quote. Nobody writes "sampling really takes 21 days", and silence, repetition and delay have no quote. In an answer, a process step or link that Oracle put together from many sources carries no source to cite, and a sentence without a citation is normally cut. So the joined-up picture can steer an answer but not support it.
+*Against:* the quote rule stops invention and must stay. Calculated figures can be cited. What is missing is a second, clearly labelled kind of evidence: "worked out from these records".
+
+**S5. It does not know who is asking, or why. Proven.**
+The asker's identity decides what they may see, not what they need. No step asks which decision hangs on the question. A coordinator and the owner get the same search, sorted by department and trigger words. The widest questions, such as "where do our hand-offs break", never load the links or process steps; they summarize summaries. This is problem 4 on the answering side.
+
+**S6. A correction adds a document; the wrong belief stays. Proven in the code.**
+When a staff correction is accepted, its text becomes one more document of high authority. The wrong fact is not withdrawn, and accepting the correction removes the "disputed" mark from it. The step that asks *why* Oracle got it wrong, and rereads similar cases, covers only people and exchanges, and nothing starts it. No correction has gone down this path yet.
+*Against:* an administrator's separate "mark wrong" does last.
+
+**S7. It cannot tell "nobody knows" from "I did not find it". Proven.**
+A real gap, a failed search and a sentence that failed a check are all stored as "could not answer", and the reader is told to ask a manager. Oracle keeps a list of known gaps, but the answer step does not read it.
+
+**S8. What is repeated counts as important. Proven in the code; the effect is my reading.**
+Links and top problems are ranked largely by how many sources mention them. That suits separate documents. With mail, a standing notice rises and a rare, costly mistake sinks. No ranking asks what something costs, delays or who it hurts.
+
+**S9. Its knowledge hangs on copies of the text, not on the message. Proven.**
+One new reply makes the whole conversation a new document, which is read again. A change can rebuild the whole map, then the groups and the reports. One private line cut from one email makes Oracle check 119 to 201 reports again, because each report lists thousands of sources ([#3085](https://github.com/u2giants/theoracle/issues/3085)).
+This is the cause behind the January 10 limit in section 3.
+
+**S10. It waits to be asked. Proven.**
+Insights, gaps and recommendations fill pages. The answer step does not read them, and no step decides who must know something now. Contacting staff is on hold by Albert's order; that does not explain why the owner is not told either.
+
+**S11. Tests and later plans never questioned the base. Proven.**
+
+- The message step passed in November as 98% correct, because its links were quoted correctly. Ten days later 90% of a sample of the vague links showed no real relationship. The test measured the wrong thing.
+- The plan was written for "hundreds of documents". Mail, chats and spreadsheets came later. The later plans added parts and kept the base.
+
+**How these fit together (my reading).** Oracle has no backbone. The real things (items, customers, orders, people), what happened to them, and what the rules expect are each stored somewhere. None is the frame that new information attaches to, so names and volume took that place.
+
 ### D. How it runs
 
 **13. The heavy upkeep and the live answers share one machine, and upkeep starts from the whole pile. The set-up is proven; that it is why searches are lost is my reading.**
@@ -134,6 +190,9 @@ The repairs so far (read a sample of the rows, store equal rows once) make this 
 **15. What Oracle learns about reading does not reach what it has already read. Proven for one spreadsheet; that it holds for reading in general is my reading.**
 A better rule applies from the next file on. Each stored reading does note which instructions produced it, but the old names go only when the same file is read again, and somebody has to start that. Since December 24 a model reads only a sample of a long sheet. One order export was read the day before: today's rule skips 9,197 of its 9,217 passages, yet 120,777 old name sightings from those passages are still in the map. No relation, decision or finding rests on them. So the map is a mix of every rule Oracle ever had, and new reading instructions (#3070) would improve only what comes in later, unless the old reading is dealt with too. (Chat "Task 4: files in emails and Teams", counted December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
 
+**31. It decides once, at first sight, for the whole company, and does not look again. Proven.**
+The first decision about a spelling becomes the rule for every later message ([resolve.py](apps/brain/brain/resolve/resolve.py), rules 1 and 2). A bare first name went to the first person found with it, and then followed that person everywhere, also in a message that names someone else with that first name in full. The count of December 26 found 183 such first names with 98,949 mentions in the wrong place, and 101 things that stand in the map twice. What Oracle learns later changes nothing by itself: the count ([repair.py](apps/brain/brain/resolve/repair.py)) and the repair are started by hand, a few names at a time. So the map does not get more right as it reads more; an early mistake grows with it. *(Task 7, December 30, 2026)*
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
@@ -143,12 +202,12 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | Bare numbers, file names and list choices become things | 1, 2 |
 | About $24 of $45 spent on five kinds of work on December 29 bought nothing | 1, 2, 3, 9 |
 | 64% of the passages read that day were text it had already read: a new reply makes the whole thread new ([#3085](https://github.com/u2giants/theoracle/issues/3085)) | 3 |
-| Reports were rebuilt five times that day and checked for private words again each time | 9 |
-| About two thirds of the private-talk checks on December 29 (8,400 of 12,562) read text already marked private, to see whether a report still tells it | 9 |
-| 57% of the text in the message checks that could be rebuilt had been read before | 3 |
+| Reports were rebuilt five times that day and checked for private words again each time | 9, S9 |
+| About two thirds of the private-talk checks on December 29 (8,400 of 12,562) read text already marked private, to see whether a report still tells it | 9, S9 |
+| 57% of the text in the message checks that could be rebuilt had been read before | 3, S9 |
 | The search for contradictions never ends | 6 |
 | Decisions dated weeks late, or stored under the name of another person ([#2764](https://github.com/u2giants/theoracle/issues/2764)) | 13 |
-| Double names, wrong first names, wrong joins | 1, 3 |
+| Double names, wrong first names, wrong joins | 1, 3, S1, 31 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
 | Which AI model matches names (Q215) | 1, 2: many of these names should not exist |
@@ -177,7 +236,7 @@ A proposal is a cure only when the answer to each question is yes:
 
 ## 6. Not known yet
 
-- What Oracle should be built around instead of names. My reading: situations of work (an order, a sample, an approval, a request), with people, items and rules attached to them. Not tested.
+- What Oracle should be built around instead of names. My reading: situations of work (an order, a sample, an approval, a request), with people, items and rules attached to them, and tied to POP's own records from the start (problem S1). Not tested.
 - How much of the present pile is worth keeping. Reading everything again would cost about $700 to $1,200, before matching and describing.
 - What staff would really ask. Only about 16 different recent questions have been seen.
-- How the map treats POP's own master lists, what the answer step understands about the asker, which results nobody uses, and how each of the 58 instructions compares with the purpose. The chat named under problem 12 is checking these.
+- How often a true, joined-up sentence is cut from an answer for want of a quote (problem S4).
