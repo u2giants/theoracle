@@ -99,6 +99,7 @@ from brain.read.pipeline import handle_read_source
 from brain.read.state import SKIPPED_SUPERSEDED, lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
+from brain.relation_quality import handle_relation_quality
 from brain.resolve.parties import handle_party_sync, maybe_queue_party_sync
 from brain.resolve.repair_write import forget_old_repairs
 from brain.resolve.resolve import handle_resolve
@@ -140,6 +141,7 @@ HANDLERS: dict[str, Handler] = {
     "business_rules_sync": handle_business_rules_sync,
     "designflow_licensing_sync": handle_designflow_licensing_sync,
     "process_mining": handle_process_mining,
+    "relation_quality": handle_relation_quality,
     "structured_backfill": handle_structured_backfill,
     "ensure_chain": handle_ensure_chain,
     "interview_reply": handle_interview_reply,
@@ -305,6 +307,7 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # or contradiction scan would wait one to four days (#520).
     "process_pass",
     "contradictions",
+    "relation_quality",
     # The hourly Teams transcript collection (about 6 minutes) sat queued from
     # 2026-12-22 behind about 29,000 mail reads and decisions (#593).
     "meeting_sweep",
@@ -858,6 +861,7 @@ WHOLE_MAP_KINDS: tuple[str, ...] = (
     "recommend",
     "process_pass",
     "contradictions",
+    "relation_quality",
 )
 SCHEDULED_KINDS: tuple[str, ...] = tuple(
     k for k in PRIORITY_KINDS if k not in LINKER_KINDS + WHOLE_MAP_KINDS
