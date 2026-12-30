@@ -644,7 +644,16 @@ def _record_replacements(conn: Any, ids: list[str], kept: dict[str, str]) -> Non
         )
 
 
-def preclear_descriptions(conn: Any, ids: list[str]) -> None:
+# ``e`` is cmap.entity. Its description records what it was written from, and that is
+# none of these documents (#2263).
+WRITTEN_FROM_OTHERS_SQL = (
+    "(e.description IS NOT NULL AND e.description_sources IS NOT NULL "
+    "AND NOT e.description_sources && %(ids)s::uuid[] "
+    "AND NOT COALESCE(e.rewrite_sources, '{}') && %(ids)s::uuid[])"
+)
+
+
+def preclear_descriptions(conn: Any, ids: list[str], *, keep_known: bool = False) -> None:
     """Clear a large source's descriptions before its withdrawal takes any lock.
 
     Call it before the withdrawal writes anything. It commits each slice on a
@@ -652,7 +661,8 @@ def preclear_descriptions(conn: Any, ids: list[str]) -> None:
     description is safe by itself, since resolve rewrites it, and the withdrawal
     clears again whatever was written back. It does nothing for a small source,
     or in a transaction already holding the intake lock or a cleanup, which the
-    second connection could wait on for ever.
+    second connection could wait on for ever. ``keep_known`` as in
+    ``_clear_orphan_entities``.
     """
     if not ids or conn.execute(_WITHDRAWING_SQL).fetchone()[0]:
         return
@@ -662,9 +672,10 @@ def preclear_descriptions(conn: Any, ids: list[str]) -> None:
             "SELECT DISTINCT e.id::text FROM cmap.chunk c "
             "JOIN cmap.mention m ON m.chunk_id = c.id "
             "JOIN cmap.entity e ON e.id = m.entity_id "
-            "WHERE c.source_id = ANY(%s::uuid[]) "
-            "AND (e.description IS NOT NULL OR e.described_at_count > 0) ORDER BY 1",
-            (ids,),
+            "WHERE c.source_id = ANY(%(ids)s::uuid[]) "
+            "AND (e.description IS NOT NULL OR e.described_at_count > 0) "
+            f"AND NOT (%(keep_known)s AND {WRITTEN_FROM_OTHERS_SQL}) ORDER BY 1",
+            {"ids": ids, "keep_known": keep_known},
         ).fetchall()
     ]
     if len(entities) <= PRECLEAR_OVER:
@@ -697,7 +708,11 @@ def preclear_descriptions(conn: Any, ids: list[str]) -> None:
 
 
 def _clear_orphan_entities(
-    conn: Any, ids: list[str], replaced_by: Mapping[str, str] | None = None
+    conn: Any,
+    ids: list[str],
+    replaced_by: Mapping[str, str] | None = None,
+    *,
+    keep_known: bool = False,
 ) -> None:
     """Every entity a retracted source mentions loses its description.
 
@@ -711,6 +726,8 @@ def _clear_orphan_entities(
 
     For a replaced source (old -> new) the description stays, marked to be
     rewritten; ``rewrite_sources`` keeps both, so losing either still clears it.
+
+    ``keep_known`` leaves a description alone that records other sources only.
     """
     kept = replaced_by or {}
     for old, new in kept.items():
@@ -735,7 +752,11 @@ def _clear_orphan_entities(
         WITH affected AS MATERIALIZED (
             SELECT m.entity_id
             FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
-            WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL
+            JOIN cmap.entity e ON e.id = m.entity_id
+            WHERE c.source_id = ANY(%(ids)s::uuid[])
+            AND NOT (%(keep_known)s AND """
+        + WRITTEN_FROM_OTHERS_SQL
+        + """)
             UNION
             SELECT w.id FROM cmap.entity w
             WHERE w.rewrite_sources IS NOT NULL AND w.rewrite_sources && %(ids)s::uuid[]
@@ -752,7 +773,7 @@ def _clear_orphan_entities(
         )
         SELECT entity_id::text FROM affected
         """,
-        {"ids": gone},
+        {"ids": gone, "keep_known": keep_known},
     ).fetchall()
     # The ids, not the sources: a hard delete takes the mentions with it. In
     # slices, so that no one job outgrows its statement limit.

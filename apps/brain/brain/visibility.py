@@ -297,17 +297,25 @@ def _set_visibility(
         ),
     )
     if was and was[0] == "workspace" and scope != "workspace":
-        # Reports and entity descriptions are shared by everyone and blend many
-        # sources, so narrowing one source clears them exactly as retraction does.
-        from brain.flow_words import forget_flow_words, replaced_copies
-        from brain.intake.mail_copies import drop_reports_for_sources
+        forget_closed(conn, source_id)
 
-        forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
-        forget_replacements(conn, [str(source_id)])
-        drop_reports_for_sources(conn, [source_id])
-        _clear_orphan_entities(conn, [source_id])
-        _forget_shared_text(conn, source_id)
-        _queue_project(conn, {"retracted_source_ids": [source_id]})
+
+def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> None:
+    """Take what a source that is no longer open wrote out of all shared text.
+
+    Reports and entity descriptions are shared by everyone and blend many
+    sources, so narrowing one source clears them exactly as retraction does.
+    ``keep_known`` leaves descriptions alone that record other sources only.
+    """
+    from brain.flow_words import forget_flow_words, replaced_copies
+    from brain.intake.mail_copies import drop_reports_for_sources
+
+    forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
+    forget_replacements(conn, [str(source_id)])
+    drop_reports_for_sources(conn, [source_id])
+    _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
+    _forget_shared_text(conn, source_id)
+    _queue_project(conn, {"retracted_source_ids": [source_id]})
 
 
 def _forget_shared_text(conn: Any, source_id: str) -> None:
