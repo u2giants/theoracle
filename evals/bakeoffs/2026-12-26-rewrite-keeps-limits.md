@@ -38,6 +38,15 @@ All 274 different accepted rewrites in the drafts of that night (94 sentences, n
 - To do once it is live: count the refusals again on the first 20 new answers. The log line `rewrites:` gives
   the rewrites made and how many lost something, per answer and without text.
 
+## A stricter version, tried on the same rewrites
+
+An automatic fix (#2932) also compared lead-ins ("Standard windows:") and every closing contrast ("not the
+whole order at once"). It refused 135 of the 274, not 102; nearly all of the extra 33 were right statements,
+and none that was refused before was accepted. Since #3050 a lead-in with a colon is left out again, unless it
+limits the sentence itself ("Except for one customer:"), and a lost closing contrast counts only after "all",
+"every", "any" or "each". That refuses 103: the same 102, and one right statement whose lead-in said "not yet
+approved".
+
 ## Telling the rewriter to keep them did not help
 
 Tried the same night: one more line in the rewriter's instruction, to keep each condition, name, date and

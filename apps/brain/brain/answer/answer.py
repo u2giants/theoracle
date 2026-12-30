@@ -730,7 +730,12 @@ _SPEAKER = re.compile(
     rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
 )
 _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
-_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?")
+# A label counts only with its colon: "**Only sourcing** sees it" is no lead-in.
+# One that limits the sentence ("Except for Ross:") stays; ", not measured" does not.
+_LEAD_IN = re.compile(
+    r"\s*(?:[-*+]\s+)?(?:(?![^:]*(?<!, )\b(?i:only|except\w*|unless|if|not|before|after)\b[^:]*:)"
+    r"(?:\*\*[^*]+(?:\*\*:|:\*\*)|[A-Z][\w -]{1,30}:)\s*)?"
+)
 
 
 def _lost_limit(
@@ -757,19 +762,16 @@ def _lost_limit(
     speaker = _SPEAKER.search(before)
     if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
         return "speaker"
-    # Per-unit wording already rules out doing the whole lot at once.
-    before = re.sub(
-        r"(\bper \w+), not the whole \w+ at once[.!]?\s*$", r"\1", before, flags=re.I
-    )
-    # Check a closing exclusion separately so "except" can stand for "not" here.
-    contrast = re.search(r",(?: and)? (?:not|rather than)\b(?=[^,;]*$)", before, re.I)
+    # A closing contrast only stresses what was said ("per line, not the whole order"),
+    # unless it takes something out of "all". There "except" can stand for "not".
+    contrast = re.search(r",(?: and)? (?:not|rather than)\b[^,;]*$", before, re.I)
     if contrast:
-        if not re.search(
+        if re.search(r"\b(?:all|every|any|each)\b", before[:contrast.start()], re.I) and not re.search(
             r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
             f"{after}\n{seen}", re.I,
         ):
             return "contrast"
-        before = before[:contrast.start()] + "," + before[contrast.end():]
+        before = before[:contrast.start()]
     if any(
         said.search(before) and not kept.search(after) and not kept.search(seen)
         for said, kept in _LIMITS

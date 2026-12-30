@@ -15,10 +15,16 @@ LABEL = "[Source: RE: Ross and Burlington pricing] [POP RULE — SETTLED — Alb
     [
         ("**Only sourcing** sees the price.", "Sourcing sees the price.",
          "Only sourcing can see the price."),
+        ("Except for one customer: ship all samples.", "Ship all samples.",
+         "Ship all samples, except for one customer."),
+        ("**Only for Ross:** ship all samples.", "Ship all samples.",
+         "Ship all samples for Ross only."),
+        ("- **Before approval:** ship all samples.", "- Ship all samples.",
+         "- Ship all samples ahead of approval."),
         ("Ship all samples, not those on hold.", "Ship all samples.",
          "Ship all samples except those on hold."),
-        ("Ship approved samples, rather than those on hold.", "Ship approved samples.",
-         "Ship approved samples, excluding those on hold."),
+        ("Ship every sample, rather than those on hold.", "Ship the samples.",
+         "Ship the samples, excluding those on hold."),
         ("If goods go to the warehouse, add 7 days after arrival.", "Add 7 days after arrival.",
          "Add 7 days after arrival when goods go to the warehouse."),
         ("The form is required by Ross.", "The form is required across stores.",
@@ -75,8 +81,12 @@ def test_unrelated_words_in_the_quote_do_not_supply_a_condition_or_name() -> Non
         # The quote has it, so the check has judged the rewrite with it in view.
         ("If it is Disney, we give 5 days.", "For Disney, 5 days are given.",
          "If its Disney we give them 5 days."),
-        # Per-line billing already rules out billing the whole order at once.
+        # A closing contrast without "all" only stresses what was said.
         ("Billing is per line, not the whole order at once.", "Each line is billed.", "per line"),
+        ("The table is a reference, not a measurement.", "The table is for reference.", "reference"),
+        # A label before a colon is no part of the claim.
+        ("- **Standard windows (Licensing coordinator):** Allow 5 days. [1]", "- Allow 5 days. [1]",
+         "5 days"),
         ("Ship all samples, not those on hold.", "Ship samples, not those on hold.", "ship"),
         ("Ship all samples, not those on hold.", "Ship samples.", "not those on hold"),
         # Shorter names, a sentence's first word and short codes are no loss.
