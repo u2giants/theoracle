@@ -705,8 +705,8 @@ def _add_repeats(
     to match by, and each email added them again (#520). A stored step that quotes
     the same sentence and says the same is the same step. The sentence alone does not
     prove it: about four in ten stored pairs that share one were different steps.
-    The stored step most like the new one goes first, then one that took nothing yet
-    from this source.
+    Reserve exact Step matches for _merge_steps. Each remaining stored step can
+    take at most one match from this source.
     """
     named = {draft.step_entity_id for draft in new if draft.step_entity_id}
     said = [
@@ -719,9 +719,11 @@ def _add_repeats(
     for draft in new:
         mine = {quotes[v] for v in draft.evidence_ids if v in quotes}
         same = [
-            (likeness, n not in taken, -n)
+            (likeness, -n)
             for n, row in enumerate(existing)
-            if any(q in s for s in said[n] for q in mine)
+            if n not in taken
+            and not (draft.step_entity_id and row.get("step_entity_id"))
+            and not mine.isdisjoint(said[n])
             and (
                 (likeness := _likeness(row, draft)) >= SAME_STEP
                 # Its words were taken out: only the sentence is left to go by.
@@ -732,8 +734,10 @@ def _add_repeats(
         if best is None or draft.step_entity_id in stored:
             rest.append(draft)
             continue
-        row = existing[-best[2]]
-        taken.add(-best[2])
+        row = existing[-best[1]]
+        taken.add(-best[1])
+        if draft.step_entity_id:
+            row["step_entity_id"] = draft.step_entity_id
         held = [str(value) for value in row.get("evidence_relation_ids") or []]
         evidence = [*held, *draft.evidence_ids]
         if not any(row.get(name) for name in STEP_WORDS):
