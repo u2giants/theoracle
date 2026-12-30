@@ -238,6 +238,16 @@ A fact keeps its quote and source. The texts people read are mixed from many doc
 
 (Chat "Task 9: process steps from documents (#520, #2263)", December 30.)
 
+**33. Nothing decides which work matters most. The set-up and the counts are proven; the effect is my reading.**
+Background work is one list of jobs per lane, taken mostly by age ([worker.py](apps/brain/brain/worker.py), `ORDER BY created_at`). A few kinds go first by a fixed rule. No job says what it is for, who waits for it or what it is worth, so a run over rare names and a repair of a known error stand in the same line.
+
+- On December 30 a repair of four double names, 16 seconds of work, waited 50 minutes behind two ordinary name runs.
+- When work does not fit the money or the time, a person sets it aside by hand: 9,896 jobs that look for decisions are put off until January 31, all for the same reason and none judged by what it might hold.
+- 598,000 rare names from email wait to be linked. Setting them aside is deliberate, but the number only grows (552,556 on December 26), and nothing asks which of them anyone needs.
+- Large jobs are easily broken off. In the week to December 30, 13 of 40 report builds and 28 of 170 name runs needed more than one try. The release of an improvement is one cause. A build keeps the reports it has written, but reads all links again.
+
+This is problem 2 on the running side: without a list of what Oracle must know, no job can be more important than another. (Chat "Company brain architecture review", December 30.)
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
