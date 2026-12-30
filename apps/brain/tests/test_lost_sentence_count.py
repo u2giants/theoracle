@@ -252,6 +252,21 @@ def test_only_a_true_repeat_is_dropped(
     assert answer_mod._repeats(texts, quotes, set()) == set()
 
 
+def test_a_refused_second_rewrite_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    monkeypatch.setattr(answer_mod, "_support_verdict", lambda *_: ("not", 1))
+    monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_: ("The terms are set. [1]", 1))
+    answer_mod._check_and_rewrite(
+        [(0, "The robot sets the terms unless the buyer objects. [1]", [QUOTE])],
+        {0: [QUOTE]}, set(), set(), (), (),
+        SimpleNamespace(),  # type: ignore[arg-type]
+        passages={0: ([QUOTE], [QUOTE])},
+    )
+    assert "guard=condition attempt=2" in caplog.text
+
+
 def test_a_rewrite_about_its_evidence_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         answer_mod,

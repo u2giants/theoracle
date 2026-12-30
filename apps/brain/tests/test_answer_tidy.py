@@ -144,3 +144,59 @@ def test_the_left_out_line_carries_no_list_mark(marked: str, plain: str) -> None
 )
 def test_bold_that_lost_one_end_is_not_left_as_stars(draft: str, lost: str, left: str) -> None:
     assert _without(draft, lost).rstrip() == left
+
+
+def _reworded(text: str, rewrites: dict[str, str], *dropped: str) -> str:
+    """As ``_without``, with the sentences holding a key of ``rewrites`` rewritten."""
+    slices = answer._support_slices(text)
+    shown = {i: s for i, (s, _) in enumerate(slices) if not any(d in s for d in dropped)}
+    for i, sentence in list(shown.items()):
+        for part, rewritten in rewrites.items():
+            if part in sentence:
+                shown[i] = answer._fit_rewrite(sentence, rewritten)
+    return tidy.assemble(slices, shown, {}, answer._is_heading)
+
+
+BOLD_LIST = "**1. Delays.** [1]\n**2. Costs rose.** [2]\n**3. Samples slip.** [3]"
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "third"),
+    [
+        ("Samples often slip. [3]", "2. Samples often slip. [3]"),
+        ("**Samples often slip.** [3]", "**2. Samples often slip.** [3]"),
+        ("3. Samples often slip. [3]", "2. Samples often slip. [3]"),
+        ("**3. Samples often slip.** [3]", "**2. Samples often slip.** [3]"),
+    ],
+)
+def test_a_rewritten_item_is_renumbered_without_losing_words(rewrite: str, third: str) -> None:
+    out = _reworded(BOLD_LIST, {"Samples slip": rewrite}, "Delays")
+    assert out == f"**1. Costs rose.** [2]\n{third}"
+
+
+def test_a_rewritten_item_keeps_its_number_when_nothing_went() -> None:
+    out = _reworded(BOLD_LIST, {"Costs rose": "Costs went up. [2]"})
+    assert out == BOLD_LIST.replace("**2. Costs rose.** [2]", "2. Costs went up. [2]")
+
+
+@pytest.mark.parametrize(
+    ("draft", "part", "rewrite", "left"),
+    [
+        (
+            "- **Late. Samples slip.** [1]",
+            "Late",
+            "- Running late.",
+            "- **Running late. Samples slip.** [1]",
+        ),
+        (
+            "- **Late. Samples slip.** [1]",
+            "Samples slip",
+            "Samples often slip. [1]",
+            "- **Late. Samples often slip. [1]**",
+        ),
+    ],
+)
+def test_bold_a_rewrite_dropped_goes_back_inside_the_bullet(
+    draft: str, part: str, rewrite: str, left: str
+) -> None:
+    assert _reworded(draft, {part: rewrite}) == left

@@ -1484,6 +1484,11 @@ def _check_and_rewrite(
             rewrite=True,
         )
         tokens += more_tokens
+        for i, text in again.items():
+            if guard := refusal(i, verdicts.get(i), text, looks[i][0]):
+                logger.info(
+                    "rewrite refused: verdict=%s guard=%s attempt=2", verdicts.get(i), guard
+                )
         whole = [
             (i, text, looks[i][0])
             for i, text in again.items()

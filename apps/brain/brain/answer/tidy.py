@@ -35,6 +35,10 @@ _SMALL_START = re.compile(
 )
 # The stop after a citation that closed its sentence already: no sentence.
 _STRAY_STOP = re.compile(r"[\s.,;:!?]+")
+# What stays in front of bold put back on a sentence: its bullet, heading and number.
+_BEFORE_BOLD = re.compile(
+    r"[ \t]*(?:[-+*][ \t]+)?(?:#{1,6}[ \t]+)?(?:\d{1,9}[.)][ \t]+)?"
+)
 _LAST_SEMICOLON = re.compile(r";(?=(?:[ \t]*\[\d+\]|\*\*)*\s*$)")
 
 
@@ -121,7 +125,7 @@ def _renumbered(
     quotes: dict[int, list[str]],
     referred: set[int],
 ) -> dict[int, str]:
-    """New openings for the numbered items of a list that lost an item.
+    """New numbers for the items of a numbered list that lost an item.
 
     A list whose numbers its own source gives, or ``referred`` to in words, keeps
     them.
@@ -153,11 +157,27 @@ def _renumbered(
         ):
             continue
         number = int(members[0][1][2])
-        for start, found in members:
+        for start, _found in members:
             if start not in gone:
-                out[start] = found[0][: found.start(2)] + str(number) + found[0][found.end(2):]
+                out[start] = str(number)
                 number += 1
     return out
+
+
+def _under(text: str, number: str, draft: re.Match[str]) -> str:
+    """``text`` under list number ``number``, as the draft item ``draft`` had one.
+
+    A rewrite may have left the number out, so only a mark found on ``text`` itself
+    is ever replaced: never words.
+    """
+    own = _ITEM.match(text)
+    if own and own[2]:
+        return text[: own.start(2)] + number + text[own.end(2) :]
+    bare = text[own.end() :] if own else text.lstrip()
+    # The draft's bold held its number: the number goes back inside it.
+    held = r"(?:#{1,6}[ \t]+)?(?:\*\*)?" if "**" in draft[0] else r"(?:#{1,6}[ \t]+)?"
+    lead = re.match(held, bare)[0]  # type: ignore[index]  # it matches emptiness
+    return draft[1] + lead + number + draft[0][draft.end(2) :] + bare[len(lead) :]
 
 
 def assemble(
@@ -184,29 +204,40 @@ def assemble(
         for found in _REFERENCE.finditer(text)
         for number in re.findall(r"\d+", found[1])
     }
-    openings = _renumbered(slices, items, gone, quotes, referred)
+    numbers = _renumbered(slices, items, gone, quotes, referred)
     handed: dict[int, str] = {}
     for start, taker in takers.items():
-        opening = openings.get(start, _ITEM.match(slices[start][0])[0])  # type: ignore[index]
+        draft = _ITEM.match(slices[start][0])
+        assert draft  # every item starts with one
+        opening = draft[0]
+        if start in numbers:
+            opening = opening[: draft.start(2)] + numbers[start] + opening[draft.end(2) :]
         # An even count: the sentence taking over closes no bold of the old one.
         if shown[taker].count("**") % 2 == 0:
             opening = _DRESSING.sub("", opening)
         handed[taker] = opening
     # Bold that lost one end with its sentence gets it back on what is left.
+    worded = dict(shown)
+
+    def marked(index: int) -> bool:
+        """Whether the sentence still has its draft's end of the bold."""
+        stars = worded.get(index, "").count("**")
+        return stars > 0 and stars % 2 == slices[index][0].count("**") % 2
+
     for first, last in _split_bold(slices):
         left = [
             i
             for i in range(first, last + 1)
             if i in shown and not _STRAY_STOP.fullmatch(slices[i][0])
         ]
-        opens = "**" in shown.get(first, "")
-        closes = "**" in shown.get(last, "")
+        opens, closes = marked(first), marked(last)
         if not left or opens == closes:
             continue
         if opens:
             shown[left[-1]] = shown[left[-1]].rstrip() + "**"
         elif "**" not in handed.get(left[0], ""):
-            shown[left[0]] = "**" + shown[left[0]]
+            lead = _BEFORE_BOLD.match(shown[left[0]])[0]  # type: ignore[index]
+            shown[left[0]] = lead + "**" + shown[left[0]][len(lead) :]
     pieces: list[str] = []
     cut = False  # the sentence before this one was left out
     before = ""  # the separator before this sentence
@@ -228,8 +259,8 @@ def assemble(
                 pieces[-1] = pieces[-1].rstrip() + separator
             cut = True
         else:
-            if found and index in openings:
-                text = openings[index] + text[len(found[0]):]
+            if found and found[2]:
+                text = _under(text, numbers.get(index, found[2]), found)
             if index in handed:
                 text = handed[index] + _capital(text.lstrip())
             elif cut:
