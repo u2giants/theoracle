@@ -83,8 +83,9 @@ _DESCRIBED = (
 )
 # Each gives the keys of its rows, so that a row met twice counts once.
 _COUNTS = {
+    # A join: as a test of each step it read all of ``e`` again for every step.
     "flow_step": f"WITH e AS MATERIALIZED ({_EVIDENCE}) SELECT s.id FROM cmap.flow_step s "
-    "WHERE EXISTS (SELECT 1 FROM unnest(s.evidence_relation_ids) x(id) JOIN e ON e.id = x.id)",
+    "CROSS JOIN LATERAL unnest(s.evidence_relation_ids) x(id) JOIN e ON e.id = x.id",
     "process_flow": "SELECT id FROM cmap.process_flow WHERE sources && %(ids)s::uuid[]",
     # Descriptions that go, those among them without a record, and those that stay.
     "entity": _DESCRIBED + f"NOT {_OTHERS}",
