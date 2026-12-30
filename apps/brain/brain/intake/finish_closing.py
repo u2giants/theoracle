@@ -140,7 +140,8 @@ def _find(conn: Any, payload: dict[str, Any]) -> list[tuple[str, bool]]:
             "AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id) "
             "AND NOT EXISTS (SELECT 1 FROM cmap.source_version sv "
             "JOIN cmap.source n ON n.id = sv.source_id AND n.retracted_at IS NULL "
-            "AND n.visibility_scope = 'workspace' WHERE sv.supersedes_source_id = s.id)"
+            "AND n.visibility_scope = 'workspace' WHERE sv.supersedes_source_id = s.id "
+            "AND sv.decided_at IS NOT NULL)"
         )
     elif closed:
         which = "s.visibility_scope <> 'workspace' AND s.retracted_at IS NULL"

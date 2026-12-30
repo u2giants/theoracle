@@ -241,8 +241,8 @@ def test_names_of_a_withdrawn_document_lose_descriptions_without_a_record(db: An
     newer = source(db, "Newer version")
     db.execute(
         "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
-        "VALUES (%s, %s, 'intake_update', now())",
-        (newer, rebuilt),
+        "VALUES (%s, %s, 'intake_update', now()), (%s, %s, 'auto_similarity', NULL)",
+        (newer, rebuilt, newer, gone),
     )
     db.execute(
         "UPDATE cmap.source SET retracted_at = %s WHERE id = ANY(%s::uuid[])",
@@ -256,7 +256,7 @@ def test_names_of_a_withdrawn_document_lose_descriptions_without_a_record(db: An
     db.commit()
     before = _state(db, "Leftover")
     counted = _run(db, {"withdrawn_names": True})
-    assert counted["documents"] == 1  # the rebuilt one has a newer version
+    assert counted["documents"] == 1  # only the rebuilt one's replacement is confirmed
     assert (counted["rows"]["entity"], counted["rows"]["entity_stays"]) == (1, 1)
     done = _run(db, {"withdrawn_names": True, "act": True})
     assert done["no_record"] == counted["no_record"] - 1
