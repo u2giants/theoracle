@@ -249,6 +249,8 @@ STEP_WORDS = (
     "performer_entity_id",
     "system_entity_id",
 )
+# From this likeness on, two steps that quote one sentence are one step (#520).
+SAME_STEP = 0.5
 
 # How ``read.vision.render_diagram`` starts a flowchart, after the page's own text.
 # ``locator.visual`` only says that a page was read as a picture: product images,
@@ -664,6 +666,22 @@ def _plain_quotes(
     return {key: quote for key, quote in plain.items() if len(quote) >= MIN_QUOTE}
 
 
+def _likeness(row: dict[str, Any], draft: FlowStepDraft) -> float:
+    """How much of what two steps take in, give out and decide is the same, 0 to 1."""
+    one, two = (
+        {
+            word[:6].rstrip("s")
+            for word in re.findall(r"\w+", " ".join(str(v or "") for v in values).casefold())
+            if len(word) > 3
+        }
+        for values in (
+            [row.get(name) for name in STEP_WORDS[:3]],
+            [getattr(draft, name) for name in STEP_WORDS[:3]],
+        )
+    )
+    return 2 * len(one & two) / ((len(one) + len(two)) or 1)
+
+
 def _add_repeats(
     existing: list[dict[str, Any]], new: list[FlowStepDraft], quotes: dict[str, str]
 ) -> list[FlowStepDraft]:
@@ -671,9 +689,10 @@ def _add_repeats(
 
     A standing rule is printed under many emails. Its steps often have no Step entity
     to match by, and each email added them again (#520). A stored step that quotes
-    the same sentence is the same step; a sentence that says more may hold a new one.
-    Several steps may rest on one sentence, so one that took nothing yet from this
-    source goes first.
+    the same sentence and says the same is the same step. The sentence alone does not
+    prove it: about four in ten stored pairs that share one were different steps.
+    The stored step most like the new one goes first, then one that took nothing yet
+    from this source.
     """
     named = {draft.step_entity_id for draft in new if draft.step_entity_id}
     said = [
@@ -685,14 +704,18 @@ def _add_repeats(
     rest: list[FlowStepDraft] = []
     for draft in new:
         mine = {quotes[v] for v in draft.evidence_ids if v in quotes}
-        best = max(
-            (
-                (sum(any(q in s for s in said[n]) for q in mine), n not in taken, -n)
-                for n in range(len(existing))
-            ),
-            default=(0, False, 0),
-        )
-        if not best[0] or draft.step_entity_id in stored:
+        same = [
+            (likeness, n not in taken, -n)
+            for n, row in enumerate(existing)
+            if any(q in s for s in said[n] for q in mine)
+            and (
+                (likeness := _likeness(row, draft)) >= SAME_STEP
+                # Its words were taken out: only the sentence is left to go by.
+                or not any(row.get(name) for name in STEP_WORDS)
+            )
+        ]
+        best = max(same, default=None)
+        if best is None or draft.step_entity_id in stored:
             rest.append(draft)
             continue
         row = existing[-best[2]]
