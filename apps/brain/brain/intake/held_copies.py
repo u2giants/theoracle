@@ -30,7 +30,12 @@ from brain.db import INTAKE_BACKFILL_LANE
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages
 from brain.intake.clean import capture_body
 from brain.intake.graph_mail import TEXT_BODY, _excluded_folder_ids
-from brain.intake.mail_copies import _invalidate_item_sources, same_text
+from brain.intake.mail_copies import (
+    LINKS,
+    _invalidate_item_sources,
+    other_document,
+    same_text,
+)
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import (
     lock_intake_source_changes,
@@ -54,7 +59,7 @@ def compare(a: str, b: str) -> str:
     a, b = " ".join(a.split()), " ".join(b.split())
     if a == b:
         return "spacing"
-    a, b = (" ".join(re.sub(r"<?https?://\S+", " ", t).split()) for t in (a, b))
+    a, b = (" ".join(re.sub(r"(?i)<?https?://\S+", " ", t).split()) for t in (a, b))
     if a == b:
         return "links"
     a, b = (" ".join(re.findall(r"\w+", t.lower())) for t in (a, b))
@@ -227,10 +232,15 @@ def _differences(
                 found.add(f"full:copies_{compare(first_full, full)}")
             elif _sites(first_full) != _sites(full):
                 found.add("links_other_site")
+            if other_document(first_full, full):
+                found.add("links_other_document")
         # Each recipient has their own link address, but on the same site.
         whole = str((m.get("body") or {}).get("content") or "")
         for ours, theirs in ((stored, own), (history or "", whole)):
-            if compare(ours, theirs) == "links":
+            if other_document(ours, theirs):
+                found.add("links_other_document")
+            # Not by compare(): a removed password hid the difference there (#2980).
+            if same_text(ours, theirs) and LINKS.findall(ours) != LINKS.findall(theirs):
                 links = True
                 if _sites(ours) != _sites(theirs):
                     found.add("links_other_site")
