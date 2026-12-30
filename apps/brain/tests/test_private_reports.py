@@ -989,7 +989,7 @@ def test_a_short_line_is_shown_to_the_first_question_with_its_heading(
 ) -> None:
     shown: list[list[str]] = []
 
-    def first(_cfg: Any, report: list[str], *_: Any) -> list[tuple[int, int]]:
+    def first(_cfg: Any, report: list[str], *_: Any, **_k: Any) -> list[tuple[int, int]]:
         shown.append(report)
         return []
 
@@ -1008,7 +1008,7 @@ def test_words_running_over_two_lines_are_asked_about_though_one_line_holds_them
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[str] = []
-    monkeypatch.setattr(private_reports, "_asked", lambda *_: [])
+    monkeypatch.setattr(private_reports, "_asked", lambda *_a, **_k: [])
     monkeypatch.setattr(
         private_reports, "_confirmed", lambda _cfg, _removed, line, *_: seen.append(line)
     )
