@@ -1010,7 +1010,8 @@ def rebuild_map(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]
             "AND payload->>'mode' IS DISTINCT FROM 'count_repairs') RETURNING id"
         ).fetchone()
         conn.execute(
-            "UPDATE cmap.job SET run_after = now() "
+            # ``rebuild`` also builds the reports today (chain.queue_communities).
+            "UPDATE cmap.job SET run_after = now(), payload = payload || '{\"rebuild\": true}' "
             "WHERE kind = 'resolve' AND state = 'queued' "
             "AND payload->>'mode' IS DISTINCT FROM 'count_repairs'"
         )

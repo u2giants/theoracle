@@ -21,6 +21,7 @@ permanent fault is retried a few times a day, not every hour.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -63,6 +64,25 @@ OVERDUE_HOURS = 24
 # conflicts a run (#3004).
 SCAN_EVERY_HOURS = 12
 
+# Reports are built once a night, from 1 AM in New York (#3085): each build pays
+# again for what changed, and 3 to 8 a day cost about $2.60 more than one.
+_NIGHT = (
+    "(date_trunc('day', (now() AT TIME ZONE 'America/New_York') - interval '1 hour')"
+    " + interval '1 hour')"
+)
+_LAST_NIGHT = f"({_NIGHT} AT TIME ZONE 'America/New_York')"
+_NEXT_NIGHT = f"(({_NIGHT} + interval '1 day') AT TIME ZONE 'America/New_York')"
+_BUILT = (
+    "EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'communities' "
+    f"AND state IN ('running', 'done') AND started_at >= {_LAST_NIGHT})"
+)
+# An admin pressed "Rebuild map" and no report build has started since.
+_ASKED = (
+    "EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' AND payload ? 'rebuild' "
+    "AND state = 'done' AND finished_at > COALESCE((SELECT max(started_at) FROM cmap.job "
+    "WHERE kind = 'communities' AND state IN ('running', 'done')), '-infinity'::timestamptz))"
+)
+
 
 def maybe_queue_ensure_chain() -> bool:
     """Queue one ``ensure_chain`` when none was queued in the last hour."""
@@ -77,7 +97,49 @@ def maybe_queue_ensure_chain() -> bool:
     return row is not None
 
 
+def queue_communities(conn: Any, payload: dict[str, Any] | None = None) -> None:
+    """Queue the next report build: for tonight, unless it cannot wait (#3085).
+
+    It runs at once when none ran since last night's hour (a failed or missed
+    night), after an admin's rebuild, and to finish one that stopped part way.
+    Removed text does not wait for it: a withdrawal blanks its reports itself.
+    """
+    body = json.dumps(payload or {})
+    more = (payload or {}).get("continuation_of")
+    if more and conn.execute(
+        "SELECT 1 FROM cmap.job WHERE kind = 'communities' AND payload->>'continuation_of' = %s",
+        (more,),
+    ).fetchone():
+        return
+    built, asked = conn.execute(f"SELECT {_BUILT}, {_ASKED}").fetchone()
+    urgent = bool(more) or asked
+    waiting = conn.execute(
+        "UPDATE cmap.job SET payload = payload || %s::jsonb, "
+        "run_after = CASE WHEN %s THEN LEAST(run_after, now()) ELSE run_after END "
+        "WHERE kind = 'communities' AND state = 'queued' RETURNING id",
+        (body, urgent),
+    ).fetchone()
+    if waiting is None:
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload, run_after) VALUES ('communities', %s::jsonb, "
+            f"CASE WHEN %s THEN now() ELSE {_NEXT_NIGHT} END)",
+            (body, urgent or not built),
+        )
+
+
+def _wake_communities(conn: Any) -> None:
+    """A night whose build failed is made up today, not left to the next night."""
+    if not _recently_failed(conn, "communities"):
+        conn.execute(
+            "UPDATE cmap.job SET run_after = now() WHERE kind = 'communities' "
+            f"AND state = 'queued' AND attempts = 0 AND run_after > now() AND NOT {_BUILT}"
+        )
+
+
 def _queue(conn: Any, kind: str, payload: str = "{}") -> None:
+    if kind == "communities":
+        queue_communities(conn)
+        return
     conn.execute(
         "INSERT INTO cmap.job (kind, payload) VALUES (%s, %s::jsonb)", (kind, payload)
     )
@@ -271,7 +333,9 @@ def steps_without_success(conn: Any) -> list[dict[str, Any]]:
         "SELECT k.kind, max(j.finished_at) FROM unnest(%s::text[]) WITH ORDINALITY k(kind, n) "
         f"LEFT JOIN cmap.job j ON j.kind = k.kind AND j.state = 'done' AND {_WHOLE} "
         f"AND {_LINKING} GROUP BY k.kind, k.n "
-        "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => %s) "
+        # Built once a night, so one night's build may end hours after the last one's.
+        "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => "
+        "%s + CASE WHEN k.kind IN ('communities', 'recommend') THEN 6 ELSE 0 END) "
         "ORDER BY k.n",
         (kinds, OVERDUE_HOURS),
     ).fetchall()
@@ -285,6 +349,8 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
     # A step normally waits until the one before it is idle. Linking hardly ever
     # is, so no process pass started for three days (#520): after a day a step
     # goes ahead with what is there.
+    _wake_communities(conn)
+    conn.commit()
     for kind, before in GRAPH_STEPS:
         if (
             _overdue(conn, kind, before)
