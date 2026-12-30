@@ -10,6 +10,8 @@ on:
   pull_request:
     paths:
       - '**/*.md'
+      - '**/*.csv'
+      - '**/*.txt'
       - '.doc-health.json'
       - '.doc-reachability.json'
       - '.github/workflows/doc-health.yml'
@@ -34,7 +36,7 @@ permissions:
   contents: read
 
 env:
-  DOC_HEALTH_TOOLKIT_REF: 2bca3a137b3d38b0f450a92719a1676847bdab54
+  DOC_HEALTH_TOOLKIT_REF: 2fd8574933edf0e83c074973566367ab20edd590
 
 jobs:
   pull-request:
