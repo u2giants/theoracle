@@ -246,7 +246,7 @@ def test_a_new_database_has_nothing_to_fill(db: Any) -> None:
     db.execute("DELETE FROM cmap.passage_backfill")
     db.execute("DELETE FROM cmap.chunk")
     db.commit()
-    migrate()
+    migrate(replay_all=True)
     assert passage_index.ready(db) is True
 
 
