@@ -976,6 +976,26 @@ def test_old_versions_pruned(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
     )
 
 
+def test_a_department_kept_on_the_map_is_not_moved_back(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#2524: a department this build could not write stays in the newest version."""
+    _seed_approval_map(db)
+    _fake(monkeypatch)
+    run_communities()
+    current = "SELECT max(graph_version) FROM cmap.community"
+    departments = (
+        "SELECT count(*), min(graph_version) FROM cmap.community WHERE level = 1 "
+        "AND report_md IS NOT NULL AND id IN (SELECT id FROM cmap.function WHERE active)"
+    )
+    version = db.execute(current).fetchone()[0]
+    count, _ = db.execute(departments).fetchone()
+    assert count
+    communities_mod.prune_old_versions(db, version, [])
+    assert db.execute(departments).fetchone() == (count, version)
+    db.rollback()
+
+
 def test_prune_can_be_switched_off(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
     """BRAIN_COMMUNITY_PRUNE_ENABLED=false keeps every old report."""
     monkeypatch.setenv("BRAIN_COMMUNITY_PRUNE_ENABLED", "false")
