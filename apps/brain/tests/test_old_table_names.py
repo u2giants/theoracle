@@ -1,0 +1,86 @@
+"""The count of names an earlier full reading left in skipped rows (#2586)."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+from psycopg.types.json import Json
+
+from brain.extract import tables
+from brain.extract.old_table_names import count_old_names
+
+HEADER = "| Customer | PO Number | Item # | Order Qty |\n| --- | --- | --- | --- |\n"
+
+
+def _file(db: Any, tag: str, texts: list[str]) -> list[str]:
+    source_id = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state) "
+        "VALUES ('xlsx', %s, %s, %s, 1, 'read') RETURNING id::text",
+        (tag, f"test/{tag}.xlsx", hashlib.sha256(tag.encode()).hexdigest()),
+    ).fetchone()[0]
+    return [source_id] + [
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, %s, %s, %s, 10) RETURNING id::text",
+            (source_id, n, Json({"sheet": "S", "range": "A1:D2"}), text),
+        ).fetchone()[0]
+        for n, text in enumerate(texts)
+    ]
+
+
+def _name(db: Any, kind: str, name: str) -> str:
+    return db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) VALUES (%s, %s) RETURNING id::text",
+        (kind, name),
+    ).fetchone()[0]
+
+
+def _mention(db: Any, chunk_id: str, kind: str, name: str, entity_id: str | None = None) -> None:
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
+        "description, quote, entity_id) VALUES (%s, %s, %s, %s, 'read by a model', '', %s)",
+        (chunk_id, kind, name, name, entity_id),
+    )
+
+
+def test_counts_what_goes_and_what_stays_and_writes_nothing(db: Any) -> None:
+    source_id, *chunks = _file(
+        db, "old-names", [f"{HEADER}| ROSS | PO{n:05d} | VSZ14DY{n:04d} | 12 |" for n in range(60)]
+    )
+    _other, elsewhere = _file(db, "old-names-other", ["| A |\n| --- |\n| Ordinary text |"])
+    plan = tables.plan_table(
+        db.execute(
+            "SELECT id::text, text, locator FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
+            (source_id,),
+        ).fetchall()
+    )
+    skipped = [chunk for chunk in chunks if chunk in plan.skip]
+    read = next(chunk for chunk in chunks if chunk not in plan.skip)
+    only_here = _name(db, "Metric", "twelve only here")
+    also_there = _name(db, "Customer", "also in other text")
+    for chunk_id in skipped[:3]:
+        _mention(db, chunk_id, "Metric", "twelve only here", only_here)
+    _mention(db, skipped[0], "Customer", "also in other text", also_there)
+    _mention(db, elsewhere, "Customer", "also in other text", also_there)
+    _mention(db, skipped[1], "Artifact", "not linked yet")
+    _mention(db, read, "Metric", "in a passage a model reads")
+    db.commit()
+
+    before = db.execute("SELECT count(*) FROM cmap.mention").fetchone()
+    found = count_old_names(db, source_id)
+    assert found["skipped"] == len(skipped) == 40
+    assert found["old_mentions_by_type"] == {"Metric": 3, "Customer": 1, "Artifact": 1}
+    assert found["not_linked_to_a_name"] == 1
+    assert found["names"] == 2
+    assert found["names_only_here"] == {"Metric": 1}
+    assert found["decisions"] == found["relations"] == found["findings_of_the_file"] == 0
+    # The column rule has not run on this file yet: nothing may be removed.
+    assert found["column_names_missing"] == found["column_names"] > 0
+    assert db.execute("SELECT count(*) FROM cmap.mention").fetchone() == before
+    db.commit()
+
+    tables.save_plan(source_id, plan)
+    found = count_old_names(db, source_id)
+    assert found["column_names_missing"] == 0
+    assert found["old_mentions"] == 5  # the rule's own names are not old ones
