@@ -379,6 +379,10 @@ refused files again and keeps only a yes. With `--by-hand` it allows a file a pe
   figure is shown to the check with its headings, whoever is named (Q126, Q157). If any may be pay, the file is held
   without passages instead of refused; `--pass ID` reads it after a person has looked. Do not limit this to staff names:
   freelancers and first names count too.
+- `python -m brain.intake.held_files --sheets ID NAME ...` reads only the sheets of a workbook that a person chose
+  (#2586); the rest never becomes passages. The choice is kept as `read_sheets` on the file's links and a later look at
+  the email keeps it (`upsert_parent_link`). The chosen sheets still pass the private-paper check, a missing sheet name
+  fails the read instead of reading everything, and a workbook closed as private stays closed until a person opens it.
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.
