@@ -9,6 +9,8 @@ decisions, approvals, exceptions and overrides, then:
 
 * keeps a record only when its quote is found verbatim in the persisted chunk
   (``find_quote``), counting drops in ``read_notes['decisions']``;
+* empties a decider or subject the passage does not bear out, and drops a quote
+  that states nothing (``decision_check``);
 * never names a decider for routine approvals, automated senders, portal
   templates or the literal ``ClickUp`` author;
 * builds ``context_snapshot`` in Python/SQL with zero model tokens, from state
@@ -38,6 +40,7 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
+from brain.extract import decision_check
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import _QUOTE_FOLD, _normalize_quote, find_quote
 from brain.intake import email_files
@@ -96,6 +99,7 @@ DROP_REASONS = (
     "bad_kind",
     "low_confidence",
     "missing_fields",
+    "states_nothing",
 )
 # Authors that never decide anything: the ClickUp header speaker and the
 # generic labels the intake renderer and portals use.
@@ -182,6 +186,8 @@ class Candidate:
     decider_role: str = ""
     subject: str = ""
     routine: bool = False
+    # What the passage did not bear out, kept in the stored reply only.
+    emptied: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -224,8 +230,11 @@ def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
         if find_quote([(chunk_id, chunk_text)], quote) != chunk_id:
             out.drops["quote_not_found"] += 1
             continue
+        if decision_check.states_nothing(quote):
+            out.drops["states_nothing"] += 1
+            continue
         out.kept.append(
-            Candidate(
+            _borne_out(chunk_text, Candidate(
                 kind=kind,
                 title=title,
                 summary=summary,
@@ -238,9 +247,27 @@ def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
                 decider_role=_text(raw.get("decider_role"), 200),
                 subject=_text(raw.get("subject"), 300),
                 routine=bool(raw.get("routine")),
-            )
+            ))
         )
     return out
+
+
+def _borne_out(chunk_text: str, cand: Candidate) -> Candidate:
+    """Empty a decider or subject the passage does not bear out; keep the decision."""
+    if cand.decider and not decision_check.decider_borne_out(
+        cand.decider, chunk_text, cand.quote
+    ):
+        cand.emptied["decider"] = cand.decider
+        # A summary that still names this person would repeat the claim.
+        for name in ("title", "summary"):
+            if decision_check.names(getattr(cand, name), cand.decider):
+                cand.emptied[name] = getattr(cand, name)
+                setattr(cand, name, _text(cand.quote, 300 if name == "title" else 2000))
+        cand.decider = cand.decider_role = ""
+    if cand.subject and not decision_check.subject_borne_out(cand.subject, chunk_text):
+        cand.emptied["subject"] = cand.subject
+        cand.subject = ""
+    return cand
 
 
 # ------------------------------------------------------------------ decider rules
