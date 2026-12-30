@@ -35,7 +35,11 @@ from brain.graph.version import current_graph_version
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.visibility import source_visible_sql, written_from_visible_sql
+from brain.visibility import (
+    shown_descriptions,
+    source_visible_sql,
+    written_from_visible_sql,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -521,8 +525,9 @@ def _top_issues(conn: Any) -> list[dict[str, Any]]:
         "ORDER BY t.source_count DESC, t.id",
         [MAX_ISSUES, *vis_params],
     ).fetchall()
+    shown = shown_descriptions(conn, [r[0] for r in rows])
     return [
-        {"id": r[0], "name": str(r[1]), "about": str(r[2]), "function_id": r[3],
+        {"id": r[0], "name": str(r[1]), "about": str(r[2]) if r[0] in shown else "", "function_id": r[3],
          "function": str(r[4]), "sources": set(r[5])}
         for r in rows
         if r[5]

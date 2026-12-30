@@ -51,6 +51,7 @@ STAGES = (
     "relations_second",
     "relations_messages",
     "resolve",
+    "resolve_match",
     "process",
     "reports",
     "answer",
@@ -70,7 +71,7 @@ STAGES = (
 
 # Stages that may stay empty: the feature is off (or falls back) without a model.
 OPTIONAL_STAGES = frozenset(
-    {"decision", "workflow_vision", "message_function", "relations_second"}
+    {"decision", "workflow_vision", "message_function", "relations_second", "resolve_match"}
 )
 
 # Seats change rarely; a short cache keeps one lookup per call off the hot path
@@ -439,7 +440,7 @@ def _resolve_stage(
     if stage not in STAGES:
         raise ValueError(f"unknown model stage {stage!r}")
     if screen_only(settings):
-        model = seats.get(stage)
+        model = seats.get(stage) or (seats.get("resolve") if stage == "resolve_match" else None)
         return (model, "page") if model else (None, "env")
     if stage == "relations_messages":
         if seats.get("relations_messages"):
@@ -465,6 +466,9 @@ def _resolve_stage(
         if seats.get("answer"):
             return seats["answer"], "page"
         return env_model(settings, stage), "env"
+    if stage == "resolve_match" and not seats.get(stage):
+        # Empty: names are matched by the model that describes them, as before.
+        return _resolve_stage(settings, "resolve", seats)
     if stage == "interview_clarify":
         if seats.get("interview_clarify"):
             return seats["interview_clarify"], "page"
@@ -506,6 +510,11 @@ for _stage in ("resolve", "contradictions", "reports", "process", "recommend", "
 _STAGE_RUNNER_UPS["resolve"] = {
     "gpt-6-luna": "meta-direct/muse-ember-1.1",
     "muse-ember-1.1": "straitly-direct/openai/gpt-5-nano",
+}
+# Owner, 2026-12-30 (Q208): DeepSeek 1214 matches names, Ember stands in for it.
+_STAGE_RUNNER_UPS["resolve_match"] = {
+    **_STAGE_RUNNER_UPS["resolve"],
+    "deepseek/deepseek-v4.1-flash-1214": "meta-direct/muse-ember-1.1",
 }
 for _stage in ("answer", "converse", "interview_clarify"):
     _STAGE_RUNNER_UPS[_stage] = {"claude-haiku-5-5": "meta-direct/muse-ember-1.1"}

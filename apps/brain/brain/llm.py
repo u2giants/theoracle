@@ -1004,7 +1004,7 @@ def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], dateti
             return (*OLD_WORK_KINDS, *NEW_MESSAGE_KINDS), reset
         return OLD_WORK_KINDS, reset
     limit = settings.brain_old_work_daily_limit_usd
-    if limit is not None and ai_cost.all_ai_today() >= limit:
+    if limit is not None and ai_cost.all_ai_today() >= max(limit, ai_cost.allowed_today()):
         kinds = DAILY_LIMIT_KINDS
     elif decisions_wait_for_midnight(settings):
         kinds = MUSE_OLD_WORK_KINDS
@@ -1463,6 +1463,9 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     )
     fb_payload = dict(payload, model=fb)
     fb_payload.pop("_anthropic_effort", None)
+    if isinstance(hosts := fb_payload.get("provider"), dict) and "quantizations" in hosts:
+        # It names the first model's tested copies; the backup may have none of that kind.
+        fb_payload["provider"] = {k: v for k, v in hosts.items() if k != "quantizations"}
     if stage == "workflow_vision":
         fb_payload.pop("reasoning", None)
         fb_payload.pop("provider", None)

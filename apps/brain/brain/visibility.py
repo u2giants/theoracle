@@ -7,6 +7,7 @@ shared/public map layers.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 from uuid import UUID
 
@@ -87,6 +88,34 @@ def written_from_visible_sql(
         f"AND NOT {newer_sql})",
         vis_params + newer_params,
     )
+
+
+def shown_descriptions(
+    conn: Any, entity_ids: Iterable[str], employee_id: str | None = None
+) -> set[str]:
+    """The names among these whose description this employee may read (#2263).
+
+    A description mixes the documents it was written from, so all of them must be
+    open. Every reader that shows or passes on ``cmap.entity.description`` asks this.
+
+    One written before those were recorded is shown: reading all mentions of a name
+    for each answer costs too much. Job ``finish_closing`` clears those of closed
+    documents instead.
+    """
+    ids = sorted({str(i) for i in entity_ids})
+    if not ids:
+        return set()
+    vis_sql, vis_params = source_visible_sql("seen", employee_id, unchecked_files=True)
+    newer_sql, newer_params = replaced_visible_sql("used.id", employee_id)
+    rows = conn.execute(
+        "SELECT e.id::text FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) AND NOT EXISTS ("
+        "SELECT 1 FROM unnest(COALESCE(e.description_sources, '{}') "
+        "|| COALESCE(e.rewrite_sources, '{}')) used(id) WHERE NOT EXISTS ("
+        f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}) "
+        f"AND NOT {newer_sql})",
+        [ids, *vis_params, *newer_params],
+    ).fetchall()
+    return {str(row[0]) for row in rows}
 
 
 def replaced_visible_sql(
@@ -297,17 +326,25 @@ def _set_visibility(
         ),
     )
     if was and was[0] == "workspace" and scope != "workspace":
-        # Reports and entity descriptions are shared by everyone and blend many
-        # sources, so narrowing one source clears them exactly as retraction does.
-        from brain.flow_words import forget_flow_words, replaced_copies
-        from brain.intake.mail_copies import drop_reports_for_sources
+        forget_closed(conn, source_id)
 
-        forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
-        forget_replacements(conn, [str(source_id)])
-        drop_reports_for_sources(conn, [source_id])
-        _clear_orphan_entities(conn, [source_id])
-        _forget_shared_text(conn, source_id)
-        _queue_project(conn, {"retracted_source_ids": [source_id]})
+
+def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> None:
+    """Take what a source that is no longer open wrote out of all shared text.
+
+    Reports and entity descriptions are shared by everyone and blend many
+    sources, so narrowing one source clears them exactly as retraction does.
+    ``keep_known`` leaves descriptions alone that record other sources only.
+    """
+    from brain.flow_words import forget_flow_words, replaced_copies
+    from brain.intake.mail_copies import drop_reports_for_sources
+
+    forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
+    forget_replacements(conn, [str(source_id)])
+    drop_reports_for_sources(conn, [source_id])
+    _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
+    _forget_shared_text(conn, source_id)
+    _queue_project(conn, {"retracted_source_ids": [source_id]})
 
 
 def _forget_shared_text(conn: Any, source_id: str) -> None:

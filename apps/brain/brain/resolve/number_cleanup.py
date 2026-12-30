@@ -23,7 +23,7 @@ from brain.db import lock_entity_writes
 from brain.resolve.waiting import (
     NUMBER_DIGITS,
     NUMBER_TYPES,
-    SOURCE_OPEN,
+    SOURCE_SHARED,
     is_short_number,
     unclear_numbers,
 )
@@ -65,7 +65,7 @@ _FACTS = (
     "SELECT r.id::text, r.description FROM cmap.relation r JOIN cmap.chunk c ON c.id = r.chunk_id "
     "JOIN cmap.source s ON s.id = c.source_id "
     "WHERE (r.from_mention_id = ANY(%s::uuid[]) OR r.to_mention_id = ANY(%s::uuid[])) "
-    f"AND r.valid_to IS NULL AND r.retracted_at IS NULL AND {SOURCE_OPEN}"
+    f"AND r.valid_to IS NULL AND r.retracted_at IS NULL AND {SOURCE_SHARED}"
 )
 
 
@@ -85,7 +85,7 @@ def _unlink(conn: Any, job_id: str, entity_id: str, mentions: list[str]) -> int:
     shown = conn.execute(
         "SELECT e.entity_type, e.canonical_name, (SELECT m.surface_name FROM cmap.mention m "
         "JOIN cmap.chunk c ON c.id = m.chunk_id JOIN cmap.source s ON s.id = c.source_id "
-        f"WHERE m.entity_id = e.id AND {SOURCE_OPEN} GROUP BY m.surface_name ORDER BY count(*) DESC, "
+        f"WHERE m.entity_id = e.id AND {SOURCE_SHARED} GROUP BY m.surface_name ORDER BY count(*) DESC, "
         "m.surface_name LIMIT 1) FROM cmap.entity e WHERE e.id = %s",
         (entity_id,),
     ).fetchone()

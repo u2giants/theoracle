@@ -66,6 +66,7 @@ CONFIRM_PATH = PROMPT_PATH.with_name("confirm_line.md")
 REPEAT_PATH = PROMPT_PATH.with_name("confirm_repeat.md")
 PLACE_PATH = PROMPT_PATH.with_name("confirm_place.md")
 PLACE_WORDS = 30  # a longer line says for itself what it is about
+HEADED_WORDS = 8  # so short a line is shown to the first question with its heading
 # Removed lines shown in one question; more than this takes further questions.
 LINE_CHARS = 40_000
 # Asked about a whole report at once, the model missed lines it repeated word for
@@ -402,6 +403,31 @@ def _questions(texts: list[str], gone: set[int]) -> list[tuple[list[int], list[s
     return out
 
 
+def _headed(report_md: str, lines: list[str]) -> list[str]:
+    """``lines`` as the first question sees them: a short one with what heads it.
+
+    A bare name in a list says nothing until its heading does (#2992).
+    """
+    heads: dict[str, dict[str, None]] = {}
+    over = ""
+    for row in report_md.split("\n"):
+        if _OVER.match(row):
+            over = row.strip(" #*:\t\r")
+        elif row.strip() and over:
+            heads.setdefault(row, {})[over] = None
+    return [
+        f"{' / '.join(heads[line])}: {line}"
+        if line in heads and count_units(_plain(line)) <= HEADED_WORDS
+        else line
+        for line in lines
+    ]
+
+
+def _times(report: str, line: str) -> int:
+    """How often ``report`` repeats the removed sentence of ``line``."""
+    return _plain(report).count(_sentence(line))
+
+
 def _rests_on_deleted(
     cfg: Settings,
     texts: list[str],
@@ -429,7 +455,9 @@ def _rests_on_deleted(
     if asks:
         with ThreadPoolExecutor(min(PIECE_THREADS, len(asks))) as pool:
             answers = list(
-                pool.map(lambda a: _asked(cfg, a[1], a[2], stored, DELETED_PATH), asks)
+                pool.map(
+                    lambda a: _asked(cfg, _headed(report_md, a[1]), a[2], stored, DELETED_PATH), asks
+                )
             )
         for (numbers, _, stretch), found in zip(asks, answers, strict=True):
             if found is None:
@@ -604,7 +632,9 @@ def _judged(
     ]
     if asks or named:
         with ThreadPoolExecutor(PIECE_THREADS) as pool:
-            answers = list(pool.map(lambda a: _asked(cfg, a[1], a[2], stored), asks))
+            answers = list(
+                pool.map(lambda a: _asked(cfg, _headed(report_md, a[1]), a[2], stored), asks)
+            )
             for (numbers, shown, stretch), found in zip(asks, answers, strict=True):
                 if found is None:
                     return _blank(why, "unreadable")
@@ -633,8 +663,8 @@ def _judged(
     for first, second in pairwise(left):
         both = f"{first}\n{second}"
         for line in _named(both, short):
-            # One inside either line was asked about above.
-            if _named(first, [line]) or _named(second, [line]):
+            # One inside either line was asked about above, unless another runs over both.
+            if _times(both, line) <= _times(first, line) + _times(second, line):
                 continue
             around = _around(report_md, first, second)
             if _confirmed(cfg, line, both, stored, REPEAT_PATH, around):

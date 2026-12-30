@@ -19,8 +19,10 @@ from uuid import UUID
 
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
+from brain.flow_understanding import closed_steps, flow_named_by_open
 from brain.questions import answering
 from brain.relation_lookup import relation_ids_touching
+from brain.visibility import shown_descriptions
 
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
@@ -327,6 +329,8 @@ def get_process_flow(args: dict[str, Any]) -> dict[str, Any]:
             ).fetchone()
         if flow is None:
             raise CapabilityError("no such process flow")
+        if not flow_named_by_open(conn, flow[0]):
+            flow = (flow[0], "(name not shown)", None, None, *flow[4:])
         steps = conn.execute(
             "SELECT s.ordinal, st.canonical_name, pe.canonical_name, sy.canonical_name, "
             "s.input, s.output, s.decision, s.branch_of, s.evidence_relation_ids::text[] "
@@ -334,9 +338,12 @@ def get_process_flow(args: dict[str, Any]) -> dict[str, Any]:
             "LEFT JOIN cmap.entity st ON st.id = s.step_entity_id "
             "LEFT JOIN cmap.entity pe ON pe.id = s.performer_entity_id "
             "LEFT JOIN cmap.entity sy ON sy.id = s.system_entity_id "
-            "WHERE s.flow_id = %s ORDER BY s.ordinal LIMIT %s",
-            (flow[0], MAX_LIMIT),
+            "WHERE s.flow_id = %s ORDER BY s.ordinal",
+            (flow[0],),
         ).fetchall()
+        # No employee is known here: only what everyone may read (#2263).
+        closed = closed_steps(conn, {s[0]: s[8] for s in steps})
+        steps = [s for s in steps if s[0] not in closed][:MAX_LIMIT]
         evidence_ids = sorted({i for s in steps for i in (s[8] or [])})
         refs: list[tuple[str, Any, str]] = []
         if evidence_ids:
@@ -429,6 +436,10 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
         if row is None:
             raise CapabilityError("no such entity")
         eid = row[0]
+        # As on the name's page: nothing of a name no open document mentions.
+        if not _entity_refs(conn, eid, 1):
+            raise CapabilityError("no such entity")
+        about = row[3] if shown_descriptions(conn, [eid]) else ""
         rel_sql, rel_params = relation_ids_touching(eid)
         relations = conn.execute(
             f"WITH touched AS ({rel_sql}) "
@@ -448,7 +459,7 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
         refs = _entity_refs(conn, eid, 5) + [(r[4], r[3], str(r[5])) for r in relations]
         sources = provenance(conn, refs, cv, cap=limit)
     return {
-        "entity": {"id": eid, "type": row[1], "name": row[2], "description": untrusted(row[3])},
+        "entity": {"id": eid, "type": row[1], "name": row[2], "description": untrusted(about)},
         "relations": [
             {"type": r[0], "from": r[1], "to": r[2], "quote": untrusted(r[3]), "source_id": r[4]}
             for r in relations

@@ -1155,6 +1155,145 @@ def test_hourly_run_stores_spaces_without_holding_a_lock(
     ).fetchone()[0] == {"kept": 1, "clickup_spaces": {"PRIV": True}}
 
 
+def _collect_tasks(
+    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch, *tasks: tuple[str, str]
+) -> None:
+    """One ordinary collection of ``(task id, date_updated)`` for one person."""
+    from contextlib import nullcontext
+    from datetime import UTC, datetime
+
+    from brain.intake import clickup, collect
+
+    listed = [
+        ({"id": tid, "name": tid, "date_created": "1790000000000", "date_updated": at}, [])
+        for tid, at in tasks
+    ]
+    settings = SimpleNamespace(clickup_api_token="synthetic")
+    with _client(sweep.routes) as stub, monkeypatch.context() as patch:
+        patch.setattr(
+            clickup,
+            "collect",
+            lambda *_a, **_k: ((t, clickup.task_items(t, c)) for t, c in listed),
+        )
+        patch.setattr(collect.httpx, "Client", lambda **_k: nullcontext(stub))
+        patch.setattr(collect, "get_settings", lambda: settings)
+        patch.setattr(collect, "_people", lambda _p: [])
+        collect._fetch_clickup(sweep.db, SimpleNamespace(), datetime.now(UTC))
+    sweep.db.commit()
+
+
+def _file_jobs(db: Any) -> list[list[str]]:
+    return [
+        r[0]["task_ids"]
+        for r in db.execute(
+            "SELECT payload FROM cmap.job WHERE payload->>'mode' = 'clickup_content' "
+            "ORDER BY created_at, payload->'task_ids'->>0"
+        ).fetchall()
+    ]
+
+
+def test_collection_queues_files_of_new_and_changed_tasks_only(
+    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2555: a new task's files arrive without a manual request, and once."""
+    db = sweep.db
+    _collect_tasks(sweep, monkeypatch, ("T1", "1"), ("T2", "1"))
+    assert _file_jobs(db) == [["T1", "T2"]]
+    payload, lane = db.execute("SELECT payload, lane FROM cmap.job").fetchone()
+    assert lane == "intake_backfill"
+    assert payload["include_docs"] is False and payload["include_fields_refresh"] is False
+    # Read again unchanged (the passes overlap, and people share tasks).
+    db.execute("UPDATE cmap.job SET state = 'done'")
+    _collect_tasks(sweep, monkeypatch, ("T1", "1"), ("T2", "1"))
+    assert _file_jobs(db) == [["T1", "T2"]]
+    # A changed task is queued once while its pass waits.
+    _collect_tasks(sweep, monkeypatch, ("T1", "2"), ("T2", "1"))
+    _collect_tasks(sweep, monkeypatch, ("T1", "3"), ("T2", "1"))
+    assert _file_jobs(db) == [["T1", "T2"], ["T1"]]
+
+
+def test_file_pass_does_not_make_a_task_look_changed(
+    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = sweep.db
+    sweep.task("T1", "a1")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
+    _collect_tasks(sweep, monkeypatch, ("T1", "1"))
+    before = db.execute("SELECT * FROM cmap.intake_item ORDER BY id").fetchall()
+    db.commit()
+    assert sweep.run(task_ids=["T1"])["files_created"] == 1
+    db.rollback()
+    assert db.execute("SELECT * FROM cmap.intake_item ORDER BY id").fetchall() == before
+    db.execute("UPDATE cmap.job SET state = 'done'")
+    _collect_tasks(sweep, monkeypatch, ("T1", "1"))
+    assert _file_jobs(db) == [["T1"]]
+
+
+def test_the_job_limit_leaves_no_task_behind(
+    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = [f"T{n:03}" for n in range(205)]
+    _collect_tasks(sweep, monkeypatch, *((i, "1") for i in ids))
+    jobs = _file_jobs(sweep.db)
+    assert sorted(len(j) for j in jobs) == [5, 100, 100]
+    assert sorted(t for j in jobs for t in j) == ids
+
+
+def test_unchanged_file_is_not_downloaded_again(sweep: _Sweep) -> None:
+    sweep.task("T1", "a1")
+    assert sweep.run(task_ids=["T1"], enqueue_reads=True)["files_created"] == 1
+    assert sweep.asked.count("/a1.pdf") == 1
+    assert sweep.run(task_ids=["T1"], enqueue_reads=True)["files_unchanged"] == 1
+    assert sweep.asked.count("/a1.pdf") == 1
+    assert sweep.live() == ["a1"]
+    assert (
+        sweep.db.execute("SELECT count(*) FROM cmap.job WHERE kind = 'read_source'").fetchone()[0]
+        == 1
+    )
+    # A new version of the same attachment, and a file put back after removal.
+    sweep.routes["/api/v2/task/T1"]["attachments"][0]["version"] = 1
+    sweep.routes["/a1.pdf"] = (200, PDF + b"second")
+    assert sweep.run(task_ids=["T1"])["files_created"] == 1
+    assert sweep.asked.count("/a1.pdf") == 2
+    sweep.task("T1")
+    assert sweep.run(task_ids=["T1"])["files_unlinked"] == 1
+    sweep.task("T1", "a1")
+    sweep.run(task_ids=["T1"])
+    assert sweep.live() == ["a1"]
+
+
+def test_unsupported_file_is_not_downloaded_again(sweep: _Sweep) -> None:
+    sweep.task("T1", "a1")
+    sweep.routes["/api/v2/task/T1"]["attachments"][0]["title"] = "a1.xyz"
+    assert sweep.run(task_ids=["T1"])["files_skipped"] == 1
+    assert sweep.run(task_ids=["T1"])["files_skipped"] == 1
+    assert sweep.asked.count("/a1.pdf") == 1
+
+
+def test_stored_file_follows_its_task_out_of_a_readable_list(sweep: _Sweep) -> None:
+    """The shortcut may not keep a file open that its task no longer opens."""
+    sweep.task("T1", "a1")
+    sweep.run(task_ids=["T1"])
+    assert sweep.live() == ["a1"]
+    sweep.routes["/api/v2/space/OPEN/list"] = {"lists": []}
+    for _ in range(2):
+        sweep.run(task_ids=["T1"])
+        assert sweep.live() == []
+
+
+def test_private_paper_stays_closed_when_its_task_changes(sweep: _Sweep) -> None:
+    from brain.visibility import close_private_paper
+
+    sweep.task("T1", "a1")
+    sweep.run(task_ids=["T1"])
+    sid = sweep.db.execute("SELECT id::text FROM cmap.source").fetchone()[0]
+    sweep.db.execute("UPDATE cmap.source SET file_check = 'private'")
+    close_private_paper(sweep.db, sid)
+    sweep.db.commit()
+    sweep.run(task_ids=["T1"])
+    assert sweep.live() == []
+
+
 def test_expired_link_is_refreshed_in_the_sweep(sweep: _Sweep) -> None:
     sweep.task("T1", "a1")
     stale = sweep.routes["/api/v2/task/T1"]

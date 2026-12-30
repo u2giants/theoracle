@@ -57,6 +57,7 @@ from brain.read.state import (
     reopen_failed_source,
     with_retries,
 )
+from brain.resolve.waiting import warn_of_many_names
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import sentence_spans
@@ -890,6 +891,10 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
     except Exception as exc:  # noqa: BLE001 - mapping never strands the source
         logger.warning("structured mapping source=%s failed: %s", source_id, exc)
         tabular = {"chunks": 0}
+    try:
+        warn_of_many_names(source_id)
+    except Exception as exc:  # noqa: BLE001 - a warning never strands the source
+        logger.warning("new names of source=%s not counted: %s", source_id, exc)
     if tabular["chunks"]:
         logger.info("structured mapping source=%s: %s", source_id, tabular)
     logger.info(

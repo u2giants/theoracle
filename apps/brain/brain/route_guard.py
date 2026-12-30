@@ -324,13 +324,35 @@ def _billing_alert_text(
     ])
 
 
+def send_to_owner(text: str, settings: Any) -> None:
+    """Send ``text`` to the owner through Oracle's Teams bot; raises when it did not go."""
+    base = getattr(settings, "brain_web_base_url", None)
+    token = getattr(settings, "brain_shared_token", None)
+    if not base or not token:
+        raise RuntimeError("Brain web URL or shared token is not configured")
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool(settings).connection(timeout=3) as conn:
+        owner = conn.execute(
+            "SELECT e.id::text, ei.auth_user_id::text, e.email "
+            "FROM public.employees e JOIN public.employee_identities ei ON ei.employee_id=e.id "
+            "WHERE e.is_admin=true AND e.disabled_at IS NULL "
+            "ORDER BY (lower(e.email)='albert@popcre.com') DESC, e.created_at ASC LIMIT 1"
+        ).fetchone()
+    if not owner:
+        raise RuntimeError("no active admin identity is available")
+    response = httpx.post(
+        f"{base.rstrip('/')}/api/teams/bot/proactive",
+        json={"employee_id": owner[0], "text": text},
+        headers={"x-brain-token": token, "x-user-id": owner[1]}, timeout=20.0,
+    )
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(f"Teams proactive route returned HTTP {response.status_code}")
+
+
 def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: Any) -> bool:
     error: str | None = None
     try:
-        base = getattr(settings, "brain_web_base_url", None)
-        token = getattr(settings, "brain_shared_token", None)
-        if not base or not token:
-            raise RuntimeError("Brain web URL or shared token is not configured")
         from brain.db import get_pool  # noqa: PLC0415
         from brain.llm import is_billing_refusal  # noqa: PLC0415
 
@@ -343,14 +365,6 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
                 # A flapping account does not alert every time. Recorded as an
                 # error, so a lasting outage alerts once the window has passed.
                 raise RuntimeError("the owner was alerted about this account recently")
-            owner = conn.execute(
-                "SELECT e.id::text, ei.auth_user_id::text, e.email "
-                "FROM public.employees e JOIN public.employee_identities ei ON ei.employee_id=e.id "
-                "WHERE e.is_admin=true AND e.disabled_at IS NULL "
-                "ORDER BY (lower(e.email)='albert@popcre.com') DESC, e.created_at ASC LIMIT 1"
-            ).fetchone()
-        if not owner:
-            raise RuntimeError("no active admin identity is available")
         code, status, request_id, message = _error_info(exc)
         when = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %I:%M %p %Z")
         stage = "all stages" if guard["stage"] == "*" else guard["stage"]
@@ -371,13 +385,7 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
                 guard, message, when, stopped,
                 key_refused=status in (401, 403) and not is_billing_refusal(exc),
             )
-        response = httpx.post(
-            f"{base.rstrip('/')}/api/teams/bot/proactive",
-            json={"employee_id": owner[0], "text": text},
-            headers={"x-brain-token": token, "x-user-id": owner[1]}, timeout=20.0,
-        )
-        if not 200 <= response.status_code < 300:
-            raise RuntimeError(f"Teams proactive route returned HTTP {response.status_code}")
+        send_to_owner(text, settings)
         with get_pool(settings).connection() as conn:
             conn.execute("UPDATE cmap.model_route_guard SET notified_at=now(), notify_error=NULL WHERE id=%s", (guard.get("id"),))
             conn.commit()

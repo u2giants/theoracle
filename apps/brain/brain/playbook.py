@@ -18,7 +18,7 @@ from brain.gaps import load_gaps
 from brain.graph.project import ProjectionError
 from brain.graph.query import linked_things
 from brain.insights import _step_before, load_insights
-from brain.visibility import source_visible_sql
+from brain.visibility import shown_descriptions, source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +72,10 @@ def _job(conn: Any, entity_id: str, employee_id: str | None) -> dict[str, Any] |
     visible = _visible_ids(conn, {row[0], *(r[0] for r in linked)}, employee_id)
     if row[0] not in visible:
         return None
+    shown = shown_descriptions(conn, [row[0]], employee_id)
     return {
-        "id": row[0], "name": row[1], "type": row[2], "description": row[3],
+        "id": row[0], "name": row[1], "type": row[2],
+        "description": row[3] if shown else "",
         "linked": [{"id": r[0], "name": r[1]} for r in linked if r[0] in visible],
     }
 
