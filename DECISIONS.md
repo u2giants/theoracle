@@ -14,6 +14,16 @@ The Vercel token shared during overnight setup is in the chat transcript. **Rota
 
 # Decisions log
 
+## D-decision-models-sort-first: decision models do the sorting (2026-12-30)
+
+- **Decision (Albert)**: "this filtering should be done by decision models: 'does this contain personal, health-related, PTO-related, pay-related content?': yes/no; 'does this have to do with the the operations of a wholesale importing company: sales, production, sourcing, logistics, design, licensing?': yes/no; a decision model should also be routing ever piece of data to a data domain using multiple-choice categorization."
+- **State on that day**: only files (private or not) and the business area of a passage used a decision model, and the area was chosen after the expensive reading. See `oracle_brain_broken.md`, "It does not sort before it reads".
+- **Limit known from the test**: a decision model alone cannot mark the exact private lines. It misses some or cuts a third or more of the business text ([record](evals/bakeoffs/2026-12-30-decision-models-private-talk.md)). So it answers yes or no, and a normal model marks the lines only where the answer is not a clear no.
+
+## D-follow-the-work-trial: test an Oracle that follows pieces of work (2026-12-30)
+
+- **Decision (Albert, Q223 "A")**: test on a small scale a version that follows pieces of work from start to finish instead of collecting names. He first sees the plan and the most it can cost. It runs beside the live Oracle and changes nothing staff use.
+
 ## D-dflow-directory-source-of-truth — DesignFlow directory owns people + roles (2026-11-05)
 
 - **Decision**: DesignFlow's `dflow_prod` user directory (`api.oracle_user_directory` on the shared company Supabase — a different database from Oracle's own) is the source of truth for company people and their DesignFlow roles. Oracle mirrors it read-only: the brain `directory_sync` job upserts `public.employees` matched by `lower(btrim(email))` (never deletes employees) and replaces each person's `employee_directory_roles` rows. Oracle-only fields stay local and are never written by the sync: `is_admin`, `locale`, `departments`/`department`, `role`, identity rows, claim-review groups, and `cmap.employee_flags`.
