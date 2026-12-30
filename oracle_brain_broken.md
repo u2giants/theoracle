@@ -65,6 +65,8 @@ Work at POP happens in situations: a sample is late, a buyer wants a change, an 
 
 Processes show the same. Each document adds its steps to whatever process carries the same name, so the story of one job and the way the work is always done end up in one pile. One such process had grown to 122 steps, and a later step then judged it to be a single case. That later step ([flow_understanding.py](apps/brain/brain/flow_understanding.py)) has to work out from the pile what it was about; its own notes speak of one sample request that became a 500-step "process". (Chat "Task 9: process steps from documents (#520, #2263)", December 30.)
 
+Reading by passage also misses what matters. In a blind test on 99 passages, Oracle found 125 of 224 real decisions (56%), and 100 of the 153 it stored were fully right (65%). (Chat "Late samples and decisions, task 10", December 30, [results](https://github.com/u2giants/theoracle/pull/3003).)
+
 **4. "Who is asking, and why" was built, run once and forgotten. Proven.**
 On December 17 Albert said the system must understand "who is asking the question and for their job why do they need this information". That day a step was built for exactly this. It ran once, for 26 minutes, over 155 requests, and was marked live. Nothing starts it by itself, and no reading, matching, report or answer step uses its results. Oracle holds 103,000 conversations. One part does live on: the learned job of each person, which some steps see.
 
@@ -121,6 +123,8 @@ The original messages are stored with their sender and time. The reading step do
 - Emails repeat older emails, and some carry a log of dated notes for months. Before the repair, 54% of 237 traced decisions were dated more than a day too late, and 35% of 365 quotes had the wrong name stored with their passage ([#2764](https://github.com/u2giants/theoracle/issues/2764)).
 
 The repairs so far work out the sender and time afterwards, for decisions only, or hide a name that may be wrong. Without a true order of who said what, Oracle cannot see how long something waited or on whom. (Chat "Task 1: right speaker on decisions (#2764, #2042)", December 30.)
+
+In a blind grade of 153 decisions, 15 of the 83 with a named decider had the wrong one, mostly the sender of a notice or somebody passing on another person's decision. One sentence of the sample notice is stored under 86 different deciders. (Chat "Late samples and decisions, task 10", December 30, [results](https://github.com/u2giants/theoracle/pull/3003).)
 
 ### C. How it learns, and how we build it
 
@@ -180,6 +184,8 @@ A real gap, a failed search and a sentence that failed a check are all stored as
 
 **S8. What is repeated counts as important. Proven in the code; the effect is my reading.**
 Links and top problems are ranked largely by how many sources mention them. That suits separate documents. With mail, a standing notice rises and a rare, costly mistake sinks. No ranking asks what something costs, delays or who it hurts.
+
+More proof, from decisions: half of the 45,403 active ones (22,632) are copies of 11 standing notices, most of them lines of one notice about samples. One sentence is stored 12,475 times. All 45,403 come from about 6,250 different texts. The count of exceptions given to answers leaves out copies inside one conversation, but counts the same notice again in another. (Chat "Late samples and decisions, task 10", December 30, [#768](https://github.com/u2giants/theoracle/issues/768).)
 
 **S9. Its knowledge hangs on copies of the text, not on the message. Proven.**
 One new reply makes the whole conversation a new document, which is read again. A change can rebuild the whole map, then the groups and the reports. One private line cut from one email makes Oracle check 119 to 201 reports again, because each report lists thousands of sources ([#3085](https://github.com/u2giants/theoracle/issues/3085)).
@@ -276,7 +282,7 @@ A proposal is a cure only when the answer to each question is yes:
 
 ## 6. Not known yet
 
-- What Oracle should be built around instead of names. My reading: situations of work (an order, a sample, an approval, a request), with people, items and rules attached to them, and tied to POP's own records from the start (problem S1). Not tested.
+- What Oracle should be built around instead of names. My reading: situations of work (an order, a sample, an approval, a request), with people, items and rules attached to them, and tied to POP's own records from the start (problem S1). Not tested. One small example points that way: "Why do our samples come late?" is answered by a part built around the situation. It joins the system dates of each sample batch and uses mail only where a date or reason is missing. It gives 254 of 386 batches late in a year, with a main cause for 222. It was built by hand for one question, and it neither uses the map nor feeds it. (Chat "Late samples and decisions, task 10", December 30, [#2197](https://github.com/u2giants/theoracle/issues/2197).)
 - How much of the present pile is worth keeping. Reading everything again would cost about $700 to $1,200, before matching and describing.
 - What staff would really ask. Only about 16 different recent questions have been seen.
 - How often a true, joined-up sentence is cut from an answer for want of a quote (problem S4).
