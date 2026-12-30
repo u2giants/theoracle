@@ -103,6 +103,13 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
+**13. Oracle was built with a place for POP's own words, and that place is empty. Proven; the effect on reading is a reading.**
+Oracle has a word list, and a step that gives matching approved terms to the AI. On December 30 the list held 29 drafts and no approved term, so that step had nothing to give (`cmap.business_term`; `canonical_terms` in `apps/brain/brain/constitution.py`). Oracle drafted those terms itself from messages, and they wait for an approval that nothing asks for. Meanwhile POP's own page of standard terms was already copied in every 6 hours, but only as one more document to search.
+
+Even a full list would reach 4 of the 58 instructions: two for answers, one for interviews and one for recommendations. Reading, matching, describing and reports never see it. So Oracle names POP's things in an AI's general English. It called a licensor's concept approval a "go-ahead", a word staff do not use for it, also in questions meant for staff ([shared-db#8064](https://github.com/popcre/shared-db/issues/8064)). That it also makes two names of one thing for this reason is likely, but not tested.
+
+[#3043](https://github.com/u2giants/theoracle/pull/3043), not live yet, fills the list from POP's page and adds reports. It does not reach reading, matching or describing. (Chat "Make The Oracle use the company glossary", December 30.)
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
