@@ -115,12 +115,11 @@ def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
             name=t, flow_bearing=True, entity_by_key={}, evidence_by_key={}
         ),
     )
-    everyone = threading.Barrier(process_pass.MAX_FAILURES_IN_A_ROW, timeout=10)
+    everyone = threading.Barrier(len(names), timeout=10)
     held: list[int] = []
 
     def fake_model(context: Any, _settings: Any):
-        if context.name != "s3":  # the fourth waits for the failure count
-            everyone.wait()
+        everyone.wait()  # breaks unless all of them are asked at the same time
         held.append(pool.open)
         if context.name == "s1":
             raise process_pass.ProcessPassError("unreadable reply")
@@ -165,7 +164,7 @@ def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
     with pytest.raises(process_pass.ProcessPassError) as refused:
         process_pass.run_process_pass(settings=SimpleNamespace(brain_process_pass_parallel=4))
     assert refused.value is refusal
-    assert notes == [("s1", "unnamed"), ("s2", "unnamed")]
+    assert notes == [("s1", "unnamed"), ("s2", "unnamed"), ("s3", "unnamed")]
 
 
 def test_process_pass_rechecks_access_after_loading_other_documents(monkeypatch):

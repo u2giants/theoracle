@@ -14,6 +14,8 @@ Albert asked for this test and named the four models. It reuses the frozen items
 
 - **Name matching runs on DeepSeek 1214, fp8 hosts, with Ember as backup** (Albert, 2026-12-30, Q208 A). He chose
   before these results existed.
+- **Later that day Albert chose Gemini Decision 2 for matching (Q215).** How it is asked and its cutoff:
+  [fresh names](2026-12-30-gemini-fresh-names.md). The next line is the state before that.
 - **Gemini Decision 2 is the better matcher here:** as often right as DeepSeek, 4 wrong joins against 23 at a 0.7
   cutoff, 17% cheaper. It misses more (24 against 3). Not adopted: Albert picks models.
 - **No decision model as a filter in front of DeepSeek.** The best safe one (Snap) saves about $1.40 a day.
