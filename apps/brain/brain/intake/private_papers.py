@@ -20,6 +20,8 @@ import unicodedata
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from brain.read.chunk import SAME_ROW_NOTE
+
 HEAD_CHARS = 3000
 TAIL_CHARS = 1000  # a filled-in form often keeps the answers at its end
 WINDOW_CHARS = 400
@@ -91,6 +93,8 @@ _MONEY = re.compile(
 _FIGURE = re.compile(
     r"[^A-Za-z]*\d[^A-Za-z]*(?:/? ?(?:hr|hour|h|day|week|month|usd|each|ea)\.?)?", re.IGNORECASE
 )
+# A row may hold a line break; the note of a repeated row is a line of its own.
+_ROW_START = re.compile(rf"\n(?=\||{re.escape(SAME_ROW_NOTE)})")
 _WORDS = re.compile(r"(?=.*[^\W\d_])\D{2,60}", re.DOTALL)
 PAY_WINDOW = 300
 PAY_BLOCK = 3500
@@ -448,7 +452,7 @@ def named_amounts(texts: list[str]) -> list[str]:
     heads: list[str] = []
     seen: set[tuple[Any, ...]] = set()
     in_table, first, last = False, 0, None
-    for line in (row for text in texts for row in re.split(r"\n(?=\|)", text)):
+    for line in (row for text in texts for row in _ROW_START.split(text)):
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         words = {(c.casefold(), n) for n, c in enumerate(cells) if _WORDS.fullmatch(c)}
         if not any(_FIGURE.fullmatch(c) for c in cells):
