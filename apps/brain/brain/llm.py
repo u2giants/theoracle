@@ -1370,6 +1370,11 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     and is_account_or_route_error(exc)
                 ):
                     trip_credit_breaker(account, model, billing=False)
+                    if getattr(exc, "http_status", None) in (401, 403):
+                        route_guard.report_billing_refusal(
+                            provider_name(base_url), exc, settings,
+                            fallback_model="the same model through OpenRouter",
+                        )
                     continue
                 _credit_probe_answered(account)
             if last_for_rate_limits and _is_rate_limited_error(exc):
