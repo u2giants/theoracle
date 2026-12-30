@@ -516,20 +516,6 @@ def test_an_earlier_cut_is_withdrawn_only_if_it_still_holds_private_text(
     withdraw.assert_called_with(conn, ["partial", "clean"], cut_by=None)
 
 
-def test_legacy_checks_force_rechecking_without_proving_a_cut(
-    db: Any, asked: list[str], chat: tuple[str, list[bytes]]
-) -> None:
-    key, saved = chat
-    _since(db, "infinity")
-    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
-    assert not ingest._must_check(db, "teams_chat", key)
-    db.execute("UPDATE cmap.source SET private_checked = true WHERE external_ref = %s", (key,))
-    assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
-    assert asked and PRIVATE.encode() not in saved[-1]
-    assert _open_versions(db, key) == 1
-    db.rollback()
-
-
 def test_a_cut_chat_closed_by_hand_stays_closed(
     db: Any, asked: list[str], chat: tuple[str, list[bytes]]
 ) -> None:
