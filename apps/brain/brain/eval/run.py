@@ -60,7 +60,7 @@ from brain.eval.metrics import (
     shows_raw_mail,
 )
 from brain.llm import post_chat_with_rescue
-from brain.relation_quality import relation_mix
+from brain.relation_quality import stored_quality
 from brain.seats import (
     CODEX_PREFIX,
     frontier_model,
@@ -1069,13 +1069,10 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
     if manifest is not None and manifest_check is not None:
         models["acceptance"] = acceptance_report(results, manifest, manifest_check)
     with get_pool().connection() as conn:
-        # Step 3.4: keep the relation mix beside the score. Reported only,
-        # never a gate failure.
-        try:
-            models["relation_quality"] = relation_mix(conn)
-        except Exception:  # noqa: BLE001 - a metric must never fail the run
-            logger.exception("relation_mix failed")
-            conn.rollback()
+        # Step 3.4: keep the newest relation count beside the score. Reported
+        # only, never a gate failure; a daily job counts it (#2293).
+        if (quality := stored_quality(conn)) is not None:
+            models["relation_quality"] = quality
         row = conn.execute(
             "INSERT INTO cmap.eval_run "
             "(graph_version, prompt_hashes, results, mean_score, models, "

@@ -32,6 +32,7 @@ from brain.function_assign import function_assign_prompt_hash
 from brain.interview.conversation import awaits_reply
 from brain.process_pass import queue_next_sweep
 from brain.read.state import set_read_state
+from brain.relation_quality import queue_count
 from brain.resolve.waiting import names_are_due
 
 logger = logging.getLogger(__name__)
@@ -385,8 +386,10 @@ def run_ensure_chain() -> dict[str, int]:
 
 
 def handle_ensure_chain(job: dict[str, Any]) -> None:
-    """Job ``ensure_chain``: heal a stalled pipeline."""
+    """Job ``ensure_chain``: heal a stalled pipeline, and count relation quality daily."""
     del job
     stats = run_ensure_chain()
     if any(stats.values()):
         logger.warning("ensure_chain healed stalled work: %s", stats)
+    with get_pool().connection() as conn:
+        queue_count(conn, daily=True)
