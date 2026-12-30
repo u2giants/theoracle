@@ -9,7 +9,7 @@ This only counts; it writes nothing. What a later clean-up would keep:
   the ones it has not stored yet: that must be 0 before anything is removed;
 - every mention of the same name in other passages.
 
-Run inside the brain container, one file at a time (no query may take over 60 seconds):
+Run inside the brain container, one file at a time (no query may take over 30 seconds):
 
     python -m brain.extract.old_table_names ID
 """
@@ -127,7 +127,7 @@ def main() -> None:
     source_id = parser.parse_args().source_id
     with get_pool().connection() as conn:
         conn.execute("SET TRANSACTION READ ONLY")
-        conn.execute("SET LOCAL statement_timeout = '60s'")
+        conn.execute("SET LOCAL statement_timeout = '30s'")
         found = count_old_names(conn, source_id)
         conn.rollback()
     print(json.dumps(found, indent=2, ensure_ascii=False))
