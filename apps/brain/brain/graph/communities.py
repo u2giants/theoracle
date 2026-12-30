@@ -4166,7 +4166,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         } - tracked_sources
         if new_sources:
             source_rows = conn.execute(
-                "SELECT s.id, s.map_eligible FROM cmap.source "
+                "SELECT s.id, s.map_eligible FROM cmap.source s "
                 f"WHERE s.id = ANY(%s::uuid[]) AND {TRACKED_SOURCE_SQL}",
                 (sorted(new_sources),),
             ).fetchall()
