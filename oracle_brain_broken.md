@@ -99,6 +99,8 @@ Each step takes everything the step before it made and passes everything on. Not
 An order that was "waiting" on Monday and "shipped" on Friday is normal life. Oracle stores two loose statements and compares them. Of 339,000 stored comparisons, 97% say "changed over time" and about 0.05% are true contradictions. The search compares each statement about a name with every other one and never ends ([#3004](https://github.com/u2giants/theoracle/issues/3004)).
 *Correction, same day:* the 97% is mostly a shortcut, not a finding. Two statements with different dates get this label without anyone judging the content ([code](apps/brain/brain/contradictions.py)), so the 0.05% is not a real rate either.
 
+The exact count: of 338,698 stored comparisons, 330,230 are "changed over time" and 73 are open disagreements between statements. The first kind is set by date alone, without reading (see "It does not keep who said a thing, and when"), so a real disagreement between two dates is never noticed. (Chat "Task 8: name linking after the release (#768)", December 30.)
+
 **7. It cannot tell the rule from the noise. Partly proven.**
 99.9% of the sources are marked "what people do" and 0.07% "how it should be done". Without the wanted way, Oracle can rarely say that something is going wrong. Answers are told to put rules first, but the map itself is mostly volume.
 
@@ -141,6 +143,13 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
+
+**16. Oracle was built with a place for POP's own words, and that place is empty. Proven; the effect on reading is a reading.**
+Oracle has a word list, and a step that gives matching approved terms to the AI. On December 30 the list held 29 drafts and no approved term, so that step had nothing to give (`cmap.business_term`; `canonical_terms` in `apps/brain/brain/constitution.py`). Oracle drafted those terms itself from messages, and they wait for an approval that nothing asks for. Meanwhile POP's own page of standard terms was already copied in every 6 hours, but only as one more document to search.
+
+Even a full list would reach 4 of the 58 instructions: two for answers, one for interviews and one for recommendations. Reading, matching, describing and reports never see it. So Oracle names POP's things in an AI's general English. It called a licensor's concept approval a "go-ahead", a word staff do not use for it, also in questions meant for staff ([shared-db#8064](https://github.com/popcre/shared-db/issues/8064)). That it also makes two names of one thing for this reason is likely, but not tested.
+
+[#3043](https://github.com/u2giants/theoracle/pull/3043), not live yet, fills the list from POP's page and adds reports. It does not reach reading, matching or describing. (Chat "Make The Oracle use the company glossary", December 30.)
 
 ### S. Found in the second search (December 30, code and live counts; chat "Overspending Oracle job misunderstanding, issues 3070 and 3071")
 
@@ -195,6 +204,8 @@ Search then does its work at question time: who may see a passage, whether it wa
 
 So the slow answers in section 3 have a second cause besides the size of the pile. Making background work pause or take smaller steps, as #1920 did, can move the collision but not remove it (my reading; the last of those changes is not measured yet). (Chat for #1920, December 30.)
 
+More proof that upkeep starts from the whole pile: in the two days to December 30, 1:15 PM EST, the steps after reading (map, departments, reports, contradictions, recommendations) kept their one worker busy for about 2,370 of 2,880 minutes. Ten report builds took two hours each on average. Fifteen contradiction scans took 717 minutes, and the last four found 3 to 5 conflicts each ([#3004](https://github.com/u2giants/theoracle/issues/3004)). A step waited up to six hours for its turn. (Chat "Task 8: name linking after the release (#768)", December 30.)
+
 **14. A spreadsheet is read as if it were a letter. The counts are proven; the effect is my reading.**
 A sheet of orders is data: its meaning is in the columns, the totals and the change since last week. Oracle turns it into text, cuts it into passages and asks of each which names are in it, as it does with an email. It keeps no table it can add up: the reader that could turn rows into records exists, but no sheet has ever been set up for it.
 
@@ -206,6 +217,8 @@ The repairs so far (read a sample of the rows, store equal rows once) make this 
 
 **15. What Oracle learns about reading does not reach what it has already read. Proven for one spreadsheet; that it holds for reading in general is my reading.**
 A better rule applies from the next file on. Each stored reading does note which instructions produced it, but the old names go only when the same file is read again, and somebody has to start that. Since December 24 a model reads only a sample of a long sheet. One order export was read the day before: today's rule skips 9,197 of its 9,217 passages, yet 120,777 old name sightings from those passages are still in the map. No relation, decision or finding rests on them. So the map is a mix of every rule Oracle ever had, and new reading instructions (#3070) would improve only what comes in later, unless the old reading is dealt with too. (Chat "Task 4: files in emails and Teams", counted December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
+
+The same holds for what Oracle concludes. A stored disagreement or loop does not record which version of the rules made it, and almost no step judges it again (the exception is links that allow only one target, [bitemporal.py](apps/brain/brain/resolve/bitemporal.py)). It goes only when its source is withdrawn, a person corrects it, or somebody writes a one-time clean-up by hand (such as [139](apps/brain/brain/sql/139_false_disagreements.sql)). Under today's rules about 109 of 348 stored loops would not be written ([#2857](https://github.com/u2giants/theoracle/issues/2857)), yet they stay open, as do 281 questions for staff that came from loops. Proven in the code and by count for these findings. (Chat "Task 8: name linking after the release (#768)", December 30.)
 
 **31. It decides once, at first sight, for the whole company, and does not look again. Proven.**
 The first decision about a spelling becomes the rule for every later message ([resolve.py](apps/brain/brain/resolve/resolve.py), rules 1 and 2). A bare first name went to the first person found with it, and then followed that person everywhere, also in a message that names someone else with that first name in full. The count of December 26 found 183 such first names with 98,949 mentions in the wrong place, and 101 things that stand in the map twice. What Oracle learns later changes nothing by itself: the count ([repair.py](apps/brain/brain/resolve/repair.py)) and the repair are started by hand, a few names at a time. So the map does not get more right as it reads more; an early mistake grows with it. *(Task 7, December 30, 2026)*
