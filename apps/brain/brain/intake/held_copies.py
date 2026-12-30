@@ -30,7 +30,7 @@ from brain.db import INTAKE_BACKFILL_LANE
 from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages
 from brain.intake.clean import capture_body
 from brain.intake.graph_mail import TEXT_BODY, _excluded_folder_ids
-from brain.intake.mail_copies import _invalidate_item_sources, same_text
+from brain.intake.mail_copies import _invalidate_item_sources, other_document, same_text
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import (
     lock_intake_source_changes,
@@ -227,9 +227,13 @@ def _differences(
                 found.add(f"full:copies_{compare(first_full, full)}")
             elif _sites(first_full) != _sites(full):
                 found.add("links_other_site")
+            if other_document(first_full, full):
+                found.add("links_other_document")
         # Each recipient has their own link address, but on the same site.
         whole = str((m.get("body") or {}).get("content") or "")
         for ours, theirs in ((stored, own), (history or "", whole)):
+            if other_document(ours, theirs):
+                found.add("links_other_document")
             if compare(ours, theirs) == "links":
                 links = True
                 if _sites(ours) != _sites(theirs):

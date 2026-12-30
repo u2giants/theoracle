@@ -62,6 +62,59 @@ def test_only_a_link_address_may_differ(a: str, b: str, same: bool) -> None:
     assert mail_copies.same_text(a, b) is mail_copies.same_text(b, a) is same
 
 
+REMOVED = mail_copies.PASSWORD_REMOVED
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "other"),
+    [
+        # Only the recipient's own part differs.
+        ("https://t1.co/ls/click?upn=a1", "https://t2.co/ls/click?upn=b2", False),
+        ("https://x.co/unsubscribe/a1", "https://x.co/unsubscribe/b2", False),
+        ("https://x.co/invoice/12?token=a", "https://x.co/invoice/12?token=b", False),
+        (
+            "https://n1.safe.co/?url=https%3A%2F%2Fx.co%2Finvoice%2F12&data=a",
+            "https://n2.safe.co/?url=https%3A%2F%2Fx.co%2Finvoice%2F12&data=b",
+            False,
+        ),
+        ("see https://x.co/invoice/12.", "see https://x.co/invoice/12", False),
+        # Another invoice, payment page or document.
+        ("https://x.co/invoice/12", "https://x.co/invoice/13", True),
+        ("https://x.co/view?invoice_id=12&u=a", "https://x.co/view?invoice_id=13&u=a", True),
+        ("https://x.co/pay/a1", "https://x.co/pay/b2", True),
+        ("https://x.co/docs/a1/edit", "https://x.co/docs/b2/edit", True),
+        (
+            "https://n.safe.co/?url=https%3A%2F%2Fx.co%2Finvoice%2F12",
+            "https://n.safe.co/?url=https%3A%2F%2Fx.co%2Finvoice%2F13",
+            True,
+        ),
+        # A removed password does not hide it.
+        (f"{REMOVED} https://x.co/pay/1", "Blue42x https://x.co/pay/2", True),
+        ("https://x.co/pay/1", "none", False),
+        ("http://[bad/pay/1", "http://[bad/pay/2", False),
+    ],
+)
+def test_a_link_to_another_document_is_told_from_a_tracking_link(
+    a: str, b: str, other: bool
+) -> None:
+    assert mail_copies.other_document(a, b) is mail_copies.other_document(b, a) is other
+
+
+def test_an_email_whose_copies_open_different_invoices_stays_held(
+    db: Any, boxes: dict[str, Any]
+) -> None:
+    item = _held(db, "bill", ["a", "billed"])
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = jsonb_set(raw, '{uniqueBody,content}', "
+        "'\"zebra <https://t1.co/invoice/1>\"') WHERE id = %s",
+        (item,),
+    )
+    db.commit()
+    _run(act=True, ids=[item])
+    assert "links_other_document" in _saved(db)["held"][item]
+    assert _still_held(db) == {item}
+
+
 def _copy(db: Any, name: str, box: str, text: str, history: str | None = None) -> str:
     raw: dict[str, Any] = {"id": f"{name}-{box}", "uniqueBody": {"content": text}}
     if history is not None:
@@ -159,6 +212,8 @@ def boxes(
         if "box-hook@" in path and world.get("hook"):
             world["hook"]()
         text = "zebra <https://t9.co/z>" if "othersite" in path else "zebra <https://t1.co/z>"
+        if "billed" in path:
+            text = "zebra <https://t1.co/invoice/2>"
         if "words" in path:
             text = "zebra changed <https://t1.co/z>"
         full = "zebra other" if "longer" in path else "zebra <https://t1.co/z> history"
