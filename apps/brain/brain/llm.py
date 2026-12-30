@@ -1435,6 +1435,9 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     )
     fb_payload = dict(payload, model=fb)
     fb_payload.pop("_anthropic_effort", None)
+    if isinstance(hosts := fb_payload.get("provider"), dict) and "quantizations" in hosts:
+        # It names the first model's tested copies; the backup may have none of that kind.
+        fb_payload["provider"] = {k: v for k, v in hosts.items() if k != "quantizations"}
     if stage == "workflow_vision":
         fb_payload.pop("reasoning", None)
         fb_payload.pop("provider", None)

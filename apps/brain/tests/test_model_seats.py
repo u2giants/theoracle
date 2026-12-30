@@ -515,3 +515,55 @@ def test_frontier_sends_its_own_stage(monkeypatch: pytest.MonkeyPatch) -> None:
         ("test/resolve", "resolve"),
         ("test/reports", "reports"),
     ]
+
+
+def test_matching_names_has_its_own_seat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Matching asks its own model; an empty seat uses the describing model (Q208)."""
+    from brain import llm
+    from brain import seats as seats_mod
+    from brain.resolve import resolve as resolve_mod
+
+    deepseek = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+    page = {"resolve": "meta-direct/muse-ember-1.1"}
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def record(payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        sent.append((kwargs["stage"], payload))
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    monkeypatch.setattr(seats_mod, "_effective_seats", lambda _s: dict(page))
+    monkeypatch.setattr(llm, "post_chat_with_rescue", record)
+    frontier = resolve_mod._Frontier(get_settings())
+    frontier.judge("x")
+    page["resolve_match"] = deepseek
+    frontier.judge("x")
+    frontier.ask("x")
+
+    assert [(stage, payload["model"]) for stage, payload in sent] == [
+        ("resolve_match", "meta-direct/muse-ember-1.1"),
+        ("resolve_match", deepseek),
+        ("resolve", "meta-direct/muse-ember-1.1"),
+    ]
+    assert "provider" not in sent[0][1]
+    assert sent[1][1]["provider"] == {"quantizations": ["fp8"]}
+    assert sent[1][1]["reasoning"] == {"effort": "low"}
+    assert "provider" not in sent[2][1]
+
+    monkeypatch.setattr(seats_mod, "_shared_ai_seats", lambda _s: {})
+    monkeypatch.setattr(llm, "has_provider_key", lambda _m, _s: True)
+    assert (
+        seats_mod.stage_fallback_model(get_settings(), "resolve_match", primary_model=deepseek)
+        == "meta-direct/muse-ember-1.1"
+    )
+
+
+def test_empty_matching_seat_follows_resolve_on_the_shared_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import seats as seats_mod
+
+    monkeypatch.setattr(seats_mod, "screen_only", lambda _s: True)
+    seats = {"resolve": "shared/describe"}
+    assert seats_mod._resolve_stage(get_settings(), "resolve_match", seats) == ("shared/describe", "page")
+    seats["resolve_match"] = "shared/match"
+    assert seats_mod._resolve_stage(get_settings(), "resolve_match", seats) == ("shared/match", "page")

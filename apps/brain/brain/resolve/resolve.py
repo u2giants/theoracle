@@ -134,7 +134,7 @@ MAX_TOKENS = 4000
 # Community reports (L0/L1/L2) are the longest frontier outputs; the company
 # report with its Top-10 section ran past 4,000 tokens on most stage-6
 # candidates (#347), so the reports seat gets its own budget.
-STAGE_MAX_TOKENS: dict[str, int] = {"reports": 12000}
+STAGE_MAX_TOKENS: dict[str, int] = {"reports": 12000, "resolve_match": 16000}
 ASK_ATTEMPTS = 3
 
 _INITIALS = re.compile(r"^(?:[A-Za-z]\.\s*){1,3}$|^[A-Z]{1,3}$")
@@ -207,8 +207,17 @@ def _post_chat(
     """POST one frontier chat-completions request in JSON mode."""
     if settings.brain_frontier_model is None:
         raise ResolveError("no model is set for this stage on POP Admin AI Settings")
+    stage = _FRONTIER_STAGE.get()
+    options: dict[str, Any] = {}
+    if stage == "resolve_match" and "deepseek" in settings.brain_frontier_model.lower():
+        # Hosts that run a 4-bit copy matched worse than Ember in the test; the
+        # 8-bit ones matched better (evals/bakeoffs/2026-12-30-ember-deepseek-1214.md).
+        options = {
+            "reasoning": {"effort": "low"},
+            "extra": {"provider": {"quantizations": ["fp8"]}},
+        }
     return stage_chat(
-        _FRONTIER_STAGE.get(),
+        stage,
         messages,
         settings,
         model=settings.brain_frontier_model,
@@ -217,6 +226,7 @@ def _post_chat(
         timeout=120.0,
         error_cls=ResolveError,
         label="frontier resolve",
+        **options,
     )
 
 
@@ -313,12 +323,16 @@ class _Frontier:
         with self._lock:
             return max(cap - self.usage.get("frontier_calls", 0), 0)
 
-    def ask(self, prompt: str) -> dict[str, Any]:
+    def judge(self, prompt: str) -> dict[str, Any]:
+        """One "same name?" answer, from the model chosen for matching names."""
+        return self.ask(prompt, stage="resolve_match")
+
+    def ask(self, prompt: str, *, stage: str | None = None) -> dict[str, Any]:
         """One JSON answer, retrying transient provider failures."""
         last_error: Exception | None = None
         for attempt in range(ASK_ATTEMPTS):
             try:
-                return self._ask_once(prompt)
+                return self._ask_once(prompt, stage or self.stage)
             except FrontierCapReached:
                 raise
             except (ResolveError, httpx.HTTPError) as exc:
@@ -335,7 +349,7 @@ class _Frontier:
                     time.sleep(0.5 * (2**attempt) * (0.5 + random.random() / 2))
         raise last_error if last_error is not None else ResolveError("no attempt")
 
-    def _ask_once(self, prompt: str) -> dict[str, Any]:
+    def _ask_once(self, prompt: str, stage: str) -> dict[str, Any]:
         cap = self.settings.brain_max_frontier_calls_per_job
         if cap is None:
             cap = DEFAULT_MAX_FRONTIER_CALLS
@@ -347,11 +361,15 @@ class _Frontier:
                     "rerun the resolve job to continue (resolved mentions are skipped)"
                 )
             self.usage["frontier_calls"] = used + 1
-        token = _FRONTIER_STAGE.set(self.stage)
-        try:
-            body = _post_chat(
-                [{"role": "user", "content": prompt}], self.settings, self.max_tokens
+        settings, max_tokens = self.settings, self.max_tokens
+        if stage != self.stage:
+            settings = settings.model_copy(
+                update={"brain_frontier_model": stage_model(settings, stage)}
             )
+            max_tokens = STAGE_MAX_TOKENS.get(stage, MAX_TOKENS)
+        token = _FRONTIER_STAGE.set(stage)
+        try:
+            body = _post_chat([{"role": "user", "content": prompt}], settings, max_tokens)
         finally:
             _FRONTIER_STAGE.reset(token)
         tokens = (body.get("usage") or {}).get("total_tokens")
@@ -1159,7 +1177,7 @@ def _judge(
     fresh = [item for item in candidates if item.id not in past][:JUDGE_MAX_CANDIDATES]
     if not fresh:
         return None
-    verdict = frontier.ask(build_judge_prompt(conn, mention, fresh))
+    verdict = frontier.judge(build_judge_prompt(conn, mention, fresh))
     same_as = verdict.get("same_as")
     reason = str(verdict.get("reason") or "")
     try:
@@ -2486,7 +2504,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                                         leader,
                                         followers,
                                         fresh,
-                                        frontier.ask(prompt),
+                                        frontier.judge(prompt),
                                     )
                                 )
                             except FrontierCapReached as exc:
@@ -2501,7 +2519,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                                         item,
                                         pool.submit(
                                             contextvars.copy_context().run,
-                                            frontier.ask,
+                                            frontier.judge,
                                             item[3],
                                         ),
                                     )
