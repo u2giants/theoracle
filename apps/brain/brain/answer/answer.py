@@ -6732,8 +6732,10 @@ def _answer_question_inner(
         )
         result = _say_search_cut(_state_offered_numbers(text, turns, result, cfg, counters))
         # Last, so the checks above compared the words the model wrote (shared-db#8064).
-        result["answer_md"] = say_in_pop_words(result["answer_md"])
-        result["unknowns"] = [say_in_pop_words(item) for item in result["unknowns"]]
+        if "answer_md" in result:
+            result["answer_md"] = say_in_pop_words(result["answer_md"])
+        if "unknowns" in result:
+            result["unknowns"] = [say_in_pop_words(item) for item in result["unknowns"]]
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)
