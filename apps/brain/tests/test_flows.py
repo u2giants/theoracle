@@ -725,12 +725,17 @@ def test_one_shared_sentence_does_not_make_two_steps_one() -> None:
     other = draft("Rejected delivery", "The whole process is repeated")
     assert left(words, again) == (0, ["old", "new"])
     assert left(words, other) == (1, ["old"])
+    for given in ("", "Finished carton"):
+        approved = {"input": given, "output": "Carton approved"}
+        assert left(approved, draft(given, "Carton rejected")) == (1, ["old"])
+        assert left(approved, draft(given, "Carton approved")) == (0, ["old", "new"])
     # Chinese has no spaces, and some steps hold only short words.
     chinese = {"input": "成品纸箱两箱", "output": "一箱留底,一箱寄出"}
     assert left(chinese, draft("两箱成品纸箱", "留底一箱,寄出一箱")) == (0, ["old", "new"])
     assert left(chinese, draft("客户退货", "重新检验全部货物")) == (1, ["old"])
     short = {"input": "QC box", "output": "2 pcs out"}
     assert left(short, draft("QC box", "2 pcs out")) == (0, ["old", "new"])
+    assert left({"output": "Pay VAT"}, draft("", "Pay VAT")) == (0, ["old", "new"])
     # A stored step that lost its words takes them from the source that quotes it.
     assert left({}, other) == (0, ["new", "old"])
 

@@ -668,6 +668,15 @@ def _plain_quotes(
 
 def _likeness(row: dict[str, Any], draft: FlowStepDraft) -> float:
     """How much of what two steps take in, give out and decide is the same, 0 to 1."""
+    # Shared wording can outweigh opposite outcomes, even with the same input.
+    def outcomes(text: str) -> set[str]:
+        return set(re.findall(r"\b(?:approved|rejected)\b", text.casefold()))
+
+    for name in STEP_WORDS[:3]:
+        old = outcomes(row.get(name) or "")
+        new = outcomes(getattr(draft, name) or "")
+        if old and new and old.isdisjoint(new):
+            return 0.0
     one, two = (
         _word_parts(" ".join(str(v or "") for v in values).casefold())
         for values in (
