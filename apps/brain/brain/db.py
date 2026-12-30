@@ -197,9 +197,13 @@ class _SharedPool(ConnectionPool):
             _mark_cut(_job_mark.get())
             raise Stopping("the brain is stopping")
         with super().connection(timeout) as conn:
-            _held.depth = depth + 1
             with _job_conns_lock:
+                # Shutdown may have started while we waited for a connection.
+                if stopping():
+                    _mark_cut(_job_mark.get())
+                    raise Stopping("the brain is stopping")
                 _job_conns[conn] = _job_mark.get()
+            _held.depth = depth + 1
             try:
                 yield conn
             finally:

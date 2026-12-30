@@ -1596,7 +1596,7 @@ def _context_l0_lines(
         lines.append(f"FUNCTION: {function_name}")
     lines.append("ENTITIES:")
     for member in members:
-        source_id = _member_source((quotes_by_entity or {}).get(member["id"], ()))
+        source_id = _member_source(member, (quotes_by_entity or {}).get(member["id"], ()))
         cited = f" (source_ids: {source_id})" if source_id else ""
         lines.append(
             f"- [{member['type']}] {member['name']}: "
@@ -2293,6 +2293,13 @@ def _store(
         ),
     ).fetchone()
     community_id = str(row[0])
+    if row_id is not None:
+        # Only translations supplied by this write still describe the report.
+        conn.execute(
+            "DELETE FROM cmap.translation WHERE kind = 'community' AND ref_id = %s "
+            "AND lang = 'zh-CN' AND field IN ('title', 'summary')",
+            (community_id,),
+        )
     translations = [
         ("title", "en", canonical["title"]),
         ("summary", "en", canonical["summary"]),
@@ -2788,17 +2795,31 @@ def _shown_quote_sources(
 ) -> set[str]:
     """The documents a topic's prompt shows, picked as ``_context_l0_lines`` does."""
     rows = [q for eid in cluster["member_ids"] for q in quotes_by_entity.get(eid, ())]
-    beside = {_member_source(quotes_by_entity.get(eid, ())) for eid in cluster["member_ids"]}
+    beside = {
+        _member_source(member, quotes_by_entity.get(member["id"], ()))
+        for member in cluster["members"]
+    }
     return {item["source_id"] for item in _pick_quotes_from_rows(rows)} | (beside - {None})
 
 
-def _member_source(rows: Sequence[tuple[Any, ...]]) -> str | None:
+def _member_source(
+    member: dict[str, Any], rows: Sequence[tuple[Any, ...]]
+) -> str | None:
     """One document that mentions this entity, for its line in the prompt (#2448).
 
     A topic's few quotes rarely reach the documents a description was written
-    from, so the writer cited whatever it was shown.
+    from, so the writer cited whatever it was shown. A document that states the
+    description comes first (#2465); most have none, and an entity without any
+    document would make the writer borrow another one's again.
     """
-    picked = _pick_quotes_from_rows(rows)
+    def plain(text: Any) -> str:
+        return " ".join(str(text or "").casefold().split()).removesuffix(".")
+
+    said = plain(member["description"])
+    name = plain(member["name"])
+    stated = {said, f"{name}: {said}", f"{name} {said}"}
+    own = [row for row in rows if said and plain(row[0]) in stated]
+    picked = _pick_quotes_from_rows(own or rows)
     return picked[0]["source_id"] if picked else None
 
 
@@ -3013,6 +3034,16 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
         parsed["read_record"] = row[11]
         out.append(parsed)
     return out
+
+
+def _stored_topics(conn: psycopg.Connection, topic_ids: list[str]) -> dict[str, dict[str, Any]]:
+    rows = conn.execute(
+        f"SELECT {_ROW_COLUMNS} FROM cmap.community "
+        "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
+        "AND source_ids IS NOT NULL",
+        (topic_ids,),
+    ).fetchall()
+    return {str(row[0]): _parse_row(row) for row in rows}
 
 
 def _stored_row(conn: psycopg.Connection, row_id: str) -> dict[str, Any] | None:
@@ -3737,15 +3768,16 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cluster["row_id"] = previous["row_id"]
                 # Never carry text forward without all its original sources.
                 prior_sources = previous["source_ids"]
-                covered = prior_sources is not None and prior_sources.issubset(
-                    cluster["source_ids"]
+                covered = (
+                    not previous["rewrite"]
+                    and prior_sources is not None
+                    and prior_sources.issubset(cluster["source_ids"])
                 )
                 cluster["title_override"] = (
                     (previous["title"] or None) if covered else None
                 )
                 cluster["reuse"] = (
                     covered
-                    and not previous["rewrite"]
                     and not previous["incomplete"]
                     and bool(previous["title"])
                     and previous["content_hash"] == cluster["content_hash"]
@@ -4145,35 +4177,45 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # Level 1: one report per function; the row id IS the function's id,
         # so it is stable for ever and references survive regeneration.
         function_groups: dict[str, list[dict[str, Any]]] = {}
-        _wait_for_held(conn, [c["row_id"] for c in clusters if c["row_id"]])
+        topic_ids = [c["row_id"] for c in clusters if c["row_id"]]
+        _wait_for_held(conn, topic_ids)
         before_step()
-        shown = _with_text(conn, [c["row_id"] for c in clusters if c["row_id"]])
+        # A released topic can have fewer lines and cite a replacement copy
+        # created after the build took its source snapshot.
+        topics = _stored_topics(conn, topic_ids)
+        new_sources = {
+            sid for topic in topics.values() for sid in topic["source_ids"]
+        } - tracked_sources
+        if new_sources:
+            source_rows = conn.execute(
+                "SELECT s.id, s.map_eligible FROM cmap.source s "
+                f"WHERE s.id = ANY(%s::uuid[]) AND {TRACKED_SOURCE_SQL}",
+                (sorted(new_sources),),
+            ).fetchall()
+            tracked_sources.update(str(row[0]) for row in source_rows)
+            valid_sources.update(str(row[0]) for row in source_rows if row[1])
         for cluster in clusters:
             cluster["stale"] = False
-            if cluster["row_id"] not in shown:
-                # No text, or blanked since it was read: never a parent input.
+            topic = topics.get(cluster["row_id"])
+            if (
+                topic is None
+                or not topic["source_ids"] <= tracked_sources | topic["cleared"]
+            ):
                 cluster["summary"] = None
                 cluster["kept"] = False
-            elif (
-                cluster["summary"] is None
-                and cluster["selected"]
-                and cluster["stored"]
-                and cluster["previous"]["source_ids"]
-                <= tracked_sources | cluster["previous"]["cleared"]
-            ):
-                # Not rewritten this run: its stored text still rests only on
-                # live sources, so parents may use it until it is rewritten.
-                previous = cluster["previous"]
-                cluster["summary"] = _summary_of(previous)
-                cluster["stale"] = cluster["kept"] = True
-                cluster["cleared"] = previous["cleared"]
+            elif cluster["summary"] is not None or cluster["selected"]:
+                cluster["stale"] = cluster["summary"] is None or bool(topic["rewrite"])
+                cluster["summary"] = _summary_of(topic)
+                cluster["kept"] = True
+                cluster["cleared"] = topic["cleared"]
                 cluster["source_ids"] = sorted(
-                    set(cluster["source_ids"]) | previous["source_ids"]
+                    set(cluster["source_ids"]) | topic["source_ids"]
                 )
-                conn.execute(
-                    "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
-                    (graph_version, cluster["row_id"]),
-                )
+                if cluster["stale"]:
+                    conn.execute(
+                        "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
+                        (graph_version, cluster["row_id"]),
+                    )
             if cluster["function_id"] is not None:
                 function_groups.setdefault(cluster["function_id"], []).append(cluster)
         conn.commit()  # no row lock is held across the next model calls
@@ -4238,7 +4280,6 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             stats["communities_l1"] += not retried
             # A withdrawal during the call rejects the report. One more try,
             # without what was withdrawn; never one a later report needs.
-            again = not retried and frontier.calls_left() > len(pending) + 1
             asked = set(seen_questions)
             if (
                 existing
@@ -4266,7 +4307,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 level1_rows[function_id] = function_id
                 if not commit_report(l1_source_ids, row_id=function_id, cleared=cleared):
-                    if again:
+                    if not retried and frontier.calls_left() > len(pending) + 1:
                         pending.insert(0, (function_id, True))
                         continue
                     compose_fallbacks(conn)
@@ -4336,7 +4377,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             partial_function |= not complete
             report["handoffs"] = function_handoffs
             if not hold_inputs(l1_source_ids, row_id=function_id, cleared=cleared):
-                if again:
+                if not retried and frontier.calls_left() > len(pending) + 1:
                     pending.insert(0, (function_id, True))
                     continue
                 compose_fallbacks(conn)
@@ -4384,7 +4425,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             )
             if not commit_report(l1_source_ids, cleared=cleared):
                 seen_questions.intersection_update(asked)  # rolled back with it
-                if again:
+                if not retried and frontier.calls_left() > len(pending) + 1:
                     pending.insert(0, (function_id, True))
                     continue
                 compose_fallbacks(conn)
@@ -4430,6 +4471,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 ):
                     partial_function = True
                     continue
+                partial_function |= stored["incomplete"]
                 company_cleared |= stored["cleared"]
                 input_sources.update(stored["source_ids"] or ())
                 input_rows.append(summary["row_id"])
@@ -4452,13 +4494,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 # Topics too may have been blanked while departments were written.
                 topic_ids = [c["row_id"] for c in clusters if c["summary"] is not None]
-                rows = conn.execute(
-                    f"SELECT {_ROW_COLUMNS} FROM cmap.community "
-                    "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
-                    "AND source_ids IS NOT NULL",
-                    (topic_ids,),
-                ).fetchall()
-                topics = {str(row[0]): _parse_row(row) for row in rows}
+                topics = _stored_topics(conn, topic_ids)
                 company_inputs = []
                 for topic_id in topic_ids:
                     topic = topics.get(topic_id)
@@ -4723,7 +4759,8 @@ def prune_old_versions(
     Runs only after a successful build. ``selected`` is every report this
     build chose (new or reused). A report left at the current version number
     that this build did not choose (two builds of one projection) is first
-    moved back one version, so "current" stays exactly this build's choice.
+    moved back one version, except for active department reports with text
+    kept visible by _show_parents.
     Reports older than the newest ``KEEP_VERSIONS`` versions are deleted
     unless a recommendation or a review flag still points at them, or it is the
     newest text a department or the company has (#1921). A withdrawal and the
@@ -4731,7 +4768,9 @@ def prune_old_versions(
     """
     conn.execute(
         "UPDATE cmap.community SET graph_version = %s "
-        "WHERE graph_version >= %s AND NOT (id = ANY(%s::uuid[]))",
+        "WHERE graph_version >= %s AND NOT (id = ANY(%s::uuid[])) "
+        "AND NOT (level = 1 AND report_md IS NOT NULL "
+        "AND id IN (SELECT id FROM cmap.function WHERE active))",
         (graph_version - 1, graph_version, selected),
     )
     # A topic this build did not choose is never rewritten, so text still
