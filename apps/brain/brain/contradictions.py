@@ -24,8 +24,9 @@ each pair on the frontier seat (``prompts/contradiction_compare.md``, stage
 
 A PRECEDES cycle (entity-level, current relations only) is flagged as a
 ``precedes_cycle`` contradiction without a model call; one of more than
-``MAX_CYCLE_STEPS`` steps is only counted in the job's stats. An interview answer
-that contradicts a document runs the same classifier immediately (the
+``MAX_CYCLE_STEPS`` steps, or one read out of a single sentence, is only counted
+in the job's stats. An interview answer that contradicts a document runs the
+same classifier immediately (the
 relations stage queues a scoped scan when the source is an interview answer).
 """
 
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from collections import deque
 from pathlib import Path
@@ -41,6 +43,12 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
+from brain.contradiction_pairs import (
+    CONFLICT_REL_TYPES,
+    STATEMENT_ENTITY_TYPES,
+    ScanFile,
+    pair_key,
+)
 from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
@@ -91,11 +99,11 @@ _CLASS_TO_KIND = {
 MAX_CYCLE_STEPS = 3
 CONFLICT_KINDS = (KIND_TRUE, KIND_POLICY_PRACTICE, KIND_CYCLE)
 
-CONFLICT_REL_TYPES = frozenset({"OWNS", "RESPONSIBLE_FOR", "PRECEDES", "APPROVES"})
-STATEMENT_ENTITY_TYPES = frozenset({"Rule", "Metric"})
+# An order between a step and one of these says who has the work next, not what
+# happens first, and makes two moments of its work one point (#2857).
+NOT_A_STEP = frozenset({"Role", "Department", "System", "Person", "Customer", "Licensor"})
 
 MAX_TOKENS = 2000
-MAX_PAIRS_PER_GROUP = 12
 MAX_DISAGREEMENTS = 10
 # Passages whose relations one statement reads. The whole map in one statement
 # no longer finishes within the 2-minute limit (#520).
@@ -253,7 +261,7 @@ def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str,
         f"WHERE {where} AND r.status = 'current' AND r.valid_to IS NULL "
         f"AND r.retracted_at IS NULL AND {SOURCE_OPEN} "
         "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-        # What candidate_pairs groups by; the rest of the map is in no pair.
+        # What ScanFile groups by; the rest of the map is in no pair.
         "AND (r.rel_type = ANY(%s) OR r.stance IN ('policy', 'practice') "
         "  OR fm.entity_type = ANY(%s) OR tm.entity_type = ANY(%s))",
         (
@@ -283,17 +291,16 @@ def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str,
     ]
 
 
-def _load_relations(conn: Any, source_id: str | None = None) -> list[dict[str, Any]]:
-    """The relations to compare, oldest source first, read in short statements.
+def _load_relations(conn: Any, scan: ScanFile, source_id: str | None = None) -> None:
+    """Put the relations to compare into ``scan``, read in short statements.
 
     For one source: its own, those on the same names, and every step order.
-    ``candidate_pairs`` finds the same pairs in them as in the whole map.
+    ``scan`` finds the same pairs in them as in the whole map.
     """
-    found: dict[str, dict[str, Any]] = {}
 
     def read(where: str, *params: Any) -> list[dict[str, Any]]:
         rows = _relations(conn, where, params)
-        found.update((rel["id"], rel) for rel in rows)
+        scan.add(rows)
         return rows
 
     if source_id is None:
@@ -308,28 +315,27 @@ def _load_relations(conn: Any, source_id: str | None = None) -> list[dict[str, A
         ]:
             read("r.chunk_id = ANY(%s::uuid[])", chunks)
             last = chunks[-1]
-    else:
-        statements: set[str] = set()
-        partners: dict[str, set[str]] = {}
-        for rel in read(
-            "r.chunk_id IN (SELECT id FROM cmap.chunk WHERE source_id = %s::uuid)", source_id
-        ):
-            for side in ("from", "to"):
-                if rel[f"{side}_type"] in STATEMENT_ENTITY_TYPES:
-                    statements.add(rel[f"{side}_entity"])
-            if rel["rel_type"] in CONFLICT_REL_TYPES or rel["stance"] in ("policy", "practice"):
-                partners.setdefault(rel["from_entity"], set()).add(rel["to_entity"])
-        for entity_id in sorted(statements):
-            read("fm.entity_id = %s::uuid", entity_id)
-            read("tm.entity_id = %s::uuid", entity_id)
-        for entity_id, targets in sorted(partners.items()):
-            read(
-                "fm.entity_id = %s::uuid AND tm.entity_id = ANY(%s::uuid[])",
-                entity_id,
-                sorted(targets),
-            )
-        read("r.rel_type = 'PRECEDES'")
-    return sorted(found.values(), key=lambda rel: (rel["source_created_at"], rel["id"]))
+        return
+    statements: set[str] = set()
+    partners: dict[str, set[str]] = {}
+    for rel in read(
+        "r.chunk_id IN (SELECT id FROM cmap.chunk WHERE source_id = %s::uuid)", source_id
+    ):
+        for side in ("from", "to"):
+            if rel[f"{side}_type"] in STATEMENT_ENTITY_TYPES:
+                statements.add(rel[f"{side}_entity"])
+        if rel["rel_type"] in CONFLICT_REL_TYPES or rel["stance"] in ("policy", "practice"):
+            partners.setdefault(rel["from_entity"], set()).add(rel["to_entity"])
+    for entity_id in sorted(statements):
+        read("fm.entity_id = %s::uuid", entity_id)
+        read("tm.entity_id = %s::uuid", entity_id)
+    for entity_id, targets in sorted(partners.items()):
+        read(
+            "fm.entity_id = %s::uuid AND tm.entity_id = ANY(%s::uuid[])",
+            entity_id,
+            sorted(targets),
+        )
+    read("r.rel_type = 'PRECEDES'")
 
 
 def _with_words(
@@ -351,82 +357,13 @@ def _with_words(
     return {**rel_a, **words[rel_a["id"]]}, {**rel_b, **words[rel_b["id"]]}
 
 
-def _pair_key(rel_a: dict[str, Any], rel_b: dict[str, Any]) -> tuple[str, str]:
-    return tuple(sorted((rel_a["id"], rel_b["id"])))  # type: ignore[return-value]
-
-
-def candidate_pairs(
-    relations: list[dict[str, Any]],
-    source_id: str | None = None,
-    seen_pairs: set[tuple[str, str]] | None = None,
-) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
-    """Cross-source conflict-prone pairs, deduped, with the group that found them.
-
-    Groups: same (from, to, rel_type) of kind OWNS/RESPONSIBLE_FOR/PRECEDES/
-    APPROVES; statements about the same Rule/Metric entity; policy-vs-practice
-    stance pairs on the same (from, to). A scoped run keeps only pairs that
-    touch ``source_id``. Already-classified pairs in ``seen_pairs`` are skipped
-    before counting against ``MAX_PAIRS_PER_GROUP``.
-    """
-    groups: list[tuple[str, list[dict[str, Any]]]] = []
-    by_triple: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    by_entity: dict[str, list[dict[str, Any]]] = {}
-    by_pair: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
-    for rel in relations:
-        if rel["rel_type"] in CONFLICT_REL_TYPES:
-            key = (rel["from_entity"], rel["to_entity"], rel["rel_type"])
-            by_triple.setdefault(key, []).append(rel)
-        for entity_id, entity_type in (
-            (rel["from_entity"], rel["from_type"]),
-            (rel["to_entity"], rel["to_type"]),
-        ):
-            if entity_type in STATEMENT_ENTITY_TYPES:
-                by_entity.setdefault(entity_id, []).append(rel)
-        pair = (rel["from_entity"], rel["to_entity"])
-        stances = by_pair.setdefault(pair, {"policy": [], "practice": []})
-        if rel["stance"] in stances:
-            stances[rel["stance"]].append(rel)
-    for members in by_triple.values():
-        groups.append(("pair", members))
-    for members in by_entity.values():
-        groups.append(("statement", members))
-    for stances in by_pair.values():
-        if stances["policy"] and stances["practice"]:
-            groups.append(("stance", stances["policy"] + stances["practice"]))
-
-    pairs: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any], str]] = {}
-    for group_kind, members in groups:
-        picked = 0
-        for index, rel_a in enumerate(members):
-            for rel_b in members[index + 1 :]:
-                if rel_a["source_id"] == rel_b["source_id"]:
-                    continue
-                if source_id is not None and source_id not in (
-                    rel_a["source_id"],
-                    rel_b["source_id"],
-                ):
-                    continue
-                key = _pair_key(rel_a, rel_b)
-                if key in pairs or (seen_pairs is not None and key in seen_pairs):
-                    continue
-                pairs[key] = (rel_a, rel_b, group_kind)
-                picked += 1
-                if picked >= MAX_PAIRS_PER_GROUP:
-                    break
-            if picked >= MAX_PAIRS_PER_GROUP:
-                break
-    return sorted(pairs.values(), key=lambda item: _pair_key(item[0], item[1]))
-
-
-def _load_seen_pairs(conn: Any) -> set[tuple[str, str]]:
-    """Canonical ``(min_id, max_id)`` keys already stored in ``cmap.contradiction``."""
-    rows = conn.execute(
-        "SELECT relation_a::text, relation_b::text FROM cmap.contradiction"
-    ).fetchall()
-    return {
-        tuple(sorted((str(row[0]), str(row[1]))))  # type: ignore[misc]
-        for row in rows
-    }
+def _load_seen_pairs(conn: Any, scan: ScanFile) -> None:
+    """Tell ``scan`` the pairs already stored in ``cmap.contradiction``, in parts."""
+    with conn.cursor(name="seen_pairs") as rows:
+        rows.itersize = 20_000
+        rows.execute("SELECT relation_a::text, relation_b::text FROM cmap.contradiction")
+        scan.add_seen(rows)
+    conn.commit()
 
 
 def _already_seen(conn: Any, rel_a_id: str, rel_b_id: str) -> bool:
@@ -456,7 +393,9 @@ def precedes_cycles(relations: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     edges: dict[str, dict[str, dict[str, Any]]] = {}
     for rel in relations:
-        if rel["rel_type"] != "PRECEDES":
+        if rel["rel_type"] != "PRECEDES" or not NOT_A_STEP.isdisjoint(
+            (rel.get("from_type"), rel.get("to_type"))
+        ):
             continue
         outgoing = edges.setdefault(rel["from_entity"], {})
         target = rel["to_entity"]
@@ -488,6 +427,14 @@ def precedes_cycles(relations: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         visited.add(nxt)
                         queue.append((nxt, path + [nxt], edge_ids + [rel["id"]]))
     return cycles
+
+
+def _one_sentence(quotes: list[str]) -> bool:
+    """Whether every link of a loop rests on one sentence.
+
+    A sentence does not disagree with itself: a link is misread (#2857)."""
+    texts = [" ".join(re.findall(r"\w+", quote.lower())) for quote in quotes]
+    return len(texts) > 1 and all(text in max(texts, key=len) for text in texts)
 
 
 def _cycle_record(
@@ -657,7 +604,7 @@ def _store_verdict(
     by the canonical relation pair, then re-checks ``_already_seen`` before
     inserting. Returns ``(stored, wrote_gap)``.
     """
-    first_id, second_id = _pair_key(rel_a, rel_b)
+    first_id, second_id = pair_key(rel_a["id"], rel_b["id"])
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
         (first_id, second_id),
@@ -713,19 +660,9 @@ def run_contradictions(
     # A full scan leaves linking to the linking worker: some name is always due,
     # so it ran a second linking pass beside that one (2026-12-26). A relation
     # with an unlinked name is not read; a later scan compares it.
-    with get_pool().connection() as conn:
-        relations = _load_relations(conn, source_id)
-        seen_pairs = _load_seen_pairs(conn)
-        pending = candidate_pairs(
-            relations, source_id=source_id, seen_pairs=seen_pairs
-        )
-        conn.commit()
-    # Statements about one rule are many and seldom clash, so they come last.
-    pending.sort(key=lambda item: item[2] == "statement")
-
     asked = 0
     stats = {
-        "pairs_seen": len(pending),
+        "pairs_seen": 0,
         "left_for_next_run": 0,
         "compared": 0,
         "conflicts": 0,
@@ -733,44 +670,51 @@ def run_contradictions(
         "same_or_refinement": 0,
         "cycles": 0,
         "long_cycles": 0,
+        "misread_cycles": 0,
         "gaps": 0,
     }
-    for rel_a, rel_b, group_kind in pending:
-        if not _changed_over_time(rel_a, rel_b):
-            if asked >= MAX_MODEL_PAIRS_PER_RUN:
-                stats["left_for_next_run"] += 1
+    with ScanFile() as scan:
+        with get_pool().connection() as conn:
+            _load_relations(conn, scan, source_id)
+            _load_seen_pairs(conn, scan)
+        stats["pairs_seen"] = scan.find_pairs(source_id)
+        steps = scan.step_orders()
+        for rel_a, rel_b, group_kind in scan.pairs():
+            if not _changed_over_time(rel_a, rel_b):
+                if asked >= MAX_MODEL_PAIRS_PER_RUN:
+                    stats["left_for_next_run"] += 1
+                    continue
+                asked += 1
+            with get_pool().connection() as conn:
+                worded = _with_words(conn, rel_a, rel_b)
+            if worded is None:
                 continue
-            asked += 1
-        with get_pool().connection() as conn:
-            worded = _with_words(conn, rel_a, rel_b)
-        if worded is None:
-            continue
-        rel_a, rel_b = worded
-        classification, summary = classify_pair(rel_a, rel_b, cfg)
-        kind = _CLASS_TO_KIND[classification]
-        with get_pool().connection() as conn:
-            stored, wrote_gap = _store_verdict(conn, rel_a, rel_b, kind, summary)
-            conn.commit()
-        if not stored:
-            continue
-        if kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
-            if wrote_gap:
-                stats["gaps"] += 1
-            stats["conflicts"] += 1
-        elif kind == KIND_CHANGED:
-            stats["changed_over_time"] += 1
-        else:
-            stats["same_or_refinement"] += 1
-        stats["compared"] += 1
-        logger.info(
-            "contradiction pair %s/%s (%s): %s",
-            rel_a["id"],
-            rel_b["id"],
-            group_kind,
-            classification,
-        )
+            rel_a, rel_b = worded
+            classification, summary = classify_pair(rel_a, rel_b, cfg)
+            kind = _CLASS_TO_KIND[classification]
+            with get_pool().connection() as conn:
+                stored, wrote_gap = _store_verdict(conn, rel_a, rel_b, kind, summary)
+                conn.commit()
+            if not stored:
+                continue
+            if kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
+                if wrote_gap:
+                    stats["gaps"] += 1
+                stats["conflicts"] += 1
+            elif kind == KIND_CHANGED:
+                stats["changed_over_time"] += 1
+            else:
+                stats["same_or_refinement"] += 1
+            stats["compared"] += 1
+            logger.info(
+                "contradiction pair %s/%s (%s): %s",
+                rel_a["id"],
+                rel_b["id"],
+                group_kind,
+                classification,
+            )
 
-    found = precedes_cycles(relations)
+    found = precedes_cycles(steps)
     cycles = [cycle for cycle in found if len(cycle["entities"]) <= MAX_CYCLE_STEPS]
     stats["long_cycles"] = len(found) - len(cycles)
     with get_pool().connection() as conn:
@@ -784,10 +728,20 @@ def run_contradictions(
                 ),
             ).fetchall()
         }
-        rel_by_id = {rel["id"]: rel for rel in relations}
+        quotes = {
+            row[0]: str(row[1])
+            for row in conn.execute(
+                "SELECT id::text, quote FROM cmap.relation WHERE id = ANY(%s::uuid[])",
+                (sorted({edge for cycle in cycles for edge in cycle["edges"]}),),
+            ).fetchall()
+        }
+        rel_by_id = {rel["id"]: rel for rel in steps}
         for cycle in cycles:
             rel_a_id, rel_b_id, summary, names_label = _cycle_record(cycle, names)
             if rel_a_id not in rel_by_id or rel_b_id not in rel_by_id:
+                continue
+            if _one_sentence([quotes.get(edge, "") for edge in cycle["edges"]]):
+                stats["misread_cycles"] += 1
                 continue
             # Readers check only the first and last document (#2148), so the ones
             # between must be open to everyone.
