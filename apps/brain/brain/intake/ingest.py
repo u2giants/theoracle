@@ -786,6 +786,9 @@ def _link_version(
     """
     if old_source is None or str(old_source) == source_id:
         return
+    from brain.intake.private_reports import arrived  # noqa: PLC0415
+
+    arrived(conn, str(old_source), source_id)
     if stored_before:
         conn.execute(
             "WITH RECURSIVE history(id) AS ("
