@@ -54,7 +54,7 @@ from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
 from brain.relation_lookup import relation_ids_touching
-from brain.resolve.waiting import SOURCE_OPEN, names_are_due
+from brain.resolve.waiting import SOURCE_SHARED, names_are_due
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql, written_from_visible_sql
@@ -259,7 +259,7 @@ def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str,
         "JOIN cmap.chunk c ON c.id = r.chunk_id "
         "JOIN cmap.source s ON s.id = c.source_id "
         f"WHERE {where} AND r.status = 'current' AND r.valid_to IS NULL "
-        f"AND r.retracted_at IS NULL AND {SOURCE_OPEN} "
+        f"AND r.retracted_at IS NULL AND {SOURCE_SHARED} "
         "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
         # What ScanFile groups by; the rest of the map is in no pair.
         "AND (r.rel_type = ANY(%s) OR r.stance IN ('policy', 'practice') "
@@ -348,7 +348,7 @@ def _with_words(
             "SELECT r.id::text, r.description, r.quote, s.title FROM cmap.relation r "
             "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source s ON s.id = c.source_id "
             "WHERE r.id = ANY(%s::uuid[]) AND r.status = 'current' AND r.valid_to IS NULL "
-            f"AND r.retracted_at IS NULL AND {SOURCE_OPEN}",
+            f"AND r.retracted_at IS NULL AND {SOURCE_SHARED}",
             ([rel_a["id"], rel_b["id"]],),
         ).fetchall()
     }

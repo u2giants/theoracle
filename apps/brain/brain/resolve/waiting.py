@@ -19,11 +19,15 @@ a pull request under one number.
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
 from brain.db import get_pool
 from brain.extract.tables import noted_as_order_or_item
+from brain.intake.email_files import SKIPPED
+
+logger = logging.getLogger(__name__)
 
 # Conditions on ``cmap.mention m``; one of them holds for every unlinked mention.
 MENTION_DUE = "m.entity_id IS NULL AND m.waits_since IS NULL"
@@ -31,7 +35,13 @@ MENTION_WAITS = "m.entity_id IS NULL AND m.waits_since IS NOT NULL"
 
 # Entities are shown to all staff. Only shared sources may contribute names
 # or count toward frequency. Other mentions stay due if the source opens.
-SOURCE_OPEN = "s.retracted_at IS NULL AND s.visibility_scope = 'workspace'"
+SOURCE_SHARED = "s.retracted_at IS NULL AND s.visibility_scope = 'workspace'"
+# The names of a file its email did not allow are not matched either: one such customs
+# form took a third of the matching calls of 2026-12-29 (#520). Its mark goes when a
+# later message allows the file, whatever ``hide_refused_files`` says meanwhile.
+SOURCE_OPEN = f"{SOURCE_SHARED} AND s.read_error IS DISTINCT FROM '{SKIPPED}'"
+
+MANY_NAMES = 2000  # new names of one file worth a warning before they are matched
 
 RARE_BELOW = 3
 # A customer mentioned once still matters.
@@ -62,6 +72,23 @@ def names_are_due(conn: Any, source_id: str | None = None) -> bool:
         params,
     ).fetchone()
     return row is not None
+
+
+def warn_of_many_names(source_id: str) -> int:
+    """Log it when one source brings very many new names, before they cost calls (#520)."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT count(DISTINCT (m.entity_type, m.normalized_name)) FROM cmap.source s "
+            "JOIN cmap.chunk c ON c.source_id = s.id JOIN cmap.mention m ON m.chunk_id = c.id "
+            f"WHERE s.id = %s::uuid AND {MENTION_DUE} AND {SOURCE_OPEN} "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.entity_alias a "
+            "WHERE a.entity_type = m.entity_type AND a.normalized_name = m.normalized_name)",
+            (source_id,),
+        ).fetchone()
+    names = int(row[0]) if row is not None else 0
+    if names > MANY_NAMES:
+        logger.warning("source %s brings %d new names to match", source_id, names)
+    return names
 
 
 def rare_names_may_wait() -> bool:
