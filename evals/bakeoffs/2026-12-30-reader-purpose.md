@@ -1,5 +1,5 @@
 ---
-summary: "Telling the reader what Oracle is for removes 94% of the bare numbers that become things and loses no answer, but a quarter of the useful names go too. Not ready to build."
+summary: "Telling the reader what Oracle is for ends most bare numbers as things and loses no answer, but too many useful names go. Not ready."
 kind: proof
 status: current
 read-when: changing what the reader (flat) names, its prompt, or a rule that skips names without a fact (#3070)
