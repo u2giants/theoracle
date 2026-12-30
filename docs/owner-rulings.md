@@ -9,6 +9,18 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-30 ~12:55 PM EST — daily limit for all AI together (Q202)
+
+Albert's exact words, typed in chat:
+
+"Q202: A, but if it goes above that i don't want it to just stop and move to the next day, i want an analysis of what's going on that it wants to spend more than that."
+
+What the answer means:
+
+- **Q202, the amount.** A was: "$75 a day for everything together." It counts every AI supplier and every kind of Oracle work in one New York day.
+- **Q202, above the amount.** Holding work until the next day is not enough. Oracle must give Albert an analysis: what spent the money, how that differs from an ordinary day, why more work wants to run, and what that work would cost.
+- **Q202, not answered.** Whether extra work on old material waits while the analysis is made. New messages and staff questions were never meant to wait; the question said so.
+
 ## 2026-12-25 ~2:07 PM EST — older email files, guides, and what freelancers charge (Q151, Q155, Q157)
 
 Albert's exact words, typed in chat:
