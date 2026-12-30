@@ -217,11 +217,15 @@ def _document(url: str) -> tuple[Any, ...] | None:
     except ValueError:
         return None
     path = [unquote(part) for part in parts.path.split("/") if part]
-    named = sorted((k.lower(), v) for k, v in fields if _DOCUMENT.fullmatch(k.replace("-", "_")))
-    if any(_DOCUMENT.fullmatch(part.replace("-", "_")) for part in path):
-        return tuple(path), named
-    if named:
-        return (), named
+    document_path = any(_DOCUMENT.fullmatch(part.replace("-", "_")) for part in path)
+    # A bare id can belong to a tracker unless the path names a document.
+    named = sorted(
+        (k.lower(), v)
+        for k, v in fields
+        if _DOCUMENT.fullmatch(k.replace("-", "_")) or (document_path and k.lower() == "id")
+    )
+    if document_path or named:
+        return parts.hostname, tuple(path) if document_path else (), named
     # Only unwrap when the link itself names no document. A return_url
     # on an invoice says where to go afterwards.
     for _, value in fields:

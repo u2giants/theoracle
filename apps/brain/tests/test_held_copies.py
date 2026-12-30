@@ -71,6 +71,8 @@ REMOVED = mail_copies.PASSWORD_REMOVED
     [
         # Only the recipient's own part differs.
         ("https://t1.co/ls/click?upn=a1", "https://t2.co/ls/click?upn=b2", False),
+        ("https://t.co/click?id=12", "https://t.co/click?id=13", False),
+        ("https://X.co/invoice?id=12&token=a", "https://x.co/invoice?id=12&token=b", False),
         ("https://x.co/unsubscribe/a1", "https://x.co/unsubscribe/b2", False),
         ("https://x.co/invoice/12?token=a", "https://x.co/invoice/12?token=b", False),
         (
@@ -80,6 +82,17 @@ REMOVED = mail_copies.PASSWORD_REMOVED
         ),
         ("see https://x.co/invoice/12.", "see https://x.co/invoice/12", False),
         # Another invoice, payment page or document.
+        ("https://x.co/invoice?id=12", "https://x.co/invoice?id=13", True),
+        (
+            "https://x.co/pay/1?return_url=https://x.co/home",
+            "https://x.co/pay/2?return_url=https://x.co/home",
+            True,
+        ),
+        (
+            "https://n.safe.co/?url=https%3A%2F%2Fx.co%2Finvoice%2F12",
+            "https://n.safe.co/?url=https%3A%2F%2Fy.co%2Finvoice%2F12",
+            True,
+        ),
         ("https://x.co/invoice/12", "https://x.co/invoice/13", True),
         ("https://x.co/view?invoice_id=12&u=a", "https://x.co/view?invoice_id=13&u=a", True),
         ("https://x.co/pay/a1", "https://x.co/pay/b2", True),
