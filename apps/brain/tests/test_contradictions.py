@@ -18,6 +18,7 @@ from typing import Any
 
 import psycopg
 import pytest
+
 from brain import contradictions as cx
 from brain import llm
 from brain.api.onboarding import _open_conflicts, _questions
