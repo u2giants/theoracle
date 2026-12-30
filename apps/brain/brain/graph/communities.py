@@ -1594,10 +1594,7 @@ def _context_l0_lines(
     lines = []
     if function_name:
         lines.append(f"FUNCTION: {function_name}")
-    lines.append(
-        "ENTITIES: Cite only quotes or sourced descriptions that support the specific "
-        "finding. A mention alone is insufficient. Omit unsupported findings."
-    )
+    lines.append("ENTITIES:")
     for member in members:
         source_id = _member_source(member, (quotes_by_entity or {}).get(member["id"], ()))
         cited = f" (source_ids: {source_id})" if source_id else ""
@@ -1652,7 +1649,7 @@ def _context_l0_lines(
         quotes = _quote_rows(conn, [member["id"] for member in members])
     from brain.scoring import format_source_tag
 
-    lines.append("SOURCES (each id supports only its own quote or sourced description):")
+    lines.append("SOURCES (cite these ids, or the one beside the entity a finding rests on):")
     seen: dict[str, str] = {}
     for item in quotes:
         tag = format_source_tag(
@@ -2801,20 +2798,21 @@ def _shown_quote_sources(
 def _member_source(
     member: dict[str, Any], rows: Sequence[tuple[Any, ...]]
 ) -> str | None:
-    """Attach a source only when its quote states the whole description (#2448).
+    """One document that mentions this entity, for its line in the prompt (#2448).
 
-    Descriptions can combine several documents. Leave paraphrases to the writer
-    to substantiate from the separate quotes, never infer support from recency.
+    A topic's few quotes rarely reach the documents a description was written
+    from, so the writer cited whatever it was shown. A document that states the
+    description comes first (#2465); most have none, and an entity without any
+    document would make the writer borrow another one's again.
     """
-    def normalized(text: Any) -> str:
+    def plain(text: Any) -> str:
         return " ".join(str(text or "").casefold().split()).removesuffix(".")
 
-    description = normalized(member["description"])
-    if not description:
-        return None
-    name = normalized(member["name"])
-    statements = {description, f"{name}: {description}", f"{name} {description}"}
-    picked = _pick_quotes_from_rows([row for row in rows if normalized(row[0]) in statements])
+    said = plain(member["description"])
+    name = plain(member["name"])
+    stated = {said, f"{name}: {said}", f"{name} {said}"}
+    own = [row for row in rows if said and plain(row[0]) in stated]
+    picked = _pick_quotes_from_rows(own or rows)
     return picked[0]["source_id"] if picked else None
 
 

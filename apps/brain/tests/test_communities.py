@@ -2670,7 +2670,7 @@ def test_the_pool_takes_the_long_limit_back(db: Any) -> None:
 def test_an_entity_line_names_a_document_that_mentions_it() -> None:
     """#2448: the entity's document was not among the quotes, so the writer borrowed one."""
     own = "11111111-0000-0000-0000-000000000000"
-    row = ("Order 7: Counted twice.", "t", own, "observed_practice", "standard", date(2026, 1, 1))
+    row = ("q", "t", own, "observed_practice", "standard", date(2026, 1, 1))
     others = [
         (f"q{i}", "t", f"22222222-0000-0000-0000-{i:012d}", "observed_practice", "standard",
          date(2026, 6, 1))
@@ -2695,6 +2695,21 @@ def test_an_entity_line_names_a_document_that_mentions_it() -> None:
         {"member_ids": ["a", "b"], "members": members}, {"a": [row], "b": others}
     )
     assert own in shown  # so a question written from it is hidden with it (#2342)
+
+
+def test_the_document_that_states_the_description_is_named_first() -> None:
+    """#2465: a newer passing mention took the place of the document behind the text."""
+    stated, newer = "11111111-0000-0000-0000-000000000000", "2" * 8 + "-0000-0000-0000-" + "0" * 12
+    member = {"name": "Order 7", "description": "Counted twice."}
+    rows = [
+        ("Order 7: counted  twice", "t", stated, "observed_practice", "standard", date(2026, 1, 1)),
+        ("Order 7 again", "t", newer, "observed_practice", "standard", date(2026, 6, 1)),
+    ]
+    assert communities_mod._member_source(member, rows) == stated
+    # Nobody states it word for word: still a document that mentions it.
+    assert communities_mod._member_source(member, rows[1:]) == newer
+    assert communities_mod._member_source({"name": "x", "description": None}, rows) == newer
+    assert communities_mod._member_source(member, []) is None
 
 
 def test_a_parent_report_is_shown_which_source_stands_behind_each_finding() -> None:
