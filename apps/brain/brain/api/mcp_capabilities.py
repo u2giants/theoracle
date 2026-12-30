@@ -19,6 +19,7 @@ from uuid import UUID
 
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
+from brain.flow_understanding import closed_steps
 from brain.questions import answering
 from brain.relation_lookup import relation_ids_touching
 
@@ -334,9 +335,12 @@ def get_process_flow(args: dict[str, Any]) -> dict[str, Any]:
             "LEFT JOIN cmap.entity st ON st.id = s.step_entity_id "
             "LEFT JOIN cmap.entity pe ON pe.id = s.performer_entity_id "
             "LEFT JOIN cmap.entity sy ON sy.id = s.system_entity_id "
-            "WHERE s.flow_id = %s ORDER BY s.ordinal LIMIT %s",
-            (flow[0], MAX_LIMIT),
+            "WHERE s.flow_id = %s ORDER BY s.ordinal",
+            (flow[0],),
         ).fetchall()
+        # No employee is known here: only what everyone may read (#2263).
+        closed = closed_steps(conn, {s[0]: s[8] for s in steps})
+        steps = [s for s in steps if s[0] not in closed][:MAX_LIMIT]
         evidence_ids = sorted({i for s in steps for i in (s[8] or [])})
         refs: list[tuple[str, Any, str]] = []
         if evidence_ids:

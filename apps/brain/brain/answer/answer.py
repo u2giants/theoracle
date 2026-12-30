@@ -90,7 +90,12 @@ from brain.db import get_pool, page_connections
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.feedback import disputed_statements, same_statement
-from brain.flow_understanding import STALE_DAYS, load_main_flows, main_flow_lines
+from brain.flow_understanding import (
+    STALE_DAYS,
+    closed_steps,
+    load_main_flows,
+    main_flow_lines,
+)
 from brain.function_assign import (
     _call_decision_classify,
     load_functions,
@@ -5051,6 +5056,9 @@ def _flow_items(
 
     #768 Step 3.2: deprecated and superseded flows are left out of current
     answers; a history question keeps them, labelled.
+
+    #2263: a step is given only when this reader may open the document its
+    words come from.
     """
     lifecycle = (
         ""
@@ -5098,11 +5106,14 @@ def _flow_items(
                 f"{label}FLOW {title} (trigger: {trigger or '?'} → outcome: {outcome or '?'})"
             )
             steps = conn.execute(
-                "SELECT ordinal, input, output, decision FROM cmap.flow_step "
-                "WHERE flow_id = %s ORDER BY ordinal",
+                "SELECT ordinal, input, output, decision, evidence_relation_ids::text[] "
+                "FROM cmap.flow_step WHERE flow_id = %s ORDER BY ordinal",
                 (flow_id,),
             ).fetchall()
-            for ordinal, step_input, step_output, decision in steps:
+            closed = closed_steps(conn, {s[0]: s[4] for s in steps}, _EMPLOYEE_ID.get())
+            for ordinal, step_input, step_output, decision, _ in steps:
+                if ordinal in closed:
+                    continue
                 line = f"  {ordinal}. in: {step_input or '?'} out: {step_output or '?'}"
                 if decision:
                     line += f" decision: {decision}"

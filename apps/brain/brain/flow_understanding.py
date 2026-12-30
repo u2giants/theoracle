@@ -355,6 +355,19 @@ def evidence_sources(
     return out
 
 
+def closed_steps(
+    conn: Any, evidence: dict[Any, list[str] | None], employee_id: str | None = None
+) -> set[Any]:
+    """The steps, by key, whose words this employee may not read (#2263).
+
+    A step's words come from its first evidence; the rest only confirms them.
+    A step without evidence holds no document's words.
+    """
+    first = {key: ids[0] for key, ids in evidence.items() if ids}
+    may_read = evidence_sources(conn, set(first.values()), employee_id)
+    return {key for key, evidence_id in first.items() if evidence_id not in may_read}
+
+
 def load_main_flows(
     conn: Any,
     employee_id: str | None = None,

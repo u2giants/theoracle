@@ -354,3 +354,38 @@ def test_copying_a_quote_looks_its_mention_up_by_key(db: Any) -> None:
     )
     db.rollback()
     assert "Index Cond: (id = COALESCE(" in plan, plan
+
+
+def test_readers_give_a_step_only_to_who_may_open_its_document(db: Any) -> None:
+    """#2263: past processes in an answer, and ``get_process_flow``."""
+    from brain.answer import answer as answer_mod
+    from brain.api.mcp_capabilities import get_process_flow
+
+    flow, _ = _seed(db)
+    db.execute("UPDATE cmap.process_flow SET scope = 'case' WHERE id = %s", (flow["id"],))
+    allowed, stranger = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+
+    def answered(employee_id: str | None) -> str:
+        token = answer_mod._EMPLOYEE_ID.set(employee_id)
+        try:
+            return "\n".join(line for line in answer_mod._flow_items(None, include_history=True)
+                             if not line.startswith("FLOW "))
+        finally:
+            answer_mod._EMPLOYEE_ID.reset(token)
+
+    def served() -> list[int]:
+        return [s["ordinal"] for s in get_process_flow({"flow": flow["id"]})["steps"]]
+
+    assert "private words" in answered(None) and served() == [1, 2, 3]
+    # Closed directly in the table, so the stored words are still there.
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[%s]::uuid[] WHERE id = %s",
+        (allowed, flow["source"]),
+    )
+    db.commit()
+    assert "private words" in answered(allowed)
+    for reader in (stranger, None):
+        # Step 2 has an open document as proof, but its words are the closed one's.
+        assert "private words" not in answered(reader) and "open words" in answered(reader)
+    assert served() == [3]
