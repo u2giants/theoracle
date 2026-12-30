@@ -81,6 +81,16 @@ Reports are written about groups of things that a formula puts together, and the
 
 A report also cannot say what it rests on. Its source list holds everything its writer was shown, including summaries that rest on thousands of emails: a median of 8,364 sources for a topic report and about 47,000 for a department. So when one private line is cut from one email, 119 to 201 reports are taken off view and read again. One cut that removed no old line still held 119 reports. (Chat "Fix Oracle blank reports (#1921)", measured December 29 and 30, [#3085](https://github.com/u2giants/theoracle/issues/3085).)
 
+**13. It does not keep who said a thing, and when. The design and the counts are proven; how many comparisons came out wrong is not measured.**
+The original messages are stored with their sender and time. The reading step does not use them as its unit: it cuts a conversation into passages, and a passage records only the sender and time of its first message. The conversation as a whole gets one date, the day it began ([ingest.py](apps/brain/brain/intake/ingest.py), `day=started`). Every statement found in it inherits that day.
+
+- In a sample of 467 email and ClickUp conversations, 34% ran longer than a week, and those held 71% of the messages. An answer given in week six counts as said in week one.
+- The step that compares statements calls a pair "changed over time" as soon as these two days differ, without weighing the words (only a rule against a practice is excepted; `_changed_over_time` in [contradictions.py](apps/brain/brain/contradictions.py)). So the 97% in problem 6 is mostly this rule at work, not something Oracle noticed. The order of the two statements can also be wrong.
+- Answers prefer recent sources by the same day, so a long conversation that is still active counts as old.
+- Emails repeat older emails, and some carry a log of dated notes for months. Before the repair, 54% of 237 traced decisions were dated more than a day too late, and 35% of 365 quotes had the wrong name stored with their passage ([#2764](https://github.com/u2giants/theoracle/issues/2764)).
+
+The repairs so far work out the sender and time afterwards, for decisions only, or hide a name that may be wrong. Without a true order of who said what, Oracle cannot see how long something waited or on whom. (Chat "Task 1: right speaker on decisions (#2764, #2042)", December 30.)
+
 ### C. How it learns, and how we build it
 
 **10. Nobody measures whether it is right, and it hardly learns. Proven.**
@@ -116,6 +126,7 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | About two thirds of the private-talk checks on December 29 (8,400 of 12,562) read text already marked private, to see whether a report still tells it | 9 |
 | 57% of the text in the message checks that could be rebuilt had been read before | 3 |
 | The search for contradictions never ends | 6 |
+| Decisions dated weeks late, or stored under the name of another person ([#2764](https://github.com/u2giants/theoracle/issues/2764)) | 13 |
 | Double names, wrong first names, wrong joins | 1, 3 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
