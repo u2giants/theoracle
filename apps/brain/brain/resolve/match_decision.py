@@ -99,12 +99,17 @@ def _verdict(
         return None
     if not all(isinstance(chance, int | float) for chance in chances.values()):
         return None
+    names = {f"c{n}": item["canonical_name"] for n, item in enumerate(question.candidates, 1)}
     best = max(chances, key=lambda key: chances[key])
     sure = float(chances[best])
-    said = "none of these" if best == "none" else "the same thing"
+    cutoff = settings.brain_match_min_confidence
+    said = "none of these" if best == "none" else f"the same thing as {names[best]}"
+    if best != "none" and sure < cutoff:
+        # Kept in cmap.resolve_decision: these names can be found and asked again.
+        said = f"unsure, perhaps {names[best]}"
     return {
         "same_as": known.get(best),
         "confidence": sure,
-        "cutoff": settings.brain_match_min_confidence,
+        "cutoff": cutoff,
         "reason": f"{bare_model_id(model)}: {said}, {sure:.0%} sure",
     }

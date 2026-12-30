@@ -75,21 +75,21 @@ def _paid(monkeypatch: pytest.MonkeyPatch, status: int, body: Any) -> list[dict[
 
 
 @pytest.mark.parametrize(
-    ("chances", "joined"),
+    ("chances", "joined", "reason"),
     [
-        ({"none": 0.1, "c1": 0.7, "c2": 0.2}, "id-1"),
-        ({"none": 0.11, "c1": 0.69, "c2": 0.2}, None),
-        ({"none": 0.9, "c1": 0.05, "c2": 0.05}, None),
+        ({"none": 0.1, "c1": 0.7, "c2": 0.2}, "id-1", "the same thing as Acme Ltd, 70% sure"),
+        ({"none": 0.11, "c1": 0.69, "c2": 0.2}, None, "unsure, perhaps Acme Ltd, 69% sure"),
+        ({"none": 0.9, "c1": 0.05, "c2": 0.05}, None, "none of these, 90% sure"),
     ],
 )
 def test_gemini_joins_only_when_sure_enough(
-    monkeypatch: pytest.MonkeyPatch, chances: dict[str, float], joined: str | None
+    monkeypatch: pytest.MonkeyPatch, chances: dict[str, float], joined: str | None, reason: str
 ) -> None:
     sent = _paid(monkeypatch, 200, _says(chances, input_tokens=1400, cost=0.00014))
     frontier = resolve_mod._Frontier(_settings())
     verdict = frontier.judge(QUESTION)
 
-    assert resolve_mod._chosen(verdict, FRESH)[0] == joined
+    assert resolve_mod._chosen(verdict, FRESH) == (joined, f"gemini-decision-2: {reason}")
     assert [body["model"] for body in sent] == ["google/gemini-decision-2"]
     assert set(sent[0]["questions"]["same"]["criteria"]) == {"none", "c1", "c2"}
     assert frontier.usage == {"frontier_calls": 1, "frontier_tokens": 1400}
