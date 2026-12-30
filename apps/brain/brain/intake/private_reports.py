@@ -475,16 +475,14 @@ class _NoMoneyError(PrivateTalkError):
     """This month's money is spent: nothing further is asked, and the report stays blank."""
 
 
-def _around(report_md: str, first: str, last: str) -> str:
-    """The heading over the lines ``first`` to ``last`` and the line on each side.
+def _around(rows: list[str], start: int | None, end: int | None) -> str:
+    """The heading over the lines ``start`` to ``end`` and the line on each side.
 
     A confirming question sees them: a name says nothing until a heading or a
     neighbour does (#1921). Empty when the report does not show the lines.
     """
-    rows = [row for row in report_md.split("\n") if row.strip()]
-    if first not in rows or last not in rows:
+    if start is None or end is None:
         return ""
-    start, end = rows.index(first), rows.index(last)
     over = next((row for row in reversed(rows[:start]) if _OVER.match(row)), "")
     before = rows[start - 1] if start and rows[start - 1] != over else ""
     after = rows[end + 1] if end + 1 < len(rows) else ""
@@ -567,6 +565,13 @@ def _judged(
     ``report_md`` is the held text, for what stands around a line asked about.
     """
     texts = [*heads, *body]
+    rows = [row for row in report_md.split("\n") if row.strip()]
+    # Match from the end so a separate title cannot claim a matching body row.
+    occurrences: dict[str, list[int]] = {}
+    for i, row in enumerate(rows):
+        occurrences.setdefault(row, []).append(i)
+    positions = [occurrences[t].pop() if occurrences.get(t) else None for t in reversed(texts)]
+    positions.reverse()
     short = [
         line for line in lines
         if line not in whole
@@ -605,7 +610,7 @@ def _judged(
                     one[2],
                     stored,
                     one[3],
-                    _around(report_md, texts[one[0]], texts[one[0]]),
+                    _around(rows, positions[one[0]], positions[one[0]]),
                 ),
                 named,
             )
@@ -613,16 +618,17 @@ def _judged(
     if any(n < len(heads) for n in bad):
         return _blank(why, "title")
     # A removed sentence that runs over two of the lines left.
-    left = [t for n, t in enumerate(texts) if n not in bad and t.strip()]
-    if _repeated("\n".join(left), sure):
+    left = [n for n, t in enumerate(texts) if n not in bad and t.strip()]
+    if _repeated("\n".join(texts[n] for n in left), sure):
         return _blank(why, "joined")
-    for first, second in pairwise(left):
+    for i, j in pairwise(left):
+        first, second = texts[i], texts[j]
         both = f"{first}\n{second}"
         for line in _named(both, short):
             # One inside either line was asked about above.
             if _named(first, [line]) or _named(second, [line]):
                 continue
-            around = _around(report_md, first, second)
+            around = _around(rows, positions[i], positions[j])
             if _confirmed(cfg, line, both, stored, REPEAT_PATH, around):
                 return _blank(why, "joined")
     if deleted:

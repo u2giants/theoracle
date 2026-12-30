@@ -886,12 +886,27 @@ def test_a_line_cleared_on_its_own_is_asked_again_where_it_stands(
     assert "## Employees facing termination" in placed and ORDINARY in placed
 
 
+def test_repeated_name_is_checked_under_each_heading(monkeypatch: pytest.MonkeyPatch) -> None:
+    line = "- Alex"
+    md = f"# T\n## Staff\n{line}\n\n## Employees facing termination\n{line}"
+    contexts: list[str] = []
+
+    def confirmed(*args: Any) -> bool:
+        contexts.append(args[-1])
+        return "termination" in args[-1]
+
+    monkeypatch.setattr(private_reports, "_asked", lambda *_: [])
+    monkeypatch.setattr(private_reports, "_confirmed", confirmed)
+    assert _gone([line, line], ["Kim: Alex"], report_md=md) == [line]
+    assert sorted(contexts) == ["## Employees facing termination", "## Staff"]
+
+
 def test_around_is_the_heading_and_the_line_on_each_side() -> None:
-    md = "# T\n\n## Staff leaving\n\n- one\n- two\n- three\n- four\n## Next\n- five"
-    assert private_reports._around(md, "- three", "- three") == "## Staff leaving\n- two\n- four"
-    assert private_reports._around(md, "- one", "- two") == "## Staff leaving\n- three"
-    assert private_reports._around(md, "- four", "- four") == "## Staff leaving\n- three"
-    assert private_reports._around(md, "- gone", "- gone") == ""
+    rows = ["# T", "## Staff leaving", "- one", "- two", "- three", "- four", "## Next", "- five"]
+    assert private_reports._around(rows, 4, 4) == "## Staff leaving\n- two\n- four"
+    assert private_reports._around(rows, 2, 3) == "## Staff leaving\n- three"
+    assert private_reports._around(rows, 5, 5) == "## Staff leaving\n- three"
+    assert private_reports._around(rows, None, None) == ""
 
 
 def test_money_running_out_at_the_second_question_blanks_rather_than_cuts(
