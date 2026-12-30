@@ -306,6 +306,13 @@ def meta_backup_api_key(settings: Settings) -> str | None:
     return _screen_key(settings, "meta-backup")[1]
 
 
+def nace_api_key(settings: Settings) -> str | None:
+    """Key of the answer check's backup, from POP Admin only (Q168)."""
+    if not getattr(settings, "shared_ai_database_url", None):
+        return None
+    return _screen_key(settings, "nace")[1]
+
+
 def openai_api_key(settings: Settings) -> str | None:
     """Direct OpenAI API key: BRAIN_OPENAI_API_KEY, else OPENAI_API_KEY."""
     screen, key = _screen_key(settings, "openai")
