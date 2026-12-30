@@ -46,3 +46,30 @@ Oracle estimated $13.50 on December 27 and $29.51 on December 28 through 3:36 PM
 ## Evidence archive
 
 Dropbox/ai/bake-offs/oracle/2026-12-28-fresh-search.zip, 127 files, verified SHA-256 prefix 7611eeac2d5e14f0. Includes final answers, source selections, counters, reference questions, both grading passes and analysis scripts.
+
+## Addition 2026-12-30: the 20 questions again (#1920)
+
+Run to see whether fewer searches are lost and whether coverage held. Same 20 questions, two passes each way, no history, writing and support models as above. Not like for like with 12-28: the code, the stored data and the background load had all changed.
+
+| Run | Code and route | Answers that lost part of the search | Lost the graph step / lost another part (can be both) | Median / p95 seconds |
+| --- | --- | --- | --- | --- |
+| Local, one pass (9:46 to 10:00 AM EST) | 05aff4f6, outside the server | 15/20 | 13 / 5 | not comparable |
+| Live pass 1 (10:51 to 11:05 AM EST) | ffda150f, the live service | 10/20 | 7 / 7 | 73.8 / 115.7 |
+| Live pass 2 (11:06 to 11:18 AM EST) | ffda150f, the live service | 7/20 | 4 / 6 | 69.9 / 93.0 |
+
+The local pass is kept as its own record and is not added to the live ones: every statement it sends crosses the network to the server.
+
+Live, 40 answers, by part lost: graph step 11, open passage search 8, matched-entry word search 6, simple word search 2, English word search 2, linked passages 1, operational passages 1. Median 71.8 s, p95 114.6 s. Linking and contradiction checks ran through both passes, with reading, intake and party matching at times. No projection or report build ran. The database log shows the matching searches stopped at their own time limits in those minutes. The closing bar of at most 2 lost in 40 was not met.
+
+Coverage, the live answers against the 12-28 Full answers, all four answers to a question graded blind in one batch by the same grader:
+
+| Answers | Cited points by run | Overall | All points covered | Conflicts with key | Runs differ on |
+| --- | --- | --- | --- | --- | --- |
+| 12-28 Full, graded again | 34 + 38 | 72/116 (62.1%) | 10/38 | 4 | 5 of 19 |
+| 12-30 live | 33 + 32 | 65/116 (56.0%) | 8/38 | 2 | 3 of 19 |
+
+The difference is -6.0 percentage points, with a 95% interval of -13.2 to +1.6 (the same resampling as above). It is inside the noise of this set but leans lower, so it does not show that coverage held. Both live margin answers declined.
+
+Graph step cause: it scored every entry it reached, 7,300 to 12,000 on these questions, reading one disk page each, one at a time. u2giants/theoracle#2990 has the cached signatures choose 600 first. On 18 of these questions the old and new step gave the same 60 entries and 150 links. It was merged after both passes and is not measured here.
+
+Evidence archive: Dropbox/ai/bake-offs/oracle/2026-12-30-fresh-search-rerun.zip, 93 files, verified SHA-256 prefix 076f1ab8b49bedf9. Includes the runners, all local and live answers, the grading batch and the graph-step probes.
