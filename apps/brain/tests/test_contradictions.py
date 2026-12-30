@@ -940,14 +940,14 @@ def test_candidate_pairs_skips_seen_before_group_cap() -> None:
     first_batch = _pairs(relations)
     assert len(first_batch) == MAX_PAIRS_PER_GROUP
     seen = {pair_key(a, b) for a, b, _ in first_batch}
-    second_batch = _pairs(relations, seen_pairs=seen)
+    second_batch = _pairs(relations, seen=seen)
     assert len(second_batch) == 3
     assert {pair_key(a, b) for a, b, _ in second_batch}.isdisjoint(seen)
     assert _pairs(
-        relations, source_id=relations[0]["source_id"], seen_pairs=seen
+        relations, source_id=relations[0]["source_id"], seen=seen
     ) == []
     scoped = _pairs(
-        relations, source_id=relations[5]["source_id"], seen_pairs=seen
+        relations, source_id=relations[5]["source_id"], seen=seen
     )
     assert {(a, b) for a, b, _ in scoped} == {
         (relations[3]["id"], relations[5]["id"]),
