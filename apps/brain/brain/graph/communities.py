@@ -1555,18 +1555,29 @@ def _read_record(
             descriptions.update(row[4])
     previous = cluster.get("previous") or {}
     carried: set[str] = set()
+    title_unrecorded: list[str] = []
     if cluster.get("title_override"):  # an older report's title, and its inputs
         older = previous.get("read_record")
         if older is None:
             carried.update(previous.get("source_ids") or ())
+        elif "title" in older:
+            # The intervening report did not write the title. Older records
+            # did not separate its unknown descriptions, so retain those.
+            carried.update(older["title"])
+            title_unrecorded = older.get("title_unrecorded", older.get("unrecorded", []))
         else:
             for key, value in older.items():
                 if key != "unrecorded":
                     carried.update(value)
-            unrecorded.extend(older.get("unrecorded") or ())
-    kinds = {**read, "descriptions": descriptions, "title": carried}
+            title_unrecorded = older.get("unrecorded", [])
+        unrecorded.extend(title_unrecorded)
+    kinds = {**read, "descriptions": descriptions}
     kinds["handoffs"] = cluster.get("handoff_read") or set()
     record = {key: sorted(value) for key, value in kinds.items() if value}
+    if cluster.get("title_override"):
+        # Even an empty list distinguishes a carried title from a new one.
+        record["title"] = sorted(carried)
+        record["title_unrecorded"] = title_unrecorded
     if unrecorded:
         record["unrecorded"] = sorted(set(unrecorded))
     return record
@@ -1585,8 +1596,7 @@ def _context_l0_lines(
 ) -> list[str]:
     """Build raw L0 context lines before token fitting.
 
-    ``read`` is given the sources behind the relation, quote and disagreement
-    lines, by kind (#1921).
+    ``read`` includes the citations beside names with the quote sources (#1921).
     """
     read = {} if read is None else read
     member_ids = {member["id"] for member in members}
@@ -1597,6 +1607,8 @@ def _context_l0_lines(
     lines.append("ENTITIES:")
     for member in members:
         source_id = _member_source(member, (quotes_by_entity or {}).get(member["id"], ()))
+        if source_id:
+            read.setdefault("quotes", set()).add(source_id)
         cited = f" (source_ids: {source_id})" if source_id else ""
         lines.append(
             f"- [{member['type']}] {member['name']}: "

@@ -2700,12 +2700,14 @@ def test_an_entity_line_names_a_document_that_mentions_it() -> None:
         {"id": "a", "type": "Artifact", "name": "Order 7", "description": "Counted twice."},
         {"id": "b", "type": "Artifact", "name": "Catalog", "description": "A list."},
     ]
+    read: dict[str, set[str]] = {}
     lines = communities_mod._context_l0_lines(
         None,  # type: ignore[arg-type]
         members,
         [],
         quotes_by_entity={"a": [row], "b": others},
         disagreements_by_entity={},
+        read=read,
     )
     line = next(line for line in lines if "Order 7" in line)
     assert own in line  # the true citation
@@ -2715,6 +2717,25 @@ def test_an_entity_line_names_a_document_that_mentions_it() -> None:
         {"member_ids": ["a", "b"], "members": members}, {"a": [row], "b": others}
     )
     assert own in shown  # so a question written from it is hidden with it (#2342)
+    assert read["quotes"] == shown
+
+
+def test_a_reused_title_keeps_only_its_original_inputs() -> None:
+    original = {"quotes": ["first"], "unrecorded": ["old"]}
+    cluster: dict[str, Any] = {
+        "members": [{"id": "later", "description": "New detail"}],
+        "title_override": "Same title",
+        "previous": {"read_record": original},
+    }
+    middle = communities_mod._read_record(
+        cluster, {"later": ("New detail", 1, [], [], None)}, {"quotes": {"second"}}
+    )
+    assert middle["quotes"] == ["second"]
+    assert middle["unrecorded"] == ["later", "old"]
+    cluster["previous"] = {"read_record": middle}
+    latest = communities_mod._read_record(cluster, {}, {"quotes": {"third"}})
+    assert latest["title"] == ["first"]
+    assert latest["unrecorded"] == ["old"]
 
 
 def test_the_document_that_states_the_description_is_named_first() -> None:
