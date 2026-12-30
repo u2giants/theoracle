@@ -415,6 +415,34 @@ def test_a_step_that_waited_a_day_does_not_wait_for_linking(db: Any) -> None:
     assert not any(run_ensure_chain().values())
 
 
+def test_a_full_scan_follows_linking_at_most_twice_a_day(db: Any) -> None:
+    """New documents are still scanned, and the steps after it do not wait (#3004)."""
+    from brain.chain import run_ensure_chain
+
+    def done(kind: str, hours_ago: float, payload: str = "{}") -> None:
+        db.execute(
+            "INSERT INTO cmap.job (kind, payload, state, started_at, finished_at) "
+            "SELECT %s, %s::jsonb, 'done', at, at "
+            "FROM (SELECT now() - make_interval(mins => %s) AS at) t",
+            (kind, payload, int(hours_ago * 60)),
+        )
+        db.commit()
+
+    done("contradictions", 11)
+    done("resolve", 1)
+    for kind in ("function_assign", "process_pass", "project"):
+        done(kind, 0.5)
+    stats = run_ensure_chain()
+    assert (stats["contradictions"], stats["communities"]) == (0, 1)
+    db.execute(
+        "UPDATE cmap.job SET started_at = now() - interval '13 hours' "
+        "WHERE kind = 'contradictions'"
+    )
+    db.commit()
+    assert run_ensure_chain()["contradictions"] == 1
+    assert run_ensure_chain()["contradictions"] == 0
+
+
 def test_process_backlog_resumes_after_daily_cap_without_linking(db: Any) -> None:
     """#2457: no resolve job arrives to restart the remaining documents."""
     from brain.chain import run_ensure_chain

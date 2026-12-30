@@ -9,9 +9,11 @@ rule (dates differ -> not a conflict) runs in code and never reaches a model.
 
 from __future__ import annotations
 
+import itertools
 import json
 import random
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from time import monotonic, sleep
 from typing import Any
 
@@ -22,6 +24,7 @@ from brain import contradictions as cx
 from brain import llm
 from brain.api.onboarding import _open_conflicts, _questions
 from brain.config import get_settings
+from brain.contradiction_pairs import MAX_PAIRS_PER_GROUP, ScanFile, pair_key
 from brain.glossary import _load_disagreements
 from brain.graph import communities
 from brain.interview import tick
@@ -887,6 +890,29 @@ def test_global_answer_ignores_malformed_entity_ids(
     assert len(cx.disagreement_lines(db, ["not-a-uuid", person])) == 1
 
 
+def _pairs(
+    relations: list[dict[str, Any]],
+    source_id: str | None = None,
+    seen: set[tuple[str, str]] | None = None,
+) -> list[tuple[str, str, str]]:
+    """What a scan finds in these relations, given oldest first."""
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    with ScanFile() as scan:
+        scan.add(
+            {
+                "visibility_scope": "workspace",
+                **rel,
+                "source_created_at": start + timedelta(microseconds=n),
+            }
+            for n, rel in enumerate(relations)
+        )
+        scan.add_seen(seen or ())
+        count = scan.find_pairs(source_id)
+        found = [(a["id"], b["id"], kind) for a, b, kind in scan.pairs()]
+    assert count == len(found)
+    return found
+
+
 def test_candidate_pairs_skips_seen_before_group_cap() -> None:
     """#570: already-seen pairs do not consume MAX_PAIRS_PER_GROUP budget."""
     from uuid import uuid4
@@ -911,19 +937,19 @@ def test_candidate_pairs_skips_seen_before_group_cap() -> None:
         }
         for i in range(6)  # 6*5/2 = 15 pairs total (> MAX_PAIRS_PER_GROUP=12)
     ]
-    first_batch = cx.candidate_pairs(relations)
-    assert len(first_batch) == cx.MAX_PAIRS_PER_GROUP
-    seen = {cx._pair_key(a, b) for a, b, _ in first_batch}
-    second_batch = cx.candidate_pairs(relations, seen_pairs=seen)
+    first_batch = _pairs(relations)
+    assert len(first_batch) == MAX_PAIRS_PER_GROUP
+    seen = {pair_key(a, b) for a, b, _ in first_batch}
+    second_batch = _pairs(relations, seen=seen)
     assert len(second_batch) == 3
-    assert {cx._pair_key(a, b) for a, b, _ in second_batch}.isdisjoint(seen)
-    assert cx.candidate_pairs(
-        relations, source_id=relations[0]["source_id"], seen_pairs=seen
+    assert {pair_key(a, b) for a, b, _ in second_batch}.isdisjoint(seen)
+    assert _pairs(
+        relations, source_id=relations[0]["source_id"], seen=seen
     ) == []
-    scoped = cx.candidate_pairs(
-        relations, source_id=relations[5]["source_id"], seen_pairs=seen
+    scoped = _pairs(
+        relations, source_id=relations[5]["source_id"], seen=seen
     )
-    assert {(a["id"], b["id"]) for a, b, _ in scoped} == {
+    assert {(a, b) for a, b, _ in scoped} == {
         (relations[3]["id"], relations[5]["id"]),
         (relations[4]["id"], relations[5]["id"]),
     }
@@ -951,15 +977,15 @@ def test_run_contradictions_reaches_pairs_past_group_cap(
         )
     fake = _fake_classifier(monkeypatch, "same")
     first_stats = cx.run_contradictions()
-    assert first_stats["compared"] == cx.MAX_PAIRS_PER_GROUP
-    assert len(fake.prompts) == cx.MAX_PAIRS_PER_GROUP
+    assert first_stats["compared"] == MAX_PAIRS_PER_GROUP
+    assert len(fake.prompts) == MAX_PAIRS_PER_GROUP
 
     scoped_stats = cx.run_contradictions(source_id=sources[0])
     assert scoped_stats["compared"] == 0
-    assert len(fake.prompts) == cx.MAX_PAIRS_PER_GROUP
+    assert len(fake.prompts) == MAX_PAIRS_PER_GROUP
 
     second_stats = cx.run_contradictions()
-    assert second_stats["compared"] == 21 - cx.MAX_PAIRS_PER_GROUP
+    assert second_stats["compared"] == 21 - MAX_PAIRS_PER_GROUP
     assert len(fake.prompts) == 21
 
 
@@ -1551,19 +1577,133 @@ def test_short_reads_find_the_same_pairs_as_the_whole_map(
     db.commit()
     monkeypatch.setattr(cx, "CHUNKS_PER_READ", 7)
 
-    def pairs(relations: list[dict[str, Any]], source: str | None) -> list[tuple[str, str, str]]:
-        return [(a["id"], b["id"], kind) for a, b, kind in cx.candidate_pairs(relations, source)]
-
     whole = _all_relations(db)
-    assert len(pairs(whole, None)) > 50
+    assert len(_pairs_in_memory(whole)) > 50
     for source in (None, *sources):
-        read = cx._load_relations(db, source)
-        assert pairs(read, source) == pairs(whole, source)
-        # Loops are looked for in every step order, also for one source.
-        assert {r["id"] for r in read if r["rel_type"] == "PRECEDES"} == {
-            r["id"] for r in whole if r["rel_type"] == "PRECEDES"
-        }
-    assert len(cx._load_relations(db, sources[0])) < len(cx._load_relations(db))
+        with ScanFile() as scan:
+            cx._load_relations(db, scan, source)
+            scan.find_pairs(source)
+            found = [(a["id"], b["id"], kind) for a, b, kind in scan.pairs()]
+            assert found == _pairs_in_memory(whole, source)
+            # Loops are looked for in every step order, also for one source.
+            assert [r["id"] for r in scan.step_orders()] == [
+                r["id"] for r in whole if r["rel_type"] == "PRECEDES"
+            ]
+
+
+def _pairs_in_memory(
+    relations: list[dict[str, Any]],
+    source_id: str | None = None,
+    seen: set[tuple[str, str]] | None = None,
+) -> list[tuple[str, str, str]]:
+    """The search as it was when it held the whole map (before #2771)."""
+    by_triple: dict[Any, list[dict[str, Any]]] = {}
+    by_entity: dict[Any, list[dict[str, Any]]] = {}
+    by_pair: dict[Any, dict[str, list[dict[str, Any]]]] = {}
+    for rel in relations:
+        ends = (rel["from_entity"], rel["to_entity"])
+        if rel["rel_type"] in {"OWNS", "RESPONSIBLE_FOR", "PRECEDES", "APPROVES"}:
+            by_triple.setdefault((*ends, rel["rel_type"]), []).append(rel)
+        for name, kind in zip(ends, (rel["from_type"], rel["to_type"]), strict=True):
+            if kind in {"Rule", "Metric"}:
+                by_entity.setdefault(name, []).append(rel)
+        stances = by_pair.setdefault(ends, {"policy": [], "practice": []})
+        if rel["stance"] in stances:
+            stances[rel["stance"]].append(rel)
+    groups = [("pair", members) for members in by_triple.values()]
+    groups += [("statement", members) for members in by_entity.values()]
+    groups += [
+        ("stance", s["policy"] + s["practice"])
+        for s in by_pair.values()
+        if s["policy"] and s["practice"]
+    ]
+    pairs: dict[tuple[str, str], tuple[str, str, str]] = {}
+    for kind, members in groups:
+        picked = 0
+        for rel_a, rel_b in itertools.combinations(members, 2):
+            sources = (rel_a["source_id"], rel_b["source_id"])
+            key = pair_key(rel_a["id"], rel_b["id"])
+            if (
+                sources[0] == sources[1]
+                or (source_id is not None and source_id not in sources)
+                or key in pairs
+                or key in (seen or ())
+            ):
+                continue
+            pairs[key] = (rel_a["id"], rel_b["id"], kind)
+            picked += 1
+            if picked >= 12:
+                break
+    return [
+        pairs[key] for key in sorted(pairs, key=lambda key: (pairs[key][2] == "statement", key))
+    ]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_scan_file_finds_the_pairs_the_whole_map_gave(seed: int) -> None:
+    """Same pairs, same order, run after run, until nothing is left."""
+    pick = random.Random(seed)
+    types = ["Rule", "Metric", "Step", "Role"]
+    relations = []
+    for _ in range(150):
+        a, b = pick.choices(range(6), k=2)  # the same name on both sides happens too
+        relations.append({
+            "id": f"{pick.getrandbits(64):016x}",
+            "rel_type": pick.choice(["OWNS", "PRECEDES", "USES"]),
+            "stance": pick.choice(["policy", "practice", "report"]),
+            "from_entity": f"e{a}",
+            "to_entity": f"e{b}",
+            "from_type": types[a % 4],
+            "to_type": types[b % 4],
+            "source_id": f"s{pick.randrange(9)}",
+            "effective_date": None,
+        })
+    assert _pairs(relations, "s1") == _pairs_in_memory(relations, "s1")
+    seen: set[tuple[str, str]] = set()
+    while found := _pairs(relations, None, seen):
+        assert found == _pairs_in_memory(relations, None, seen)
+        seen |= {pair_key(a, b) for a, b, _ in found}
+    assert len(seen) > 100 and _pairs_in_memory(relations, None, seen) == []
+
+
+def test_a_department_or_role_is_no_step_of_a_loop() -> None:
+    """An order between a step and a department says who has the work next (#2857)."""
+    def loop(kind: str) -> list[dict[str, Any]]:
+        ends = [("a", "Step"), ("b", kind), ("c", "Step")]
+        return [
+            {
+                "id": f"{n}", "rel_type": "PRECEDES",
+                "from_entity": ends[n][0], "from_type": ends[n][1],
+                "to_entity": ends[(n + 1) % 3][0], "to_type": ends[(n + 1) % 3][1],
+            }
+            for n in range(3)
+        ]
+
+    assert len(cx.precedes_cycles(loop("Artifact"))) == 1
+    for kind in ("Role", "Department", "System", "Person", "Customer", "Licensor"):
+        assert cx.precedes_cycles(loop(kind)) == []
+
+
+def test_one_sentence_read_both_ways_asks_nobody(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sentence, or a copy of it, does not disagree with itself (#2857)."""
+    monkeypatch.setattr(cx, "_post_chat", FakeClassifier("same"))
+    a, b = _seed_entity(db, "Sign-off", "Step"), _seed_entity(db, "Photos", "Step")
+    first = _seed_source(db, "Mail", "2026-03-01")
+    copy = _seed_source(db, "Copy of the mail", "2026-03-01")
+    _seed_relation(db, first, a, b, "one", "Sign off first, before photos.", rel_type="PRECEDES")
+    _seed_relation(db, copy, b, a, "two", "Note: sign off first, before photos", rel_type="PRECEDES")
+    stats = cx.run_contradictions()
+    assert (stats["cycles"], stats["misread_cycles"], stats["gaps"]) == (0, 1, 0)
+    assert _contradictions(db) == [] and _gap_rows(db) == []
+    # Another sentence that says the opposite is a real question.
+    other = _seed_source(db, "Manual", "2026-03-01")
+    c = _seed_entity(db, "Shipping", "Step")
+    _seed_relation(db, first, a, c, "three", "Sign off, then ship.", rel_type="PRECEDES")
+    _seed_relation(db, other, c, a, "four", "Ship, then sign off.", rel_type="PRECEDES")
+    stats = cx.run_contradictions()
+    assert (stats["cycles"], stats["misread_cycles"], stats["gaps"]) == (1, 1, 1)
 
 
 def test_a_run_asks_the_model_only_so_often(
@@ -1606,25 +1746,47 @@ def test_long_loop_prefers_workspace_evidence(length: int) -> None:
     assert cx.precedes_cycles([r for r in relations if r["id"] != "b-1"]) == []
 
 
-@pytest.mark.parametrize("source_id", [None, "answer"])
-@pytest.mark.parametrize("left", [0, 1])
-def test_scan_continues_only_unfinished_work_in_the_same_scope(
-    monkeypatch: pytest.MonkeyPatch, source_id: str | None, left: int
+@pytest.mark.parametrize(
+    ("source_id", "before", "left", "goes_on"),
+    [
+        ("answer", None, 5, True),
+        ("answer", None, 0, False),
+        (None, None, 5, False),
+        (None, 9, 5, True),
+        (None, 5, 5, False),
+        (None, 5, 9, False),  # as in 22 runs of 22 on the live map (#3004)
+        (None, 5, 0, False),
+    ],
+)
+def test_a_full_scan_goes_on_only_while_less_is_left(
+    db: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    source_id: str | None,
+    before: int | None,
+    left: int,
+    goes_on: bool,
 ) -> None:
-    from unittest.mock import MagicMock
+    def add(state: str, payload: dict[str, Any], ago: int) -> Any:
+        return db.execute(
+            "INSERT INTO cmap.job (kind, payload, state, finished_at) VALUES "
+            "('contradictions', %s::jsonb, %s, now() - make_interval(mins => %s)) RETURNING id",
+            (json.dumps(payload), state, ago),
+        ).fetchone()[0]
 
-    pool = MagicMock()
-    conn = pool.connection.return_value.__enter__.return_value
-    monkeypatch.setattr(cx, "get_pool", lambda: pool)
-    monkeypatch.setattr(cx, "run_contradictions", lambda **kw: {"left_for_next_run": left})
+    if before is not None:
+        add("done", {"stats": {"left_for_next_run": 1000}}, 90)
+        add("done", {"stats": {"left_for_next_run": before}}, 60)
+        add("done", {"source_id": "other", "stats": {"left_for_next_run": 1000}}, 30)
     payload = {"source_id": source_id} if source_id else {}
-    cx.handle_contradictions({"id": 17, "payload": payload})
-    inserts = [args for args, _ in conn.execute.call_args_list if "INSERT INTO cmap.job" in args[0]]
-    assert len(inserts) == left
-    if left:
-        continuation, job_id, scope = inserts[0][1]
-        assert (continuation.obj, job_id, scope) == (payload, 17, source_id)
-    conn.commit.assert_called_once()
+    job_id = add("running", payload, 0)
+    db.commit()
+    monkeypatch.setattr(cx, "run_contradictions", lambda **kw: {"left_for_next_run": left})
+    for _ in range(2):  # one waits at most
+        cx.handle_contradictions({"id": job_id, "payload": payload})
+    waiting = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'contradictions' AND state = 'queued'"
+    ).fetchall()
+    assert waiting == ([(payload,)] if goes_on else [])
 
 
 def test_the_loop_search_ends_on_a_tangled_map() -> None:

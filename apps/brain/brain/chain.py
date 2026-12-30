@@ -58,6 +58,9 @@ GRAPH_STEPS: tuple[tuple[str, str], ...] = (
     ("communities", "project"),
 )
 OVERDUE_HOURS = 24
+# A full scan takes about an hour and read the map nine times a day for 0 to 6
+# conflicts a run (#3004).
+SCAN_EVERY_HOURS = 12
 
 
 def maybe_queue_ensure_chain() -> bool:
@@ -248,6 +251,18 @@ def _overdue(conn: Any, kind: str, before: str) -> bool:
     )
 
 
+def _scanned_lately(conn: Any) -> bool:
+    """Whether a full contradictions scan started in the last ``SCAN_EVERY_HOURS``."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM cmap.job WHERE kind = 'contradictions' AND state = 'done' "
+            f"AND {_WHOLE} AND started_at > now() - make_interval(hours => %s) LIMIT 1",
+            (SCAN_EVERY_HOURS,),
+        ).fetchone()
+        is not None
+    )
+
+
 def steps_without_success(conn: Any) -> list[dict[str, Any]]:
     """Whole-company steps with no success in the last day, for the health page."""
     kinds = ["resolve", *(kind for kind, _ in GRAPH_STEPS), "recommend"]
@@ -307,6 +322,8 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         if not behind:
             continue
         if _active(conn, kind) or _active(conn, before) or _recently_failed(conn, kind):
+            continue
+        if kind == "contradictions" and _scanned_lately(conn):
             continue
         _queue(conn, kind)
         stats[kind] += 1

@@ -40,6 +40,7 @@ from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
 from brain.graph.project import bulk_read
 from brain.llm import message_content
+from brain.read.writer import certain_locator, earlier_passages
 from brain.route_guard import _norm_model
 from brain.seats import message_relations_chosen, screen_only, stage_model
 from brain.stage_chat import stage_chat
@@ -413,6 +414,28 @@ PENDING_STATEMENT_TIMEOUT = "60s"
 PENDING_SLICES = 256
 
 
+def _with_speakers(conn: Any, rows: list[Any]) -> list[dict[str, Any]]:
+    """The passages to classify, each with its speaker only when all of it is theirs.
+
+    A passage stores the sender of its first message; the department of that
+    person says nothing about what the others in it wrote (#2764).
+    """
+    before = earlier_passages(conn, [row[0] for row in rows]) if rows else {}
+    return [
+        {
+            "chunk_id": row[0],
+            "text": row[1],
+            "speaker": (
+                certain_locator(row[2], row[1], before=before.get(row[0], ())) or {}
+            ).get("speaker"),
+            "department_hint": row[3],
+            "origin": row[4],
+            "source_id": row[5],
+        }
+        for row in rows
+    ]
+
+
 def _pending_chunks(
     conn: Any, prompt_hash: str, limit: int = PENDING_BATCH
 ) -> list[dict[str, Any]]:
@@ -456,20 +479,11 @@ def _pending_chunks(
             "WHERE c.id = ANY(%s::uuid[]) ORDER BY c.id",
             (pending_ids,),
         ).fetchall()
+    pending = _with_speakers(conn, rows)
     # No finally: after a failed statement the rollback restores the limit, and
     # resetting it here would replace the real error with "transaction aborted".
     conn.execute("SET LOCAL statement_timeout = DEFAULT")
-    return [
-        {
-            "chunk_id": row[0],
-            "text": row[1],
-            "speaker": (row[2] or {}).get("speaker"),
-            "department_hint": row[3],
-            "origin": row[4],
-            "source_id": row[5],
-        }
-        for row in rows
-    ]
+    return pending
 
 
 def _pending_chunks_for_sources(
@@ -485,17 +499,7 @@ def _pending_chunks_for_sources(
         "ORDER BY s.created_at, c.ordinal",
         (source_ids, prompt_hash),
     ).fetchall()
-    return [
-        {
-            "chunk_id": row[0],
-            "text": row[1],
-            "speaker": (row[2] or {}).get("speaker"),
-            "department_hint": row[3],
-            "origin": row[4],
-            "source_id": row[5],
-        }
-        for row in rows
-    ]
+    return _with_speakers(conn, rows)
 
 
 def _write_chunk_functions(

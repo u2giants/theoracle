@@ -501,7 +501,7 @@ def test_chat_tells_each_reader_what_the_setting_allows(
     for reader, level in ((EMPLOYEE, employee), (ADMIN, admin)):
         calc.reset()
         text = "\n".join(late_sample_items(WHY, reader)[0])
-        assert ("Number of late sample batches was 5 batches" in text) == bool(level)
+        assert ("5 of 5 sample batches judged in the past year were late" in text) == bool(level)
         for name in ("Acme", "MARVEL", "Plain Canvas"):
             assert (name in text) == (level == "names"), (reader, name)
 
@@ -535,21 +535,42 @@ def test_chat_counts_are_checked_again_and_only_for_late_samples(
     assert "no batch is called late on that rule" in lines[-1]
     claims = [line.split(": ", 1)[1] for line in lines[:-1]]
     said = [calc.CALC_MARKER.sub("", claim).replace(" .", ".") for claim in claims]
-    assert said[:4] == [
-        "Number of late sample batches was 6 batches in the past year, out of 7 judged.",
-        "Number of sample batches mainly late because of making the sample at the factory "
-        "was 5 batches in the past year.",
-        "Number of sample batches late for a cause not known was 1 batch in the past year.",
-        "Number of sample batches for Plain Canvas over the planned time for making the sample "
-        "at the factory was 5 batches in the past year, out of 5, by a median of 6 days "
+    assert said[:3] == [
+        "6 of 7 sample batches judged in the past year were late.",
+        "Of the 6 late sample batches, the main cause was the factory in 5, and is not known in 1.",
+        "For Plain Canvas, 5 of 5 sample batches took longer than planned for making the sample "
+        "at the factory, by a median of 6 days "
         "(suggestion: plan 12 days for this stage for Plain Canvas, not 6).",
     ]
     known = list(calc.registered().values())
     for claim, number in zip(claims, known, strict=True):
         assert len(answer._support_slices(claim)) == 1  # one sentence, so checked whole
         assert calc.check_computed_claim(claim, number, lambda ids: ids) is None
+    # Any changed number or word is refused, and only that sentence is lost.
+    for old, new in (("in 5", "in 4"), ("in 1", "in 2"), ("6 late", "7 late"),
+                     ("the factory", "the Licensor's approval")):
+        assert old in claims[1]
+        ok, failed = answer._check_calculations([(claims[1].replace(old, new), ""), (claims[0], "")], {})
+        assert (ok, failed) == ({1}, {0})
+    other = claims[0].replace("of 7", "of 8")
+    assert calc.check_computed_claim(other, known[0], lambda ids: ids) is not None
     rows.pop()  # judged again after the answer was drafted
     assert calc.check_computed_claim(claims[0], known[0], lambda ids: ids) is not None
+
+
+def test_the_causes_are_named_with_their_counts_and_not_known_last() -> None:
+    from brain.answer.numbers import _causes_sentence
+
+    late = {"cause_not_known": 32, "our_revision": 18, "files_sent": 43, "factory": 131,
+            "licensor_approval": 30}
+    assert _causes_sentence(late, 254) == (
+        "Of the 254 late sample batches, the main cause was the factory in 131, our design files "
+        "in 43, the Licensor's approval in 30 and our own changes in 18, and is not known in 32"
+    )
+    assert _causes_sentence({"factory": 1}, 1) == (
+        "Of the 1 late sample batch, the main cause was the factory in 1")
+    assert _causes_sentence({"cause_not_known": 2}, 2) == (
+        "Of the 2 late sample batches, the main cause is not known in 2")
 
 
 @pytest.mark.parametrize(("question", "asks"), [

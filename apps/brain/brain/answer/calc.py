@@ -105,6 +105,9 @@ class Calculation:
     denominator: int = 0
     id: str = field(default="")
     label: str = ""
+    # The whole sentence for a stored number, without marker and full stop. When it
+    # is set, only this wording passes, so every number in it is checked.
+    said: str = ""
     inputs_current: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
     action_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
     undated_ids: tuple[str, ...] = ()
@@ -115,6 +118,8 @@ class Calculation:
             raise ValueError(f"unknown calculation kind {self.kind}")
         if self.kind == "metric" and self.inputs_current is None:
             raise ValueError("a stored number must be read again before it is stated")
+        if self.said and self.kind != "metric":
+            raise ValueError("only a stored number may carry its own sentence")
         had_inputs = bool(self.inputs) and self.kind != "metric"
         if self.kind != "metric":
             self.inputs = dedupe_inputs(self.inputs)
@@ -153,6 +158,8 @@ def _calc_id(calc: Calculation) -> str:
         sort_keys=True,
         default=str,
     )
+    if calc.said:
+        payload = json.dumps([payload, calc.said])
     if calc.kind == "first_action":
         payload = json.dumps(
             [payload, calc.action_groups, calc.undated_ids], sort_keys=True, default=str
@@ -263,6 +270,12 @@ def check_computed_claim(
             return "inputs not reproducible for this reader"
         pattern = rf"{prefix}{re.escape(calc.expected_action)}"
         if re.fullmatch(pattern, " ".join(bare.split()), re.I) is None:
+            return "calculation wording does not match"
+        if recompute(calc, visible) is None:
+            return "inputs not reproducible for this reader"
+        return None
+    if calc.said:
+        if " ".join(bare.split()).casefold() != " ".join(calc.said.split()).casefold():
             return "calculation wording does not match"
         if recompute(calc, visible) is None:
             return "inputs not reproducible for this reader"
