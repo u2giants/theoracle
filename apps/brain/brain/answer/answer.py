@@ -898,10 +898,16 @@ _HEADING_NUMBER = (
     r"(?:[^\W\d_]+[ \t]+)?[0-9]{1,9}[.)][ \t]+"
 )
 _BLOCK_PREFIX = re.compile(rf"{_HEADING_NUMBER}|{_LIST_MARKER}", re.MULTILINE)
+# The break before a table row; _rejoined takes it back under a header's divider line.
+_ROW_BREAK = r"\r?\n(?=[ \t]*\|)(?![ \t]*\|[ \t]*:?-)"
 _MARKDOWN_BOUNDARY = re.compile(
-    rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_HEADING_NUMBER}|{_LIST_MARKER}))",
+    rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_HEADING_NUMBER}|{_LIST_MARKER})|{_ROW_BREAK})",
     re.MULTILINE,
 )
+# "| 10." at the start of a table cell is its number, not a sentence.
+_CELL_NUMBER = re.compile(r"\|[ \t]*(?:\*\*)?\d{1,3}\.$")
+# A table's divider line: the header above it stays with the first row under it.
+_DIVIDER_END = re.compile(r"(?:^|\n)(?=[^\n]*\|)[ \t]*\|?[ \t]*:?-+[-:| \t]*$")
 
 
 def _has_factual_content(text: str) -> bool:
@@ -1913,7 +1919,8 @@ def _rejoined(sentences: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """``sentences`` with one cut after an abbreviation made whole again."""
     out: list[tuple[str, str]] = []
     for sentence, separator in sentences:
-        if out and _ABBREVIATION.search(out[-1][0]) and "\n" not in out[-1][1]:
+        kept_on = out and (_ABBREVIATION.search(out[-1][0]) or _CELL_NUMBER.search(out[-1][0]))
+        if kept_on and "\n" not in out[-1][1]:
             out[-1] = out[-1][0] + out[-1][1] + sentence, separator
         else:
             out.append((sentence, separator))
@@ -1934,6 +1941,9 @@ def _sentence_slices(text: str) -> list[tuple[str, str]]:
         sentences[0] = prefix + first, first_separator
         last, last_separator = sentences[-1]
         sentences[-1] = last, last_separator + boundary
+        if out and _DIVIDER_END.search(out[-1][0]) and body.lstrip().startswith("|"):
+            head, gap = out.pop()
+            sentences[0] = head + gap + sentences[0][0], sentences[0][1]
         out.extend(sentences)
     return out
 
