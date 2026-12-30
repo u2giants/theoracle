@@ -62,6 +62,17 @@ On December 17 Albert said the system must understand "who is asking the questio
 
 The same happened to Albert's own example: 3D sampling is budgeted at 15 days and takes 21, so suggest changing the stage. The step that compares planned with actual time also has to be started by hand. Its 27 findings of December 17 appear on no page and in no answer.
 
+**30. It does not sort before it reads. The set-up is proven; the effect is my reading.**
+Albert, December 30: three simple questions should be answered by decision models (small models that only choose an answer): does this contain personal, health, time-off or pay content, yes or no; is it about the operations of a wholesale importing company (sales, production, sourcing, logistics, design, licensing), yes or no; and which data domain does each piece belong to, by multiple choice. Oracle does parts of this, with the wrong tool or at the wrong moment:
+
+| Question | Today |
+| --- | --- |
+| Is it private? | Files: a decision model (D1.3 Ultra), about 2 cents a day. Emails, chats and ClickUp: a normal model (Muse Ember) reads every line, about $3 a day |
+| Is it about the work? | New conversations: a normal model (GPT-6 Luna) chooses one of four groups. Each passage: a decision model labels it, but only "chatter" is skipped. A passage is never asked whether it is about POP's operations |
+| Which domain? | A decision model (D1.3 Ultra) does choose up to 3 of 13 business areas for each passage. But this runs after the names were read and matched, so all the expensive work is already done |
+
+So the sorting does not steer the reading: a licensing passage and a freight passage get the same instruction, and neither is told what matters in its area. The areas serve later steps, such as answers, reports and decisions. (Chat "Coordinate theoracle handoff tasks", December 30.)
+
 ### B. What it makes of it
 
 **5. The links say almost nothing. Proven.**
