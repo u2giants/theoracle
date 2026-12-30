@@ -171,7 +171,7 @@ Everything else requires justification before touching.
 Specific boundaries:
 
 - Do not edit `node_modules/`.
-- Do not hand-edit generated Drizzle files under `packages/db/migrations/0*.sql`.
+- Do not hand-edit generated Drizzle files under `packages/db/migrations/0*.sql`. The one exception is trimming a new one before it is first applied or committed ([why](docs/agents/11-intentional-quirks.md#the-drizzle-snapshot-does-not-match-schemats--trim-every-generated-migration)).
 - Do not scatter project logic into `apps/web/components/ui/*`; extend behavior from app-owned files instead.
 - Do not change `oracle_master_spec.md` casually; if code and spec conflict, record the conflict in `DECISIONS.md`.
 

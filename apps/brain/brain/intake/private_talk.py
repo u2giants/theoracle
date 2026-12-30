@@ -24,6 +24,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -382,18 +383,26 @@ def money_stop() -> str | None:
 
 
 def _read_drop_state(
-    conn: Any, asked: list[Question]
-) -> tuple[dict[str, Marks], list[Question], float]:
-    answers = kept_answers(conn, asked)
-    missing = [q for q in asked if q.sha not in answers]
-    if not missing:
-        return answers, missing, 0.0
-    spent = conn.execute(
-        "SELECT COALESCE(sum(usd), 0) FROM cmap.private_check "
-        "WHERE NOT stored AND rule IN ('private', 'report') "
-        "AND checked_at >= date_trunc('month', now())"
-    ).fetchone()[0]
-    return answers, missing, float(spent)
+    conn: Any | None, cfg: Settings, asked: list[Question]
+) -> tuple[dict[str, Marks], list[Question]] | None:
+    """Read cached answers and stop before any new paid question at the limit."""
+    reader: Any
+    with get_pool(cfg).connection() if conn is None else nullcontext(conn) as reader:
+        answers = kept_answers(reader, asked)
+        missing = [q for q in asked if q.sha not in answers]
+        if not missing:
+            return answers, missing
+        spent = reader.execute(
+            "SELECT COALESCE(sum(usd), 0) FROM cmap.private_check "
+            "WHERE NOT stored AND rule IN ('private', 'report') "
+            "AND checked_at >= date_trunc('month', now())"
+        ).fetchone()[0]
+    global _stopped_at
+    if float(spent) >= MONTHLY_USD:
+        _stopped_at = datetime.now(UTC)
+        logger.error("private-talk check: this month's $%.0f is spent; intake waits", MONTHLY_USD)
+        return None
+    return answers, missing
 
 
 def drop_private(conn: Any | None, turns: list[Turn], origin: str) -> Cut | None:
@@ -411,18 +420,12 @@ def drop_private(conn: Any | None, turns: list[Turn], origin: str) -> Cut | None
         raise PrivateTalkError(f"no model is set for stage {SEAT}")
     lines = _lines(turns)
     asked = questions(turns, origin, lines=lines)
-    if conn is None:
-        with get_pool(cfg).connection() as read_conn:
-            answers, missing, spent = _read_drop_state(read_conn, asked)
-    else:
-        answers, missing, spent = _read_drop_state(conn, asked)
+    state = _read_drop_state(conn, cfg, asked)
+    if state is None:
+        return None
+    answers, missing = state
     if not missing:
         return _leave_out(conn, cfg, turns, origin, asked, answers, lines)
-    global _stopped_at
-    if spent >= MONTHLY_USD:
-        _stopped_at = datetime.now(UTC)
-        logger.error("private-talk check: this month's $%.0f is spent; intake waits", MONTHLY_USD)
-        return None
 
     def one(question: Question) -> tuple[Marks, float] | None:
         try:
@@ -459,7 +462,7 @@ def _leave_out(
     asked: list[Question],
     answers: dict[str, Marks],
     lines: list[tuple[int, int, str]],
-) -> Cut:
+) -> Cut | None:
     """What is left after the cut; nothing when the whole conversation is private.
 
     An answer that is unsure or unusable counts as private. The latter is not kept.
@@ -469,11 +472,10 @@ def _leave_out(
     if not result.lines or not result.turns or origin not in WHOLE_ORIGINS:
         return result
     question = whole_question(turns, origin, all_marks(lines, asked, answers), lines)
-    if conn is None:
-        with get_pool(cfg).connection() as read_conn:
-            answer = kept_answers(read_conn, [question]).get(question.sha)
-    else:
-        answer = kept_answers(conn, [question]).get(question.sha)
+    state = _read_drop_state(conn, cfg, [question])
+    if state is None:
+        return None
+    answer = state[0].get(question.sha)
     if answer is None:
         try:
             answer, usd = _ask(cfg, question, _whole_answer)

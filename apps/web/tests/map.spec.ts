@@ -923,6 +923,9 @@ test('decisions page lists precedents with quote, source and stale badge', async
   await expect(row.getByText(seed().decision_quote)).toBeVisible();
   await expect(row.getByTestId('decision-source-chip')).toBeVisible();
   await expect(row.getByTestId('decision-policy-stale')).toBeVisible();
+  await expect(row.getByTestId('decision-decider')).toHaveText(
+    'named by Oracle, not confirmed: Pat Example',
+  );
   await expect(page.getByTestId('decisions-stale-count')).toBeVisible();
   await page.screenshot({ path: resolve(SHOTS, '22-decisions.png'), fullPage: true });
 });

@@ -817,7 +817,7 @@ def repeats(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
     """``_judged`` with a silent first question; the confirming ones it was asked."""
     asked_about: list[tuple[str, str, str]] = []
 
-    def confirmed(_cfg: Any, removed: str, line: str, _stored: bool, path: Any) -> bool:
+    def confirmed(_cfg: Any, removed: str, line: str, _stored: bool, path: Any, *_: Any) -> bool:
         asked_about.append((removed, line, path.name))
         return "fired" in removed or "lymphoma" in removed
 
@@ -868,3 +868,117 @@ def test_a_short_repeat_over_two_lines_is_asked_about(
     body = [f"Waiting on {first}", f"{second} for the file."]
     assert _gone(body, [fact]) == (None if blank else [])
     assert [name for _, _, name in repeats] == ["confirm_repeat.md"]
+
+
+def test_a_line_cleared_on_its_own_is_asked_again_where_it_stands(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers = iter([False, True])
+    asked_again = _confirming(monkeypatch, lambda: _told(next(answers)))
+    line = f"- {RETOLD} {uuid4()}"
+    md = f"# T\n\nWeek.\n\n## Employees facing termination\n{line}\n- {ORDINARY}"
+    gone = private_reports._judged(
+        get_settings(), [], [line], [f"Kim: {PRIVATE} {uuid4()}"], False, report_md=md
+    )
+    assert gone == [line]
+    alone, placed = asked_again
+    assert "Employees facing termination" not in alone
+    assert "## Employees facing termination" in placed and ORDINARY in placed
+
+
+def test_around_is_the_heading_and_the_line_on_each_side() -> None:
+    md = "# T\n\n## Staff leaving\n\n- one\n- two\n- three\n- four\n## Next\n- five"
+    assert private_reports._around(md, "- three", "- three") == "## Staff leaving\n- two\n- four"
+    assert private_reports._around(md, "- one", "- two") == "## Staff leaving\n- three"
+    assert private_reports._around(md, "- four", "- four") == "## Staff leaving\n- three"
+    assert private_reports._around(md, "- gone", "- gone") == ""
+
+
+def test_money_running_out_at_the_second_question_blanks_rather_than_cuts(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    left = iter([True, False])
+    monkeypatch.setattr(private_reports, "_money_left", lambda *_: next(left))
+    _confirming(monkeypatch, lambda: _told(True))
+    body = [f"- {RETOLD} {uuid4()}"]
+    with pytest.raises(private_reports.PrivateTalkError):
+        private_reports._judged(get_settings(), [], body, [f"Kim: {PRIVATE} {uuid4()}"], False)
+
+
+def test_a_long_line_is_not_asked_about_again(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked_again = _confirming(monkeypatch, lambda: _told(False))
+    line = f"- {RETOLD} " + "carton " * private_reports.PLACE_WORDS + str(uuid4())
+    md = f"## Employees facing termination\n{line}"
+    gone = private_reports._judged(
+        get_settings(), [], [line], [f"Kim: {PRIVATE} {uuid4()}"], False, report_md=md
+    )
+    assert gone == [] and len(asked_again) == 1
+
+
+def test_a_deleted_answer_is_read_with_its_question(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The second look at a deleted-mail line sees what stands around it (#2986)."""
+    lines = ["- Which sample did the buyer refuse?", "- The blue one.", "- Order 4471 ships Friday."]
+    only = "The buyer refused the blue sample."
+    placed: list[str] = []
+
+    def model(_cfg: Any, prompt: str) -> tuple[dict[str, Any], float]:
+        if "\nREPORT LINES:\n<<<" in prompt:
+            reply: dict[str, Any] = {
+                "found": [{"line": 2, "removed": 1, "deleted": only, "repeats": "The blue one"}]
+            }
+        elif "\nREMAINING LINES:\n<<<" in prompt:
+            reply = {"said": False}
+        else:
+            if "\nAROUND IT:\n<<<" in prompt:
+                placed.append(prompt.split("\nAROUND IT:\n<<<\n")[1])
+            reply = {"tells": "\nAROUND IT:\n<<<" in prompt}
+        return {"choices": [{"message": {"content": json.dumps(reply)}}]}, 0.0
+
+    monkeypatch.setattr(private_reports, "_model", model)
+    monkeypatch.setattr(private_reports, "_cached", lambda parts, stored, ask: ask()[0])
+    md = "\n".join(lines)
+    gone = private_reports._rests_on_deleted(
+        get_settings(), lines, [only], {"": [lines[2]]}, False, md
+    )
+    assert gone == {1}
+    assert lines[0] in placed[0] and lines[2] in placed[0]
+
+
+def test_money_running_out_after_a_clear_no_blanks_too(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    left = iter([True, True, False])  # the first question, the line alone, then none
+    monkeypatch.setattr(private_reports, "_money_left", lambda *_: next(left))
+    asked_again = _confirming(monkeypatch, lambda: _told(False))
+    line = f"- {RETOLD} {uuid4()}"
+    md = f"## Employees facing termination\n{line}"
+    with pytest.raises(private_reports.PrivateTalkError):
+        private_reports._judged(
+            get_settings(), [], [line], [f"Kim: {PRIVATE} {uuid4()}"], False, report_md=md
+        )
+    assert len(asked_again) == 1
+
+
+def test_a_line_standing_twice_shows_both_places() -> None:
+    md = (
+        "# T\n\n## Sample room contacts\n- Jordan Taylor\n- Casey Ng\n\n"
+        "## Employees facing termination\n- Jordan Taylor"
+    )
+    around = private_reports._around(md, "- Jordan Taylor", "- Jordan Taylor")
+    assert "## Sample room contacts" in around
+    assert "## Employees facing termination" in around
+
+
+def test_words_before_a_colon_count_toward_a_long_line(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked_again = _confirming(monkeypatch, lambda: _told(False))
+    long = "carton " * private_reports.PLACE_WORDS
+    line = f"- {long}: {RETOLD} {uuid4()}"
+    gone = private_reports._judged(
+        get_settings(), [], [line], [f"Kim: {PRIVATE} {uuid4()}"], False,
+        report_md=f"## Employees facing termination\n{line}",
+    )
+    assert gone == [] and len(asked_again) == 1

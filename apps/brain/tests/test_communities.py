@@ -976,6 +976,26 @@ def test_old_versions_pruned(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
     )
 
 
+def test_a_department_kept_on_the_map_is_not_moved_back(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#2524: a department this build could not write stays in the newest version."""
+    _two_topic_map(db)
+    _fake(monkeypatch)
+    run_communities()
+    current = "SELECT max(graph_version) FROM cmap.community"
+    departments = (
+        "SELECT count(*), min(graph_version) FROM cmap.community WHERE level = 1 "
+        "AND report_md IS NOT NULL AND id IN (SELECT id FROM cmap.function WHERE active)"
+    )
+    version = db.execute(current).fetchone()[0]
+    count, _ = db.execute(departments).fetchone()
+    assert count
+    communities_mod.prune_old_versions(db, version, [])
+    assert db.execute(departments).fetchone() == (count, version)
+    db.rollback()
+
+
 def test_prune_can_be_switched_off(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
     """BRAIN_COMMUNITY_PRUNE_ENABLED=false keeps every old report."""
     monkeypatch.setenv("BRAIN_COMMUNITY_PRUNE_ENABLED", "false")
@@ -2692,9 +2712,24 @@ def test_an_entity_line_names_a_document_that_mentions_it() -> None:
     assert "22222222" not in line  # another entity's document would be a wrong one
     assert sum(own in other for other in lines) == 1  # the quotes never showed it
     shown = communities_mod._shown_quote_sources(
-        {"member_ids": ["a", "b"]}, {"a": [row], "b": others}
+        {"member_ids": ["a", "b"], "members": members}, {"a": [row], "b": others}
     )
     assert own in shown  # so a question written from it is hidden with it (#2342)
+
+
+def test_the_document_that_states_the_description_is_named_first() -> None:
+    """#2465: a newer passing mention took the place of the document behind the text."""
+    stated, newer = "11111111-0000-0000-0000-000000000000", "2" * 8 + "-0000-0000-0000-" + "0" * 12
+    member = {"name": "Order 7", "description": "Counted twice."}
+    rows = [
+        ("Order 7: counted  twice", "t", stated, "observed_practice", "standard", date(2026, 1, 1)),
+        ("Order 7 again", "t", newer, "observed_practice", "standard", date(2026, 6, 1)),
+    ]
+    assert communities_mod._member_source(member, rows) == stated
+    # Nobody states it word for word: still a document that mentions it.
+    assert communities_mod._member_source(member, rows[1:]) == newer
+    assert communities_mod._member_source({"name": "x", "description": None}, rows) == newer
+    assert communities_mod._member_source(member, []) is None
 
 
 def test_a_parent_report_is_shown_which_source_stands_behind_each_finding() -> None:
@@ -2854,6 +2889,27 @@ def _return_topic(db: Any, row_id: str, replaced: dict[str, str]) -> None:
     assert private_reports._put_back(db, row_id, replaced, set(), [])
     db.execute("DELETE FROM cmap.held_report WHERE community_id = %s", (row_id,))
     db.commit()
+
+
+def test_a_topic_returned_during_the_wait_reaches_its_department_as_it_is_now(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#2718: the department was written from the text the check had just changed."""
+    _two_topic_map(db)
+    _fake(monkeypatch)
+    copies: list[str] = []
+
+    def wait(*_: Any) -> None:
+        row_id, replaced = _hold_topic(db)
+        _return_topic(db, row_id, replaced)
+        copies.extend(replaced.values())
+
+    monkeypatch.setattr(communities_mod, "_wait_for_held", wait)
+    run_communities()
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level = 1 AND %s::uuid = ANY(source_ids)",
+        (copies[0],),
+    ).fetchone()[0]
 
 
 def _build_holding_a_topic(

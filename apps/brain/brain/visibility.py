@@ -159,11 +159,14 @@ def upsert_parent_link(
         "(source_id, origin, workspace_id, parent_type, parent_id, surface, locator) "
         "VALUES (%s::uuid, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (source_id, origin, workspace_id, parent_type, parent_id, surface) "
-        # A person's "allowed by hand" outlives every later look at the same email (#2047).
+        # A person's "allowed by hand" and choice of sheets outlive every later look at the
+        # same email (#2047, #2586).
         "DO UPDATE SET locator = EXCLUDED.locator || CASE "
         "WHEN source_parent_link.locator ? 'email_file_by_hand' THEN jsonb_build_object("
         "'email_file_by_hand', true, 'email_file_text', "
-        "source_parent_link.locator->'email_file_text') ELSE '{}'::jsonb END, "
+        "source_parent_link.locator->'email_file_text') ELSE '{}'::jsonb END || CASE "
+        "WHEN source_parent_link.locator ? 'read_sheets' THEN jsonb_build_object("
+        "'read_sheets', source_parent_link.locator->'read_sheets') ELSE '{}'::jsonb END, "
         "last_seen_at = now(), retracted_at = NULL",
         (
             source_id,
@@ -294,17 +297,25 @@ def _set_visibility(
         ),
     )
     if was and was[0] == "workspace" and scope != "workspace":
-        # Reports and entity descriptions are shared by everyone and blend many
-        # sources, so narrowing one source clears them exactly as retraction does.
-        from brain.flow_words import forget_flow_words, replaced_copies
-        from brain.intake.mail_copies import drop_reports_for_sources
+        forget_closed(conn, source_id)
 
-        forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
-        forget_replacements(conn, [str(source_id)])
-        drop_reports_for_sources(conn, [source_id])
-        _clear_orphan_entities(conn, [source_id])
-        _forget_shared_text(conn, source_id)
-        _queue_project(conn, {"retracted_source_ids": [source_id]})
+
+def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> None:
+    """Take what a source that is no longer open wrote out of all shared text.
+
+    Reports and entity descriptions are shared by everyone and blend many
+    sources, so narrowing one source clears them exactly as retraction does.
+    ``keep_known`` leaves descriptions alone that record other sources only.
+    """
+    from brain.flow_words import forget_flow_words, replaced_copies
+    from brain.intake.mail_copies import drop_reports_for_sources
+
+    forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
+    forget_replacements(conn, [str(source_id)])
+    drop_reports_for_sources(conn, [source_id])
+    _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
+    _forget_shared_text(conn, source_id)
+    _queue_project(conn, {"retracted_source_ids": [source_id]})
 
 
 def _forget_shared_text(conn: Any, source_id: str) -> None:

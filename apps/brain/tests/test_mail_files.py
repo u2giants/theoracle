@@ -707,6 +707,33 @@ def test_recovery_asks_for_the_ids_oracle_stores(db: Any) -> None:
     assert flagged == 1 and asked == ['IdType="ImmutableId"'] * 2
 
 
+def test_recovered_older_mail_is_parked_until_it_is_released(db: Any) -> None:
+    cutoff = datetime.fromisoformat(message_files.PARK_BEFORE)
+    ids = {}
+    for pid, at in (("old", cutoff - timedelta(minutes=1)), ("new", cutoff)):
+        ids[pid], _ = _message(db, pid, f"conv-{pid}", at)
+    db.execute("UPDATE cmap.intake_item SET raw = '{}'::jsonb")
+    db.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"value": [{"id": "old"}, {"id": "new"}]})
+
+    def waiting() -> set[str]:
+        return {r[0] for r in db.execute(message_files._PENDING_SQL, (10,)).fetchall()}
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        since = "2026-10-24T00:00:00Z"
+        assert message_files.mark_mail_with_files(db, client, BOX, since) == 2
+        assert waiting() == {ids["new"]}
+        # A second mailbox or a second run does not take it out of the park.
+        assert message_files.mark_mail_with_files(db, client, BOX, since) == 0
+    db.execute(
+        "UPDATE cmap.intake_item SET files_scanned_at = NULL WHERE files_scanned_at = %s",
+        (message_files.PARKED_AT,),
+    )
+    assert waiting() == {ids["new"], ids["old"]}
+
+
 def test_mail_with_only_pasted_pictures_is_read_from_the_cutoff(db: Any) -> None:
     new = datetime(2026, 12, 26, tzinfo=UTC)
     for pid, at, text in (

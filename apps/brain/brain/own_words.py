@@ -34,6 +34,8 @@ CHECK_PROMPT_PATH = PROMPTS_DIR / "support_check.md"
 COPIED_WORDS = 6
 WORKERS = 8
 _CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+# Chinese characters, but not the size in "4万" (40,000).
+_CJK_BESIDE = re.compile(r"(?<![0-9十百千万亿萬億])[十百千万亿萬億]|(?![十百千万亿萬億])[\u4e00-\u9fff]")
 _FOLD_BREAK = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
 
 
@@ -122,10 +124,10 @@ def _copying(texts: Sequence[tuple[str, Texts, Texts]]) -> list[int]:
 
 
 def codes(text: str) -> set[str]:
-    """The numbers, dates and codes a text states."""
+    """The numbers, dates and codes a text states, without Chinese words around them."""
     return {
         word.casefold()
-        for word in re.findall(r"\w+(?:[-./,:]\w+)*", text)
+        for word in re.findall(r"\w+(?:[-./,:]\w+)*", _CJK_BESIDE.sub(" ", text))
         if any(ch.isdigit() for ch in word)
     }
 
