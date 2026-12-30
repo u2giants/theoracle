@@ -379,6 +379,13 @@ refused files again and keeps only a yes. With `--by-hand` it allows a file a pe
   figure is shown to the check with its headings, whoever is named (Q126, Q157). If any may be pay, the file is held
   without passages instead of refused; `--pass ID` reads it after a person has looked. Do not limit this to staff names:
   freelancers and first names count too.
+- The recovery (`recover_days`) parks mail sent before `PARK_BEFORE` in the statement that marks it: `files_scanned_at`
+  is 2000-01-01, which means "parked on Q151, not opened". It is not a scan date. Do not mark first and park later: the next ordinary run would
+  open up to 100 of them. A batch is released by setting the field back to `NULL`.
+- `python -m brain.intake.held_files --sheets ID NAME ...` reads only the sheets of a workbook that a person chose
+  (#2586); the rest never becomes passages. The choice is kept as `read_sheets` on the file's links and a later look at
+  the email keeps it (`upsert_parent_link`). The chosen sheets still pass the private-paper check, a missing sheet name
+  fails the read instead of reading everything, and a workbook closed as private stays closed until a person opens it.
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.
@@ -527,6 +534,16 @@ cmap.open_question.entity_ids lists are large (about 2 GB in all on 2026-12-29),
 Evidence: apps/brain/brain/sql/178_open_question_why_idx.sql
 
 <!-- kb-decision {"id":"oracle.held-report-question-lookup-report-questions-are-matched-on-why-first-entity-lists-after-1920","kind":"incident","scope":"held-report-question-lookup","authority":"application","date":"2026-12-29","status":"settled","source":"docs/agents/11-intentional-quirks.md#report-questions-are-matched-on-why-first-entity-lists-after-1920","terms":["open_question","entity_ids","IS TRUE","held report"],"bindings":[],"includes":["cmap.open_question.entity_ids lists are large (about 2 GB in all on 2026-12-29), so a report join compares them as (q.entity_ids = h.entity_ids) IS TRUE after why has matched; a plain equality makes it a join key and every list is unpacked on every call. why has a hash index (sql/178) because it is free text that can outgrow a btree. Measured on live: one lookup 14.6 s and 2,066 MB read as a join key, 0.24 s and 8 MB with IS TRUE before the index."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
+## A contradictions scan gives up pairs on purpose (#570, #3004)
+
+Code: `COMPARED_WITH`, `apps/brain/brain/contradiction_pairs.py`
+
+A contradictions scan does not reach every pair, on purpose. Each distinct sentence meets at most 3 earlier ones of the same name and date (COMPARED_WITH), those most likely to clash, so a late one always gets its turn and the questions grow with the statements. Reaching every pair was a reviewer's wish (#570); it left 27,000 questions waiting and scans without end (#3004). The rest (left_for_next_run) is only a number: never let it start a full scan. Of 37 known disagreements, 36 are still asked.
+
+Evidence: apps/brain/brain/contradiction_pairs.py
+
+<!-- kb-decision {"id":"oracle.contradictions-scan-pairs-a-contradictions-scan-gives-up-pairs-on-purpose-570-3004","kind":"incident","scope":"contradictions-scan-pairs","authority":"application","date":"2026-12-30","status":"settled","source":"docs/agents/11-intentional-quirks.md#a-contradictions-scan-gives-up-pairs-on-purpose-570-3004","terms":["contradictions","COMPARED_WITH","left_for_next_run","pair limit"],"bindings":[],"includes":["A contradictions scan does not reach every pair, on purpose. Each distinct sentence meets at most 3 earlier ones of the same name and date (COMPARED_WITH), those most likely to clash, so a late one always gets its turn and the questions grow with the statements. Reaching every pair was a reviewer's wish (#570); it left 27,000 questions waiting and scans without end (#3004). The rest (left_for_next_run) is only a number: never let it start a full scan. Of 37 known disagreements, 36 are still asked."],"excludes":[],"exception_to":[],"supersedes":[]} -->
 
 ## The Teams bot library holds back Zod, and three library overrides are deliberate (#2016)
 

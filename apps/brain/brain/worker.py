@@ -642,29 +642,31 @@ def record_result(
     """
     for attempt in range(1, FINISH_ATTEMPTS + 1):
         try:
-            if isinstance(progress, AttachmentReadDeferred):
-                with get_pool().connection() as conn:
-                    conn.execute(
-                        "UPDATE cmap.job SET state = 'queued', started_at = NULL, "
-                        "attempts = GREATEST(attempts - 1, 0), "
-                        "run_after = now() + make_interval(secs => %s), error = NULL "
-                        "WHERE id = %s AND state = 'running'",
-                        (ATTACHMENT_BATCH_POLL_SECONDS, job_id),
-                    )
-                    conn.commit()
-                return "queued"
-            if progress is not None:
-                return _finish_flat_claim(job_id, progress)
-            if billing_wait and error is not None:
-                _requeue_billing_wait(job_id, error)
-                return "queued"
-            if pool_wait and error is not None:
-                if _requeue_pool_wait(job_id, error):
+            # Shutdown can begin during an earlier attempt to save the result.
+            with page_connections() if stopping() else nullcontext():
+                if isinstance(progress, AttachmentReadDeferred):
+                    with get_pool().connection() as conn:
+                        conn.execute(
+                            "UPDATE cmap.job SET state = 'queued', started_at = NULL, "
+                            "attempts = GREATEST(attempts - 1, 0), "
+                            "run_after = now() + make_interval(secs => %s), error = NULL "
+                            "WHERE id = %s AND state = 'running'",
+                            (ATTACHMENT_BATCH_POLL_SECONDS, job_id),
+                        )
+                        conn.commit()
                     return "queued"
-                pool_wait = False
-            if non_retryable:
-                return finish_job(job_id, error, non_retryable=True)
-            return finish_job(job_id, error)
+                if progress is not None:
+                    return _finish_flat_claim(job_id, progress)
+                if billing_wait and error is not None:
+                    _requeue_billing_wait(job_id, error)
+                    return "queued"
+                if pool_wait and error is not None:
+                    if _requeue_pool_wait(job_id, error):
+                        return "queued"
+                    pool_wait = False
+                if non_retryable:
+                    return finish_job(job_id, error, non_retryable=True)
+                return finish_job(job_id, error)
         except Exception as exc:
             logger.warning(
                 "could not record job %s result (try %d): %s", job_id, attempt, exc
@@ -1112,11 +1114,10 @@ def run_worker(
                 logger.info("job %s left for the next start", job["id"])
                 continue
             # A job that finished is recorded, also while stopping (#1920).
-            with page_connections() if stopping() else nullcontext():
-                state = record_result(
-                    job["id"], error, progress, non_retryable=non_retryable,
-                    pool_wait=pool_wait, billing_wait=billing_wait,
-                )
+            state = record_result(
+                job["id"], error, progress, non_retryable=non_retryable,
+                pool_wait=pool_wait, billing_wait=billing_wait,
+            )
             if error is not None:
                 after_job_failed(job, state)
     finally:

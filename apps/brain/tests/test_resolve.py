@@ -1761,6 +1761,7 @@ CLOSED = [
     "visibility_scope = 'quarantined'",
     "visibility_scope = 'restricted', allowed_employee_ids = ARRAY[gen_random_uuid()]",
     "visibility_scope = 'restricted', quarantine_reason = 'private_paper'",
+    "read_state = 'skipped', read_error = 'skipped:email_text'",  # its email did not allow it
 ]
 
 
@@ -1795,7 +1796,7 @@ def test_names_in_a_closed_paper_are_not_linked(
 
     db.execute(
         "UPDATE cmap.source SET retracted_at = NULL, visibility_scope = 'workspace', "
-        "quarantine_reason = NULL WHERE id = %s",
+        "quarantine_reason = NULL, read_error = NULL WHERE id = %s",
         (paper,),
     )
     db.commit()
@@ -1804,6 +1805,23 @@ def test_names_in_a_closed_paper_are_not_linked(
     run_resolve()
     assert _entity_of(db, known) == _entity_of(db, shared)
     assert len({_entity_of(db, mention) for mention in new} - {"None"}) == 1
+
+
+def test_a_file_with_very_many_new_names_is_logged_before_matching(
+    monkeypatch: pytest.MonkeyPatch, db: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(waiting, "MANY_NAMES", 2)
+    sheet = _seed_text(db, "tariff list", "many-names")
+    entity = _admin_entity(db, "System", "ClickUp")
+    _alias(db, entity, "System", "clickup")
+    for name in ("clickup", "alpha", "alpha", "beta"):
+        _mention(db, sheet, "System", name, None)
+    assert waiting.warn_of_many_names(sheet) == 2 and not caplog.records
+    _mention(db, sheet, "System", "gamma", None)
+    assert waiting.warn_of_many_names(sheet) == 3
+    assert [r.getMessage() for r in caplog.records] == [
+        f"source {sheet} brings 3 new names to match"
+    ]
 
 
 def test_a_paper_closed_during_the_batch_is_not_linked(

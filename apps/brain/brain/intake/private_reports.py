@@ -61,8 +61,11 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "private_report.
 DELETED_PATH = PROMPT_PATH.with_name("removed_report.md")
 ELSEWHERE_PATH = PROMPT_PATH.with_name("removed_elsewhere.md")
 TELLS_PATH = PROMPT_PATH.with_name("confirm_deleted.md")
+TELLS_PLACE_PATH = PROMPT_PATH.with_name("confirm_deleted_place.md")
 CONFIRM_PATH = PROMPT_PATH.with_name("confirm_line.md")
 REPEAT_PATH = PROMPT_PATH.with_name("confirm_repeat.md")
+PLACE_PATH = PROMPT_PATH.with_name("confirm_place.md")
+PLACE_WORDS = 30  # a longer line says for itself what it is about
 # Removed lines shown in one question; more than this takes further questions.
 LINE_CHARS = 40_000
 # Asked about a whole report at once, the model missed lines it repeated word for
@@ -77,6 +80,8 @@ EXACT_WORDS = 3
 NAMED_CHARS = 4
 THREADS = 2  # reports at a time
 PIECE_THREADS = 6  # questions at a time for each
+# A line that says what the lines under it are about: a heading or a lead-in.
+_OVER = re.compile(r"\s*(?:#|\*\*[^*]+\*\*\s*$)|.*:[*\s]*$")
 RULE = "report"  # in cmap.private_check
 STORED_USD = 130.0  # in all, for the conversations that were already stored
 EST_USD = 0.005  # one question, when the provider names no price
@@ -403,6 +408,7 @@ def _rests_on_deleted(
     deleted: list[str],
     remaining: Mapping[str, list[str]],
     stored: bool,
+    report_md: str = "",
 ) -> set[int] | None:
     """The places in ``texts`` that rest on a deleted line and on nothing that remains.
 
@@ -450,7 +456,13 @@ def _rests_on_deleted(
             # The first question often names a line for a signature, a greeting or a
             # shared word, and the next one presumes it was right (#1921).
             if not _repeated(texts[n], sure) and not _confirmed(
-                cfg, "\n".join(part), texts[n], stored, TELLS_PATH
+                cfg,
+                "\n".join(part),
+                texts[n],
+                stored,
+                TELLS_PATH,
+                _around(report_md, texts[n], texts[n]),
+                TELLS_PLACE_PATH,
             ):
                 continue
             kept = False
@@ -467,8 +479,34 @@ def _rests_on_deleted(
     return gone
 
 
+class _NoMoneyError(PrivateTalkError):
+    """This month's money is spent: nothing further is asked, and the report stays blank."""
+
+
+def _around(report_md: str, first: str, last: str) -> str:
+    """The heading over the lines ``first`` to ``last`` and the line on each side.
+
+    A confirming question sees them: a name says nothing until a heading or a
+    neighbour does (#1921). Lines that stand more than once show every place
+    (#2995). Empty when the report does not show them.
+    """
+    rows = [row for row in report_md.split("\n") if row.strip()]
+    places: dict[str, None] = {}
+    for start, row in enumerate(rows):
+        if row != first or last not in rows[start:]:
+            continue
+        end = rows.index(last, start)
+        over = next((row for row in reversed(rows[:start]) if _OVER.match(row)), "")
+        before = rows[start - 1] if start and rows[start - 1] != over else ""
+        after = rows[end + 1] if end + 1 < len(rows) else ""
+        if after.startswith("#"):
+            after = ""
+        places["\n".join(row for row in (over, before, after) if row)] = None
+    return "\n\n".join(place for place in places if place)
+
+
 def confirms(
-    cfg: Settings, removed: str, line: str, path: Path = CONFIRM_PATH
+    cfg: Settings, removed: str, line: str, path: Path = CONFIRM_PATH, around: str = ""
 ) -> tuple[bool | None, float]:
     """Ask once whether the one report ``line`` tells the private fact in ``removed``.
 
@@ -476,6 +514,7 @@ def confirms(
     """
     head, tail = path.read_text(encoding="utf-8").split("{{removed}}")
     middle, end = tail.split("{{line}}")
+    end = end.replace("{{around}}", around or "(nothing)")
     body, usd = _model(cfg, head + removed + middle + line + end)
     try:
         said = parse_json_reply(message_content(body))["tells"]
@@ -485,17 +524,34 @@ def confirms(
 
 
 def _confirmed(
-    cfg: Settings, removed: str, line: str, stored: bool, path: Path = CONFIRM_PATH
+    cfg: Settings,
+    removed: str,
+    line: str,
+    stored: bool,
+    path: Path = CONFIRM_PATH,
+    around: str = "",
+    place: Path = PLACE_PATH,
 ) -> bool:
-    """Whether a named line goes: everything but a clear no, within the money limits."""
+    """Whether a named line goes: everything but a clear no, within the money limits.
+
+    ``around`` is what stands around the line in its report. A short line cleared
+    on its own is asked once more with it; that second answer can only cut.
+    """
     try:
         said = _cached(
             ["confirm", path.read_text(encoding="utf-8"), removed, line],
             stored,
             lambda: confirms(cfg, removed, line, path),
         )
+        # The whole line: what stands before a colon counts too.
+        if said is False and around and count_units(_plain(line)) <= PLACE_WORDS:
+            said = _cached(
+                ["confirm", place.read_text(encoding="utf-8"), removed, line, around],
+                stored,
+                lambda: confirms(cfg, removed, line, place, around),
+            )
     except Exception as exc:  # a failed question cuts the line, as before it was asked
-        if is_billing_refusal(exc):
+        if is_billing_refusal(exc) or isinstance(exc, _NoMoneyError):
             raise
         logger.warning("%s: a confirming question failed: %s", KIND, type(exc).__name__)
         return True
@@ -512,6 +568,7 @@ def _judged(
     remaining: Mapping[str, list[str]] | None = None,
     whole: frozenset[str] = frozenset(),
     why: list[str] | None = None,
+    report_md: str = "",
 ) -> list[str] | None:
     """The lines to leave out so the report may come back; None when it may not.
 
@@ -521,6 +578,7 @@ def _judged(
     paper left out whole says about the company (Q126). A repeat of fewer than
     ``EXACT_WORDS`` words or ``EXACT_CHARS`` characters from any other source
     only names the line, and the question written for repeats decides it.
+    ``report_md`` is the held text, for what stands around a line asked about.
     """
     texts = [*heads, *body]
     short = [
@@ -554,7 +612,16 @@ def _judged(
             # Asked again, one line and one removed line: the first question often
             # names a line that only shares its business (#1921).
             told = pool.map(
-                lambda one: one[1] in whole or _confirmed(cfg, one[1], one[2], stored, one[3]), named
+                lambda one: one[1] in whole
+                or _confirmed(
+                    cfg,
+                    one[1],
+                    one[2],
+                    stored,
+                    one[3],
+                    _around(report_md, texts[one[0]], texts[one[0]]),
+                ),
+                named,
             )
             bad |= {one[0] for one, goes in zip(named, told, strict=True) if goes}
     if any(n < len(heads) for n in bad):
@@ -569,10 +636,11 @@ def _judged(
             # One inside either line was asked about above.
             if _named(first, [line]) or _named(second, [line]):
                 continue
-            if _confirmed(cfg, line, both, stored, REPEAT_PATH):
+            around = _around(report_md, first, second)
+            if _confirmed(cfg, line, both, stored, REPEAT_PATH, around):
                 return _blank(why, "joined")
     if deleted:
-        more = _rests_on_deleted(cfg, texts, list(deleted), remaining or {}, stored)
+        more = _rests_on_deleted(cfg, texts, list(deleted), remaining or {}, stored, report_md)
         if more is None:
             return _blank(why, "unreadable")
         bad |= more
@@ -691,7 +759,7 @@ def _cached(parts: list[str], stored: bool, ask: Callable[[], tuple[Any, float]]
         if kept is not None:
             return kept[0]
         if not _money_left(conn, stored):
-            raise PrivateTalkError("this month's money is spent")
+            raise _NoMoneyError("this month's money is spent")
     found, usd = ask()
     with get_pool().connection() as conn:
         conn.execute(
@@ -940,6 +1008,10 @@ def _check(cfg: Settings, community_id: str) -> str:
                 whole.update(private)
                 lines.update(dict.fromkeys(private))
             heads, body = _texts(conn, community_id)
+            written = conn.execute(
+                "SELECT report_md FROM cmap.held_report WHERE community_id = %s",
+                (community_id,),
+            ).fetchone()
         # No connection is held while the model answers: the job pool is shared.
         gone = (
             _judged(
@@ -952,6 +1024,7 @@ def _check(cfg: Settings, community_id: str) -> str:
                 remaining,
                 frozenset(whole),
                 why,
+                str(written[0]) if written else "",
             )
             if targets
             else None
@@ -961,7 +1034,7 @@ def _check(cfg: Settings, community_id: str) -> str:
             raise
         # The type only: the message could quote a line.
         logger.warning("%s: a check failed: %s", KIND, type(exc).__name__)
-        why.append("error")
+        why.append("money" if isinstance(exc, _NoMoneyError) else "error")
         gone = None
     with get_pool().connection() as conn:
         held = conn.execute(_HELD_SQL + " FOR UPDATE", (community_id,)).fetchone()

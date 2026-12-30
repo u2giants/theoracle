@@ -136,3 +136,35 @@ def test_no_second_try_when_the_first_took_too_long(
     monkeypatch.setattr(mail_privacy, "ASK_AGAIN_WITHIN_S", -1.0)
     got, made = _ask_twice(monkeypatch, [7, 8, 8])
     assert got.status_code == 503 and len(made) == 1
+
+
+@pytest.mark.parametrize("move_rights", [False, True])
+def test_mcp_batch_checks_both_answers_against_original_rights(
+    monkeypatch: pytest.MonkeyPatch, move_rights: bool,
+) -> None:
+    from brain.api import mcp
+
+    version = 7
+
+    def dispatch(question: str) -> dict[str, str]:
+        def produce() -> str:
+            nonlocal version
+            if move_rights and question == "second":
+                version = 8
+            return SECRET
+
+        return {"answer": mail_privacy.again_if_rights_moved(produce)}
+
+    monkeypatch.setattr(brain_db, "get_pool", _Pool)
+    monkeypatch.setattr(mail_copies, "current_rights_version", lambda c: version)
+    monkeypatch.setattr(mail_privacy, "redact_mail", _same)
+    monkeypatch.setattr(mcp, "_dispatch", dispatch)
+
+    app = Starlette(routes=[Route("/mcp", mcp.post_mcp, methods=["POST"])])
+    app.add_middleware(mail_privacy.MailPrivacyMiddleware)
+    got = TestClient(app).post("/mcp", json=["first", "second"])
+    if not move_rights:
+        assert got.json() == [{"answer": SECRET}, {"answer": SECRET}]
+        return
+    assert got.status_code == 503 and SECRET not in got.text
+    assert got.json() == {"detail": mail_privacy.NOT_SHOWN}
