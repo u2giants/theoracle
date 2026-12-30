@@ -59,6 +59,10 @@ MAX_PASSAGE_CHARS = 1500
 # Days we may take to send our files once the design is approved. DesignFlow plans none.
 # Agreed for now (#2197): up to 4 days is shown and not called late, more is late, because
 # the owner asked for this cause by name. One number to change when he rules on it.
+# Staff's normal time (December 28, 2026) is two working days, but only when a factory is
+# already chosen and no RFQ line has to be made. No record read here shows either (of 586
+# samples none links to an RFQ line and 2 name a chosen factory), so that rule judges no
+# sample. Four calendar days are never stricter than it: a weekend stretches two to four.
 FILES_ALLOWED_DAYS = 4
 # Our assumption until staff confirm it (#2197): past this many days with no customer's
 # order in sight, the item was probably waiting for one, so the cause is not known.

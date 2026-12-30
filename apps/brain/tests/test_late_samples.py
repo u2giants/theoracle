@@ -530,6 +530,9 @@ def test_chat_counts_are_checked_again_and_only_for_late_samples(
     finally:
         answer._EMPLOYEE_ID.reset(token)
     assert evidence == [None] * len(lines)
+    # The staff rule is stated with both its conditions, and as judging nothing.
+    assert "a factory is already chosen and no RFQ line has to be made" in lines[-1]
+    assert "no batch is called late on that rule" in lines[-1]
     claims = [line.split(": ", 1)[1] for line in lines[:-1]]
     said = [calc.CALC_MARKER.sub("", claim).replace(" .", ".") for claim in claims]
     assert said[:4] == [

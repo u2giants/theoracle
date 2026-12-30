@@ -120,7 +120,10 @@ _LATE_MEANS = (
     "photographed on the same days. It is late when it took longer than the DesignFlow stage "
     "times plus the days we actually took to send our files, up to "
     f"{late_samples.FILES_ALLOWED_DAYS} days. If the send date is unknown, we assume the full "
-    "allowance. This limit is a working assumption. Waiting for a customer's order is not "
+    "allowance. This limit is a working assumption. Staff's normal time is two working days "
+    "after the Licensor's approval, only when a factory is already chosen and no RFQ line has "
+    "to be made. The records do not show whether that was so, so no batch is called late on "
+    "that rule. Waiting for a customer's order is not "
     "lateness. The main cause is the step "
     "furthest over its time. Where the records cannot tell, the cause is not known."
 )
