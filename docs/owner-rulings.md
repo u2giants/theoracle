@@ -9,6 +9,18 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-30 ~3:36 PM EST — a key for tests only, and a new test of the answer check (Q166, Q168)
+
+Albert's exact words, typed in chat:
+
+"Q166: A"
+"Q168: i don't care about retention. test Drex, Ember and Savant on new checks for at most. then /bake-off-log report back to me with the results to see whether it becomes the backup and if it should be first."
+
+What each answer means:
+
+- **Q166, OpenRouter.** A was: "Yes. Create a key for tests only, with its own limit of $10 a day." Tests use that key, never Oracle's own. It is in 1Password as "OpenRouter API Key - The Oracle TESTS ONLY ($10 a day)".
+- **Q168, the check of each answer sentence.** The amount was left out; choice A on the page said at most $1, so $1 was the ceiling. That Drex's supplier keeps text for 30 days does not block using it here. After [the results](../evals/bakeoffs/2026-12-30-answer-check-drex-savant.md) he answered at 4:10 PM EST: "Q168: A". A was: "Drex becomes the backup. Ember stays first. The AI makes the small change this needs in Oracle."
+
 ## 2026-12-30 ~2:30 PM EST — who sees late-sample figures, and waste before a higher limit (Q169, Q170)
 
 Albert's exact words, typed in chat:

@@ -30,6 +30,9 @@ _MARK = re.compile(
     r"^[ \t]*(?:[-+*][ \t]+)?(?:#{1,6}[ \t]+)?(\*\*)?(?:\d{1,9}[.)][ \t]+)?"
 )
 _BLANK_LINE = re.compile(r"\n[ \t]*\r?\n")
+# Only a whole line of alignment cells divides labels from data.
+TABLE_DIVIDER = r"(?=[^\n]*\|)[ \t]*(?:\|[ \t]*)?:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*(?:\|[ \t]*)?"
+_TABLE_HEAD = re.compile(rf"[ \t]*\|[^\n]*\n{TABLE_DIVIDER}\r?\n(?=[ \t]*\|)")
 # A heading, a table row or a quote: a line that is no wrap of the one above.
 _NEW_BLOCK = re.compile(r"[ \t]*[#|>]")
 _SMALL_START = re.compile(
@@ -254,6 +257,7 @@ def assemble(
             shown[left[0]] = lead + "**" + shown[left[0]][len(lead) :]
     pieces: list[str] = []
     cut = False  # the sentence before this one was left out
+    pending_head = ""
     before = ""  # the separator before this sentence
     for index, (sentence, separator) in enumerate(slices):
         if _STRAY_STOP.fullmatch(sentence):
@@ -267,10 +271,23 @@ def assemble(
             cut, before = False, separator
             continue
         found = _ITEM.match(sentence)
-        if found or _BLANK_LINE.search(before):
+        if _BLANK_LINE.search(before):
+            pending_head = ""
+            cut = False
+        if found:
             cut = False
         text = shown.get(index)
+        if pending_head and sentence.strip() != "|":
+            if not sentence.lstrip().startswith("|") or _TABLE_HEAD.match(sentence):
+                pending_head = ""
+            elif text is not None:
+                text = pending_head + text
+                pending_head = ""
         if text is None:
+            # The first row was checked with its labels. Keep only the labels
+            # for the next surviving row, never an empty table.
+            if head := _TABLE_HEAD.match(sentence):
+                pending_head = head[0]
             if pieces and not cut and "\n" not in before:
                 pieces[-1] = _LAST_SEMICOLON.sub(".", pieces[-1])
             if pieces and "\n" in separator:
