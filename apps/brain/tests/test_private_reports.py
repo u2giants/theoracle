@@ -868,3 +868,38 @@ def test_a_short_repeat_over_two_lines_is_asked_about(
     body = [f"Waiting on {first}", f"{second} for the file."]
     assert _gone(body, [fact]) == (None if blank else [])
     assert [name for _, _, name in repeats] == ["confirm_repeat.md"]
+
+
+def test_a_line_cleared_on_its_own_is_asked_again_where_it_stands(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers = iter([False, True])
+    asked_again = _confirming(monkeypatch, lambda: _told(next(answers)))
+    line = f"- {RETOLD} {uuid4()}"
+    md = f"# T\n\nWeek.\n\n## Employees facing termination\n{line}\n- {ORDINARY}"
+    gone = private_reports._judged(
+        get_settings(), [], [line], [f"Kim: {PRIVATE} {uuid4()}"], False, report_md=md
+    )
+    assert gone == [line]
+    alone, placed = asked_again
+    assert "Employees facing termination" not in alone
+    assert "## Employees facing termination" in placed and ORDINARY in placed
+
+
+def test_around_is_the_heading_and_the_line_on_each_side() -> None:
+    md = "# T\n\n## Staff leaving\n\n- one\n- two\n- three\n- four\n## Next\n- five"
+    assert private_reports._around(md, "- three", "- three") == "## Staff leaving\n- two\n- four"
+    assert private_reports._around(md, "- one", "- two") == "## Staff leaving\n- three"
+    assert private_reports._around(md, "- four", "- four") == "## Staff leaving\n- three"
+    assert private_reports._around(md, "- gone", "- gone") == ""
+
+
+def test_money_running_out_at_the_second_question_blanks_rather_than_cuts(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    left = iter([True, False])
+    monkeypatch.setattr(private_reports, "_money_left", lambda *_: next(left))
+    _confirming(monkeypatch, lambda: _told(True))
+    body = [f"- {RETOLD} {uuid4()}"]
+    with pytest.raises(private_reports.PrivateTalkError):
+        private_reports._judged(get_settings(), [], body, [f"Kim: {PRIVATE} {uuid4()}"], False)
