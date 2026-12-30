@@ -1,15 +1,15 @@
 ---
-summary: "Late samples: one live chat question left before #2197 closes. #768: the new decision instruction waits for a small paid test, then a pilot, the regrade waits for #1920 and #1921. The nightly sheet copy is proven."
+summary: "Late samples are proven live and #2197 is closed; plainer wording is proposed. #768: the new decision instruction waits for a small paid test, then a pilot; the regrade waits for #1920 and #1921."
 kind: handoff
 status: OPEN
 read-when: "Working on late samples (#2197) or the unfinished live proofs of phases 4 and 5 of #768."
-issue: 2197
+issue: 768
 owner: claude/fervent-rhodes-05b0ba
 ---
 
 # Late samples (#2197) and the last proofs of #768
 
-Written December 30, 2026, 11:42 AM EST, on `edge-dev4`, by the Claude chat for Task 10 of the Oracle coordinator. It replaces the handoff of December 26, 7:29 PM EST, on the same work; everything still open there is carried here. This chat holds no shared-db claim (its one shared-db change was a document). This file is finished when [#2197](https://github.com/u2giants/theoracle/issues/2197) is closed **and** phases 4 and 5 of [#768](https://github.com/u2giants/theoracle/issues/768) are proven or live in another open handoff.
+Written December 30, 2026, 11:42 AM EST, on `edge-dev4`, by the Claude chat for Task 10 of the Oracle coordinator. It replaces the handoff of December 26, 7:29 PM EST, on the same work; everything still open there is carried here. This chat holds no shared-db claim (its one shared-db change was a document). [#2197](https://github.com/u2giants/theoracle/issues/2197) is closed with its proof. This file is finished when phases 4 and 5 of [#768](https://github.com/u2giants/theoracle/issues/768) are proven or live in another open handoff.
 
 ## 0. ⚠️ BUSINESS DECISIONS ONLY THE OWNER CAN MAKE
 
@@ -53,12 +53,14 @@ Close what the December 26 handoff left: record the staff answer about design fi
 - Nightly sheet copy: both sheets applied on all four nights of December 27 to 30, between 2:44 and 3:49 AM EST. [popdam3 #2497](https://github.com/u2giants/popdam3/issues/2497) is closed.
 - #768 Phase 6: 170 of 170 live answers since December 26, 7:06 PM EST record constitution version 1. Box ticked.
 
+- Live chat proof: asked as an admin on December 30, 11:51 AM EST, on version `3968e62d`. The answer gave 254 late of 386 judged and the same causes as the day's count. It was 13 sentences that all begin "Number of sample batches", so a plainer wording was proposed to the release owner (step 2).
+
 **Pushed as pull requests, not merged, not live**
 
 - [#3001](https://github.com/u2giants/theoracle/pull/3001): the late-samples chat answer states staff's rule and its conditions, and says that no batch is called late on it. No count changes. The check "brain code quality (advisory)" fails on it, as it does on main since [#2988](https://github.com/u2giants/theoracle/pull/2988): the function `_check_and_rewrite` in [`answer.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/answer/answer.py) has complexity 27, limit 25. That file belongs to the release owner's Reports chat; the release owner has been asked to have it split.
 - [#3003](https://github.com/u2giants/theoracle/pull/3003): a tighter instruction for the decision extractor. It also stops the heal step from sending the last 7 days' passages (about 65,000, $15 to $58) back to the model when the instruction changes. **Do not merge before the frozen test below is recorded there**; the release owner asked for it. The test is prepared and not run: 99 passages, 19 of them holding a record that the December 24 grade approved, old and new instruction, two runs each. It is a paid test (about 400 calls, estimated under $0.50) and waits for the release owner's word, because Muse stood at $18.82 on December 30.
 
-**Agreed with the release owner on December 30:** they ask the live question with that day's release, merge #3001 when its other checks are green (the red check is advisory and the Reports chat splits the function), queue the nine ClickUp files, and place the pilot after recount-4, ClickUp and older mail.
+**Agreed with the release owner on December 30:** they merge #3001 when its other checks are green (the red check is advisory and the Reports chat splits the function), queue the nine ClickUp files, and place the pilot after recount-4, ClickUp and older mail.
 
 **Counts on December 30:** 386 batches judged, **254 late**: factory 131, design files 43, cause not known 32, Licensor approval 30, our own changes 18. On time 126, waiting for an order 6. A batch is the samples of one Licensor approved and photographed on the same days. The daily job runs at about 9:12 AM EST and writes one row per sample to `cmap.sample_delay`.
 
@@ -87,7 +89,7 @@ Close what the December 26 handoff left: record the staff answer about design fi
 ## 6. Exact next steps
 
 1. **#3001:** the release owner merges it. *You'll know it worked when* it is `MERGED` and its commit is in the running version.
-2. **Prove the chat answer live.** The release owner arranges that an admin asks "Why do our samples come late?". Never sign in as a person to do it. *You'll know it worked when* the late batch count in the answer equals the same day's count in `cmap.sample_delay` (254 of 386 on December 30). Record it on #2197, tick the last box, close #2197.
+2. **Plainer wording, if the release owner agrees.** Let a `Calculation` in [`calc.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/answer/calc.py) carry its own full sentence, accept only that exact sentence, and still read the store again. Then in [`numbers.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/answer/numbers.py) state "254 of 386 sample batches judged in the past year were late", all causes in one sentence, and at most four patterns. *You'll know it worked when* a changed number or word is refused in the tests, and a live answer reads that way.
 3. **#768 Phase 4.** (a) With the release owner's word, run `frozen_test.py` (private folder, section 8; it sends nothing unless `GO=1`, and takes the Meta key by 1Password reference). Have a reader who does not know which instruction gave which record mark right, wrong and missed. Report also how many of the 19 approved records are lost, and decisions whose only words are "yes, go ahead". Post counts only on #3003, then hand it over for a release. (b) Before the pilot, save the decision records and stored replies of the 200 Licensing sources to the private folder: a new reading replaces them, and putting those rows back is the only undo. (c) The release owner queues one `decisions` job for Licensing with limit 200 (about 2,830 passages, $0.70 to $2.60) on a day that starts under $12. (d) An independent reader grades 50 random new records blind. *You'll know it worked when* 45 of 50 are correct. Record it in [the precision record](https://github.com/u2giants/theoracle/blob/main/docs/verification/context-layer-decisions-precision.md) and tick the box. Until then decisions stay out of answers.
 4. **#768 Phase 5.** When [#1920](https://github.com/u2giants/theoracle/issues/1920) and [#1921](https://github.com/u2giants/theoracle/issues/1921) are both closed, grade live answers again. *You'll know it worked when* an independent grade passes the gate named in #768.
 5. **When Q169 is answered:** set `CHAT_AUDIENCE` in [`late_samples.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/late_samples.py) to `everyone` (A), `totals` (B) or `admins` (C), change the assertion in [`test_late_samples.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/tests/test_late_samples.py), and record the ruling in [owner rulings](https://github.com/u2giants/theoracle/blob/main/docs/owner-rulings.md). For C only record it. *You'll know it worked when* the tests for all three levels pass and the setting is in the running version.
