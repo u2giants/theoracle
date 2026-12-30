@@ -534,9 +534,10 @@ def test_matching_names_has_its_own_seat(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(seats_mod, "_effective_seats", lambda _s: dict(page))
     monkeypatch.setattr(llm, "post_chat_with_rescue", record)
     frontier = resolve_mod._Frontier(get_settings())
-    frontier.judge("x")
+    question = resolve_mod.MatchQuestion(mention={}, candidates=[])
+    frontier.judge(question)
     page["resolve_match"] = deepseek
-    frontier.judge("x")
+    frontier.judge(question)
     frontier.ask("x")
 
     assert [(stage, payload["model"]) for stage, payload in sent] == [
