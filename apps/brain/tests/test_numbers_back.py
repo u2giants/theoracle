@@ -55,6 +55,8 @@ def test_only_the_named_email_gets_its_number_back(db: Any, boxes: dict[str, Any
     ("box", "text", "why"),
     [
         ("words", CUT, "text:"),
+        ("a", CUT.replace("/z>", "/other>"), "links"),
+        ("a", CUT.replace("/z>", "/z?utm_source=b>"), "links"),
         ("trash", CUT, "deleted_by_someone"),
         ("gone", CUT, "unreadable"),
         ("secretly", CUT, "marked_private"),

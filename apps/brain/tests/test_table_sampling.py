@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any
 
 import pytest
@@ -200,6 +201,22 @@ def test_the_model_never_sees_columns_that_say_nothing(monkeypatch: pytest.Monke
     monkeypatch.setattr(flat, "_post_chat", answer)
     flat._frontier_flat(text, flat._CallCounters(get_settings()))
     assert "|  |  | 0 | Wall \\| Art |" in sent[0] and "#DIV/0!" not in sent[0]
+
+
+def test_compacted_name_keeps_its_original_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "Sheet: Staff\n" + _table(
+        ["Task", "", "Name"], ["First", "#N/A", "Ann."], ["Second", "", "Ann."]
+    )
+    start = tables.without_blank_columns(text).rindex("Ann")
+    entity = {"type": "Person", "text": "Ann", "start": start, "end": start + 3, "confidence": 1}
+    content = json.dumps({"entities": [entity]})
+    reply = {"choices": [{"message": {"content": content}}]}
+    monkeypatch.setattr(flat, "_post_chat", lambda *_: reply)
+    payload = flat._frontier_flat(text, flat._CallCounters(get_settings()))
+    saved = payload["entities"][0]
+    assert (saved["start"], saved["end"]) == (text.rindex("Ann"), text.rindex("Ann") + 3)
+    (mention,) = flat.mentions_from_entities(text, [saved])
+    assert "Second |  | Ann." in mention.quote and "First" not in mention.quote
 
 
 @pytest.mark.parametrize(

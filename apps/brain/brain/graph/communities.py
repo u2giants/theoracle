@@ -141,6 +141,8 @@ TOP_LEVEL_RESERVE = 1000
 L0_TOPICS_PER_AREA = 24
 FALLBACK_CHILDREN = 12
 FALLBACK_FINDINGS = 30
+# Recorded decisions per department read ahead, so enough outlast a withdrawal.
+STANDIN_POOL = 3 * FALLBACK_FINDINGS
 FALLBACK_SUMMARY_CHARS = 600
 FALLBACK_NOTE = (
     "Assembled from topic reports that did not use a withdrawn source; a "
@@ -432,6 +434,21 @@ class _ContentHashIndex:
     disagreements: Mapping[str, Iterable[str]] = dataclasses.field(default_factory=dict)
 
 
+# One row per relation with a resolved end. #1920: mention is the largest table;
+# read it once, not once for each end of a relation.
+_CONTENT_HASH_RELATIONS = (
+    "SELECT r.id::text, r.updated_at::text, "
+    "max(m.entity_id::text) FILTER (WHERE e.is_from), "
+    "max(m.entity_id::text) FILTER (WHERE NOT e.is_from) "
+    "FROM cmap.relation r "
+    "CROSS JOIN LATERAL (VALUES (r.from_mention_id, true), (r.to_mention_id, false)) "
+    "AS e(mention_id, is_from) "
+    "JOIN cmap.mention m ON m.id = e.mention_id "
+    "WHERE m.entity_id IS NOT NULL "
+    "GROUP BY r.id"
+)
+
+
 def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
     """Load entity/relation timestamps and function links in three bulk queries."""
     with bulk_read(conn):
@@ -445,13 +462,7 @@ def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
         # A server-side cursor: a million rows are not held twice.
         with conn.cursor(name="content_hash_relations") as cursor:
             cursor.itersize = 10_000
-            cursor.execute(
-                "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
-                "FROM cmap.relation r "
-                "LEFT JOIN cmap.mention fm ON fm.id = r.from_mention_id AND fm.entity_id IS NOT NULL "
-                "LEFT JOIN cmap.mention tm ON tm.id = r.to_mention_id AND tm.entity_id IS NOT NULL "
-                "WHERE fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL"
-            )
+            cursor.execute(_CONTENT_HASH_RELATIONS)
             for rid, rstamp, feid, teid in cursor:
                 entry = (
                     str(rid),
@@ -606,6 +617,7 @@ def _handoff_lines(
     names: dict[str, str],
     function_names: dict[str, list[str]],
     edges_by_entity: dict[str, list[dict[str, Any]]] | None = None,
+    read: set[str] | None = None,
 ) -> list[str]:
     """ "Hand-offs in / out" lines for one level-0/level-1 report (repair E4).
 
@@ -626,6 +638,8 @@ def _handoff_lines(
         outer_functions = function_names.get(outer)
         if outer_functions:
             target = f"{target} [{', '.join(outer_functions)}]"
+        if read is not None:
+            read.update(edge.get("source_ids") or ())
         descriptions = "; ".join(edge.get("descriptions") or [])
         lines.append(
             f"- {direction}: {names.get(inner, inner)} -[{edge['rel_type']}]-> "
@@ -1517,6 +1531,47 @@ def _load_disagreements_by_entity(
     return out
 
 
+def _read_record(
+    cluster: Mapping[str, Any],
+    current: Mapping[str, tuple[Any, ...]],
+    read: Mapping[str, set[str]],
+) -> dict[str, Any]:
+    """What one topic report is written from, to be stored beside it (#1921).
+
+    A record only: nothing is shown or blanked by it. ``unrecorded`` names the
+    members whose description was written before its sources were kept, so any
+    source naming them may be behind it.
+    """
+    descriptions: set[str] = set()
+    unrecorded = []
+    for member in cluster["members"]:
+        row = current.get(member["id"])
+        if row is None or not member["description"]:
+            continue
+        descriptions.update(row[2])  # a replaced source it still waits on
+        if row[4] is None:
+            unrecorded.append(member["id"])
+        else:
+            descriptions.update(row[4])
+    previous = cluster.get("previous") or {}
+    carried: set[str] = set()
+    if cluster.get("title_override"):  # an older report's title, and its inputs
+        older = previous.get("read_record")
+        if older is None:
+            carried.update(previous.get("source_ids") or ())
+        else:
+            for key, value in older.items():
+                if key != "unrecorded":
+                    carried.update(value)
+            unrecorded.extend(older.get("unrecorded") or ())
+    kinds = {**read, "descriptions": descriptions, "title": carried}
+    kinds["handoffs"] = cluster.get("handoff_read") or set()
+    record = {key: sorted(value) for key, value in kinds.items() if value}
+    if unrecorded:
+        record["unrecorded"] = sorted(set(unrecorded))
+    return record
+
+
 def _context_l0_lines(
     conn: psycopg.Connection,
     members: list[dict[str, Any]],
@@ -1526,8 +1581,14 @@ def _context_l0_lines(
     edges_by_entity: dict[str, list[dict[str, Any]]] | None = None,
     disagreements_by_entity: Mapping[str, Iterable[str]] | None = None,
     quotes_by_entity: dict[str, list[tuple[Any, ...]]] | None = None,
+    read: dict[str, set[str]] | None = None,
 ) -> list[str]:
-    """Build raw L0 context lines before token fitting."""
+    """Build raw L0 context lines before token fitting.
+
+    ``read`` is given the sources behind the relation, quote and disagreement
+    lines, by kind (#1921).
+    """
+    read = {} if read is None else read
     member_ids = {member["id"] for member in members}
     names = {member["id"]: member["name"] for member in members}
     lines = []
@@ -1566,6 +1627,7 @@ def _context_l0_lines(
     scoped.sort(key=edge_rank, reverse=True)
     lines.append("EDGES:")
     for edge in scoped[:MAX_EDGES_IN_CONTEXT]:
+        read.setdefault("edges", set()).update(edge.get("source_ids") or ())
         descriptions = "; ".join(edge.get("descriptions") or [])
         auth_tag = " [AUTHORITATIVE]" if edge.get("authority_sources") else ""
         score_val = edge.get("score")
@@ -1599,6 +1661,7 @@ def _context_l0_lines(
             item.get("effective_date"),
         )
         seen[item["source_id"]] = f"{tag} {item['title']}"
+    read.setdefault("quotes", set()).update(seen)
     for source_id, title in seen.items():
         lines.append(f"- {source_id}: {title}")
     lines.append("QUOTES:")
@@ -1608,7 +1671,10 @@ def _context_l0_lines(
         seen_disagreements: set[str] = set()
         disagreements: list[str] = []
         for member in members:
-            for line in disagreements_by_entity.get(member["id"], ()):
+            found = disagreements_by_entity.get(member["id"], ())
+            for line in found:
+                if isinstance(found, Mapping):
+                    read.setdefault("disagreements", set()).update(found[line])
                 if line not in seen_disagreements:
                     seen_disagreements.add(line)
                     disagreements.append(line)
@@ -2157,6 +2223,7 @@ def _store(
     cut: bool = False,
     waiting: Iterable[str] = (),
     cleared: Iterable[str] = (),
+    read_record: Mapping[str, Any] | None = None,
 ) -> tuple[str, int]:
     """Write one report, updating its stable row in place when there is one.
 
@@ -2198,9 +2265,9 @@ def _store(
     row = conn.execute(
         "INSERT INTO cmap.community (id, level, parent_id, title, report_md, "
         "findings, entity_ids, graph_version, content_hash, incomplete, function_id, "
-        "source_ids, rewrite_sources, cleared_ids) "
+        "source_ids, rewrite_sources, cleared_ids, read_record) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s::uuid[], "
-        "%s::uuid[]) "
+        "%s::uuid[], %s::jsonb) "
         "ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, "
         "title = EXCLUDED.title, report_md = EXCLUDED.report_md, "
         "findings = EXCLUDED.findings, entity_ids = EXCLUDED.entity_ids, "
@@ -2208,7 +2275,7 @@ def _store(
         "content_hash = EXCLUDED.content_hash, incomplete = EXCLUDED.incomplete, "
         "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids, "
         "rewrite_sources = EXCLUDED.rewrite_sources, "
-        "cleared_ids = EXCLUDED.cleared_ids "
+        "cleared_ids = EXCLUDED.cleared_ids, read_record = EXCLUDED.read_record "
         "RETURNING id",
         (
             community_id,
@@ -2225,6 +2292,7 @@ def _store(
             stored_sources,
             waiting or None,
             sorted(set(cleared).intersection(stored_sources)) or None,
+            None if read_record is None else json.dumps(read_record),
         ),
     ).fetchone()
     community_id = str(row[0])
@@ -2951,12 +3019,14 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     died.
     """
     rows = conn.execute(
-        f"SELECT {_ROW_COLUMNS}, function_id::text FROM cmap.community WHERE level = 0"
+        f"SELECT {_ROW_COLUMNS}, function_id::text, read_record "
+        "FROM cmap.community WHERE level = 0"
     ).fetchall()
     out = []
     for row in rows:
         parsed = _parse_row(row)
         parsed["function_id"] = str(row[10]) if row[10] is not None else None
+        parsed["read_record"] = row[11]
         out.append(parsed)
     return out
 
@@ -3073,7 +3143,7 @@ def _decision_children(
         (
             *([function_id] if function_id else []),
             sorted(exclude),
-            FALLBACK_FINDINGS,
+            STANDIN_POOL,
         ),
     ).fetchall()
     return [
@@ -3098,16 +3168,47 @@ def _decision_children(
 def _without_private_decisions(children: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The recorded decisions the private-talk check lets a stand-in repeat (#1921).
 
-    None when it cannot be asked: the stand-in then waits for the next build.
+    Those read ahead are used with no call, so a withdrawal fills a department
+    while the model cannot be paid for. Only when none was read is it asked now;
+    if it cannot be, the stand-in waits for the next build.
     """
     if not children:
         return []
-    bad = report_check.private_texts(
-        [text for child in children for text in (child["title"], child["summary"])]
-    )
-    if bad is None:
-        return []
-    return [c for n, c in enumerate(children) if not {2 * n, 2 * n + 1} & bad]
+    passages = [[child["title"], child["summary"]] for child in children]
+    passed = report_check.passed_before(passages)
+    if not any(passed):
+        passed = report_check.read_passages(passages[:FALLBACK_FINDINGS]) or []
+    return [c for c, ok in zip(children, passed, strict=False) if ok][:FALLBACK_FINDINGS]
+
+
+def read_stand_ins_ahead() -> dict[str, int]:
+    """Read the decisions a stand-in would repeat while the check can be asked (#1921)."""
+    with get_pool().connection() as conn:
+        functions = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id::text FROM cmap.function WHERE active ORDER BY name"
+            ).fetchall()
+        ]
+        found = dict.fromkeys(
+            (child["title"], child["summary"])
+            for function_id in [*functions, None]  # None: the company's stand-in
+            for child in _decision_children(conn, function_id, frozenset())
+        )
+    passages = [list(passage) for passage in found]
+    kept = report_check.passed_before(passages)
+    unread = [p for p, ok in zip(passages, kept, strict=True) if not ok]
+    read = passed = 0
+    for start in range(0, len(unread), FALLBACK_FINDINGS):
+        answers = report_check.read_passages(unread[start : start + FALLBACK_FINDINGS])
+        if answers is None:
+            break
+        read += len(answers)
+        passed += sum(answers)
+    return {
+        "stand_ins_ready": len(passages) - len(unread) + passed,
+        "stand_ins_unread": len(unread) - read,
+    }
 
 
 def _compose_report(
@@ -3334,6 +3435,9 @@ def _wait_for_held(conn: psycopg.Connection, row_ids: list[str]) -> None:
         row = conn.execute(
             "SELECT count(*) FROM cmap.held_report "
             "WHERE community_id = ANY(%s::uuid[]) "
+            # Waiting for a conversation not rebuilt yet: no run can answer it.
+            "AND NOT EXISTS (SELECT 1 FROM unnest(removed) r "
+            "WHERE replaced->>r::text = r::text) "
             "AND EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'check_held_reports' "
             "AND (state = 'running' OR (state = 'queued' AND run_after <= now() AND %s))) "
             "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false)",
@@ -3346,6 +3450,32 @@ def _wait_for_held(conn: psycopg.Connection, row_ids: list[str]) -> None:
         time.sleep(HELD_POLL_SECONDS)
     if waited:
         logger.info("communities: waited %.0f s for held reports, %d left", waited, row[0])
+
+
+def _keep_returning_topics(
+    conn: psycopg.Connection, graph_version: int, row_ids: list[str]
+) -> set[str]:
+    """Move topics held for a check, or back from it, to this version (#1921).
+
+    The build read them while blank, so it kept none of them. Moved back or
+    blanked at the end, their checked text is lost or never read. Text resting
+    on a source now gone, or closed and not asked about, does not count.
+    """
+    return {
+        str(row[0])
+        for row in conn.execute(
+            "UPDATE cmap.community c SET graph_version = %s "
+            "WHERE c.id = ANY(%s::uuid[]) AND ("
+            "EXISTS (SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id) "
+            "OR (c.report_md IS NOT NULL AND c.source_ids IS NOT NULL AND NOT EXISTS ("
+            "SELECT 1 FROM unnest(c.source_ids) x "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = x "
+            "AND s.retracted_at IS NULL AND (s.visibility_scope = 'workspace' "
+            "OR x = ANY(COALESCE(c.cleared_ids, '{}'))))))) "
+            "RETURNING c.id::text",
+            (graph_version, row_ids),
+        ).fetchall()
+    }
 
 
 def run_communities(  # noqa: C901 - over the limit before the check existed
@@ -3597,12 +3727,14 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             cluster["content_hash"] = _content_hash(
                 conn, cluster["member_ids"], index=hash_index
             )
+            cluster["handoff_read"] = set()
             cluster["handoffs"] = _handoff_lines(
                 edges,
                 set(cluster["member_ids"]),
                 names,
                 function_names,
                 edges_by_entity=edges_by_entity,
+                read=cluster["handoff_read"],
             )
             cluster["kept"] = False
             cluster["summary"] = None
@@ -3778,12 +3910,14 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             for entity_id, items in edges_by_entity.items():
                 edges_by_entity[entity_id] = kept(items)
             for cluster in clusters:
+                cluster["handoff_read"] = set()
                 cluster["handoffs"] = _handoff_lines(
                     edges,
                     set(cluster["member_ids"]),
                     names,
                     function_names,
                     edges_by_entity=edges_by_entity,
+                    read=cluster["handoff_read"],
                 )
 
         total_ask = len(ask_items)
@@ -3828,12 +3962,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             # cleared a description, or it was rewritten from what is left.
             # The live new copies are read with the text, in one statement.
             current = {
-                str(row[0]): (str(row[1] or ""), row[2], row[3] or [], row[4])
+                str(row[0]): (str(row[1] or ""), row[2], row[3] or [], row[4], row[5])
                 for row in conn.execute(
                     "SELECT e.id, e.description, e.described_at_count, "
                     "e.rewrite_sources::text[], ARRAY(SELECT s.id::text "
                     "FROM cmap.source s WHERE s.id = ANY(e.rewrite_sources) "
-                    f"AND {TRACKED_SOURCE_SQL}) "
+                    f"AND {TRACKED_SOURCE_SQL}), e.description_sources::text[] "
                     "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
                     (chunk_eids,),
                 ).fetchall()
@@ -3860,6 +3994,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 for member in cluster["members"]:
                     if member["id"] in current:
                         member["description"] = current[member["id"]][0]
+            read_by_kind: list[dict[str, set[str]]] = [{} for _ in chunk]
             raw_lines_list = [
                 _context_l0_lines(
                     conn,
@@ -3870,9 +4005,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     edges_by_entity=edges_by_entity,
                     disagreements_by_entity=disagreements_by_entity,
                     quotes_by_entity=quotes_by_entity,
+                    read=read,
                 )
-                for cluster in chunk
+                for cluster, read in zip(chunk, read_by_kind, strict=True)
             ]
+            for cluster, read in zip(chunk, read_by_kind, strict=True):
+                cluster["read_record"] = _read_record(cluster, current, read)
             fit_results: list[tuple[str, bool]] = [("", False)] * len(chunk)
             if len(chunk) == 1:
                 fit_results[0] = _fit(raw_lines_list[0], frontier)
@@ -3978,6 +4116,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     title_override=cluster["title_override"],
                     source_ids=cluster["source_ids"],
                     waiting=cluster["waiting"],
+                    read_record=cluster["read_record"],
                 )
                 cluster["source_ids"] = sorted(
                     set(cluster["source_ids"])
@@ -4514,6 +4653,21 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             break
         stats["reports"] += 1
 
+        returning = _keep_returning_topics(
+            conn,
+            graph_version,
+            [
+                cluster["row_id"]
+                for cluster in clusters
+                if cluster["row_id"]
+                and not cluster["kept"]
+                and (cluster["selected"] or cluster["reuse"])
+            ],
+        )
+        for cluster in clusters:
+            if cluster["row_id"] in returning:
+                cluster["kept"] = True
+
         # Wire the tree: level 0 under its function report (unassigned
         # clusters straight under the company), functions under the company.
         for function_id, parent_row in level1_rows.items():
@@ -4563,7 +4717,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             stats["communities_pruned"] = prune_old_versions(
                 conn, graph_version, selected
             )
-            commit_report([])
+        commit_report([])
         if not stats.get("l0_deferred"):
             conn.execute("DELETE FROM cmap.community_clustering")
             conn.commit()
@@ -4668,6 +4822,10 @@ def handle_communities(job: dict[str, Any]) -> None:
             ).fetchone()
         build_since = row[0] if row else None
     stats = run_communities(build_since=build_since)
+    try:
+        stats.update(read_stand_ins_ahead())
+    except Exception as exc:  # noqa: BLE001 - the build stands without it
+        logger.warning("communities: stand-ins not read ahead: %s", type(exc).__name__)
     if job_id is not None:
         with get_pool().connection() as conn:
             conn.execute(

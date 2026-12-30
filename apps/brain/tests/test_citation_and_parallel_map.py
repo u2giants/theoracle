@@ -129,8 +129,8 @@ def test_dropped_list_item_leaves_no_dangling_number(monkeypatch: pytest.MonkeyP
         get_settings(),
         {},
     )
-    assert result["answer_md"] == "2. Confirmed date [1]"
-    assert result["unknowns"] == ["Could not verify: 1. Unverified date"]
+    assert result["answer_md"] == "1. Confirmed date [1]"
+    assert result["unknowns"] == ["Could not verify: Unverified date"]
 
 
 def test_soft_wrap_keeps_qualification_with_citation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -150,7 +150,7 @@ def test_soft_wrap_keeps_qualification_with_citation(monkeypatch: pytest.MonkeyP
     assert len(seen) == 1 and "For orders above $500," in seen[0]
     assert "manager approval is required" in seen[0]
     assert result["answer_md"] == "- For orders above $500, manager approval is required. [1]"
-    assert result["unknowns"] == ["Could not verify: - Shipping time"]
+    assert result["unknowns"] == ["Could not verify: Shipping time"]
 
 
 @pytest.mark.parametrize("draft", ["250 [1]", "250 [1]."])
@@ -460,4 +460,119 @@ def test_company_wide_only_routing_searches_all_functions(
     result = answer_question("How do packaging files get saved?", "local", [])
     assert [f["key"] for f in result["functions_consulted"]] == ["executive-company-wide"]
     assert "shared server packaging folder" in fake.prompts[-1]
+
+
+def test_finalize_citations_batches_source_lookups_and_skips_pool_for_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+    from contextlib import contextmanager
+
+    # 1. Chunk-only citations must not check out a pool connection or query DB.
+    def fail_pool() -> Any:
+        raise AssertionError("get_pool() must not be called for chunk-only citations")
+
+    monkeypatch.setattr(answer_mod, "get_pool", fail_pool)
+    quote = "The licensing team reviews each artwork submission before printing."
+    md, kept = answer_mod._finalize_citations(
+        "The licensing team reviews artwork [1].",
+        [{"chunk_id": "chunk-1", "quote": quote}],
+        [
+            {
+                "id": "chunk-1",
+                "source_id": "src-1",
+                "title": "Artwork SOP",
+                "locator": {"page": 1},
+                "text": quote,
+            }
+        ],
+        prompt_text=quote,
+    )
+    assert md == "The licensing team reviews artwork. [1]"
+    assert kept == [
+        {
+            "source_id": "src-1",
+            "title": "Artwork SOP",
+            "chunk_id": "chunk-1",
+            "quote": quote,
+            "locator": {"page": 1},
+        }
+    ]
+
+    # 2. Source-level citations batch all visible source lookups into 1 SQL query.
+    source_ids = [str(uuid.UUID(int=i + 1)) for i in range(10)]
+    hidden_id = str(uuid.UUID(int=999))
+    findings = [
+        f"Policy rule {i}: records are retained for inspection." for i in range(10)
+    ]
+    evidence = [
+        {"text": finding, "source_ids": [sid]}
+        for sid, finding in zip(source_ids, findings, strict=True)
+    ]
+    evidence.append(
+        {"text": "Restricted policy rule hidden from user.", "source_ids": [hidden_id]}
+    )
+    evidence.append(
+        {"text": "Non-UUID citation text should be dropped.", "source_ids": ["REPORTS"]}
+    )
+
+    raw_citations = (
+        [{"source_id": source_ids[0], "finding": findings[0]}]
+        + [{"source_id": hidden_id, "finding": "Restricted policy rule hidden from user."}]
+        + [{"source_id": "REPORTS", "finding": "Non-UUID citation text should be dropped."}]
+        + [
+            {"source_id": sid, "finding": finding}
+            for sid, finding in zip(source_ids[1:], findings[1:], strict=True)
+        ]
+    )
+    draft_sentences = " ".join(
+        f"Claim {i} [{i + 1}]." for i in range(len(raw_citations))
+    )
+
+    executed: list[tuple[str, Any]] = []
+    checkouts = {"count": 0}
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple[str, str]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[str, str]]:
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, sql: str, params: Any = None) -> _FakeCursor:
+            executed.append((sql, params))
+            return _FakeCursor(
+                [(sid, f"Source Title {idx}") for idx, sid in enumerate(source_ids)]
+            )
+
+    class _FakePool:
+        @contextmanager
+        def connection(self) -> Any:
+            checkouts["count"] += 1
+            yield _FakeConn()
+
+    monkeypatch.setattr(answer_mod, "get_pool", lambda: _FakePool())
+
+    batched_md, batched_kept = answer_mod._finalize_citations(
+        draft_sentences,
+        raw_citations,
+        [],
+        evidence,
+        employee_id=None,
+        bind_findings=True,
+    )
+    assert checkouts["count"] == 1
+    assert len(executed) == 1
+    sql, params = executed[0]
+    assert "ANY(%s::uuid[])" in sql
+    assert params[0] == [source_ids[0], hidden_id, *source_ids[1:]]
+    assert [(item["source_id"], item["title"], item["quote"]) for item in batched_kept] == [
+        (sid, f"Source Title {idx}", finding)
+        for idx, (sid, finding) in enumerate(zip(source_ids, findings, strict=True))
+    ]
+    assert "[1]" in batched_md
+    assert "[10]" in batched_md
+    assert "[11]" not in batched_md
+    assert "[12]" not in batched_md
 

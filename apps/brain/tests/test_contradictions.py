@@ -1728,3 +1728,174 @@ def test_the_scan_of_one_answer_links_its_names_first(
     runs = _fake_linking(monkeypatch, db, mention, person)
     assert cx.run_contradictions(source_id=answer)["conflicts"] == 1
     assert runs == [1]
+
+
+def test_only_a_short_loop_is_written_and_a_longer_one_is_counted(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _seed_source(db, "Two loops", "2026-03-01")
+    for length in (3, 4):
+        steps = [_seed_entity(db, f"Step {n} of {length}", "Step") for n in range(length)]
+        for step, following in zip(steps, steps[1:] + steps[:1], strict=True):
+            text = f"{step} before {following}"
+            _seed_relation(db, source, step, following, text, text, rel_type="PRECEDES")
+    monkeypatch.setattr(cx, "_post_chat", FakeClassifier("same"))
+    stats = cx.run_contradictions()
+    assert (stats["cycles"], stats["long_cycles"], stats["gaps"]) == (1, 1, 1)
+    summaries = [row[2] for row in _contradictions(db)]
+    questions = [str(row[0]) for row in _gap_rows(db)]
+    assert len(summaries) == len(questions) == 1
+    assert all("of 3" in text and "of 4" not in text for text in summaries + questions)
+    # Nothing new on the next run, and the long loop is still told.
+    again = cx.run_contradictions()
+    assert (again["cycles"], again["long_cycles"], again["gaps"]) == (0, 1, 0)
+
+
+def _insert_contradiction(
+    db: Any,
+    relation_a: str,
+    relation_b: str,
+    kind: str,
+    status: str,
+    summary: str,
+) -> str:
+    row = db.execute(
+        "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, status, summary) "
+        "VALUES (%s, %s, %s, %s, %s) RETURNING id::text",
+        (relation_a, relation_b, kind, status, summary),
+    ).fetchone()
+    return str(row[0])
+
+
+def _walk_plan(node: dict[str, Any]) -> tuple[list[str], set[str]]:
+    seq_tables: list[str] = []
+    indexes: set[str] = set()
+    if node.get("Node Type") == "Seq Scan" and node.get("Relation Name"):
+        seq_tables.append(str(node["Relation Name"]))
+    if "Index Name" in node:
+        indexes.add(str(node["Index Name"]))
+    for child in node.get("Plans") or ():
+        child_scans, child_indexes = _walk_plan(child)
+        seq_tables.extend(child_scans)
+        indexes |= child_indexes
+    return seq_tables, indexes
+
+
+def test_entity_contradictions_parity_and_filtering(db: Any) -> None:
+    """#2289: UNION rewrite matches the old EXISTS query across sides and filters."""
+    admin_id = "00000000-0000-4000-8000-0000000000a1"
+    employee_id = "00000000-0000-4000-8000-0000000000b1"
+    src_a = _seed_source(db, "CX Source A", "2026-01-01")
+    src_b = _seed_source(db, "CX Source B", "2026-02-01")
+    src_hidden = _seed_source(db, "CX Source Hidden", "2026-03-01")
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[%s::uuid] WHERE id = %s::uuid",
+        (admin_id, src_hidden),
+    )
+
+    center = _seed_entity(db, "CX Center")
+    peer_x = _seed_entity(db, "CX Peer X")
+    peer_y = _seed_entity(db, "CX Peer Y")
+    isolated = _seed_entity(db, "CX Isolated")
+
+    r_center_a = _seed_relation(db, src_a, center, peer_x, "c-a", "c-a")
+    r_center_b = _seed_relation(db, src_b, peer_x, center, "c-b", "c-b")
+    r_other_a = _seed_relation(db, src_a, peer_x, peer_y, "o-a", "o-a")
+    r_other_b = _seed_relation(db, src_b, peer_x, peer_y, "o-b", "o-b")
+    r_hidden = _seed_relation(db, src_hidden, center, peer_y, "h", "h")
+
+    left_id = _insert_contradiction(
+        db, r_center_a, r_other_b, "true_contradiction", "open", "left side"
+    )
+    right_id = _insert_contradiction(
+        db, r_other_a, r_center_b, "policy_vs_practice", "open", "right side"
+    )
+    both_id = _insert_contradiction(
+        db, r_center_a, r_center_b, "changed_over_time", "explained", "both sides"
+    )
+    hidden_id = _insert_contradiction(
+        db, r_hidden, r_center_a, "true_contradiction", "open", "hidden side"
+    )
+    _insert_contradiction(db, r_center_a, r_other_a, "true_contradiction", "resolved", "resolved")
+    _insert_contradiction(db, r_center_a, r_other_b, "same", "explained", "same")
+    _insert_contradiction(db, r_center_b, r_other_a, "refinement", "explained", "refinement")
+    _insert_contradiction(db, r_other_a, r_other_b, "true_contradiction", "open", "unrelated")
+    db.commit()
+
+    def old_query(entity_id: str, viewer: str) -> list[dict[str, Any]]:
+        visible, visible_params = cx._both_sides_visible(viewer)
+        rows = db.execute(
+            "SELECT DISTINCT ct.id::text, ct.kind, ct.status, ct.summary, ct.resolution, "
+            "sa.title, sb.title, sa.id::text, sb.id::text "
+            "FROM cmap.contradiction ct "
+            "JOIN cmap.relation ra ON ra.id = ct.relation_a "
+            "JOIN cmap.relation rb ON rb.id = ct.relation_b "
+            "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
+            "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
+            "JOIN cmap.source sa ON sa.id = ca.source_id "
+            "JOIN cmap.source sb ON sb.id = cb.source_id "
+            "WHERE ct.status <> 'resolved' "
+            "AND ct.kind NOT IN ('same', 'refinement') "
+            f"AND (ct.status <> 'open' OR ({cx._LIVE_CONFLICT_EVIDENCE})) AND {visible} "
+            "AND EXISTS ("
+            "  SELECT 1 FROM cmap.relation r "
+            "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
+            "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
+            "  AND m.entity_id = %s::uuid) "
+            "ORDER BY ct.kind, sa.title",
+            [*visible_params, entity_id],
+        ).fetchall()
+        return [
+            {
+                "id": row[0],
+                "kind": str(row[1]),
+                "status": str(row[2]),
+                "summary": str(row[3]),
+                "resolution": str(row[4]) if row[4] is not None else None,
+                "source_a_title": str(row[5]),
+                "source_b_title": str(row[6]),
+                "source_a_id": row[7],
+                "source_b_id": row[8],
+            }
+            for row in rows
+        ]
+
+    emp_rows = cx.entity_contradictions(db, center, employee_id=employee_id)
+    assert emp_rows == old_query(center, employee_id)
+    assert {row["id"] for row in emp_rows} == {left_id, right_id, both_id}
+    assert len(emp_rows) == 3
+
+    admin_rows = cx.entity_contradictions(db, center, employee_id=admin_id)
+    assert admin_rows == old_query(center, admin_id)
+    assert {row["id"] for row in admin_rows} == {left_id, right_id, both_id, hidden_id}
+    assert len(admin_rows) == 4
+
+    assert cx.entity_contradictions(db, isolated, employee_id=employee_id) == []
+
+
+def test_entity_contradictions_uses_indexes(db: Any) -> None:
+    """#2289: EXPLAIN uses contradiction and mention indexes without Seq Scan on mention/relation."""
+    from brain.db import run_sql
+    from brain.migrate import SQL_DIR
+
+    # Start-up skips CONCURRENTLY index files; apply them here as production has.
+    db.rollback()
+    run_sql(SQL_DIR / "093_mention_entity_chunk_index.sql")
+    run_sql(SQL_DIR / "167_retire_redundant_indexes.sql")
+
+    sql, params = cx._entity_contradictions_query(
+        "00000000-0000-4000-8000-000000002289",
+        "00000000-0000-4000-8000-0000000000b1",
+    )
+    try:
+        db.execute("SET LOCAL enable_seqscan = off")
+        plan = db.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchone()[0][0]["Plan"]
+        seq_tables, indexes = _walk_plan(plan)
+        assert "mention" not in seq_tables, (seq_tables, plan)
+        assert "relation" not in seq_tables, (seq_tables, plan)
+        assert "mention_entity_chunk_idx" in indexes, indexes
+        assert "contradiction_relation_a_idx" in indexes, indexes
+        assert "contradiction_relation_b_idx" in indexes, indexes
+    finally:
+        db.rollback()

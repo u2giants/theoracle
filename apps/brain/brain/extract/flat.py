@@ -461,7 +461,9 @@ def _call_decision_classify(
 def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
     """Run the frontier fallback prompt over one chunk."""
     counters.frontier_allowed()
-    prompt = load_flat_prompt().replace("{{chunk_text}}", without_blank_columns(text))
+    positions: list[int] = []
+    model_text = without_blank_columns(text, positions)
+    prompt = load_flat_prompt().replace("{{chunk_text}}", model_text)
     messages = [{"role": "user", "content": prompt}]
     try:
         body = _post_chat(messages, counters.settings)
@@ -479,7 +481,15 @@ def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
     tokens = reported.get("total_tokens")
     if isinstance(tokens, int):
         counters.bump("frontier_tokens", tokens)
-    return parse_model_json(content)
+    payload = parse_model_json(content)
+    if positions:
+        for item in _extract_half(payload):
+            span = _locate_span(model_text, item)
+            if span is not None:
+                start, end = span
+                if end <= len(positions):
+                    item["start"], item["end"] = positions[start], positions[end - 1] + 1
+    return payload
 
 
 def _process_chunk(

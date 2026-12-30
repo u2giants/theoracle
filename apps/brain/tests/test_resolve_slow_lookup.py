@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import psycopg
 import pytest
 
+from brain.corrections import Corrections
 from brain.resolve import resolve
 
 
@@ -44,7 +45,7 @@ def _run(outcomes: list[Any]) -> tuple[dict[str, int], list[str]]:
         ),
         patch.object(resolve, "_refresh_counts"),
     ):
-        resolve._resolve_loop(MagicMock(), MagicMock(), stats, None)
+        resolve._resolve_loop(MagicMock(), MagicMock(), stats, Corrections())
     return stats, assigned
 
 
