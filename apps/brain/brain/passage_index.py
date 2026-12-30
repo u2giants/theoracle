@@ -278,6 +278,7 @@ def search(
     held: list[str] | None = None,
     listing_where: str | None = None,
     within: list[str] | None = None,
+    long_listing_where: str | None = None,
 ) -> tuple[list[Any], dict[str, list[dict[str, str]]]]:
     """The closest permitted passages, one per distinct text.
 
@@ -293,6 +294,9 @@ def search(
 
     ``within`` names the documents ``where`` already holds a scoped search to.
     It only changes how they are reached, never what is found.
+
+    ``long_listing_where`` replaces ``listing_where`` when those documents hold
+    more than ``FEW_PASSAGES``: the same test, worded for a long list.
     """
     bits = "".join("1" if value > 0 else "0" for value in vector)
     if scoped:
@@ -308,6 +312,8 @@ def search(
                 [within, FEW_PASSAGES + 1],
             )
             few = bool(counted) and counted[0][0] <= FEW_PASSAGES
+            if not few and long_listing_where is not None:
+                listing = long_listing_where
         copies, held_text, of = _COPIES, "(g.key IN (SELECT key FROM held)) IS TRUE", []
         if few:
             copies, of = _COPIES_OF, [within]

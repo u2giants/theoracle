@@ -59,6 +59,15 @@ def test_a_cut_search_is_never_told_as_a_gap_in_the_records() -> None:
     assert "DID NOT FINISH" in A._cut_note(cut)
     assert A._cut_note(["vector"]) == ""
 
+    empty = A._dont_know("What happened?", [], "local")
+    assert A._say_search_cut(dict(empty))["unknowns"] == [
+        "nothing in scope matched the question closely enough"
+    ]
+    empty["_trace"] = {"strategies_fired": cut}
+    warned = A._say_search_cut(empty)
+    assert warned["answer_md"] == A.SEARCH_CUT.strip()
+    assert warned["unknowns"] == []
+
     def result(answered: bool, strategies: list[str]) -> dict[str, Any]:
         return {
             "answer_md": A.NOT_FULLY_ANSWERED + "Some background [1].",
