@@ -615,7 +615,7 @@ def test_a_question_that_says_it_stays_hidden_and_is_dismissed(
     db.execute("UPDATE cmap.open_question SET question = %s WHERE question = 'Who ships?'", (RETOLD,))
     db.execute(
         "UPDATE cmap.held_report SET report_md = %s WHERE community_id = %s",
-        (_laid_out(ORDINARY, "Orders ship.", question=RETOLD), report),
+        (_laid_out(ORDINARY, "Orders ship.", question=RETOLD + "  "), report),
     )
     db.commit()
     _run(db)
