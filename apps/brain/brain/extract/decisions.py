@@ -547,6 +547,26 @@ def _as_written(text: str, quote: str) -> tuple[str, str]:
     return text, found[0] if found else quote
 
 
+# The start of a dated note in a running log, month first: "10.24.25 Liz: ...".
+# In 150 decisions of 2026-12-30 no such note had a first number above 12.
+_NOTE_DAY = re.compile(
+    r"[\s*•\[(-]*(\d{1,2})\s?[./-]\s?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?!\d)[^:：]{0,45}[:：]"
+)
+
+
+def _note_day(text: str, quote: str) -> date | None:
+    """The day written at the start of the line that says ``quote``, if it is a dated note."""
+    at = text.find(quote)
+    note = _NOTE_DAY.match(text[text.rfind("\n", 0, at) + 1 : at]) if at >= 0 else None
+    if note is None:
+        return None
+    month, day, year = map(int, note.groups())
+    try:
+        return date(year + 2000 if year < 100 else year, month, day)
+    except ValueError:
+        return None
+
+
 def said_when(
     conn: Any, src: SourceInfo, chunk: ChunkRow, before: Sequence[str], quote: str
 ) -> tuple[str | None, datetime | None, str]:
@@ -555,7 +575,8 @@ def said_when(
     A passage stores the sender and time of its first message only, and a reply
     repeats the mail it answers (#2764). So the message is looked up in the
     conversation; when it is not found, the passage's own first message counts.
-    Words that message may itself be quoting keep only its day.
+    Words that message may itself be quoting keep only its day, or the earlier day
+    written before them: mails carry a log of dated notes along for months.
     """
     speaker, locator, text = _speaker(chunk.locator, chunk.text), chunk.locator, chunk.text
     if src.origin and src.external_ref:
@@ -574,8 +595,11 @@ def said_when(
             locator = {"speaker": speaker, "t0": sent_at.isoformat()}
     at = chunk_time(locator, text)
     day = at.astimezone(EASTERN).date() if at else src.effective_date
-    sure = certain_locator(locator, *_as_written(text, quote), before)
-    return speaker, *decided_at_for(sure, text, day)
+    text, quote = _as_written(text, quote)
+    noted = _note_day(text, quote)
+    if noted and day and noted < day:
+        return speaker, *decided_at_for({}, text, noted)
+    return speaker, *decided_at_for(certain_locator(locator, text, quote, before), text, day)
 
 
 def write_chunk(

@@ -707,6 +707,23 @@ def test_a_decision_is_dated_by_the_message_that_first_said_it(
     assert _dates(db) == [expected]
 
 
+@pytest.mark.parametrize(
+    ("before", "day"),
+    [
+        ("10.24.25 Bo: ", "2025-10-24"),
+        ("* 1/3/2026 - Bo Chan: ", "2026-01-03"),
+        ("10.24.25 Bo: seen.\nPlease note: ", "2026-02-05"),  # another line
+        ("24.10.25 Bo: ", "2026-02-05"),  # not a month
+        ("2.9.26 Bo: ", "2026-02-05"),  # after the mail itself
+    ],
+)
+def test_a_dated_note_in_a_mail_has_its_own_day(models, db, monkeypatch, before, day) -> None:
+    sid, _ = _conversation(db, ("Ann Lee", FEB, f"See the log.\n{before}{APPROVAL}"))
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=APPROVAL)]))
+    dec.extract_source(sid)
+    assert _dates(db) == [(f"{day}T00:00:00+00:00", "date_only")]
+
+
 def test_other_spaces_and_quote_marks_are_the_same_words(models, db, monkeypatch) -> None:
     said = APPROVAL.replace("size for", "size\nfor").replace("lamp", "\u2018lamp\u2019")
     sid, _ = _conversation(db, ("Ann Lee", JAN, "Any news?"), ("Bo Chan", FEB, said))
