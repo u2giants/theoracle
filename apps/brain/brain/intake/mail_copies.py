@@ -389,20 +389,22 @@ def remove_occurrence(
     # Lost access and erasure never wait.
     junked = reason == "folder_removal" and evidence.get("folder") == "junk_or_deleted"
     shared: frozenset[str] = frozenset()
+    held_versions: frozenset[str] = frozenset()
     if not live:
         versions = _thread_versions(conn, item_id)
         if junked:
             shared = _shared_files(conn, item_id, [sid for sid, _ in versions])
             from brain.intake.private_reports import hold_removed  # noqa: PLC0415
 
-            hold_removed(conn, [sid for sid, stands in versions if stands])
+            held_versions = frozenset(sid for sid, stands in versions if stands)
+            hold_removed(conn, sorted(held_versions))
         else:
             _forget_waiting(conn, [sid for sid, _ in versions])
     _invalidate_item_sources(
         conn,
         item_id,
         explicit_revocation=(reason != "folder_removal"),
-        keep_held=junked,
+        keep_held=held_versions,
         spare=shared,
     )
     if live and reason != "mandatory_erasure":
@@ -431,8 +433,9 @@ def _withdraw(
     ).fetchone()
     if row is None:
         return
-    if reason == "mandatory_erasure":
+    if reason in {"mandatory_erasure", "permission_loss"}:
         _forget_waiting(conn, [sid for sid, _ in _thread_versions(conn, item_id)])
+    if reason == "mandatory_erasure":
         conn.execute(
             "UPDATE cmap.mail_occurrence SET removed_at = COALESCE(removed_at, now()), "
             "removal_reason = 'mandatory_erasure', allowed_employee_ids = '{}'::uuid[] "
@@ -635,11 +638,11 @@ def invalidate_reports(
     map_eligible: bool = True,
     force_global: bool = False,
     clear_legacy_communities: bool = False,
-    keep_held: bool = False,
+    keep_held: frozenset[str] = frozenset(),
 ) -> None:
     """Invalidate shared reports globally or only where source lineage overlaps.
 
-    ``keep_held`` leaves waiting reports to their own check (a deleted message).
+    ``keep_held`` exempts only conversation versions awaiting a rebuild.
     """
     if source_ids is None or force_global:
         advance_rights_version(conn, map_change=True, global_change=True)
@@ -654,11 +657,12 @@ def invalidate_reports(
 
     scoped_ids = sorted({str(sid) for sid in source_ids if sid})
     # A report waiting on the private-line check does not come back past this.
-    if not keep_held:
+    withdrawn = [sid for sid in scoped_ids if sid not in keep_held]
+    if withdrawn:
         conn.execute(
             "DELETE FROM cmap.held_report "
             "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
-            (scoped_ids, scoped_ids),
+            (withdrawn, withdrawn),
         )
     advance_rights_version(
         conn, map_change=bool(map_eligible and scoped_ids), global_change=False
@@ -741,7 +745,7 @@ def invalidate_items_sources(
     item_ids: Sequence[str],
     *,
     explicit_revocation: bool = False,
-    keep_held: bool = False,
+    keep_held: frozenset[str] = frozenset(),
     spare: frozenset[str] = frozenset(),
 ) -> bool:
     rows = _item_sources(conn, item_ids)
@@ -773,7 +777,7 @@ def _invalidate_item_sources(
     item_id: str,
     *,
     explicit_revocation: bool = False,
-    keep_held: bool = False,
+    keep_held: frozenset[str] = frozenset(),
     spare: frozenset[str] = frozenset(),
 ) -> bool:
     return invalidate_items_sources(

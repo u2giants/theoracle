@@ -87,10 +87,18 @@ def hold_removed(conn: Any, source_ids: Sequence[str]) -> None:
 def arrived(conn: Any, old_id: str, new_id: str) -> None:
     """The rebuilt version ``new_id`` of a conversation is stored: ask what waited."""
     if conn.execute(
-        "UPDATE cmap.held_report SET replaced = replaced || "
-        "jsonb_build_object(%(old)s::text, %(new)s::text) "
-        "WHERE %(old)s::uuid = ANY(removed) AND replaced->>%(old)s::text = %(old)s::text "
-        "RETURNING 1",
+        # hold_removed can hold several versions at once. Resolve only pending
+        # links in this history, leaving earlier completed comparisons intact.
+        "WITH RECURSIVE history(id) AS ("
+        "  SELECT %(old)s::uuid UNION "
+        "  SELECT v.supersedes_source_id FROM cmap.source_version v "
+        "  JOIN history h ON h.id = v.source_id WHERE v.origin = 'intake_update'"
+        "), pending AS ("
+        "  SELECT r.community_id, jsonb_object_agg(h.id::text, %(new)s::text) AS pairs "
+        "  FROM cmap.held_report r JOIN history h ON h.id = ANY(r.removed) "
+        "  WHERE r.replaced->>h.id::text = h.id::text GROUP BY r.community_id"
+        ") UPDATE cmap.held_report r SET replaced = r.replaced || p.pairs "
+        "FROM pending p WHERE r.community_id = p.community_id RETURNING 1",
         {"old": old_id, "new": new_id},
     ).fetchall():
         _queue(conn)
