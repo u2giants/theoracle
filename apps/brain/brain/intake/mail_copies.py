@@ -178,29 +178,24 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
 
 
 LINKS = re.compile(r'https?://[^\s<>"]+', re.I)
-
-
-def _destination(url: str) -> str:
-    """Ignore only known campaign fields, preserving paths, fragments and opaque values."""
-    base, mark, fragment = url.partition("#")
-    path, _, query = base.partition("?")
-    fields = [
-        field for field in query.split("&")
-        if not re.fullmatch(r"utm_(source|medium|campaign|term|content)=[^;]*", field)
-    ]
-    return path + ("?" + "&".join(fields) if query and fields else "") + mark + fragment
+# What a removed password may stand for: one run of characters, never a link.
+_ONE_RUN = r"(?:(?!<link>)\S){4,200}?"
 
 
 def same_text(a: str | None, b: str | None) -> bool:
-    """Compare destinations separately so a password wildcard cannot hide a link."""
-    first, second = (" ".join((text or "").split()) for text in (a, b))
-    destinations = [[_destination(url) for url in LINKS.findall(t)] for t in (first, second)]
-    if destinations[0] != destinations[1]:
-        return False
-    first, second = (LINKS.sub("<link>", text) for text in (first, second))
+    """True when two copies read the same, whatever address each link leads to.
+
+    Only for copies of one email in several mailboxes. Bulk senders give every
+    recipient their own tracking address for one link, sometimes on another host
+    (#2271, measured), and holding those hid ordinary emails: do not compare the
+    addresses again (#2395). A link that only one copy has is still a difference.
+    A password already removed from one copy is not; one run of characters may
+    stand for it, but never a link (#2875).
+    """
+    first, second = (" ".join(LINKS.sub("<link>", text or "").split()) for text in (a, b))
     return first == second or any(
         PASSWORD_REMOVED in cut
-        and re.fullmatch(r"\S{4,200}?".join(map(re.escape, cut.split(PASSWORD_REMOVED))), whole)
+        and re.fullmatch(_ONE_RUN.join(map(re.escape, cut.split(PASSWORD_REMOVED))), whole)
         for cut, whole in ((first, second), (second, first))
     )
 
