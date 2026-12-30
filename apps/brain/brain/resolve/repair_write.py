@@ -122,6 +122,7 @@ def join(conn: Any, job_id: str, old: str, new: str) -> str | None:
     """Make ``old`` part of ``new``. Returns why not, if it may not be done."""
     from brain.api.entities import (
         _ENTITY_REF_COLUMNS,
+        QUESTION_LIST_MOVES,
         _check_merge_references,
         _repoint_references,
     )
@@ -164,11 +165,12 @@ def join(conn: Any, job_id: str, old: str, new: str) -> str | None:
             (job_id, table, column, old, new, old),
         )
     for table, column in LISTS:
+        follows = QUESTION_LIST_MOVES if table == "open_question" else "true"
         conn.execute(
             "INSERT INTO cmap.entity_repair "
             "(job_id, table_name, column_name, row_key, from_id, to_id, old_row) "
             f"SELECT %s, %s, %s, {_key_sql(table)}, %s, %s, to_jsonb(t.{column}) "  # noqa: S608
-            f"FROM cmap.{table} t WHERE %s::uuid = ANY(t.{column})",
+            f"FROM cmap.{table} t WHERE {follows} AND %s::uuid = ANY(t.{column})",
             (job_id, table, column, old, new, old),
         )
     for table, column in (
@@ -458,16 +460,15 @@ def _wanted_holder(holder: str, payload: dict[str, Any]) -> bool:
 
 def _check_complete(step: str, report: Any) -> None:
     """Stop when the report lists fewer pairs than it counted: its lists are cut."""
-    if step == "join":
-        same = report["same_name"]
-        listed = sum(len(group["entries"]) - 1 for group in same["sample"])
-        counted = same["entries_to_fold_in"]
-    else:
+    same = report["same_name"]
+    listed = sum(len(group["entries"]) - 1 for group in same["sample"])
+    counted = same["entries_to_fold_in"]
+    if listed == counted and step == "move":
         first = report["first_name"]
         listed = sum(p["mentions"] for name in first["sample"] for p in name["to"])
         counted = first["moves"]
     if listed != counted:
-        raise ValueError(f"the count report lists {listed} of {counted}; count again in parts")
+        raise ValueError(f"the count report lists {listed} of {counted}; count again")
 
 
 def forget_old_repairs() -> int:

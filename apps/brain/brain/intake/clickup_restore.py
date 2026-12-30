@@ -148,19 +148,20 @@ def run(
         with get_pool(settings).connection() as conn:
             keys = [r[0] for r in conn.execute(_CANDIDATES).fetchall()]
             conn.commit()
-            checked = 0
-            for task_id in keys:
-                if report["tasks"] >= limit:
-                    break
-                time.sleep(PAUSE_SECONDS)
-                checked += 1
-                if not task_exists(client, task_id):
-                    report["deleted_in_clickup"] += 1
-                    continue
+        checked = 0
+        for task_id in keys:
+            if report["tasks"] >= limit:
+                break
+            time.sleep(PAUSE_SECONDS)
+            checked += 1
+            if not task_exists(client, task_id):
+                report["deleted_in_clickup"] += 1
+                continue
+            with get_pool(settings).connection() as conn:
                 report["items"] += restore_task(conn, task_id)
                 report["tasks"] += 1
                 conn.commit()
-            report["left"] = len(keys) - checked
+        report["left"] = len(keys) - checked
     finally:
         if own:
             client.close()

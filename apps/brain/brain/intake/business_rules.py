@@ -439,15 +439,19 @@ def library_commit(conn: Any) -> str | None:
     return row[0] if row else None
 
 
+def _digest(path: str, md: str) -> str:
+    # Identical files at different paths have different rule permalinks.
+    return hashlib.sha256(
+        f"parser:{PARSER_VERSION}\n{path}\0".encode() + md.encode()
+    ).hexdigest()
+
+
 def store_topic(
     conn: Any, topic: Topic, md: str, commit: str, committed: str | None
 ) -> str:
     """Store a topic and return the sync outcome."""
     data = md.encode()
-    # Identical files at different paths have different rule permalinks.
-    digest = hashlib.sha256(
-        f"parser:{PARSER_VERSION}\n{topic.path}\0".encode() + data
-    ).hexdigest()
+    digest = _digest(topic.path, md)
     live = conn.execute(
         "SELECT id::text, sha256 FROM cmap.source WHERE origin = %s AND external_ref = %s "
         "AND retracted_at IS NULL",
@@ -514,6 +518,32 @@ def mark_commit(conn: Any, commit: str) -> None:
     )
 
 
+_UNEMBEDDED = (
+    "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+    "WHERE s.origin = %s AND s.retracted_at IS NULL AND c.embedding IS NULL"
+)
+
+
+def texts_to_embed(
+    conn: Any, commit: str, files: dict[str, str], *, force: bool = False
+) -> list[str]:
+    """The passage texts ``sync`` will leave without a vector. Reads only."""
+    texts = [str(text) for _id, text in conn.execute(_UNEMBEDDED, (ORIGIN,)).fetchall()]
+    if force or library_commit(conn) != f"{commit}@{PARSER_VERSION}":
+        live = set(
+            conn.execute(
+                "SELECT external_ref, sha256 FROM cmap.source WHERE origin = %s "
+                "AND retracted_at IS NULL",
+                (ORIGIN,),
+            ).fetchall()
+        )
+        for path, md in sorted(files.items()):
+            if (path, _digest(path, md)) not in live:
+                topic = parse_topic(path, md)
+                texts.extend(text for text, _locator in passages(topic, commit))
+    return list(dict.fromkeys(texts))
+
+
 def sync(
     conn: Any,
     commit: str,
@@ -522,7 +552,7 @@ def sync(
     *,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Apply one library snapshot. Caller commits and embeds ``result['todo']``."""
+    """Apply one library snapshot. Caller writes vectors for ``result['todo']``, then commits."""
     result: dict[str, Any] = {
         "commit": commit,
         "topics": len(files),
@@ -547,12 +577,8 @@ def sync(
             result[outcome] += 1
         result["retracted"] = retract_removed(conn, set(files))
         mark_commit(conn, f"{commit}@{PARSER_VERSION}")
-    # Embedding runs after commit. Recover unfinished batches even on a skipped snapshot.
-    result["todo"] = conn.execute(
-        "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
-        "WHERE s.origin = %s AND s.retracted_at IS NULL AND c.embedding IS NULL",
-        (ORIGIN,),
-    ).fetchall()
+    # Recover unfinished batches even on a skipped snapshot.
+    result["todo"] = conn.execute(_UNEMBEDDED, (ORIGIN,)).fetchall()
     return result
 
 
@@ -565,14 +591,30 @@ def run_business_rules_sync(
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "oracle-brain"}
     with httpx.Client(timeout=30, headers=headers) as client:
         commit, committed, files = fetch_library(client)
+    # #1920: the rules search needs vectors, so they are made first, with no
+    # transaction open. Then old passages go out and new ones come in with
+    # theirs in one commit. If embedding fails, the old passages stay.
+    with get_pool(cfg).connection() as conn:
+        texts = texts_to_embed(conn, commit, files, force=force)
+    vectors: dict[str, list[float]] = {}
+    if texts:
+        from brain.embed import embed_texts  # noqa: PLC0415
+
+        vectors = dict(zip(texts, embed_texts(texts, cfg), strict=True))
     with get_pool(cfg).connection() as conn:
         result = sync(conn, commit, committed, files, force=force)
-        conn.commit()
-    todo = result.pop("todo")
-    if todo:
-        from brain.embed import embed_and_store  # noqa: PLC0415
+        todo = result.pop("todo")
+        if todo:
+            from brain.embed import store_vectors  # noqa: PLC0415
 
-        embed_and_store(todo, cfg)
+            # A text missing here means another run changed the library since
+            # it was read: this one stops with nothing changed and runs again.
+            store_vectors(
+                conn,
+                [chunk_id for chunk_id, _text in todo],
+                [vectors[text] for _chunk_id, text in todo],
+            )
+        conn.commit()
     result["embedded"] = len(todo)
     return result
 

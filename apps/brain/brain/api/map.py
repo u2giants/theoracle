@@ -10,7 +10,7 @@ so none of these reads depend on FalkorDB being up.
 from __future__ import annotations
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import psycopg
@@ -25,13 +25,15 @@ from brain.contradictions import (
     question_shown_sql,
 )
 from brain.db import PASSAGE_KIND_SQL, get_pool
-from brain.flow_understanding import load_main_flows
+from brain.flow_understanding import CURRENT_FLOW_SQL, load_main_flows
 from brain.function_assign import entity_counts
 from brain.gaps import load_coverage
 from brain.graph.communities import _split_report_md
 from brain.graph.project import _load_edges
 from brain.graph.version import current_graph_version
 from brain.mail_privacy import TITLE_SHOWN_SQL
+from brain.read.writer import certain_locators
+from brain.relation_lookup import relation_ids_touching
 from brain.translate import translations_for
 from brain.visibility import source_visible_sql
 
@@ -43,6 +45,7 @@ MAX_GRAPH_EDGES = 5000
 GRAPH_LINKS_TIMEOUT = "60s"
 LINKS_TIMED_OUT = "the links took too long to load, so only the entities are shown"
 MAX_QUOTES_PER_NEIGHBOUR = 5
+MAX_NEIGHBOURS_PER_REL_TYPE = 50
 COMPANY_ISSUES = 10
 # Repair C5: the map page is organised by function. The card "top issues"
 # degrade to what exists today — open D3 conflicts and the gap rows D3 writes
@@ -391,16 +394,25 @@ def _function_entities(
     if with_sources and items:
         sources: dict[str, list[dict[str, str]]] = {item["id"]: [] for item in items}
         for row in conn.execute(
-            "SELECT m.entity_id::text, s.id::text, s.title, count(*) AS hits "
-            "FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
-            "JOIN cmap.source s ON s.id = ch.source_id "
-            f"WHERE m.entity_id = ANY(%s::uuid[]) AND {vis_sql} "
-            "GROUP BY 1, 2, 3 ORDER BY 1, 4 DESC, s.title",
-            [[item["id"] for item in items], *vis_params],
+            "WITH grouped AS ("
+            "  SELECT m.entity_id::text AS entity_id, s.id::text AS source_id, "
+            "    s.title AS title, count(*) AS hits "
+            "  FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            "  JOIN cmap.source s ON s.id = ch.source_id "
+            f"  WHERE m.entity_id = ANY(%s::uuid[]) AND {vis_sql} "
+            "  GROUP BY m.entity_id, s.id, s.title"
+            "), ranked AS ("
+            "  SELECT entity_id, source_id, title, "
+            "    ROW_NUMBER() OVER ("
+            "      PARTITION BY entity_id ORDER BY hits DESC, title, source_id"
+            "    ) AS rn "
+            "  FROM grouped"
+            ") "
+            "SELECT entity_id, source_id, title FROM ranked "
+            "WHERE rn <= %s ORDER BY entity_id, rn",
+            [[item["id"] for item in items], *vis_params, FUNCTION_SOURCES_PER_ENTITY],
         ).fetchall():
-            bucket = sources[str(row[0])]
-            if len(bucket) < FUNCTION_SOURCES_PER_ENTITY:
-                bucket.append({"id": str(row[1]), "title": str(row[2])})
+            sources[str(row[0])].append({"id": str(row[1]), "title": str(row[2])})
         for item in items:
             item["sources"] = sources[item["id"]]
     return items
@@ -455,9 +467,24 @@ def get_function_detail(
         processes = _function_entities(
             conn, function["id"], ("Process",), True, user.employee_id
         )
-        flow_ids = {
-            f["process_entity_id"]: f["id"] for f in load_main_flows(conn, user.employee_id)
-        }
+        flow_ids: dict[str, str] = {}
+        if processes:
+            candidate_flow_ids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT f.id::text FROM cmap.process_flow f "
+                    f"WHERE f.scope = 'process' AND {CURRENT_FLOW_SQL} "
+                    "AND f.process_entity_id = ANY(%s::uuid[])",
+                    ([process["id"] for process in processes],),
+                ).fetchall()
+            ]
+            if candidate_flow_ids:
+                flow_ids = {
+                    f["process_entity_id"]: f["id"]
+                    for f in load_main_flows(
+                        conn, user.employee_id, flow_ids=candidate_flow_ids
+                    )
+                }
         for process in processes:
             process["flow_id"] = flow_ids.get(process["id"])
         people = _function_entities(
@@ -618,6 +645,74 @@ def list_contradictions(
     return {"contradictions": rows}
 
 
+def _entity_relations_query(entity_id: str, employee_id: str | None) -> tuple[str, list[Any]]:
+    """Bounded, visibility-checked neighbours for one entity (#2289).
+
+    Applies ``source_visible_sql`` before counting or ranking so hidden
+    documents never affect totals, ordering or shown quotes. Uses a single
+    grouped pass (no self-join) and keeps ``r.id`` last in tie breaks.
+    """
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
+    rel_sql, rel_params = relation_ids_touching(entity_id)
+    sql = (
+        f"WITH touched AS ({rel_sql}), "
+        "visible_rels AS ("
+        "  SELECT r.id, r.rel_type, "
+        "    CASE WHEN fm.entity_id = %s::uuid THEN tm.entity_id ELSE fm.entity_id END AS other_id, "
+        "    CASE WHEN fm.entity_id = %s::uuid THEN 'out' ELSE 'in' END AS direction, "
+        "    ch.source_id, s.title AS source_title "
+        "  FROM touched "
+        "  JOIN cmap.relation r ON r.id = touched.id "
+        "  JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+        "  JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+        "  JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+        "  JOIN cmap.source s ON s.id = ch.source_id "
+        "  WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+        f"  AND r.retracted_at IS NULL AND {vis_sql}"
+        "), "
+        "per_neighbour AS ("
+        "  SELECT rel_type, other_id, direction, "
+        "    count(DISTINCT source_id) AS doc_count, "
+        "    min(source_title) AS first_title, "
+        "    min(id::text) AS first_id, "
+        "    (array_agg(id ORDER BY source_title, id))[1:%s] AS kept_rel_ids "
+        "  FROM visible_rels "
+        "  GROUP BY rel_type, other_id, direction"
+        "), "
+        "ranked_neighbours AS ("
+        "  SELECT rel_type, other_id, direction, kept_rel_ids, "
+        "    count(*) OVER (PARTITION BY rel_type) AS total_neighbours, "
+        "    row_number() OVER ("
+        "      PARTITION BY rel_type "
+        "      ORDER BY doc_count DESC, first_title, first_id, other_id, direction"
+        "    ) AS neighbour_rank "
+        "  FROM per_neighbour"
+        "), "
+        "kept_rels AS ("
+        "  SELECT rel_type, other_id, direction, total_neighbours, neighbour_rank, "
+        "    unnest(kept_rel_ids) AS rel_id "
+        "  FROM ranked_neighbours "
+        "  WHERE neighbour_rank <= %s"
+        ") "
+        "SELECT r.rel_type, kr.other_id, kr.direction, r.quote, r.chunk_id, "
+        "  ch.source_id, s.title AS source_title, r.stance, r.description, kr.total_neighbours "
+        "FROM kept_rels kr "
+        "JOIN cmap.relation r ON r.id = kr.rel_id "
+        "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+        "JOIN cmap.source s ON s.id = ch.source_id "
+        "ORDER BY r.rel_type, kr.neighbour_rank, s.title, r.id"
+    )
+    params = [
+        *rel_params,
+        entity_id,
+        entity_id,
+        *vis_params,
+        MAX_QUOTES_PER_NEIGHBOUR,
+        MAX_NEIGHBOURS_PER_REL_TYPE,
+    ]
+    return sql, params
+
+
 @router.get("/entities/{entity_id}")
 def get_entity(
     entity_id: str,
@@ -626,6 +721,7 @@ def get_entity(
     """One entity: name, type, aliases, sources and quoted neighbours."""
     key = _uuid(entity_id, "entity")
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
+    rel_sql, rel_params = _entity_relations_query(key, user.employee_id)
     with get_pool().connection() as conn:
         row = conn.execute(
             "SELECT id, entity_type, canonical_name, description, mention_count, "
@@ -667,59 +763,51 @@ def get_entity(
             f"WHERE m.entity_id = %s AND {vis_sql} ORDER BY s.title, ch.ordinal LIMIT 20",
             [key, *vis_params],
         ).fetchall()
-        relations = conn.execute(
-            "SELECT r.rel_type, fm.entity_id, tm.entity_id, r.quote, r.chunk_id, "
-            "ch.source_id, s.title, r.stance, r.description "
-            "FROM cmap.relation r "
-            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-            "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-            "JOIN cmap.source s ON s.id = ch.source_id "
-            "WHERE (fm.entity_id = %s OR tm.entity_id = %s) "
-            "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-            f"AND r.retracted_at IS NULL AND {vis_sql} "
-            "ORDER BY r.rel_type, s.title, r.id",  # id last: ties must not swap on reload
-            [key, key, *vis_params],
-        ).fetchall()
-        other_ids = {
-            str(rel[2]) if str(rel[1]) == key else str(rel[1]) for rel in relations
-        }
-        others = {
-            str(item[0]): {"name": str(item[1]), "type": str(item[2])}
-            for item in conn.execute(
-                "SELECT id, canonical_name, entity_type FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[])",
-                (sorted(other_ids),),
-            ).fetchall()
-        }
+        relations = conn.execute(rel_sql, rel_params).fetchall()
+        other_ids = sorted({str(rel[1]) for rel in relations})
+        others = (
+            {
+                str(item[0]): {"name": str(item[1]), "type": str(item[2])}
+                for item in conn.execute(
+                    "SELECT id, canonical_name, entity_type FROM cmap.entity "
+                    "WHERE id = ANY(%s::uuid[])",
+                    (other_ids,),
+                ).fetchall()
+            }
+            if other_ids
+            else {}
+        )
         functions = item_assignments(conn, "entity_function", "entity_id", key)
         contradictions = entity_contradictions(
             conn, key, employee_id=user.employee_id
         )
     grouped: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+    totals: dict[str, int] = {}
     for (
         rel_type,
-        from_id,
-        to_id,
+        other_id,
+        direction,
         quote,
         chunk_id,
         source_id,
         title,
         stance,
         desc,
+        total_neighbours,
     ) in relations:
-        outgoing = str(from_id) == key
-        other = str(to_id) if outgoing else str(from_id)
+        rel_key = str(rel_type)
+        other = str(other_id)
+        dir_str = str(direction)
         info = others.get(other, {"name": other, "type": ""})
-        direction = "out" if outgoing else "in"
-        bucket = grouped.setdefault(str(rel_type), {})
+        totals[rel_key] = int(total_neighbours)
+        bucket = grouped.setdefault(rel_key, {})
         neighbour = bucket.setdefault(
-            (other, direction),
+            (other, dir_str),
             {
                 "entity_id": other,
                 "name": info["name"],
                 "type": info["type"],
-                "direction": direction,
+                "direction": dir_str,
                 "quotes": [],
             },
         )
@@ -737,6 +825,7 @@ def get_entity(
     neighbours = {
         rel_type: list(bucket.values()) for rel_type, bucket in sorted(grouped.items())
     }
+    neighbour_totals = {rel_type: totals[rel_type] for rel_type in neighbours}
     return {
         "id": str(row[0]),
         "type": str(row[1]),
@@ -765,6 +854,7 @@ def get_entity(
             for item in mentions
         ],
         "neighbours": neighbours,
+        "neighbour_totals": neighbour_totals,
         "functions": functions,
         "contradictions": contradictions,
         "translations": translations_for("entity", key),
@@ -812,11 +902,13 @@ def get_source_chunks(
             {
                 "id": str(item[0]),
                 "ordinal": int(item[1]),
-                "locator": item[2],
+                "locator": locator,
                 "text": str(item[3]),
                 "passage_kind": item[4],
             }
-            for item in chunks
+            for item, locator in zip(
+                chunks, certain_locators([(c[2], str(c[3])) for c in chunks]), strict=True
+            )
         ],
         "functions": functions,
     }
@@ -855,6 +947,7 @@ def _entity_search_sql(vis_sql: str) -> str:
 def search(
     user: Annotated[User, Depends(current_user)],
     q: str = Query(default="", max_length=200),
+    scope: Literal["all", "entities"] = Query(default="all"),
 ) -> dict[str, Any]:
     """Entities (name or alias), sources (title) and communities (title)."""
     text = q.strip()
@@ -866,18 +959,21 @@ def search(
         entities = conn.execute(
             _entity_search_sql(vis_sql), [contains, contains, contains, *vis_params]
         ).fetchall()
-        sources = conn.execute(
-            f"SELECT s.id, s.kind, s.title FROM cmap.source s "
-            f"WHERE s.title ILIKE %s AND {vis_sql} AND {TITLE_SHOWN_SQL} "
-            "ORDER BY s.title LIMIT 20",
-            [contains, *vis_params],
-        ).fetchall()
-        version = _current_version(conn)
-        communities = conn.execute(
-            "SELECT id, level, title FROM cmap.community "
-            "WHERE title ILIKE %s AND graph_version = %s ORDER BY level DESC, title LIMIT 20",
-            (contains, version if version is not None else -1),
-        ).fetchall()
+        sources: list[tuple[Any, ...]] = []
+        communities: list[tuple[Any, ...]] = []
+        if scope == "all":
+            sources = conn.execute(
+                f"SELECT s.id, s.kind, s.title FROM cmap.source s "
+                f"WHERE s.title ILIKE %s AND {vis_sql} AND {TITLE_SHOWN_SQL} "
+                "ORDER BY s.title LIMIT 20",
+                [contains, *vis_params],
+            ).fetchall()
+            version = _current_version(conn)
+            communities = conn.execute(
+                "SELECT id, level, title FROM cmap.community "
+                "WHERE title ILIKE %s AND graph_version = %s ORDER BY level DESC, title LIMIT 20",
+                (contains, version if version is not None else -1),
+            ).fetchall()
     return {
         "entities": [
             {
@@ -909,11 +1005,13 @@ def rebuild_map(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' "
-            "AND state IN ('queued','running')) RETURNING id"
+            "AND state IN ('queued','running') "
+            "AND payload->>'mode' IS DISTINCT FROM 'count_repairs') RETURNING id"
         ).fetchone()
         conn.execute(
             "UPDATE cmap.job SET run_after = now() "
-            "WHERE kind = 'resolve' AND state = 'queued'"
+            "WHERE kind = 'resolve' AND state = 'queued' "
+            "AND payload->>'mode' IS DISTINCT FROM 'count_repairs'"
         )
         conn.commit()
     if row is None:

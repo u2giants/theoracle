@@ -390,3 +390,62 @@ def test_passage_preserves_code_identifiers_and_lines():
     text, _ = br.passages(br.parse_topic("t.md", md), "c")[0]
     assert "Read cost__usd." in text
     assert "if ready:\n    cost__usd = 1" in text
+
+
+def test_reload_keeps_old_rules_until_the_new_have_vectors(db, monkeypatch):
+    """#1920: the rules search needs vectors, so the swap is one commit."""
+    from brain import embed
+    from brain.config import get_settings
+
+    cfg = get_settings().model_copy(update={"business_rules_sync_enabled": True})
+    library = {"commit": "sha1", "page": PAGE}
+    monkeypatch.setattr(
+        br,
+        "fetch_library",
+        lambda client: (library["commit"], None, {"p.md": library["page"]}),
+    )
+
+    def findable() -> set[str]:
+        rows = db.execute(
+            "SELECT DISTINCT s.id::text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE s.origin = 'business_rules' AND s.retracted_at IS NULL "
+            "AND c.embedding IS NOT NULL"
+        ).fetchall()
+        db.rollback()
+        return {r[0] for r in rows}
+
+    seen: list[set[str]] = []
+    open_writes: list[int] = []
+    failing = {"on": False}
+
+    def vectors(texts, *args, **kwargs):
+        seen.append(findable())
+        # Nothing is left open in the database while the vectors are made.
+        open_writes.append(
+            db.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'"
+            ).fetchone()[0]
+        )
+        db.rollback()
+        if failing["on"]:
+            raise embed.EmbedError("down")
+        return [[0.1] * cfg.brain_embed_dims for _ in texts]
+
+    monkeypatch.setattr(embed, "embed_texts", vectors)
+    br.run_business_rules_sync(cfg)
+    old = findable()
+    assert len(old) == 1
+
+    library.update(commit="sha2", page=PAGE + "\n## New rule\n\nMore.\n")
+    failing["on"] = True
+    with pytest.raises(embed.EmbedError):
+        br.run_business_rules_sync(cfg)
+    assert findable() == old
+
+    failing["on"] = False
+    br.run_business_rules_sync(cfg)
+    assert seen[-1] == old
+    assert set(open_writes) == {0}
+    new = findable()
+    assert len(new) == 1 and new != old

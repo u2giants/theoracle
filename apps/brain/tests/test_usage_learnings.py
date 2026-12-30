@@ -313,3 +313,54 @@ def test_weekly_queue_interval(on: Any, db: Any) -> None:
     )
     db.commit()
     assert lm.maybe_queue_curate_learnings()
+
+
+def test_mine_eval_misses_batches_source_title_lookup(on: Any, db: Any) -> None:
+    """#2666: 10 missed eval items issue exactly one cmap.source title query."""
+    term_id = _canonical(db, "Artwork Log")
+    sids = [_source(db, f"miss-{i}.txt") for i in range(10)]
+    dup_sid = _source(db, "miss-0.txt")
+    results = [
+        {
+            "question": f"artwork log question {i}",
+            "budget_survival_recall": 0.0,
+            "expected_sources": [f"miss-{i}.txt"],
+        }
+        for i in range(10)
+    ]
+    results.append(
+        {
+            "question": "artwork log skipped",
+            "budget_survival_recall": 1.0,
+            "expected_sources": ["miss-ignore.txt"],
+        }
+    )
+    db.execute(
+        "INSERT INTO cmap.eval_run (graph_version, prompt_hashes, results, mean_score) "
+        "VALUES (1, '{}', %s::jsonb, 0)",
+        (json.dumps(results),),
+    )
+    db.commit()
+
+    class _CountingConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.source_queries = 0
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            if "FROM cmap.source" in sql:
+                self.source_queries += 1
+            return self._inner.execute(sql, params)
+
+    spy = _CountingConn(db)
+    terms = lm._canonical_terms(db)
+    assert lm._mine_eval_misses(spy, terms) == 1
+    assert spy.source_queries == 1
+    row = db.execute(
+        "SELECT target_id::text, evidence_count, source_ids::text[] "
+        "FROM cmap.usage_learning WHERE origin = 'eval_miss'"
+    ).fetchone()
+    assert row is not None
+    assert row[0] == term_id
+    assert row[1] == 10
+    assert set(row[2]) == set(sids) | {dup_sid}

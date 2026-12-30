@@ -179,6 +179,9 @@ def _clean_cmap() -> None:
     from brain.constitution import clear_cache as _clear_constitution_cache
 
     _clear_constitution_cache()
+    from brain.mail_privacy import clear_withheld_cache
+
+    clear_withheld_cache()
 
 
 @pytest.fixture()

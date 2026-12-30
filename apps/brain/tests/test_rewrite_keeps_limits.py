@@ -13,6 +13,16 @@ LABEL = "[Source: RE: Ross and Burlington pricing] [POP RULE — SETTLED — Alb
 @pytest.mark.parametrize(
     ("original", "lost", "kept"),
     [
+        ("**Only sourcing** sees the price.", "Sourcing sees the price.",
+         "Only sourcing can see the price."),
+        ("Ship all samples, not those on hold.", "Ship all samples.",
+         "Ship all samples except those on hold."),
+        ("Ship approved samples, rather than those on hold.", "Ship approved samples.",
+         "Ship approved samples, excluding those on hold."),
+        ("If goods go to the warehouse, add 7 days after arrival.", "Add 7 days after arrival.",
+         "Add 7 days after arrival when goods go to the warehouse."),
+        ("The form is required by Ross.", "The form is required across stores.",
+         "The form is required across Ross stores."),
         ("If goods go to the warehouse, add 7 days.", "Add 7 days.",
          "Add 7 days when goods go to the warehouse."),
         ("Once the sheet is final, sales enters it.", "Sales enters it.",
@@ -53,14 +63,22 @@ def test_what_narrows_a_sentence_must_stay(original: str, lost: str, kept: str) 
     assert not answer_mod._loses_a_limit(original + " [1]", kept + " [1]", quotes)
 
 
+def test_unrelated_words_in_the_quote_do_not_supply_a_condition_or_name() -> None:
+    quotes = [LABEL + "Add 7 days after arrival across stores."]
+    assert answer_mod._loses_a_limit("If goods go to the warehouse, add 7 days.", "Add 7 days.", quotes)
+    assert answer_mod._loses_a_limit("Ross requires the form.", "The form is required.", quotes)
+
+
 @pytest.mark.parametrize(
     ("original", "rewritten", "quote"),
     [
         # The quote has it, so the check has judged the rewrite with it in view.
         ("If it is Disney, we give 5 days.", "For Disney, 5 days are given.",
          "If its Disney we give them 5 days."),
-        # A closing contrast only stresses what was said.
+        # Per-line billing already rules out billing the whole order at once.
         ("Billing is per line, not the whole order at once.", "Each line is billed.", "per line"),
+        ("Ship all samples, not those on hold.", "Ship samples, not those on hold.", "ship"),
+        ("Ship all samples, not those on hold.", "Ship samples.", "not those on hold"),
         # Shorter names, a sentence's first word and short codes are no loss.
         ("The rule was set by Albert Hazan.", "Albert set the rule.", "set"),
         ("- Vendors enter the data on the PO.", "- The vendor enters the data.", "enter the data"),

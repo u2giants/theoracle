@@ -7,9 +7,11 @@ come from evals/bakeoffs/2026-12-24-meeting-fluff.md.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from brain.config import Settings
@@ -23,6 +25,7 @@ logger = logging.getLogger(__name__)
 FLUFF_CUTOFF = 0.9
 LINES_PER_CALL = 10
 MAX_CLEANED_PER_RUN = 10
+THREADS = 8
 RULE = (
     "Each numbered line is one sentence of a work meeting transcript at a wall-decor and "
     "home-goods company. FLUFF is a line that loses nothing if deleted: greetings, goodbyes, "
@@ -89,22 +92,40 @@ def drop_fluff(text: str, ask: Ask) -> str:
         prefix = speaker + said[: len(said) - len(said.lstrip())]
         turns.append((prefix, range(start, len(lines))))
 
-    fluff: set[int] = set()
+    windows: list[tuple[int, int, str, dict[str, Any]]] = []
     for start in range(0, len(lines), LINES_PER_CALL):
         end = min(start + LINES_PER_CALL, len(lines))
         # A few lines either side tell an answer from an empty "yeah".
         shown = range(max(0, start - 5), min(len(lines), end + 4))
-        answers = ask(
-            "\n".join(f"[{i}] {lines[i]}" for i in shown),
-            {
-                f"L{i}": {
-                    "type": "choice",
-                    "instructions": f'{RULE} Judge only line [{i}]: "{lines[i]}"',
-                    "criteria": CRITERIA,
-                }
-                for i in range(start, end)
-            },
+        windows.append(
+            (
+                start,
+                end,
+                "\n".join(f"[{i}] {lines[i]}" for i in shown),
+                {
+                    f"L{i}": {
+                        "type": "choice",
+                        "instructions": f'{RULE} Judge only line [{i}]: "{lines[i]}"',
+                        "criteria": CRITERIA,
+                    }
+                    for i in range(start, end)
+                },
+            )
         )
+
+    if len(windows) <= 1:
+        results = [ask(w[2], w[3]) for w in windows]
+    else:
+        with ThreadPoolExecutor(max_workers=min(THREADS, len(windows))) as pool:
+            futures = [
+                pool.submit(contextvars.copy_context().run, ask, w[2], w[3])
+                for w in windows
+            ]
+            results = [future.result() for future in futures]
+
+    # Populate fluff strictly sequentially so cross-window _always_kept checks stay exact.
+    fluff: set[int] = set()
+    for (start, end, _state, _questions), answers in zip(windows, results, strict=True):
         for i in range(start, end):
             answer = answers.get(f"L{i}") or {}
             chance = (answer.get("probabilities") or {}).get("fluff")
