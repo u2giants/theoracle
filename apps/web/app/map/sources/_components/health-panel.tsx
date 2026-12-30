@@ -487,7 +487,7 @@ export function HealthPanel() {
                   About ${health.spend_today.usd.toFixed(2)} for{' '}
                   {(health.spend_today.ai_calls ?? 0).toLocaleString()} AI calls (estimate)
                   {(health.spend_today.not_priced_calls ?? 0) > 0 &&
-                    `, plus ${health.spend_today.not_priced_calls?.toLocaleString()} calls not priced`}
+                    `, including ${health.spend_today.not_priced_calls?.toLocaleString()} unpriced`}
                 </p>
               )}
             </div>

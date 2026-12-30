@@ -42,7 +42,10 @@ def test_batches_return_what_one_statement_would(monkeypatch: pytest.MonkeyPatch
     assert got == everything[: answer.CHUNKS_RESTRICTED]
 
 
-def test_a_timeout_keeps_what_finished(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_timeout_keeps_what_finished(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger=answer.__name__)
     strategies: list[str] = []
     calls: list[int] = []
 
@@ -63,6 +66,8 @@ def test_a_timeout_keeps_what_finished(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert got == [_row("first", 0.1)]
     assert len(calls) == 2
+    assert strategies == ["skipped_passages_linked_timeout"]
+    assert "linked search read 40 of 200 documents" in caplog.text
 
 
 def test_recount_batches_cover_every_name_once() -> None:

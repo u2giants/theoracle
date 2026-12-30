@@ -2651,14 +2651,16 @@ def _enqueue_resolve() -> None:
         held = conn.execute(
             "UPDATE cmap.job SET run_after = LEAST("
             "now() + make_interval(secs => %s), created_at + make_interval(secs => %s)) "
-            "WHERE kind = 'resolve' AND state = 'queued' AND run_after > now()",
+            "WHERE kind = 'resolve' AND state = 'queued' AND run_after > now() "
+            "AND payload->>'mode' IS DISTINCT FROM 'count_repairs'",
             (DEBOUNCE_SECONDS, MAX_DELAY_SECONDS),
         ).rowcount
         if not held:
             conn.execute(
                 "INSERT INTO cmap.job (kind, payload, run_after) SELECT 'resolve', '{}'::jsonb, "
                 "now() + make_interval(secs => %s) "
-                "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' AND state = 'queued')",
+                "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' "
+                "AND state = 'queued' AND payload->>'mode' IS DISTINCT FROM 'count_repairs')",
                 (DEBOUNCE_SECONDS,),
             )
         conn.commit()

@@ -474,3 +474,87 @@ def test_daily_review_reaches_the_admin_feed(monkeypatch: pytest.MonkeyPatch) ->
     line, = [x for x in report["summary_md"].splitlines() if "no order found" in x]
     assert "more than 30 days after approval, no order found by then (2 batches)" in line
     assert "our assumption" in line
+
+
+# ------------------------------------------------------- the chat answer
+
+ADMIN = "00000000-0000-4000-8000-0000000000a1"
+EMPLOYEE = "00000000-0000-4000-8000-0000000000b1"
+WHY = "Why do our samples come late?"
+
+
+@pytest.mark.parametrize(("audience", "employee", "admin"), [
+    ("everyone", "names", "names"), ("totals", "totals", "names"), ("admins", "", "names"),
+])
+def test_chat_tells_each_reader_what_the_setting_allows(
+    db: Any, monkeypatch: pytest.MonkeyPatch, audience: str, employee: str, admin: str
+) -> None:
+    from brain.answer import calc
+    from brain.answer.numbers import late_sample_items
+
+    assert ls.CHAT_AUDIENCE == "admins"  # until the owner answers Q169
+    monkeypatch.setattr(ls, "CHAT_AUDIENCE", audience)
+    monkeypatch.setattr(ls, "WINDOW_DAYS", 36500)
+    for n in range(5):
+        store(db, n, 20)
+    db.commit()
+    for reader, level in ((EMPLOYEE, employee), (ADMIN, admin)):
+        calc.reset()
+        text = "\n".join(late_sample_items(WHY, reader)[0])
+        assert ("Number of late sample batches was 5 batches" in text) == bool(level)
+        for name in ("Acme", "MARVEL", "Plain Canvas"):
+            assert (name in text) == (level == "names"), (reader, name)
+
+
+def test_chat_counts_are_checked_again_and_only_for_late_samples(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from brain.answer import answer, calc, numbers
+
+    rows = [
+        ("MARVEL", d(n), d(24), "Plain Canvas", "Acme Co. Ltd.", "factory", "factory_busy",
+         {"factory": {"actual": 12, "allowed": 6}}) for n in range(1, 6)
+    ] + [("SEGA", d(1), d(9), None, None, "on_time", "not_stated", {}),
+         ("SEGA", d(2), d(9), None, None, "cause_not_known", "not_stated", {})]
+    monkeypatch.setattr(numbers, "get_pool", MagicMock())
+    monkeypatch.setattr(ls, "_batches", lambda conn, today: rows)
+    monkeypatch.setattr(answer, "clickup_duration_items", lambda question: ([], []))
+    monkeypatch.setattr(answer, "stored_number_items", lambda question: ([], []))
+    calc.reset()
+    token = answer._EMPLOYEE_ID.set(ADMIN)
+    try:
+        lines, evidence = answer._measured_items(f"{WHY} Is it Plain Canvas?")
+        assert answer._measured_items("How long does a sample ship?") == ([], [])
+    finally:
+        answer._EMPLOYEE_ID.reset(token)
+    assert evidence == [None] * len(lines)
+    claims = [line.split(": ", 1)[1] for line in lines[:-1]]
+    said = [calc.CALC_MARKER.sub("", claim).replace(" .", ".") for claim in claims]
+    assert said[:4] == [
+        "Number of late sample batches was 6 batches in the past year, out of 7 judged.",
+        "Number of sample batches mainly late because of making the sample at the factory "
+        "was 5 batches in the past year.",
+        "Number of sample batches late for a cause not known was 1 batch in the past year.",
+        "Number of sample batches for Plain Canvas over the planned time for making the sample "
+        "at the factory was 5 batches in the past year, out of 5, by a median of 6 days "
+        "(suggestion: plan 12 days for this stage for Plain Canvas, not 6).",
+    ]
+    known = list(calc.registered().values())
+    for claim, number in zip(claims, known, strict=True):
+        assert len(answer._support_slices(claim)) == 1  # one sentence, so checked whole
+        assert calc.check_computed_claim(claim, number, lambda ids: ids) is None
+    rows.pop()  # judged again after the answer was drafted
+    assert calc.check_computed_claim(claims[0], known[0], lambda ids: ids) is not None
+
+
+@pytest.mark.parametrize(("question", "asks"), [
+    ("What delays our samples?", True), ("Which factory is slow at sampling?", True),
+    ("为什么样品总是晚？", True), ("Who approves samples?", False),
+    ("Why are orders late?", False),
+])
+def test_only_a_late_sample_question_gets_the_counts(question: str, asks: bool) -> None:
+    from brain.answer.numbers import _ASKS_LATE_SAMPLES
+
+    assert bool(_ASKS_LATE_SAMPLES.search(question)) is asks

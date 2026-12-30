@@ -7,6 +7,7 @@ import pytest
 
 from brain import llm, seats
 from brain.config import Settings
+from brain.db import question_connections
 from brain.llm import (
     ANTHROPIC_BASE_URL,
     OPENAI_BASE_URL,
@@ -245,6 +246,19 @@ def test_decisions_leave_the_last_dollars_to_new_messages(monkeypatch: pytest.Mo
     assert not llm.decisions_wait_for_midnight(settings)
 
 
+def test_old_work_that_asks_muse_waits_near_the_daily_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#520: name matching took the dollars kept for new messages on 2026-12-26."""
+    monkeypatch.setattr(llm, "openrouter_key_left", lambda _s: 90.0)
+    near = {"stop": True}
+    monkeypatch.setattr(llm, "decisions_wait_for_midnight", lambda _s: near["stop"])
+    kinds, until = llm.kinds_waiting_for_money(Settings())
+    assert {"decisions", "resolve", "contradictions"} <= set(kinds) <= set(llm.OLD_WORK_KINDS)
+    assert not set(kinds) & {*llm.NEW_MESSAGE_KINDS, "communities", "interview_reply"}
+    assert until is not None and until.hour == 0
+    near["stop"] = False
+    assert llm.kinds_waiting_for_money(Settings()) == ((), None)
+
+
 def test_bulk_work_leaves_the_keys_last_dollars_to_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     """#1922: the provider's own number decides, whoever spent the rest."""
     settings = Settings(openrouter_api_key="k")
@@ -322,6 +336,11 @@ def test_muse_through_openrouter_stops_at_the_daily_amount(
     assert reported == [route_guard.MUSE_DAILY_STOP]
     call("openrouter/z-ai/glm-5.3-flash")
     assert sent == ["meta/muse-ember-1.1", "z-ai/glm-5.3-flash"], "other models go on"
+    recovered.clear()
+    with question_connections():
+        call("meta-direct/muse-ember-1.1")
+    assert sent[-1] == "meta/muse-ember-1.1", "a person's question goes on"
+    assert route_guard.MUSE_DAILY_STOP not in recovered, "and does not wake the waiting jobs"
 
 
 @pytest.mark.parametrize("status", [401, 402])

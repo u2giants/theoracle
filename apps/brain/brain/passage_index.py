@@ -154,6 +154,25 @@ _COPIES = (
 )
 
 
+# The same copies, reached from the named documents (one parameter). The list
+# above reads both passage tables whole, about 250 MB, however few documents are
+# asked about; from the documents it reads their passages only (#1920). Past this
+# many passages the look-ups cost more than the two tables, so those keep it.
+#
+# Each chunk looks up its own row, and the wording forces that: a lateral with
+# OFFSET 0 cannot be flattened into a join. As a plain join the planner's row
+# estimate decided, and it matched 250 chunks against the whole 110 MB key index,
+# 6 s cold.
+_COPIES_OF = (
+    "(SELECT p.chunk_id AS id, p.source_id, p.key FROM cmap.chunk k "
+    "CROSS JOIN LATERAL (SELECT chunk_id, source_id, key FROM cmap.chunk_passage "
+    "WHERE chunk_id = k.id OFFSET 0) p "
+    "WHERE k.source_id = ANY(%s::uuid[])) c "
+    "JOIN cmap.source s ON s.id = c.source_id WHERE s.ingest_tier != 'rag_only'"
+)
+FEW_PASSAGES = 5000
+
+
 # The texts whose signatures are closest, with each one's exact distance.
 _RERANK_SQL = (
     "SELECT v.key, v.embedding <=> %s::halfvec(1024) AS distance "
@@ -174,12 +193,13 @@ def closest_texts(conn: Any, vector: list[float], *, vec: str, limit: int) -> li
 
     No permission filter: for background work that reads the whole brain.
     """
-    # A withdrawn text keeps its vector but no passage: it must not take a place.
+    # Deleted or replaced texts can keep their signatures. Exclude them before
+    # the candidate limit, or they can crowd out every live text.
     rows = conn.execute(
-        "WITH ranked AS MATERIALIZED (SELECT n.key, n.distance FROM ("
-        + _CLOSEST_SQL
-        + ") n WHERE EXISTS (SELECT 1 FROM cmap.chunk_passage cp WHERE cp.key = n.key) "
-        "ORDER BY n.distance, n.key LIMIT %s) "
+        "WITH picked AS MATERIALIZED (SELECT g.key FROM cmap.passage_signature g "
+        "WHERE EXISTS (SELECT 1 FROM cmap.chunk_passage cp WHERE cp.key = g.key) "
+        "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s), "
+        "ranked AS MATERIALIZED (" + _RERANK_SQL + " LIMIT %s) "
         "SELECT one.text FROM ranked r CROSS JOIN LATERAL "
         "(SELECT c.text FROM cmap.chunk_passage cp JOIN cmap.chunk c ON c.id = cp.chunk_id "
         "WHERE cp.key = r.key LIMIT 1) one ORDER BY r.distance, r.key",
@@ -200,6 +220,7 @@ def matching(
     scoped: bool,
     limit: int,
     held: list[str] | None = None,
+    listing_where: str | None = None,
 ) -> tuple[str, list[Any]]:
     """One permitted passage per distinct text holding the words, nearest first.
 
@@ -208,7 +229,8 @@ def matching(
     ``scoped`` they are the closest among the texts ``where`` permits: a
     function may hold 1% of the texts, so the closest of all would miss it.
     ``held`` is that list when this question's ``search`` already built it; the
-    passage returned is still tested against ``where``.
+    passage returned is still tested against ``where``. ``listing_where`` is
+    what the listing tests, as in ``search``.
     """
     closest, params = _CLOSEST_SQL, _closest_params(vector, vec)
     if held:
@@ -220,7 +242,8 @@ def matching(
         params = [vec, held]
     elif scoped:
         closest = (
-            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{where}), "
+            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}"
+            f"{where if listing_where is None else listing_where}), "
             "picked AS MATERIALIZED (SELECT g.key FROM cmap.passage_signature g "
             "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
             "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s) "
@@ -253,6 +276,9 @@ def search(
     floor: float,
     limit: int,
     held: list[str] | None = None,
+    listing_where: str | None = None,
+    within: list[str] | None = None,
+    long_listing_where: str | None = None,
 ) -> tuple[list[Any], dict[str, list[dict[str, str]]]]:
     """The closest permitted passages, one per distinct text.
 
@@ -261,18 +287,42 @@ def search(
     Returns the rows and, per passage id, the other sources holding the same
     text that the person may see. With ``scoped``, ``held`` receives the closest
     permitted texts, for ``matching`` in the same question.
+
+    ``listing_where`` is ``where`` without the tests too costly to run on every
+    text a function holds (#1920). It takes no other parameters. What it lets
+    through is tested against ``where`` before a passage is picked or returned.
+
+    ``within`` names the documents ``where`` already holds a scoped search to.
+    It only changes how they are reached, never what is found.
+
+    ``long_listing_where`` replaces ``listing_where`` when those documents hold
+    more than ``FEW_PASSAGES``: the same test, worded for a long list.
     """
     bits = "".join("1" if value > 0 else "0" for value in vector)
     if scoped:
         # A function may hold very few texts: find them all, then rank them.
         # IS TRUE keeps the test a hashed filter on one pass over the table;
         # as a join the planner looked up each held text by key (1 s of 2.2 s).
+        listing = where if listing_where is None else listing_where
+        few = False
+        if within is not None:
+            counted = run(
+                "SELECT count(*) FROM (SELECT 1 FROM cmap.chunk "
+                "WHERE source_id = ANY(%s::uuid[]) LIMIT %s) n",
+                [within, FEW_PASSAGES + 1],
+            )
+            few = bool(counted) and counted[0][0] <= FEW_PASSAGES
+            if not few and long_listing_where is not None:
+                listing = long_listing_where
+        copies, held_text, of = _COPIES, "(g.key IN (SELECT key FROM held)) IS TRUE", []
+        if few:
+            copies, of = _COPIES_OF, [within]
+            held_text = "g.key = ANY(ARRAY(SELECT key FROM held))"
         candidates = run(
-            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{where}) "
-            "SELECT g.key FROM cmap.passage_signature g "
-            "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
+            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {copies}{listing}) "
+            f"SELECT g.key FROM cmap.passage_signature g WHERE {held_text} "
             "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s",
-            [*where_params, bits, CANDIDATES],
+            [*of, *where_params, bits, CANDIDATES],
         )
         if held is not None:
             held.extend(str(row[0]) for row in candidates)
@@ -289,11 +339,25 @@ def search(
         )
     if not candidates:
         return [], {}
-    closest = run(
-        "SELECT key FROM cmap.passage_vector WHERE key = ANY(%s::uuid[]) "
-        "ORDER BY embedding <=> %s::halfvec(1024), key LIMIT %s",
-        [[row[0] for row in candidates], vec, limit + 10],
-    )
+    keys = [row[0] for row in candidates]
+    if scoped and listing_where is not None and listing_where != where:
+        # Nearest first, until enough pass the whole test; it is looked up for
+        # those few texts only.
+        closest = run(
+            "WITH ranked AS MATERIALIZED (SELECT key, embedding <=> %s::halfvec(1024) "
+            "AS distance FROM cmap.passage_vector WHERE key = ANY(%s::uuid[]) "
+            "ORDER BY distance, key) "
+            "SELECT r.key FROM ranked r CROSS JOIN LATERAL "
+            f"(SELECT 1 FROM {_COPIES}{where} AND c.key = r.key LIMIT 1) seen "
+            "LIMIT %s",
+            [vec, keys, *where_params, limit + 10],
+        )
+    else:
+        closest = run(
+            "SELECT key FROM cmap.passage_vector WHERE key = ANY(%s::uuid[]) "
+            "ORDER BY embedding <=> %s::halfvec(1024), key LIMIT %s",
+            [keys, vec, limit + 10],
+        )
     if not closest:
         return [], {}
     rows = run(

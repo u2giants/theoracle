@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -135,7 +136,9 @@ def full_question(question: str, history: list[dict[str, str]]) -> str:
         return question
     said = "\n".join(f"{turn['role']}: {turn['content'][:1500]}" for turn in history)
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
-    prompt = prompt.replace("{{history}}", said).replace("{{question}}", question)
+    # Substitute only in the template, never inside either inserted value.
+    values = {"history": said, "question": question}
+    prompt = re.sub(r"\{\{(history|question)\}\}", lambda m: values[m[1]], prompt)
     try:
         body = stage_chat(
             "flat",
@@ -154,9 +157,11 @@ def full_question(question: str, history: list[dict[str, str]]) -> str:
         return question
 
 
-def _note_gap(conn: Any, question: str, function_id: str | None) -> str:
+def _note_gap(conn: Any, question: str, function_id: str | None, asked: str | None) -> str:
     """The gap for this question; a dismissed one stays dismissed."""
-    same = " ".join(question.casefold().split()).rstrip("?？!. ")
+    # Distinguish unrelated follow-ups like "Why?" without showing admins
+    # details from earlier answers that only the asker may read.
+    same = " ".join((asked or question).casefold().split()).rstrip("?？!. ")
     digest = hashlib.sha256(same.encode()).hexdigest()
     row = conn.execute(
         "INSERT INTO cmap.gap AS old (key, kind, question, why, function_id, value_score, "
@@ -176,7 +181,7 @@ def record_turn(
 ) -> dict[str, str]:
     """Log one question with its answer; an unanswered one becomes a gap.
 
-    ``asked`` is the follow-up in full: a gap is read without its conversation.
+    The full follow-up (``asked``) is used only for grouping gaps.
     """
     citations = [
         {**c, "chunk_id": _uuid(c.get("chunk_id"))} for c in result.get("citations") or []
@@ -192,7 +197,7 @@ def record_turn(
         gap_id = None
         if is_unknown(result):
             only = functions[0] if len(functions) == 1 else None
-            gap_id = _note_gap(conn, asked or question, only)
+            gap_id = _note_gap(conn, question, only, asked)
         row = conn.execute(
             "INSERT INTO cmap.conversation_turn (conversation_id, question, answer_md, answered, "
             "source_ids, cited_facts, function_ids, supported_share, trace_id, gap_id) VALUES "

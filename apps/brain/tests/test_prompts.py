@@ -40,6 +40,15 @@ def test_support_check_prompt_contract() -> None:
     assert "{{evidence}}" in text
 
 
+def test_rule_heading_supplies_subject_but_not_licensing_duty() -> None:
+    """Keep both verdicts from the decision-only quote in the checker instructions."""
+    rules = (PROMPTS_DIR / "support_check.md").read_text(encoding="utf-8").split("DATA:")[0]
+    assert "Starting production before licensor approval" in rules
+    assert "me or sales decides" in rules
+    assert '"supported" — Albert or Sales decides whether to start production' in rules
+    assert '"not" — Licensing must bring each such case to Albert or Sales before production starts' in rules
+
+
 def test_support_rewrite_prompt_contract() -> None:
     """The H1 rewrite prompt names its JSON contract and template slots."""
     text = (PROMPTS_DIR / "support_rewrite.md").read_text(encoding="utf-8")
@@ -85,6 +94,15 @@ def test_contradiction_prompt_contract() -> None:
         assert value in text, value
     assert "When the practice follows the rule" in text  # agreement is never a gap
     assert "one and the same act in both statements" in text  # nor are two different acts
+
+
+def test_partial_compliance_is_a_policy_gap() -> None:
+    text = (PROMPTS_DIR / "contradiction_compare.md").read_text(encoding="utf-8")
+    assert "gives a looser version" not in text
+    assert (
+        "If two approvals are required but staff routinely obtain only one, "
+        "classify policy-vs-practice gap."
+    ) in text
 
 
 def test_full_question_prompt_contract() -> None:

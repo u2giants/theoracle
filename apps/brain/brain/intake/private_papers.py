@@ -39,10 +39,11 @@ PASSED = "passed"
 PRIVATE = "private"
 UNREADABLE = "unreadable"
 KEPT = (PASSED, UNREADABLE)  # every other answer closes the file
-VERSION = "5"  # stored with each verdict; raise it when the question changes
+VERSION = "7"  # stored with each verdict; raise it when the question changes
 BY_HAND = "hand"  # someone looked at the file; no later check replaces it
 MIN_LETTERS = 12  # fewer say nothing about the file
 MIN_LETTER_SHARE = 0.55  # broken scans are mostly signs
+MIN_BROKEN_SIGNS = 8  # a shorter line can be a price or a code
 
 # A carton label read as text, such as "W0000001:00000000001": it looks like a login.
 BARCODE = re.compile(r"\s*[A-Z]\d{7}:\d{11,12}\s*")
@@ -86,6 +87,11 @@ _AMOUNT = re.compile(r"\d[.,]\d|[$¥€]\s?\d|\d{3}")
 _MONEY = re.compile(
     r"[-($¥€ ]*\d[\d,]{2,}(?:\.\d+)?\)?|[-($¥€ ]*\d+\.\d+\)?|[-(]*[$¥€] *\d+\)?"
 )
+# The cells of a table: any figure, with or without a unit, and any words without a digit.
+_FIGURE = re.compile(
+    r"[^A-Za-z]*\d[^A-Za-z]*(?:/? ?(?:hr|hour|h|day|week|month|usd|each|ea)\.?)?", re.IGNORECASE
+)
+_WORDS = re.compile(r"(?=.*[^\W\d_])\D{2,60}", re.DOTALL)
 PAY_WINDOW = 300
 PAY_BLOCK = 3500
 MAX_PAY_BLOCKS = 40  # a raw export can repeat such a word thousands of times
@@ -131,6 +137,15 @@ PAY_CRITERIA = {
         "brand, or between the company's own accounts, even when a contact's name follows, "
         "sales, orders, items or quotes listed by salesperson, buyer or customer, a list of "
         "contacts, a payroll provider's invoice, or the word stands there without anybody's amount."
+    ),
+}
+# For a few rows out of a long sheet. A yes holds the file until a person has looked at it.
+NAMES_CRITERIA = {
+    **PAY_CRITERIA,
+    PAY: (
+        f"{PAY_CRITERIA[PAY]} Also yes: what a freelancer or a one-person company charges, "
+        "per hour, month, artwork or project, or amounts beside people's names, first names "
+        "too, when you cannot tell what the amounts are for."
     ),
 }
 CRITERIA: dict[str, str] = {
@@ -252,6 +267,20 @@ def without_broken_signs(text: str) -> str:
     )
 
 
+def _broken(line: str) -> bool:
+    signs = [c for c in line if not c.isspace() and c not in "|-_.*#~="]
+    return len(signs) >= MIN_BROKEN_SIGNS and (
+        sum(c.isalnum() for c in signs) < MIN_LETTER_SHARE * len(signs)
+    )
+
+
+def without_broken_lines(text: str) -> str:
+    """The text without lines that a broken PDF font turned into signs. Table rows stay."""
+    return "\n".join(
+        line for line in text.split("\n") if line.lstrip().startswith("|") or not _broken(line)
+    )
+
+
 def _letters(texts: list[str]) -> int:
     return sum(c.isalnum() for t in texts for c in t)
 
@@ -310,6 +339,13 @@ def verdict(texts: list[str], name: str = "") -> str:
         return PASSED
     shown = excerpt(texts)
     choice = _ask(shown, CRITERIA)
+    # Half a page of broken text hides what the readable half says. The second question
+    # can close the file and never open it.
+    whole = [without_broken_lines(t) for t in texts]
+    if choice in (*KEEP, UNREADABLE) and whole != texts and readable(whole):
+        again = _ask(excerpt(whole), CRITERIA)
+        if again not in (*KEEP, UNREADABLE):
+            return again
     clean = [without_broken_signs(t) for t in texts]
     if choice == UNREADABLE and readable(clean):
         # Enough text to ask once more. Scrambled private papers come out as nothing
@@ -323,7 +359,9 @@ def verdict(texts: list[str], name: str = "") -> str:
         return choice
     # A business paper as a whole can still have a line with one person's pay.
     # A table of names, dates and amounts can be pay without any word that says so.
-    tables = [shown] if re.search(r"^\|", shown, re.MULTILINE) else []
+    # Sometimes only the file's name says whose payments they are.
+    title = f"FILE NAME: {name.replace('_', ' ')}\n" if name else ""
+    tables = [title + shown] if re.search(r"^\|", shown, re.MULTILINE) else []
     blocks = pay_blocks(texts, name) + tables
     if any(_ask(b, PAY_CRITERIA, PAY_QUESTION) == PAY for b in blocks):
         return PAY
@@ -367,10 +405,10 @@ def split_papers(passages: Iterable[tuple[str, dict[str, Any]]]) -> list[list[st
             text = f"SHEET NAME: {sheet}\n{text}"
         member = locator.get("archive_member")
         title = str(member or "").replace("_", " ")
-        if PAY_CUE.search(title):
-            text = f"FILE NAME: {title}\n{text}"
         if not sheet and "range" in locator:
             sheet = "table"  # a CSV file is one sheet without a name
+        if title and (sheet or PAY_CUE.search(title)):
+            text = f"FILE NAME: {title}\n{text}"  # it can say whose payments a table lists
         number, length = stretch.get(member, (0, 0))
         if not sheet and length + len(text) > PART_CHARS:
             number, length = number + 1, 0
@@ -396,6 +434,57 @@ def staff_rows(papers: list[list[str]], names: set[str]) -> int:
                 _MONEY.fullmatch(c) for c in cells
             )
     return rows
+
+
+def named_amounts(texts: list[str]) -> list[str]:
+    """The rows of a long sheet that show every different name beside a figure.
+
+    Whoever is named: a first name, a freelancer, a customer. Each table gives its headings
+    and first rows, and then one row for every new name, wherever it stands in the sheet.
+    """
+    if sum(map(len, texts)) <= PART_CHARS:
+        return []  # the model saw all of it
+    rows: list[str] = []
+    heads: list[str] = []
+    seen: set[tuple[Any, ...]] = set()
+    in_table, first, last = False, 0, None
+    for line in (row for text in texts for row in re.split(r"\n(?=\|)", text)):
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        words = {(c.casefold(), n) for n, c in enumerate(cells) if _WORDS.fullmatch(c)}
+        if not any(_FIGURE.fullmatch(c) for c in cells):
+            if words:
+                heads = [*([] if in_table else heads[-2:]), line]
+                in_table = False
+            continue
+        in_table = True
+        head = tuple(heads)
+        if head not in seen:
+            seen.add(head)
+            first = 3
+        new = {(head, *word) for word in words} - seen
+        if first or new:
+            first = max(0, first - 1)
+            seen |= new
+            rows += [] if head == last else heads
+            last = head
+            rows.append(line)
+    return rows
+
+
+def may_hide_pay(papers: list[list[str]], name: str = "") -> bool:
+    """Whether the names and figures of any long sheet are, or could be, somebody's pay."""
+    blocks: list[str] = []
+    for texts in papers:
+        block = ""
+        for row in [*named_amounts(texts), ""]:
+            if block and (not row or len(block) + len(row) > PAY_BLOCK):
+                blocks.append(block)
+                block = ""
+            block += row and f"{row}\n"
+    if len(blocks) > MAX_PARTS:
+        return True  # nobody saw the rest
+    title = f"FILE NAME: {name.replace('_', ' ')}\n"
+    return any(_ask(title + b, NAMES_CRITERIA, PAY_QUESTION) == PAY for b in blocks)
 
 
 def verdict_on(papers: list[list[str]], name: str = "") -> str:

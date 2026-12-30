@@ -944,6 +944,13 @@ NEW_MESSAGE_KINDS = (
     "read_source", "classify_extract", "relations", "intake_ingest", "meeting_sweep",
     "cut_private_messages", "check_held_reports",
 )
+# The old work that asks Muse. It leaves the last dollars of the daily Muse stop to new
+# messages: name matching alone took all of them on 2026-12-26 (#520). The rest of the old
+# work asks other models, so it goes on.
+MUSE_OLD_WORK_KINDS = (
+    "decisions", "resolve", "contradictions", "count_private_descriptions",
+    "check_private_messages",
+)
 KEY_LEFT_SECONDS = 60.0
 _key_left_lock = threading.Lock()
 _key_left: tuple[float, float | None] | None = None  # (read at, dollars)
@@ -991,7 +998,7 @@ def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], dateti
     if decisions_wait_for_midnight(settings):
         new_york = ZoneInfo("America/New_York")
         tomorrow = datetime.now(new_york).date() + timedelta(days=1)
-        return ("decisions",), datetime.combine(tomorrow, datetime.min.time(), new_york)
+        return MUSE_OLD_WORK_KINDS, datetime.combine(tomorrow, datetime.min.time(), new_york)
     return (), None
 
 
@@ -1192,8 +1199,11 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     If supplied, ``before_send`` receives each provider-translated request body
     just before dispatch. It can raise to block the request.
     """
+    from brain.db import for_question  # noqa: PLC0415
+
     model = str(payload.get("model") or "")
     chain = provider_chain(model, settings)
+    asked = for_question()
 
     def _resolve_second_best() -> str | None:
         if not _allow_model_fallback:
@@ -1216,8 +1226,11 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
         # A credit-only backup cannot take over for a rate-limited route.
         last_for_rate_limits = is_last or credit_only_backup
         muse_stand_in = base_url == OPENROUTER_BASE_URL and "muse-" in model.lower()
-        if muse_stand_in and (
-            ai_cost.muse_openrouter_today() >= settings.brain_muse_openrouter_daily_stop_usd
+        # A person's question goes on: the stop is for queued work (#1922).
+        if (
+            muse_stand_in
+            and not asked
+            and ai_cost.muse_openrouter_today() >= settings.brain_muse_openrouter_daily_stop_usd
         ):
             stop = error_cls(
                 f"{label} call not sent: today's stop of "
@@ -1316,7 +1329,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     _CALL_STAGE.reset(token)
                 _credit_probe_answered(account)
                 route_guard.billing_recovered(provider_name(base_url))
-                if muse_stand_in:
+                if muse_stand_in and not asked:
                     route_guard.billing_recovered(route_guard.MUSE_DAILY_STOP)
                 return body
 

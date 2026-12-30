@@ -14,6 +14,7 @@ from brain.migrate import SQL_DIR
 
 EXPECTED_TABLES = {
     "entity_recount",  # added by #1920 (sql/112_entity_recount.sql)
+    "entity_repair",  # added by #520 G3 (sql/164_entity_repair.sql)
     "schema_file",  # added by #2104 (brain/migrate.py)
     "passage_signature",  # added by #1920 (sql/095_passage_signatures.sql)
     "passage_vector",  # added by #1920 (sql/095_passage_signatures.sql)
@@ -260,7 +261,7 @@ def test_service_start_applies_schema_before_worker(monkeypatch) -> None:
     # #1920: whole-table work must never come before the API.
     monkeypatch.setattr(entry, "after_start_up", lambda: None)
     monkeypatch.setattr(entry, "run_worker", lambda stop: order.append("worker"))
-    monkeypatch.setattr(entry.uvicorn, "run", lambda *a, **k: order.append("serve"))
+    monkeypatch.setattr(entry, "_serve", lambda _stop: order.append("serve"))
     entry.main()
     assert order[0] == "migrate" and "serve" in order
 
@@ -339,3 +340,223 @@ def test_sql_numbers_are_unique() -> None:
     assert found == KNOWN_DUPLICATE_NUMBERS, (
         "pick the next unused number for a new setup file"
     )
+
+
+def test_retired_indexes_absent_and_replacements_intact() -> None:
+    """After full migration replay, retired indexes are absent and replacements remain."""
+    run_migrate()
+    run_migrate(replay_all=True)
+    settings = get_settings()
+    retired = {
+        "entity_embedding_ivfflat_idx",
+        "mention_entity_idx",
+        "mail_occurrence_item_idx",
+    }
+    replacements = {
+        "entity_embedding_bq_hnsw_idx",
+        "mention_entity_chunk_idx",
+        "mail_occurrence_every_copy_idx",
+    }
+    with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+        rows = conn.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = 'cmap' AND indexname = ANY(%s)",
+            (sorted(retired | replacements),),
+        ).fetchall()
+    found = {name for (name,) in rows}
+    assert retired.isdisjoint(found)
+    assert replacements <= found
+
+
+def _plan_walk(node: dict) -> tuple[set[str], set[str]]:
+    """Collect ``(node_types, index_names)`` across a Postgres JSON EXPLAIN tree."""
+    types = {str(node.get("Node Type", ""))}
+    indexes = {str(node["Index Name"])} if "Index Name" in node else set()
+    for child in node.get("Plans") or ():
+        child_types, child_indexes = _plan_walk(child)
+        types |= child_types
+        indexes |= child_indexes
+    return types, indexes
+
+
+def test_title_and_merge_fk_indexes_exist_and_are_used() -> None:
+    """#2666: new concurrent indexes exist, are valid, and are chosen after ANALYZE."""
+    run_migrate()
+    expected = {
+        "source_title_btree_idx",
+        "source_title_trgm_idx",
+        "process_event_actor_person_idx",
+        "process_event_actor_role_idx",
+        "decision_record_subject_entity_idx",
+        "process_event_object_entity_idx",
+    }
+    settings = get_settings()
+    with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+        rows = conn.execute(
+            "SELECT c.relname, i.indisvalid "
+            "FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'cmap' AND c.relname = ANY(%s)",
+            (sorted(expected),),
+        ).fetchall()
+        assert {name: valid for name, valid in rows} == dict.fromkeys(expected, True)
+        try:
+            conn.execute(
+                "INSERT INTO cmap.entity (id, entity_type, canonical_name) "
+                "SELECT ('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'Person', 'idx-plan-ent-' || g "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.source "
+                "(id, kind, title, storage_path, sha256, bytes, read_state) "
+                "SELECT ('00000000-0000-4000-b000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'text', "
+                "CASE WHEN g = 1 THEN 'zxqvbm target doc' "
+                "ELSE 'idx-plan-doc-' || g || '-' || repeat('p', 160) END, "
+                "'cmap/idx-plan/' || g, 'idx-plan-sha-' || g, 160, 'read' "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.chunk (id, source_id, ordinal, locator, text, token_count) "
+                "SELECT ('00000000-0000-4000-c000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'00000000-0000-4000-b000-000000000001'::uuid, g, '{}'::jsonb, "
+                "'idx-plan-chunk-' || g, 1 "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.process_event "
+                "(id, activity, occurred_at, actor_person_entity_id, actor_role_entity_id, "
+                "origin, scope_key, source_id, chunk_id, external_event_key, quote) "
+                "SELECT ('00000000-0000-4000-a000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'act', now(), "
+                "('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'clickup', 'idx-plan', "
+                "'00000000-0000-4000-b000-000000000001'::uuid, "
+                "('00000000-0000-4000-c000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'idx-plan-evt-' || g, 'q-' || repeat('e', 160) "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.decision_record "
+                "(id, kind, title, summary, subject_entity_id, source_id, chunk_id, "
+                "quote, confidence) "
+                "SELECT ('00000000-0000-4000-d000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'decision', 't-' || g, 's-' || g, "
+                "('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'00000000-0000-4000-b000-000000000001'::uuid, "
+                "('00000000-0000-4000-c000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'q-' || repeat('d', 160), 0.9 "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.execute(
+                "INSERT INTO cmap.process_object (scope_key, object_type, object_key) "
+                "VALUES ('idx-plan', 'order', 'ord-1') ON CONFLICT DO NOTHING"
+            )
+            conn.execute(
+                "INSERT INTO cmap.process_event_object "
+                "(event_id, scope_key, object_type, object_key, entity_id, qualifier) "
+                "SELECT ('00000000-0000-4000-a000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'idx-plan', 'order', 'ord-1', "
+                "('00000000-0000-4000-9000-' || lpad(to_hex(g), 12, '0'))::uuid, "
+                "'subject' "
+                "FROM generate_series(1, 3000) AS g"
+            )
+            conn.commit()
+            # Flush the GIN pending list and refresh stats (mirrors live
+            # CREATE INDEX CONCURRENTLY, which builds without pending pages).
+            conn.autocommit = True
+            conn.execute(
+                "VACUUM ANALYZE cmap.source, cmap.process_event, "
+                "cmap.decision_record, cmap.process_event_object"
+            )
+            target_ent = "00000000-0000-4000-9000-000000000001"
+            dest_ent = "00000000-0000-4000-9000-000000000002"
+            checks = (
+                (
+                    "source_title_trgm_idx",
+                    "EXPLAIN (FORMAT JSON) SELECT s.id FROM cmap.source s "
+                    "WHERE s.title ILIKE %s",
+                    ("%zxqvbm%",),
+                ),
+                (
+                    "source_title_btree_idx",
+                    "EXPLAIN (FORMAT JSON) SELECT s.title FROM cmap.source s "
+                    "WHERE s.title = ANY(%s::text[]) GROUP BY s.title",
+                    (["zxqvbm target doc"],),
+                ),
+                (
+                    "process_event_actor_person_idx",
+                    "EXPLAIN (FORMAT JSON) UPDATE cmap.process_event "
+                    "SET actor_person_entity_id = %s WHERE actor_person_entity_id = %s",
+                    (dest_ent, target_ent),
+                ),
+                (
+                    "process_event_actor_role_idx",
+                    "EXPLAIN (FORMAT JSON) UPDATE cmap.process_event "
+                    "SET actor_role_entity_id = %s WHERE actor_role_entity_id = %s",
+                    (dest_ent, target_ent),
+                ),
+                (
+                    "decision_record_subject_entity_idx",
+                    "EXPLAIN (FORMAT JSON) UPDATE cmap.decision_record "
+                    "SET subject_entity_id = %s WHERE subject_entity_id = %s",
+                    (dest_ent, target_ent),
+                ),
+                (
+                    "process_event_object_entity_idx",
+                    "EXPLAIN (FORMAT JSON) UPDATE cmap.process_event_object "
+                    "SET entity_id = %s WHERE entity_id = %s",
+                    (dest_ent, target_ent),
+                ),
+            )
+            failures: list[str] = []
+            for idx_name, sql, params in checks:
+                plan = conn.execute(sql, params).fetchone()[0][0]["Plan"]
+                node_types, used_indexes = _plan_walk(plan)
+                if idx_name not in used_indexes or "Seq Scan" in node_types:
+                    failures.append(f"{idx_name}: {plan}")
+            assert not failures, "\n".join(failures)
+        finally:
+            conn.rollback()
+            conn.autocommit = True
+            conn.execute(
+                "DELETE FROM cmap.process_event_object WHERE scope_key = 'idx-plan'"
+            )
+            conn.execute(
+                "DELETE FROM cmap.process_object WHERE scope_key = 'idx-plan'"
+            )
+            conn.execute(
+                "DELETE FROM cmap.source "
+                "WHERE id >= '00000000-0000-4000-b000-000000000000'::uuid "
+                "AND id <= '00000000-0000-4000-b000-ffffffffffff'::uuid"
+            )
+            conn.execute(
+                "DELETE FROM cmap.entity "
+                "WHERE id >= '00000000-0000-4000-9000-000000000000'::uuid "
+                "AND id <= '00000000-0000-4000-9000-ffffffffffff'::uuid"
+            )
+
+
+def test_waiting_short_numbers_have_their_own_index() -> None:
+    """#1920: the check of every resolve run reads the short numbers, not all waiting names."""
+    from brain.resolve.waiting import _TOLD_SQL, NUMBER_TYPES
+
+    run_migrate()
+    with psycopg.connect(get_settings().database_url, connect_timeout=5) as conn:
+        conn.execute("SET LOCAL lock_timeout = '10s'")
+        # On an almost empty table any other index can look cheaper.
+        for (name,) in conn.execute(
+            "SELECT indexrelid::regclass::text FROM pg_index "
+            "WHERE indrelid = 'cmap.mention'::regclass AND NOT indisunique "
+            "AND indexrelid <> 'cmap.mention_waiting_short_number_idx'::regclass"
+        ).fetchall():
+            conn.execute(f"DROP INDEX {name}")
+        conn.execute("SET LOCAL enable_seqscan = off")
+        plan = conn.execute(
+            "EXPLAIN (FORMAT JSON) " + _TOLD_SQL, (list(NUMBER_TYPES),)
+        ).fetchone()[0][0]["Plan"]
+        conn.rollback()
+    assert "mention_waiting_short_number_idx" in _plan_walk(plan)[1]

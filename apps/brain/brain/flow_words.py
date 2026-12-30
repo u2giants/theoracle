@@ -117,10 +117,15 @@ def _still_said(
 
 
 def forget_flow_words(
-    conn: Any, source_ids: Sequence[str], threads: Sequence[tuple[str, str]] = ()
+    conn: Any,
+    source_ids: Sequence[str],
+    threads: Sequence[tuple[str, str]] = (),
+    *,
+    keep_process_id: str | None = None,
 ) -> int:
     """Take what these sources wrote out of every process flow (#2263).
 
+    On reassignment leave the destination process untouched.
     A step stays only while another source backs it, or while a live message of
     ``threads`` (origin, thread key) still says its quote. The source that then
     stands first is read again to describe it. Returns the flows that lost
@@ -136,14 +141,15 @@ def forget_flow_words(
         + "), backed AS MATERIALIZED (SELECT DISTINCT s.flow_id FROM cmap.flow_step s "
         "  CROSS JOIN LATERAL unnest(s.evidence_relation_ids) e(id) JOIN said ON said.id = e.id), "
         "hit AS (SELECT id, COALESCE(sources[1] = ANY(%(ids)s::uuid[]), false) AS named "
-        "  FROM cmap.process_flow WHERE sources && %(ids)s::uuid[] "
-        "  OR id IN (SELECT flow_id FROM backed) FOR UPDATE) "
+        "  FROM cmap.process_flow WHERE process_entity_id IS DISTINCT FROM %(keep)s::uuid "
+        "  AND (sources && %(ids)s::uuid[] "
+        "  OR id IN (SELECT flow_id FROM backed)) FOR UPDATE) "
         "UPDATE cmap.process_flow f SET sources = ARRAY("
         "  SELECT u.x FROM unnest(f.sources) WITH ORDINALITY u(x, n) "
         "  WHERE u.x <> ALL(%(ids)s::uuid[]) ORDER BY u.n) "
         "FROM hit WHERE f.id = hit.id "
         "RETURNING f.id::text, hit.named, f.sources[1]::text",
-        {"ids": ids},
+        {"ids": ids, "keep": keep_process_id},
     ).fetchall()
     if not flows:
         return 0
@@ -182,9 +188,11 @@ def _drop_words(
     ``still_said`` lists evidence that stays: a live message still says it.
     ``named`` flows also lose their title, trigger and outcome. The summarised
     steps mix every step, so a flow that lost words is summarised again. Returns
-    the number of those flows and the evidence now first in the steps that lost
-    theirs.
+    the number of those flows and the evidence to read again for missing words or people.
     """
+    # The first citation owns the performer. Other observed people were merged
+    # across sources, so retain only those still cited and reread contributors
+    # for performers inferred from context rather than named in a citation.
     pruned = conn.execute(
         """
         WITH gone AS MATERIALIZED (
@@ -195,7 +203,9 @@ def _drop_words(
             WHERE c.source_id = ANY(%s::uuid[])
             EXCEPT ALL SELECT unnest(%s::uuid[])
         ), step AS (
-            SELECT s.id AS step_id, bool_or(gone.id IS NOT NULL AND u.n = 1) AS own,
+            SELECT s.id AS step_id, s.observed_person_entity_ids AS people,
+                s.performer_role_entity_id AS role_id,
+                bool_or(gone.id IS NOT NULL AND u.n = 1) AS own,
                 COALESCE(array_agg(u.evidence ORDER BY u.n)
                          FILTER (WHERE gone.id IS NULL), '{}') AS rest
             FROM cmap.flow_step s CROSS JOIN LATERAL
@@ -205,16 +215,33 @@ def _drop_words(
             GROUP BY s.id HAVING bool_or(gone.id IS NOT NULL)
         )
         UPDATE cmap.flow_step s SET evidence_relation_ids = step.rest,
+            observed_person_entity_ids = ARRAY(
+                SELECT person FROM unnest(step.people) WITH ORDINALITY p(person, n)
+                WHERE (NOT step.own AND person = s.performer_entity_id)
+                   OR person IN (
+                       SELECT m.entity_id FROM cmap.mention m WHERE m.id = ANY(step.rest)
+                       UNION ALL
+                       SELECT m.entity_id FROM cmap.relation r
+                       JOIN cmap.mention m ON m.id = r.from_mention_id
+                       WHERE r.id = ANY(step.rest) AND r.rel_type = 'PERFORMS'
+                   )
+                ORDER BY n
+            ),
             input = CASE WHEN step.own THEN NULL ELSE s.input END,
             output = CASE WHEN step.own THEN NULL ELSE s.output END,
             decision = CASE WHEN step.own THEN NULL ELSE s.decision END,
             typical_duration = CASE WHEN step.own THEN NULL ELSE s.typical_duration END,
             performer_entity_id = CASE WHEN step.own THEN NULL ELSE s.performer_entity_id END,
-            performer_role_entity_id =
-                CASE WHEN step.own THEN NULL ELSE s.performer_role_entity_id END,
+            performer_role_entity_id = CASE WHEN NOT step.own THEN (
+                SELECT CASE WHEN e.entity_type = 'Role' THEN e.id ELSE prm.role_entity_id END
+                FROM cmap.entity e LEFT JOIN cmap.person_role_map prm ON prm.person_entity_id = e.id
+                WHERE e.id = s.performer_entity_id
+            ) END,
             system_entity_id = CASE WHEN step.own THEN NULL ELSE s.system_entity_id END
         FROM step WHERE s.id = step.step_id
-        RETURNING s.flow_id::text, step.own, step.rest[1]::text
+        RETURNING s.flow_id::text, step.own, step.rest::text[],
+                  step.people IS DISTINCT FROM s.observed_person_entity_ids
+                  OR step.role_id IS DISTINCT FROM s.performer_role_entity_id
         """,
         (source_ids, source_ids, still_said, flow_ids),
     ).fetchall()
@@ -234,7 +261,7 @@ def _drop_words(
         "FROM cmap.entity e WHERE e.id = f.process_entity_id AND f.id = ANY(%s::uuid[])",
         (named,),
     )
-    changed = sorted({*named, *(row[0] for row in pruned if row[1])})
+    changed = sorted({*named, *(row[0] for row in pruned if row[1] or row[3])})
     conn.execute(
         "UPDATE cmap.process_flow SET version = version + 1, scope = NULL, "
         "scope_reason = NULL, main_steps = NULL, main_trigger = NULL, main_outcome = NULL, "
@@ -242,7 +269,13 @@ def _drop_words(
         "WHERE id = ANY(%s::uuid[])",
         (changed,),
     )
-    return len(changed), [row[2] for row in pruned if row[1] and row[2]]
+    reread = [
+        eid
+        for _, own, rest, attribution_changed in pruned
+        if own or attribution_changed
+        for eid in (rest if attribution_changed else rest[:1])
+    ]
+    return len(changed), reread
 
 
 def _live_conversations(

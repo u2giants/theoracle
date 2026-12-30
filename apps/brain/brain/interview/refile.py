@@ -41,21 +41,28 @@ WITH a AS (
 SELECT a.id::text AS wrong_id, a.answer, a.asked_at, a.answered_at,
        a.answer_source_id::text AS source_id, a.target_employee_id::text AS employee_id,
        r.id::text AS right_id, r.question AS right_question, r.state AS right_state,
-       s.title, s.effective_date, s.date_origin
+       r.sent_at AS right_asked_at, s.title, s.effective_date, s.date_origin
 FROM a JOIN cmap.source s ON s.id = a.answer_source_id AND s.retracted_at IS NULL
 LEFT JOIN LATERAL (
-  SELECT o.id, o.question, o.state
+  SELECT o.id, o.question, o.state, o.answer, t.at AS sent_at
   FROM (SELECT id, asked_at FROM cmap.open_question
         WHERE target_employee_id = a.target_employee_id
         UNION ALL
         SELECT question_id, sent_at FROM cmap.interview_send
         WHERE employee_id = a.target_employee_id) t(id, at)
   JOIN cmap.open_question o ON o.id = t.id
-  WHERE o.id <> a.id AND o.answer IS NULL
-    AND t.at BETWEEN a.sent - interval '3 seconds' AND a.sent
+  WHERE t.at BETWEEN a.sent - interval '3 seconds' AND a.sent
   ORDER BY t.at DESC LIMIT 1
 ) r ON true
 WHERE a.asked_at NOT BETWEEN a.sent - interval '3 seconds' AND a.sent + interval '1 second'
+  -- A later resend can replace asked_at. Give the original send the same tolerance.
+  AND NOT EXISTS (
+    SELECT 1 FROM cmap.interview_send h
+    WHERE h.question_id = a.id AND h.employee_id = a.target_employee_id
+      AND h.sent_at BETWEEN a.sent - interval '3 seconds' AND a.sent + interval '1 second'
+  )
+  -- Match first. An occupied question must not expose an earlier neighbour.
+  AND r.answer IS NULL AND r.state IS DISTINCT FROM 'answered'
 ORDER BY a.answered_at
 """
 
@@ -67,7 +74,7 @@ def misfiled(conn: Any) -> list[dict[str, Any]]:
     return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
 
 
-def refile(row: dict[str, Any]) -> str:
+def refile(row: dict[str, Any]) -> str | None:
     """Store the answer under its real question, if known, and withdraw the wrong source."""
     with get_pool().connection() as conn:
         employee = conn.execute(
@@ -77,24 +84,32 @@ def refile(row: dict[str, Any]) -> str:
         raise LookupError(f"employee {row['employee_id']} is not in the directory")
     name = employee[0]
     answer = re.sub(r"<quoted [^>]*>\s*", "", row["answer"]).strip()
-    source = ingest_bytes(
-        kind="transcript",
-        title=row["title"],
-        original_filename=f"interview-answer-{row['right_id'] or row['wrong_id']}.txt",
-        data=(
-            profile.transcript_header(row["employee_id"], name)
-            + transcript_text(row["right_question"] or _LOST_QUESTION, name, answer)
-        ).encode("utf-8"),
-        department_hint=profile.department_hint(row["employee_id"]),
-        effective_date=row["effective_date"],
-        date_origin=row["date_origin"],
-        uploaded_by=None,
-    )
     with get_pool().connection() as conn:
+        # A previous repair in this batch may already have filled the same slot.
+        if row["right_id"] is not None and conn.execute(
+            "SELECT 1 FROM cmap.open_question WHERE id = %s AND answer IS NULL "
+            "AND state <> 'answered' FOR UPDATE",
+            (row["right_id"],),
+        ).fetchone() is None:
+            return None
+        source = ingest_bytes(
+            kind="transcript",
+            title=row["title"],
+            original_filename=f"interview-answer-{row['right_id'] or row['wrong_id']}.txt",
+            data=(
+                profile.transcript_header(row["employee_id"], name)
+                + transcript_text(row["right_question"] or _LOST_QUESTION, name, answer)
+            ).encode("utf-8"),
+            department_hint=profile.department_hint(row["employee_id"]),
+            effective_date=row["effective_date"],
+            date_origin=row["date_origin"],
+            uploaded_by=None,
+        )
         conn.execute(
             "UPDATE cmap.open_question SET state = 'answered', answer = %s, answered_at = %s, "
-            "answer_source_id = %s WHERE id = %s",
-            (answer, row["answered_at"], source["id"], row["right_id"]),
+            "answer_source_id = %s, target_employee_id = %s, asked_at = %s WHERE id = %s",
+            (answer, row["answered_at"], source["id"], row["employee_id"],
+             row["right_asked_at"], row["right_id"]),
         )
         # Nobody has answered this one yet. Its documents may not be known: then it
         # is hidden, not shown to everyone (#2342).
@@ -124,7 +139,10 @@ def handle_refile(job: dict[str, Any]) -> None:
     _save_stats(job, stats)
     if payload.get("apply") is True:
         for row in rows:
-            stats["refiled"].append({"wrong_id": row["wrong_id"], "source_id": refile(row)})
+            source_id = refile(row)
+            if source_id is None:
+                continue
+            stats["refiled"].append({"wrong_id": row["wrong_id"], "source_id": source_id})
             _save_stats(job, stats)
     logger.info(
         "interview refile %s: %s misfiled, %s with a match, %s refiled",

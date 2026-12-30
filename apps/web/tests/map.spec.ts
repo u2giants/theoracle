@@ -1564,3 +1564,55 @@ test('the meetings page lists late to-dos and says which call was left out', asy
   await expect(call).not.toContainText('A private summary.');
   await page.screenshot({ path: resolve(SHOTS, '38-meetings.png'), fullPage: true });
 });
+
+test('entity page shows a notice when a relation list is cut (#2289)', async ({
+  page,
+  context,
+}) => {
+  await signIn(context);
+  const entityId = '00000000-0000-4000-8000-000000002289';
+  const makeNeighbour = (index: number) => ({
+    entity_id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+    name: `Neighbour ${index + 1}`,
+    type: 'System',
+    direction: 'out' as const,
+    quotes: [
+      {
+        quote: `Quote ${index + 1}`,
+        chunk_id: `c-${index + 1}`,
+        source_id: `s-${index + 1}`,
+        source_title: `Source ${index + 1}`,
+        stance: 'policy',
+        description: '',
+      },
+    ],
+  });
+  await page.route(`**/api/brain/entities/${entityId}`, (route) =>
+    route.fulfill({
+      json: {
+        id: entityId,
+        type: 'Role',
+        canonical_name: 'Busy Role',
+        description: 'Synthetic busy entity.',
+        mention_count: 500,
+        source_count: 50,
+        aliases: [],
+        sources: [],
+        mentions: [],
+        neighbours: {
+          USES: Array.from({ length: 50 }, (_, index) => makeNeighbour(index)),
+          OWNS: [makeNeighbour(100)],
+        },
+        neighbour_totals: { USES: 312, OWNS: 1 },
+        functions: [],
+        contradictions: [],
+      },
+    }),
+  );
+  await page.goto(`/map/entity/${entityId}`);
+  const panel = page.getByTestId('entity-panel');
+  await expect(panel).toBeVisible({ timeout: 60_000 });
+  const notices = panel.getByTestId('neighbour-notice');
+  await expect(notices).toHaveCount(1);
+  await expect(notices.first()).toHaveText('showing 50 of 312');
+});

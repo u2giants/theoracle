@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from brain.intake import business_rules as br
 
 PAGE = """---
@@ -191,6 +193,161 @@ def test_lead_status_sentence_is_recognized():
     )
 
 
+@pytest.mark.parametrize(
+    ("lead", "authority", "effective"),
+    [
+        ("Settled - Albert Hazan, 2026-12-17.", "Albert Hazan, 2026-12-17", None),
+        (
+            "Settled — owner ruling by Albert Hazan, 2026-09-06:",
+            "owner ruling by Albert Hazan, 2026-09-06",
+            None,
+        ),
+        (
+            "Settled by Albert Hazan, 2026-12-24 (chat):",
+            "Albert Hazan, 2026-12-24",
+            None,
+        ),
+        (
+            "Settled 2026-11-24 (Albert, confirmed by ColdLion).",
+            "Albert, confirmed by ColdLion",
+            "2026-11-24",
+        ),
+    ],
+)
+def test_a_settled_section_on_a_proposed_page_is_settled(lead, authority, effective):
+    md = (
+        f"# T\n\n**Status:** Proposed\n\n## Late samples\n\n**{lead}** Text.\n\n"
+        "## Other\n\nText.\n"
+    )
+    sections = _by_heading(br.parse_topic("t.md", md))
+    late = sections["Late samples"]
+    assert (late.status, late.authority, late.effective_date) == (
+        "Settled",
+        authority,
+        effective,
+    )
+    assert sections["Other"].status == "Proposed"
+
+
+# Every way the library opens a section, with invented text.
+@pytest.mark.parametrize(
+    ("opening", "status"),
+    [
+        ("**Status:** Settled", "Settled"),
+        (
+            "**Status: Settled. Authority: A. Person. Effective: 2026-10-20.**",
+            "Settled",
+        ),
+        ("**Settled.**", "Settled"),
+        (
+            "**Settled, December 13, 2026 (owner statement, A. Person, chat).**",
+            "Settled",
+        ),
+        ("**Settled, owner ruling by A. Person, 2026-12-21.**", "Settled"),
+        ("**Settled: practice reported by A. Person, 2026-09-25.**", "Settled"),
+        ("**Settled (A. Person, 2026-11-10, relaying the salesmen).**", "Settled"),
+        ("**Settled - A. Person, 2026-12-17.**", "Settled"),
+        ("**Settled - A. Person, 2026-11-27 ([rulings](r.md)).**", "Settled"),
+        ("**Settled — A. Person, 2026-09-06.**", "Settled"),
+        ("**Settled — verified against the live list on 2026-08-18.**", "Settled"),
+        ("**Settled by A. Person, 2026-12-24 (chat):**", "Settled"),
+        ("**Settled 2026-11-24 (A. Person, confirmed).**", "Settled"),
+        ("**Historical.**", "Historical"),
+        ("**Historical (retired 2026-10-21).**", "Historical"),
+        ("**Superseded, 2026-08-31.**", "Historical"),
+        ("**Superseded (A. Person, 2026-08-31).**", "Historical"),
+        ("**Unknown:**", "Unknown"),
+        ("**Unknown, measured 2026-09-07.**", "Unknown"),
+        ("**Proposed (not yet approved):**", "Proposed"),
+        ("**Superseded 2026-08-31; checked again 2026-09-17.**", "Historical"),
+        ("**Unknown — two causes.**", "Unknown"),
+        # These settle nothing: the page's own status stays.
+        ("**Historical formula question, resolved 2026-10-09.**", "Proposed"),
+        ("**Settled later (A. Person, 2026-11-25):**", "Proposed"),
+        ("**Settled for some pack variants — A. Person.**", "Proposed"),
+        ("**Settled-looking rules**", "Proposed"),
+        ("**Former status: Settled 2026-10-09.**", "Proposed"),
+        ("Items wait.\n\n**Settled - A. Person, 2026-12-17.**", "Proposed"),
+        ("This waits until the page is Settled - A. Person decides.", "Proposed"),
+    ],
+)
+def test_each_form_of_opening_gives_the_right_status(opening, status):
+    md = f"# T\n\n**Status:** Proposed\n\n## Packs\n\n{opening} Text.\n"
+    assert _by_heading(br.parse_topic("t.md", md))["Packs"].status == status
+
+
+# A replaced or open rule on a settled page must never be told to staff as valid.
+@pytest.mark.parametrize(
+    "rest", ["- A. Person", "— A. Person", "by A. Person", "2026-12-17"]
+)
+@pytest.mark.parametrize(
+    ("word", "status"),
+    [
+        ("Proposed", "Proposed"),
+        ("Unknown", "Unknown"),
+        ("Historical", "Historical"),
+        ("Superseded", "Historical"),
+        ("Retired", "Historical"),
+    ],
+)
+def test_an_open_or_replaced_section_lowers_a_settled_page(word, status, rest):
+    md = f"# T\n\n**Status:** Settled\n\n## Packs\n\n**{word} {rest}.** Text.\n"
+    assert _by_heading(br.parse_topic("t.md", md))["Packs"].status == status
+
+
+@pytest.mark.parametrize(
+    ("opening", "said"),
+    [
+        (
+            "**Status: Settled for moving forward; Proposed for moving back.\nAuthority: A. Person.**",
+            "Settled for moving forward; Proposed for moving back",
+        ),
+        (
+            "**Status:** Settled for ownership (A. Person). Durations are Unknown as marked.",
+            "Settled for ownership (A. Person). Durations are Unknown as marked",
+        ),
+        (
+            "**Status: Settled in part; the remainder is Unknown.** Authority: A. Person.",
+            "Settled in part; the remainder is Unknown",
+        ),
+        (
+            "**Settled - A. Person: forward moves; backward moves are Proposed.**",
+            "Settled - A. Person: forward moves; backward moves are Proposed",
+        ),
+        (
+            "An introduction.\n\n**Status:** Settled for moving forward; Proposed for moving back.",
+            "Settled for moving forward; Proposed for moving back",
+        ),
+        ("**Settled - A. Person, 2026-12-17.** A proposed change was turned down.", ""),
+        ("**Settled.** Text.\n\n**Unknown:** the date.", ""),
+        ("**Status:** Settled\n\nA proposed item waits.", ""),
+        ("**Proposed; the date is Unknown.**", ""),
+    ],
+)
+def test_a_settled_section_with_an_open_part_says_which(opening, said):
+    md = f"# T\n\n**Status:** Settled\n\n## Moves\n\n{opening}\n\n### Detail\n\nText.\n"
+    stored = [p for p in br.passages(br.parse_topic("t.md", md), "sha") if "Moves" in p[0]]
+    assert len(stored) == 2
+    for text, locator in stored:
+        if said:
+            assert br.rule_tag(locator) == f"[POP RULE — PARTLY SETTLED — {said}]"
+            assert f"Rule status: Partly settled — {said}" in text
+        else:
+            assert "PARTLY" not in br.rule_tag(locator)
+            assert "Partly" not in text
+
+
+def test_an_unrecognised_status_opening_is_logged_once(caplog):
+    md = (
+        "# T\n\n**Status:** Proposed\n\n## New form\n\n**Settled at the meeting.** Text.\n\n"
+        "## Known form\n\n**Settled - A. Person, 2026-12-17.** Text.\n\n## Plain\n\nText.\n"
+    )
+    br.parse_topic("t.md", md)
+    assert [r.getMessage() for r in caplog.records] == [
+        "business rules: status opening not recognised, Proposed taken: t.md › New form"
+    ]
+
+
 def test_passage_text_is_plain_and_quotable():
     md = (
         "# T\n\n**Status:** Settled\n\n## Costing\n\nCosting lives in RFQ, part of\n"
@@ -233,3 +390,62 @@ def test_passage_preserves_code_identifiers_and_lines():
     text, _ = br.passages(br.parse_topic("t.md", md), "c")[0]
     assert "Read cost__usd." in text
     assert "if ready:\n    cost__usd = 1" in text
+
+
+def test_reload_keeps_old_rules_until_the_new_have_vectors(db, monkeypatch):
+    """#1920: the rules search needs vectors, so the swap is one commit."""
+    from brain import embed
+    from brain.config import get_settings
+
+    cfg = get_settings().model_copy(update={"business_rules_sync_enabled": True})
+    library = {"commit": "sha1", "page": PAGE}
+    monkeypatch.setattr(
+        br,
+        "fetch_library",
+        lambda client: (library["commit"], None, {"p.md": library["page"]}),
+    )
+
+    def findable() -> set[str]:
+        rows = db.execute(
+            "SELECT DISTINCT s.id::text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE s.origin = 'business_rules' AND s.retracted_at IS NULL "
+            "AND c.embedding IS NOT NULL"
+        ).fetchall()
+        db.rollback()
+        return {r[0] for r in rows}
+
+    seen: list[set[str]] = []
+    open_writes: list[int] = []
+    failing = {"on": False}
+
+    def vectors(texts, *args, **kwargs):
+        seen.append(findable())
+        # Nothing is left open in the database while the vectors are made.
+        open_writes.append(
+            db.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'"
+            ).fetchone()[0]
+        )
+        db.rollback()
+        if failing["on"]:
+            raise embed.EmbedError("down")
+        return [[0.1] * cfg.brain_embed_dims for _ in texts]
+
+    monkeypatch.setattr(embed, "embed_texts", vectors)
+    br.run_business_rules_sync(cfg)
+    old = findable()
+    assert len(old) == 1
+
+    library.update(commit="sha2", page=PAGE + "\n## New rule\n\nMore.\n")
+    failing["on"] = True
+    with pytest.raises(embed.EmbedError):
+        br.run_business_rules_sync(cfg)
+    assert findable() == old
+
+    failing["on"] = False
+    br.run_business_rules_sync(cfg)
+    assert seen[-1] == old
+    assert set(open_writes) == {0}
+    new = findable()
+    assert len(new) == 1 and new != old

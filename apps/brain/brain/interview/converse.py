@@ -797,6 +797,8 @@ def _refer(
     question_id: str,
 ) -> dict[str, Any]:
     """Hand the question in flight to the colleague the employee pointed to."""
+    from brain.interview import tick  # noqa: PLC0415 - tick imports inbound
+
     s = strings(conv["lang"] or "en")
     person = nxt["referred_to"]
     referrer, _ = _employee(conn, conv["employee_id"])
@@ -806,11 +808,16 @@ def _refer(
     # reassigned question).
     cur = conn.execute(
         "UPDATE cmap.open_question SET state = 'open', asked_at = NULL, "
-        "target_employee_id = %s, why = COALESCE(why, '') || %s, "
+        # Count the referrer once, including when a previous skip already recorded them.
+        "target_employee_id = CASE WHEN (SELECT count(DISTINCT who) FROM "
+        "unnest(array_append(skipped_by, %s::uuid)) AS people(who)) < %s "
+        "THEN %s::uuid END, why = COALESCE(why, '') || %s, "
         "skipped_by = CASE WHEN %s::uuid = ANY(skipped_by) THEN skipped_by "
         "  ELSE array_append(skipped_by, %s::uuid) END "
-        f"WHERE {_REFERABLE_WHERE}",
+        f"WHERE {_REFERABLE_WHERE} RETURNING target_employee_id",
         (
+            conv["employee_id"],
+            tick.MAX_PEOPLE_ASKED,
             person["employee_id"],
             f" {REFERRED_MARK}{referrer or 'a colleague'}]",
             conv["employee_id"],
@@ -829,7 +836,10 @@ def _refer(
         )
         tlist = conv_mod.turns(conn, conv["id"])
         return _move_on(conn, conv, tlist, settings, "", "refer_stale")
+    target = cur.fetchone()[0]
     conn.commit()
+    if target is None:
+        return _move_on(conn, conv, conv_mod.turns(conn, conv["id"]), settings, "", "refer_limit")
     meta = {
         "path": nxt["path"],
         "reflect": nxt.get("reflect", ""),

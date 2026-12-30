@@ -2,10 +2,19 @@
 
 import unittest
 
-from brain.answer.calc import Calculation, Input, recompute
+from brain.answer.calc import Calculation, Input, check_computed_claim, recompute
 
 
 class CalculationInputsTest(unittest.TestCase):
+    def test_negative_stored_number_keeps_its_sign(self):
+        calc = Calculation(
+            "metric", "days", "Oct 2026 according to X", [Input("a", -1014.5, ())],
+            label="Variance", inputs_current=lambda: True,
+        )
+        claim = "Variance was -1,014.5 days in Oct 2026 according to X."
+        self.assertIsNone(check_computed_claim(claim, calc, lambda ids: ids))
+        self.assertIsNotNone(check_computed_claim(claim.replace("-", ""), calc, lambda ids: ids))
+
     def test_conflicting_copies_withhold_entire_result_in_both_orders(self):
         copies = [Input("a", value, ("s1",)) for value in (4, 20)]
         other = Input("b", 10, ("s2",))

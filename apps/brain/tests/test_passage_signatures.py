@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -73,6 +74,7 @@ def _search(
         scoped=functions is not None,
         floor=A.SIMILARITY_FLOOR,
         limit=A.CHUNKS_UNRESTRICTED,
+        listing_where=where.replace(A._CURRENT_CHUNK, ""),
     )
     db.rollback()
     return {str(r[1]): {o["source_id"] for o in also.get(str(r[0]), [])} for r in rows}
@@ -541,3 +543,211 @@ def test_a_failed_signature_lookup_loses_only_its_own_arm(
     found = {c["source_id"]: c["arms"] for c in chunks}
     assert other in found
     assert "lexical" in found[coded]
+
+
+def test_retracted_facts_are_tested_on_the_picked_texts_not_the_whole_listing(db: Any) -> None:
+    """#1920: the listing skips that test, and no retracted passage comes back."""
+    small = next(iter(_seed_functions(db).values()))
+    current = _passage(db, "Deposit rule still in force.", "fact-now", 0.6)
+    ended = [
+        _passage(db, f"Deposit rule {n} since withdrawn.", f"fact-gone-{n}", 0.0) for n in range(12)
+    ]
+    for source_id in [current, *ended]:
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight) VALUES (%s, %s, 0.9)",
+            (_chunk(db, source_id), small),
+        )
+    for source_id in ended:
+        mention = db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
+            "quote) VALUES (%s, 'Step', 'deposit', 'deposit', 'Deposit') RETURNING id",
+            (_chunk(db, source_id),),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+            "description, stance, confidence, quote, retracted_at) "
+            "VALUES (%s, %s, %s, 'DEPENDS_ON', '', 'practice', 0.9, 'Deposit', now())",
+            (_chunk(db, source_id), mention, mention),
+        )
+    db.commit()
+    superseded, where, params = A._retrieval_filters(False, [small])
+    vector = _direction(0.0)
+    ran: list[str] = []
+
+    def run(sql: str, values: list[Any]) -> list[Any]:
+        ran.append(sql)
+        return db.execute(sql, values).fetchall()
+
+    rows, _ = passage_index.search(
+        run,
+        vector,
+        vec=vector_literal(vector),
+        columns=A._CHUNK_COLUMNS.format(superseded=superseded).replace(
+            " FROM cmap.chunk c", ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c", 1
+        ),
+        where=where,
+        where_params=params,
+        scoped=True,
+        floor=A.SIMILARITY_FLOOR,
+        # Fewer places than there are withdrawn texts nearer than the current one.
+        limit=1,
+        listing_where=where.replace(A._CURRENT_CHUNK, ""),
+    )
+    db.rollback()
+
+    assert [str(row[1]) for row in rows] == [current]
+    assert "relation inactive" not in ran[0] and "relation inactive" in ran[1]
+
+
+def test_the_linked_search_uses_the_ranking_and_keeps_closed_documents_out(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: being linked gives no document a way past the filter."""
+    open_ = _passage(db, SHARED, "linked-open")
+    private = _passage(
+        db, "Private deposit terms.", "linked-private",
+        visibility_scope="restricted", allowed_employee_ids=[ALICE],
+    )
+    hidden = _passage(db, "Held deposit note.", "linked-held", visibility_scope="quarantined")
+    gone = _passage(db, "Withdrawn deposit note.", "linked-gone")
+    elsewhere = _passage(db, OTHER, "linked-unlinked")
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (gone,))
+    db.commit()
+    monkeypatch.setattr(get_settings(), "brain_passage_signature_search_enabled", True)
+    searched: list[tuple[Any, set[str]]] = []
+    real = passage_index.search
+
+    def seen(*args: Any, **kwargs: Any) -> Any:
+        rows, also = real(*args, **kwargs)
+        if kwargs["limit"] == A.CHUNKS_RESTRICTED:
+            searched.append((kwargs["where_params"][-1], {str(row[1]) for row in rows}))
+        return rows, also
+
+    monkeypatch.setattr(passage_index, "search", seen)
+    monkeypatch.setattr(A, "_linked_rows", lambda *a, **k: pytest.fail("read every document"))
+    linked = [open_, private, hidden, gone]
+    strategies: list[str] = []
+
+    A._select_chunks(_direction(0.0), linked, False, None, "deposit", strategies)
+
+    assert searched == [(linked, {open_})]
+    assert elsewhere not in searched[0][1]
+    assert not [note for note in strategies if note.startswith("skipped_")]
+
+
+def _linked(
+    db: Any, sources: list[str], employee: str | None, functions: list[str] | None
+) -> tuple[list[str], dict[str, set[str]], list[str]]:
+    """The linked search's passages in order, the other holders, and its statements."""
+    superseded, where, params = A._retrieval_filters(False, functions, employee)
+    columns = A._CHUNK_COLUMNS.format(superseded=superseded).replace(
+        " FROM cmap.chunk c",
+        ", (c.embedding <=> %s::vector) AS distance FROM cmap.chunk c",
+        1,
+    )
+    ran: list[str] = []
+    real = A._bounded_rows
+
+    def seen(conn: Any, name: str, sql: str, values: Any, **kwargs: Any) -> Any:
+        ran.append(sql)
+        return real(conn, name, sql, values, **kwargs)
+
+    also: dict[str, list[dict[str, str]]] = {}
+    strategies: list[str] = []
+    with pytest.MonkeyPatch.context() as watch:
+        watch.setattr(A, "_bounded_rows", seen)
+        rows = A._ranked_linked_rows(
+            db,
+            sources,
+            _direction(0.0),
+            columns=columns,
+            where=where,
+            function_params=params,
+            deadline=time.monotonic() + 30,
+            strategies=strategies,
+            also_in=also,
+        )
+    db.rollback()
+    assert not strategies
+    held = {key: {other["source_id"] for other in value} for key, value in also.items()}
+    return [str(row[1]) for row in rows], held, ran
+
+
+@pytest.mark.parametrize("employee", [None, ALICE])
+@pytest.mark.parametrize("department", [False, True])
+def test_reaching_linked_passages_from_their_documents_finds_the_same(
+    db: Any, monkeypatch: pytest.MonkeyPatch, employee: str | None, department: bool
+) -> None:
+    """#1920: few linked passages are reached by document; never a different result."""
+    functions = _seed_functions(db)
+    open_ = _passage(db, SHARED, "narrow-open")
+    copy = _passage(db, SHARED, "narrow-copy")
+    other = _passage(db, OTHER, "narrow-other", theta=0.4)
+    private = _passage(
+        db, "Private deposit terms.", "narrow-private", theta=0.1,
+        visibility_scope="restricted", allowed_employee_ids=[ALICE],
+    )
+    hidden = _passage(db, "Held note.", "narrow-held", visibility_scope="quarantined")
+    unlinked = _passage(db, "Unlinked note.", "narrow-unlinked")
+    faint = _passage(db, "Barely tagged note.", "narrow-faint", theta=0.2)
+    rule = _passage(db, "Company rule.", "narrow-rule", theta=0.3, origin="business_rules")
+    db.execute(
+        "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 0.1, 'auto')",
+        (_chunk(db, faint), functions["licensing"]),
+    )
+    for source, key in (
+        (open_, "licensing"), (copy, "licensing"), (private, "licensing"),
+        (other, "logistics"), (hidden, "licensing"), (unlinked, "licensing"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+            "VALUES (%s, %s, 0.9, 'auto')",
+            (_chunk(db, source), functions[key]),
+        )
+    db.commit()
+    linked = [open_, copy, other, private, hidden, faint, rule]
+    scope = [functions["licensing"]] if department else None
+
+    few_rows, few_also, few_ran = _linked(db, linked, employee, scope)
+    monkeypatch.setattr(passage_index, "FEW_PASSAGES", 1)
+    many_rows, many_also, many_ran = _linked(db, linked, employee, scope)
+
+    assert "cmap.chunk k CROSS" in few_ran[1] and "cmap.chunk k CROSS" not in many_ran[1]
+    assert (few_rows, few_also) == (many_rows, many_also)
+    # The long list asks for the department's tagged passages once, as a set.
+    assert all(("c.id IN (SELECT cf.chunk_id" in sql) is False for sql in few_ran)
+    assert ("c.id IN (SELECT cf.chunk_id" in many_ran[1]) == department
+    assert rule in few_rows and (faint in few_rows) == (not department)
+    assert open_ in few_rows or copy in few_rows
+    assert (private in few_rows) == (employee == ALICE)
+    assert (other in few_rows) == (not department)
+    assert hidden not in few_rows and unlinked not in few_rows
+
+
+
+@pytest.mark.parametrize(
+    "misled",
+    [(), ("enable_nestloop",), ("enable_seqscan",), ("enable_nestloop", "enable_seqscan")],
+)
+def test_named_documents_never_read_the_passage_list_whole(
+    db: Any, misled: tuple[str, ...]
+) -> None:
+    """#1920: the wording, not the planner's estimate, keeps the read per chunk."""
+    source = _passage(db, SHARED, "per-chunk")
+    db.commit()
+    for setting in misled:
+        db.execute(f"SET LOCAL {setting} = off")
+    plan = db.execute(
+        "EXPLAIN (FORMAT JSON) SELECT DISTINCT c.key FROM " + passage_index._COPIES_OF,
+        [[source]],
+    ).fetchone()[0][0]["Plan"]
+
+    def nodes(node: dict[str, Any]) -> list[dict[str, Any]]:
+        return [node] + [n for child in node.get("Plans", []) for n in nodes(child)]
+
+    reads = [n for n in nodes(plan) if n.get("Relation Name") == "chunk_passage"]
+    db.rollback()
+    assert [(n.get("Index Name"), n.get("Index Cond")) for n in reads] == [
+        ("chunk_passage_pkey", "(chunk_id = k.id)")
+    ]

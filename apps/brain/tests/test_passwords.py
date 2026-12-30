@@ -10,6 +10,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from psycopg.types.json import Json
 
 from brain.intake import graph_chats, graph_mail, ingest, passwords
 from brain.intake.mail_copies import same_text
@@ -38,7 +39,7 @@ def asked(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         found = [
             {"line": int(n), "value": value}
             for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
-            for value in (PW, CODE, "sunflower")
+            for value in (PW, CODE, "123-456", "sunflower")
             if value in line
         ]
         return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
@@ -240,6 +241,28 @@ def test_rereading_an_old_chat_does_not_bring_it_back(
     db.rollback()
 
 
+def test_a_stored_email_loses_the_value_when_its_conversation_is_put_together(
+    db: Any, asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ingest.storage_mod, "get_storage", lambda: None)  # no version yet
+    key = f"synthetic-{uuid4()}"
+    for n, text in enumerate(("what is the login?", "one moment", "it is sunflower")):
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, "
+            "raw, content_hash) VALUES ('email', %s, %s, %s, %s, %s, 'h')",
+            (f"{key}-{n}", key, T0, text, Json({"uniqueBody": {"content": text}, "body": {"content": text}})),
+        )
+    ingest._strip_stored(db, "email", key, ingest._items(db, "email", key))
+    saved = db.execute(
+        "SELECT body_text, raw::text, content_hash FROM cmap.intake_item WHERE external_id = %s",
+        (f"{key}-2",),
+    ).fetchone()
+    assert saved[0] == f"it is {PASSWORD_REMOVED}" and saved[1].count(PASSWORD_REMOVED) == 2
+    assert "sunflower" not in str(saved) and saved[2] != "h"
+    assert _stored(db, key)[:2] == ["what is the login?", "one moment"]
+    db.rollback()
+
+
 def _finds_nothing(*_a: Any, **_k: Any) -> dict[str, Any]:
     return {"choices": [{"message": {"content": '{"secrets": []}'}}]}
 
@@ -424,13 +447,13 @@ def test_old_empty_answer_is_refreshed_for_a_long_token(
     old_key = hashlib.sha256(passwords._prompt((line,)).encode()).hexdigest()
     db = Mock()
     db.execute.side_effect = lambda _sql, params: Mock(
-        fetchone=lambda: ([],) if params[0] == old_key else None
+        fetchall=lambda: [(old_key, [])] if old_key in params[0] else []
     )
     _answers(monkeypatch, {"line": 0, "value": token})
     rows = _rows(line)
     assert strip_passwords(rows, db)[:2] == (1, False)
     assert rows[0]["body_text"] == f"access token {PASSWORD_REMOVED}"
-    assert db.execute.call_args.args[1][0] != old_key
+    assert old_key not in db.execute.call_args.args[1][0]
 
 
 @pytest.mark.parametrize("label", ["Password: ", "the wifi password is ", "密码："])
@@ -446,3 +469,278 @@ def test_without_an_answer_a_labelled_word_goes_too(
     assert clean_passages([discussion, f"{label}tulip-garden", f"{label}rose garden"]) == [
         discussion, f"{label}{PASSWORD_REMOVED}", f"{label}{PASSWORD_REMOVED}",
     ]
+
+
+def test_unusable_reply_removes_wifi_password(asked: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(passwords, "stage_chat", lambda *_a, **_k: {"choices": [{"message": {"content": "?"}}]})
+    rows = _rows("Wi-Fi: Summer2026")
+    assert strip_passwords(rows)[:2] == (1, True)
+    assert rows[0]["body_text"] == f"Wi-Fi: {PASSWORD_REMOVED}"
+
+
+def test_code_alone_supports_a_grouped_login_code(asked: list[str]) -> None:
+    rows = _rows("Your code is 123-456")
+    assert strip_passwords(rows).values == 1
+    assert rows[0]["body_text"] == f"Your code is {PASSWORD_REMOVED}"
+
+
+ITEM, PRICE_CODE, ORDER = "QQQ2XYZQRS01", "QQ1X234-5678", "7000123"
+
+
+@pytest.fixture()
+def marks_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model that wrongly takes every item number and price code for a secret."""
+
+    def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        data = messages[0]["content"].split("<<<\n")[1]
+        found = [
+            {"line": int(n), "value": value}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
+            for value in (ITEM, PRICE_CODE, ORDER, PW, "SUMMER1-2026")
+            if value in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
+
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(passwords, "stage_chat", chat)
+
+
+def _emails(*texts: str) -> list[dict[str, Any]]:
+    return [{"body_text": text, "raw": {"uniqueBody": {"content": text}}} for text in texts]
+
+
+@pytest.mark.parametrize("make", [_rows, _emails])
+def test_a_number_stays_when_nothing_speaks_for_a_password(marks_codes: None, make: Any) -> None:
+    rows = make(
+        f"These are the SKUs:\n{ITEM}", f"Your cost for {PRICE_CODE}. See {PW}", f"PO {ORDER} ships"
+    )
+    strip_passwords(rows)
+    assert ITEM in rows[0]["body_text"] and ORDER in rows[2]["body_text"]
+    assert rows[1]["body_text"] == f"Your cost for {PRICE_CODE}. See {PASSWORD_REMOVED}"
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        (f"password: {ITEM}",),
+        (f"Pass: {ITEM}",),
+        (f"PW: {ITEM}",),
+        (f"PIN {ORDER}",),
+        (f"login {ITEM}",),
+        (f"Your authentication code is {ITEM}",),
+        ("contact user2@example.test", f"Your authentication code is {ITEM}"),
+        (f"Wi-Fi: {ITEM}",),
+        ("what is the wifi password?", f"it is {ITEM}"),
+        (f"I tried {ITEM} and {PW}", *["ok"] * 9, "that is the login"),
+        ("me@example.test", "", f"{ITEM} and {PW}"),
+        (f"try me@example.test {ITEM}", PW),
+        ("did you get the code?", f"it says {ORDER}"),
+        (PW, ITEM),
+    ],
+)
+def test_a_password_shaped_like_an_item_number_still_goes(
+    marks_codes: None, texts: tuple[str, ...]
+) -> None:
+    rows = _rows(*texts)
+    strip_passwords(rows)
+    assert not any(code in str(rows) for code in (ITEM, PRICE_CODE, ORDER, PW))
+
+
+def test_a_word_after_pass_goes_and_a_first_pass_costs_no_item_number(marks_codes: None) -> None:
+    rows = _rows("Pass: SUMMER1-2026", f"First pass: ok, see {ITEM} and {PW}")
+    strip_passwords(rows)
+    assert rows[0]["body_text"] == f"Pass: {PASSWORD_REMOVED}"
+    rows = _rows("First pass: ok", f"see {ITEM} and {PW}")
+    strip_passwords(rows)
+    assert rows[1]["body_text"] == f"see {ITEM} and {PASSWORD_REMOVED}"
+
+
+def test_in_an_email_only_its_own_text_and_the_one_before_count(marks_codes: None) -> None:
+    rows = _emails("Your login is ready", f"Use {ITEM} please {PW}", f"Ship {ITEM}9 {PW}", f"SKU {PRICE_CODE} {PW}")
+    strip_passwords(rows)
+    assert ITEM not in rows[1]["body_text"]
+    assert PRICE_CODE in rows[3]["body_text"] and PW not in str(rows)
+
+
+@pytest.mark.parametrize(
+    ("value", "goes"),
+    [("448210", True), ("44821099", True), ("448210990", False), ("QQ1-448", False), ("123-456", True)],
+)
+def test_short_codes_exclude_dashed_business_numbers(value: str, goes: bool) -> None:
+    line = f"I received two DHL codes: {value}"
+    assert passwords._goes(value, line, "", line, alone=False) is goes
+
+
+@pytest.mark.parametrize(
+    ("value", "goes"),
+    [
+        ("Garden2041x", True),
+        ("(Garden2041x)", True),
+        (ITEM, False),
+        ("garden2041", False),
+        ("Gate20x", False),
+        ("12-Dec-2026", False),
+        ("Garden_2041x.jpg", False),
+    ],
+)
+def test_small_and_capital_letters_with_a_digit_look_like_a_password(value: str, goes: bool) -> None:
+    line = f"Use {value} please"
+    assert passwords._goes(value, line, "", line, alone=False) is goes
+
+
+# Invented, and none of them looks like a password by itself.
+QUIET = ("garden2041", "Kite-Garden", "sunflower", "77armchair", "GATE-20-41", "4482193375x")
+
+
+@pytest.fixture()
+def marks_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model that takes the invented passwords and the numbers below for secrets."""
+
+    def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        data = messages[0]["content"].split("<<<\n")[1]
+        found = [
+            {"line": int(n), "value": value}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
+            for value in (*QUIET, PW, ITEM, "12-Dec-2026", "1Z" + "9" * 16)
+            if value in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
+
+    passwords._ask.cache_clear()
+    monkeypatch.setattr(passwords, "stage_model", lambda *_a: "test-model")
+    monkeypatch.setattr(passwords, "stage_chat", chat)
+
+
+@pytest.mark.parametrize("value", [*QUIET, PW])
+@pytest.mark.parametrize("make", [_rows, _emails])
+@pytest.mark.parametrize("between", [0, 1, 2])
+def test_no_reply_with_a_password_stays(
+    marks_replies: None, make: Any, value: str, between: int
+) -> None:
+    for reply in (value, f"try {value} please"):
+        rows = make("what is the login for the portal?", *["ok"] * between, reply)
+        strip_passwords(rows)
+        assert value not in str(rows)
+
+
+def test_a_known_number_far_from_the_login_question_stays_in_an_email(marks_replies: None) -> None:
+    known = (ITEM, "12-Dec-2026", "1Z" + "9" * 16)
+    rows = _emails("what is the login?", "ok", *[f"see {value} and {PW}" for value in known])
+    strip_passwords(rows)
+    assert all(value in str(rows) for value in known) and PW not in str(rows)
+
+
+def test_an_email_that_is_only_a_value_loses_it_without_a_question(marks_replies: None) -> None:
+    values = [value for value in QUIET if value != "sunflower"]
+    for make in (_emails, _rows):
+        rows = make("what do I use for the portal?", *["ok"] * 20, *values)
+        strip_passwords(rows)
+        assert not any(value in str(rows) for value in values)
+
+
+@pytest.mark.parametrize("value", [*QUIET, PW])
+def test_a_new_message_loses_every_marked_value_of_no_known_kind(
+    marks_replies: None, value: str
+) -> None:
+    # Checked before its conversation is there: the question may stand in an earlier message.
+    text = f"try {value} please, or {PW}, for {ITEM}"
+    for message in (
+        {"uniqueBody": {"content": text}, "body": {"content": text}},
+        {"body": {"content": text}},
+    ):
+        strip_passwords([message])
+        assert value not in str(message) and PW not in str(message) and ITEM in str(message)
+
+
+def test_a_word_or_an_item_number_sent_alone_costs_no_question(asked: list[str]) -> None:
+    strip_passwords(_rows("Thanks", ITEM, "7000123", "https://example.test/a1", "$12.50", "ok-ok"))
+    assert not asked
+
+
+def test_a_picture_inside_an_email_costs_no_question(asked: list[str]) -> None:
+    rows = _rows(f"These are the SKUs:\n{ITEM}\n[cid:image001.png@01AB2CD3.4E5F6A70]")
+    assert strip_passwords(rows)[:2] == (0, False) and not asked
+
+
+def test_password_cache_does_not_retain_raw_lines(
+    asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    secret = "Kite" + "!2041x"
+    rows = _rows("What is the NAS password?", secret, "PO 4471 ships")
+    passwords._ask.cache_clear()
+    assert strip_passwords(rows)[:2] == (1, False)
+    assert secret not in repr(rows)
+    assert passwords._ask.cache_info()[0] == 1
+    assert passwords._ask.cache_info()[1] == passwords.ASK_CACHE_MAXSIZE
+    cache_snapshot = dict(passwords._ask_cache._data)
+    assert secret not in repr(cache_snapshot)
+    for key, (offsets, guessed) in cache_snapshot.items():
+        assert isinstance(key, str) and len(key) == 64 and re.fullmatch(r"[0-9a-f]{64}", key)
+        assert guessed is False
+        assert all(
+            isinstance(item, tuple) and len(item) == 3 and all(isinstance(v, int) for v in item)
+            for item in offsets
+        )
+
+    # DB-backed pooled mode must not populate the RAM cache and must batch-insert.
+    passwords._ask.cache_clear()
+    queries: list[tuple[str, Any]] = []
+    seen_open: list[int] = []
+
+    class _Conn:
+        def commit(self) -> None:
+            pass
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            queries.append((sql, params))
+            return SimpleNamespace(fetchall=lambda: [])
+
+    class _Pool:
+        def __init__(self) -> None:
+            self.open = 0
+
+        @contextmanager
+        def connection(self):
+            self.open += 1
+            try:
+                yield _Conn()
+            finally:
+                self.open -= 1
+
+    pool = _Pool()
+
+    import threading
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fake_chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        barrier.wait()
+        seen_open.append(pool.open)
+        data = messages[0]["content"].split("<<<\n")[1]
+        found = [
+            {"line": int(n), "value": secret}
+            for n, line in re.findall(r"^\[(\d+)\] (.*)$", data, re.M)
+            if secret in line
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"secrets": found})}}]}
+
+    monkeypatch.setattr(passwords, "get_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(passwords, "stage_chat", fake_chat)
+
+    multi_lines: list[str] = []
+    for idx in range(5):
+        multi_lines.extend([f"password block {idx}", secret, *["filler line"] * 20])
+    multi = _rows(*multi_lines)
+    assert strip_passwords(multi, use_pool=True)[:2] == (1, False)
+    assert secret not in repr(multi)
+    assert seen_open == [0, 0]
+    assert pool.open == 0
+    assert passwords._ask.cache_info()[0] == 0
+    selects = [q for q in queries if q[0].startswith("SELECT question_sha256")]
+    inserts = [q for q in queries if q[0].startswith("INSERT INTO cmap.private_check")]
+    assert len(selects) == 1 and len(selects[0][1][0]) == 2
+    assert len(inserts) == 1 and "unnest(" in inserts[0][0] and len(inserts[0][1][0]) == 2

@@ -198,6 +198,11 @@ def test_uncited_designflow_stage_records_are_added(monkeypatch):
     checked = []
 
     def execute(sql, params):
+        if "ANY(%s::uuid[])" in sql:
+            source_ids = params[0]
+            checked.extend(source_ids)
+            rows = [(sid, titles[sid]) for sid in source_ids if sid in titles]
+            return SimpleNamespace(fetchall=lambda: rows)
         assert "retracted_at IS NULL" in sql
         (source_id,) = params
         checked.append(source_id)
@@ -240,8 +245,12 @@ def test_uncited_designflow_stage_records_are_added(monkeypatch):
     assert md.endswith("DesignFlow PLM records: Licensor concept approval [2].")
 
     def check_support(planned, _settings):
-        assert [quotes for _, _, quotes in planned] == [["Design line"], [concept_line]]
-        return {planned[0][0]: "supported", planned[1][0]: None}, 0
+        assert [quotes for _, _, quotes in planned] == [
+            ["[Source: Stored design title]\nDesign line"],
+            [f"[Source: Stored concept title]\n{concept_line}"],
+            ["[Source: Stored design title]\nDesign line"],  # the uncited one beside it
+        ]
+        return {planned[0][0]: "supported", planned[1][0]: None, planned[2][0]: "not"}, 0
 
     monkeypatch.setattr(answer_mod, "_run_checks", check_support)
     monkeypatch.setattr(answer_mod, "withheld_texts", lambda *_: ([], set()))

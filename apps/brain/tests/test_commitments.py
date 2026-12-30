@@ -78,7 +78,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> list[str]:
                  "quote": "I'll check the case pack."},
                 {"what": "Never said", "owner": "Bob", "due": None, "quote": "I will fly to Mars."},
             ]
-        if "went out this morning" in call:
+        if "went out this morning" in call and "Ann: Send the spring line sheet" in prompt:
             reply["closed"] = [
                 {"number": 1, "outcome": "done", "quote": "The line sheet went out this morning."},
                 {"number": 2, "outcome": "done", "quote": "The case pack is checked."},
@@ -139,6 +139,32 @@ def test_later_meeting_closes_item(calls: Any, model: list[str], db: Any) -> Non
     assert counts == {"todos_opened": 2, "todos_closed": 1, "todos_failed": 0}
     assert "1. (2026-12-07) Ann: Send the spring line sheet" in model[1]
     # Only the one whose closing words are really in the later call.
+    assert _states(db, date(2026, 12, 15)) == {"Check the case pack": "open"}
+
+
+def test_late_arrival_rechecks_closures_without_reopening_todos(
+    calls: Any, model: list[str], db: Any
+) -> None:
+    calls(date(2026, 12, 14), SECOND + "\n" + FIRST)
+    assert commitments.follow_pending(get_settings())["todos_opened"] == 2
+    calls(date(2026, 12, 7), FIRST)
+    assert commitments.follow_pending(get_settings())["todos_opened"] == 2
+    assert commitments.follow_pending(get_settings()) == {
+        "todos_opened": 0, "todos_closed": 1, "todos_failed": 0,
+    }
+    assert len(commitments.list_commitments(db, date(2026, 12, 15))) == 3
+    commitments.follow_pending(get_settings())
+    assert len(model) == 3
+
+
+def test_older_batch_closes_only_its_own_promise(
+    calls: Any, model: list[str], db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls(date(2026, 12, 7), FIRST)
+    calls(date(2026, 12, 14), SECOND)
+    monkeypatch.setattr(commitments, "MAX_OPEN_SHOWN", 1)
+    assert commitments.follow_pending(get_settings())["todos_closed"] == 1
+    assert len(model) == 3
     assert _states(db, date(2026, 12, 15)) == {"Check the case pack": "open"}
 
 

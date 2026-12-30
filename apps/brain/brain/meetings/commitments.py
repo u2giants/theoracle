@@ -1,8 +1,8 @@
 """What people agreed to do on a Teams call, and whether a later call closed it (#520 I7).
 
-Calls are read oldest first, once each, from the passages Oracle kept after the
-private-talk filter (``private.py``). One model call per meeting returns the new
-to-dos and the earlier ones this call says are finished. Each needs a quote that
+Calls are read oldest first from the passages kept after the private-talk filter.
+Extract new to-dos once and check earlier promises in batches. Revisit a call
+for closures if an earlier promise arrives late. Each needs a quote that
 is in the call, or it is dropped. Decisions made on a call are already collected
 by ``extract/decisions.py``, as for every other source.
 
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "meeting_commitments.md"
 SEAT = "flat"
 MAX_CALLS_PER_RUN = 10
-# Older promises than this are still listed, but a new call is not asked about them.
+# Bound each prompt without dropping older promises.
 MAX_OPEN_SHOWN = 80
 # A promise without a day is "quiet" when no call closed it in this many days.
 QUIET_DAYS = 14
@@ -93,15 +93,29 @@ def _ask(prompt: str, cfg: Settings) -> dict[str, list[dict[str, Any]]]:
     return _parse(message_content(body))
 
 
-def _open_before(conn: Any, said_on: date) -> list[tuple[str, str, date, str]]:
-    rows = conn.execute(
-        "SELECT k.id::text, k.owner_name, k.said_on, k.what FROM cmap.commitment k "
-        "JOIN cmap.source s ON s.id = k.source_id AND s.retracted_at IS NULL "
-        "WHERE k.closed_source_id IS NULL AND k.said_on <= %s "
-        "ORDER BY k.said_on DESC, k.created_at DESC LIMIT %s",
-        (said_on, MAX_OPEN_SHOWN),
+# A replacement source needs full extraction. Otherwise only look for closures
+# of promises created since this call was last checked, including same-day calls.
+_UNREAD = "(t.todos_read_at IS NULL OR t.todos_read_at < s.created_at)"
+_OPEN_FROM = """
+    FROM cmap.commitment k
+    JOIN cmap.source origin ON origin.id = k.source_id AND origin.retracted_at IS NULL
+    JOIN cmap.transcript_candidate earlier ON earlier.source_id = k.source_id
+""".strip()
+_EARLIER = """
+    k.closed_source_id IS NULL AND k.said_on <= s.effective_date
+      AND earlier.meeting_at < t.meeting_at
+"""
+
+
+def _open_before(conn: Any, row_id: Any) -> list[tuple[str, str, date, str]]:
+    return conn.execute(
+        f"SELECT k.id::text, k.owner_name, k.said_on, k.what {_OPEN_FROM} "
+        "JOIN cmap.transcript_candidate t ON t.id = %s "
+        "JOIN cmap.source s ON s.id = t.source_id "
+        f"WHERE {_EARLIER} AND ({_UNREAD} OR k.created_at >= t.todos_read_at) "
+        "ORDER BY k.said_on, k.created_at, k.id",
+        (row_id,),
     ).fetchall()
-    return list(reversed(rows))
 
 
 def _save(
@@ -160,37 +174,49 @@ def follow_pending(cfg: Settings) -> dict[str, int]:
     pool = get_pool(cfg)
     with pool.connection() as conn:
         calls = conn.execute(
-            "SELECT t.id, s.id::text, s.effective_date FROM cmap.transcript_candidate t "
+            f"SELECT t.id, s.id::text, s.effective_date, {_UNREAD} FROM cmap.transcript_candidate t "
             "JOIN cmap.source s ON s.id = t.source_id "
             "WHERE s.origin = %s AND s.retracted_at IS NULL AND s.effective_date IS NOT NULL "
-            # A call stored again after the private-talk check is a new copy: read it too.
-            "AND (t.todos_read_at IS NULL OR t.todos_read_at < s.created_at) "
+            f"AND ({_UNREAD} OR EXISTS (SELECT 1 {_OPEN_FROM} WHERE {_EARLIER} "
+            "AND k.created_at >= t.todos_read_at)) "
             "AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id) "
             "ORDER BY t.meeting_at LIMIT %s",
             (ORIGIN, MAX_CALLS_PER_RUN),
         ).fetchall()
-    for row_id, source_id, said_on in calls:
+    for row_id, source_id, said_on, unread in calls:
         with pool.connection() as conn:
             passages = conn.execute(
                 "SELECT id::text, text FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
                 (source_id,),
             ).fetchall()
-            open_items = _open_before(conn, said_on)
+            checked_at = conn.execute("SELECT now()").fetchall()[0][0]
+            open_items = _open_before(conn, row_id)
+        if not unread and not open_items:
+            continue
+        batches: list[tuple[list[Any], dict[str, Any]]] = []
         try:
-            found = _ask(build_prompt(passages, said_on, open_items), cfg)
+            # Start with the newest batch as before. Only that first request can
+            # add to-dos. Keep each reply with its own numbered list until all succeed.
+            for end in range(len(open_items) or 1, 0, -MAX_OPEN_SHOWN):
+                batch = open_items[max(0, end - MAX_OPEN_SHOWN):end]
+                found = _ask(build_prompt(passages, said_on, batch), cfg)
+                if batches or not unread:
+                    found["todos"] = []
+                batches.append((batch, found))
         except Exception as exc:  # the next sweep tries this call again
             counts["todos_failed"] += 1
             logger.warning("meeting source %s to-dos not read: %s", source_id, exc)
             continue
         with pool.connection() as conn:
-            opened, closed = _save(conn, source_id, said_on, passages, open_items, found)
+            for batch, found in batches:
+                opened, closed = _save(conn, source_id, said_on, passages, batch, found)
+                counts["todos_opened"] += opened
+                counts["todos_closed"] += closed
             conn.execute(
-                "UPDATE cmap.transcript_candidate SET todos_read_at = now() WHERE id = %s",
-                (row_id,),
+                "UPDATE cmap.transcript_candidate SET todos_read_at = %s WHERE id = %s",
+                (checked_at, row_id),
             )
             conn.commit()
-        counts["todos_opened"] += opened
-        counts["todos_closed"] += closed
     return counts
 
 

@@ -76,7 +76,7 @@ def test_a_few_remarks_and_one_real_no_leave_the_answer_standing(
 @pytest.mark.parametrize(
     "rest",
     [
-        "Orders ship on Monday. Samples ship on Tuesday.",  # claims without a source
+        "\n\nOrders ship on Monday. Samples ship on Tuesday.",  # claims without a source
         "The robot signs it. [1] The robot stamps it. [1]",  # real noes
     ],
 )
@@ -100,6 +100,28 @@ def test_a_bold_claim_is_not_a_heading() -> None:
     assert not answer_mod._is_heading("- Invoices go out on Monday" + tag)
     assert answer_mod._is_heading("- **Burlington**" + tag)
     assert answer_mod._is_heading("**Observed practice:**" + tag)
+
+
+def test_numbered_headings_stay_whole_and_every_sentence_is_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A citation against the stop joined the sentences, and only the last was checked."""
+    draft = (
+        "**1. Sample timing and open decisions**\nFinance bills after delivery.[1]\n"
+        "The robot signs it.[1]\nThe invoice follows.[1]\n"
+        "**2. Incomplete inputs**\nThe proof arrives first.[1]\n\n"
+        "## 3. Late papers\nThe proof can be late.[1]"
+    )
+    result = _check(monkeypatch, draft)
+    assert result["answer_md"] == (
+        "**1. Sample timing and open decisions**\nFinance bills after delivery. [1]\n"
+        "The invoice follows. [1]\n"
+        "**2. Incomplete inputs**\nThe proof arrives first. [1]\n\n"
+        "## 3. Late papers\nThe proof can be late. [1]"
+    )
+    assert result["unknowns"] == ["Could not verify: The robot signs it."]
+    assert result["supported_share"] == 1.0
+    assert answer_mod._is_heading("**1. Incomplete inputs** " + answer_mod.UNCITED_TAG)
 
 
 def test_the_log_calls_a_removed_calculation_left_out(
@@ -131,3 +153,183 @@ def test_the_log_holds_outcomes_and_no_text(
         "rechecked=True empty_replies=0 outcome=left_out",
         "sentence checks: kept=0 lost=1 uncited=0 calculations_failed=0 writer_abstained=False",
     ]
+
+
+def test_a_gap_is_said_plainly_and_not_called_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _check(monkeypatch, f"The DATA does not compare the two.\n\n{FACT}")
+    assert result["answered"] is True
+    assert result["answer_md"] == answer_mod.NOT_FULLY_ANSWERED + FACT
+    assert result["supported_share"] == 1.0
+    assert result["unknowns"] == ["Not answered: The data does not compare the two."]
+
+
+def test_a_later_gap_leaves_the_answer_as_it_is(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _check(monkeypatch, f"{FACT}\n\nThe data does not show a date.")
+    assert result["answer_md"] == FACT
+
+
+def test_a_sentence_goes_with_the_one_it_points_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    draft = f"{FACT} The robot signs it. [1] That describes a habit. [1]\n\nIt follows delivery. [1]"
+    result = _check(monkeypatch, draft)
+    assert result["answer_md"] == f"{FACT}\n\nIt follows delivery. [1]"
+
+
+def test_a_failed_follow_up_is_still_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    draft = f"{FACT}\n\nThe robot signs it. [1] It is a robot. [1]"
+    result = _check(monkeypatch, draft)
+    assert result["answered"] is False
+    assert len(result["unknowns"]) == 2
+
+
+BILLS = "Coldlion bills customers only after proof of delivery arrives."
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "quote", "dropped"),
+    [
+        (
+            "Coldlion charges clients solely once delivery confirmation is received. [1]",
+            "Coldlion invoices clients solely once delivery confirmation is received. [1]",
+            BILLS,
+            {1},
+        ),
+        # The same words the other way round are another fact.
+        (
+            "The buyer pays the factory for each sample. [1]",
+            "The factory pays the buyer for each sample. [1]",
+            BILLS,
+            set(),
+        ),
+        (
+            "The factory is paid by the buyer for each sample. [1]",
+            "The factory has paid the buyer for each sample. [1]",
+            BILLS,
+            set(),
+        ),
+        # Two facts of one quote, told alike: neither goes.
+        (
+            "The buyer approves sample photos first. [1]",
+            "The licensor approves sample photos first. [1]",
+            "The buyer and the licensor approve sample photos first.",
+            set(),
+        ),
+        (
+            "Disney allows five days for approval. [1]",
+            "Marvel allows five days for approval. [1]",
+            "Five days for approval, for any of them.",
+            set(),
+        ),
+        (
+            "The factory ships samples to the buyer. [1]",
+            "The factory never ships samples to the buyer. [1]",
+            BILLS,
+            set(),
+        ),
+        (
+            "Approval takes 5 days for the licensor. [1]",
+            "Approval takes 7 days for the licensor. [1]",
+            BILLS,
+            set(),
+        ),
+        # Two sources saying the same are both shown.
+        ("Coldlion bills after delivery. [1]", "Coldlion bills after delivery. [2]", BILLS, set()),
+        (
+            "1. **Billing.** Coldlion bills after delivery. [1]",
+            "2. **Rule.** Coldlion bills after delivery. [1]",
+            BILLS,
+            set(),
+        ),
+    ],
+)
+def test_only_a_true_repeat_is_dropped(
+    first: str, second: str, quote: str, dropped: set[int]
+) -> None:
+    texts = {0: first, 1: second}
+    quotes = {0: [quote], 1: [quote]}
+    assert answer_mod._repeats(texts, quotes, {1}) == dropped
+    assert answer_mod._repeats(texts, quotes, set()) == set()
+
+
+def test_a_refused_second_rewrite_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    monkeypatch.setattr(answer_mod, "_support_verdict", lambda *_: ("not", 1))
+    monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_: ("The terms are set. [1]", 1))
+    answer_mod._check_and_rewrite(
+        [(0, "The robot sets the terms unless the buyer objects. [1]", [QUOTE])],
+        {0: [QUOTE]}, set(), set(), (), (),
+        SimpleNamespace(),  # type: ignore[arg-type]
+        passages={0: ([QUOTE], [QUOTE])},
+    )
+    assert "guard=condition attempt=2" in caplog.text
+
+
+def test_a_rewrite_about_its_evidence_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        answer_mod,
+        "_support_verdict",
+        lambda sentence, *_: ("not" if "robot" in sentence else "supported", 1),
+    )
+    for rewrite, used in (
+        ("The cited question seeks confirmation of the terms. [1]", False),
+        ("The terms need confirmation. [1]", True),
+    ):
+        monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_, r=rewrite: (r, 1))
+        _verdicts, adopted, *_rest = answer_mod._check_and_rewrite(
+            [(0, "The robot sets the terms. [1]", [QUOTE])], {0: [QUOTE]}, set(), set(), (), (),
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+        assert bool(adopted) is used
+
+
+def test_a_finding_copied_without_its_tail_still_counts() -> None:
+    whole = "2. Design and artwork is done by QC staff and the buyer. PLM records cover it: source x"
+    head = whole.split(" PLM")[0]
+    assert answer_mod._shown_finding(head, [whole, "other"]) == whole
+    assert answer_mod._shown_finding(whole, [whole]) == whole
+    assert answer_mod._shown_finding("QC staff", [whole]) == ""
+    assert answer_mod._shown_finding("2. Design and artwork is done by the factory alone", [whole]) == ""
+    assert answer_mod._shown_finding(head, [whole, whole + " y"]) == ""
+    assert answer_mod._shown_finding("  ", ["  "]) == ""
+
+
+@pytest.mark.parametrize("head", ["- **1. Idea → Design:**", "**Step 1. Idea:**", "* **2) Idea:**"])
+def test_a_numbered_heading_in_a_bullet_stays_whole(
+    monkeypatch: pytest.MonkeyPatch, head: str
+) -> None:
+    draft = f"{head} {FACT}\n{head} The invoice follows the delivery. [1]"
+    result = _check(monkeypatch, draft)
+    assert result["answer_md"] == draft
+    assert result["unknowns"] == []
+
+
+def test_a_stray_stop_takes_no_sentence_with_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _check(monkeypatch, f"{FACT}. It sends invoices. [1]")
+    assert result["answer_md"] == f"{FACT} It sends invoices. [1]"
+    # After a sentence that was left out, the one pointing at it still goes.
+    result = _check(monkeypatch, f"{FACT}\n\nThe robot signs it. [1]. It sends invoices. [1]")
+    assert result["answer_md"] == FACT
+
+
+@pytest.mark.parametrize("draft", [f"{FACT}.", f"{FACT}.\n\nThe robot signs it. [1]"])
+def test_no_stop_is_left_alone(monkeypatch: pytest.MonkeyPatch, draft: str) -> None:
+    assert _check(monkeypatch, draft)["answer_md"] == FACT
+
+
+@pytest.mark.parametrize(
+    ("original", "rewritten", "fitted"),
+    [
+        ("- Billing is per line. [1]", "Lines are billed apart. [1]", "- Lines are billed apart. [1]"),
+        ("- Shipping deadline. [1]", "Ship by May 15. [1]", "- Ship by May 15. [1]"),
+        ("3. Billing. [1]", "3. Lines are billed. [1]", "3. Lines are billed. [1]"),
+        ("3. Billing. [1]", "1. Lines are billed. [1]", "3. Lines are billed. [1]"),
+        ("Billing. [1]", "Lines are billed. [1]", "Lines are billed. [1]"),
+        ("Orders ship; [1]", "It bills when an order ships; [1].", "It bills when an order ships. [1]"),
+        ("**Rule:** Billing. [1]", "Rule:** Lines are billed. [1]", "Rule: Lines are billed. [1]"),
+    ],
+)
+def test_a_rewrite_keeps_its_place(original: str, rewritten: str, fitted: str) -> None:
+    assert answer_mod._fit_rewrite(original, rewritten) == fitted
