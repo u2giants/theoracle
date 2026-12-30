@@ -434,6 +434,21 @@ class _ContentHashIndex:
     disagreements: Mapping[str, Iterable[str]] = dataclasses.field(default_factory=dict)
 
 
+# One row per relation with a resolved end. #1920: mention is the largest table;
+# read it once, not once for each end of a relation.
+_CONTENT_HASH_RELATIONS = (
+    "SELECT r.id::text, r.updated_at::text, "
+    "max(m.entity_id::text) FILTER (WHERE e.is_from), "
+    "max(m.entity_id::text) FILTER (WHERE NOT e.is_from) "
+    "FROM cmap.relation r "
+    "CROSS JOIN LATERAL (VALUES (r.from_mention_id, true), (r.to_mention_id, false)) "
+    "AS e(mention_id, is_from) "
+    "JOIN cmap.mention m ON m.id = e.mention_id "
+    "WHERE m.entity_id IS NOT NULL "
+    "GROUP BY r.id"
+)
+
+
 def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
     """Load entity/relation timestamps and function links in three bulk queries."""
     with bulk_read(conn):
@@ -447,13 +462,7 @@ def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
         # A server-side cursor: a million rows are not held twice.
         with conn.cursor(name="content_hash_relations") as cursor:
             cursor.itersize = 10_000
-            cursor.execute(
-                "SELECT r.id::text, r.updated_at::text, fm.entity_id::text, tm.entity_id::text "
-                "FROM cmap.relation r "
-                "LEFT JOIN cmap.mention fm ON fm.id = r.from_mention_id AND fm.entity_id IS NOT NULL "
-                "LEFT JOIN cmap.mention tm ON tm.id = r.to_mention_id AND tm.entity_id IS NOT NULL "
-                "WHERE fm.entity_id IS NOT NULL OR tm.entity_id IS NOT NULL"
-            )
+            cursor.execute(_CONTENT_HASH_RELATIONS)
             for rid, rstamp, feid, teid in cursor:
                 entry = (
                     str(rid),
@@ -3420,6 +3429,9 @@ def _wait_for_held(conn: psycopg.Connection, row_ids: list[str]) -> None:
         row = conn.execute(
             "SELECT count(*) FROM cmap.held_report "
             "WHERE community_id = ANY(%s::uuid[]) "
+            # Waiting for a conversation not rebuilt yet: no run can answer it.
+            "AND NOT EXISTS (SELECT 1 FROM unnest(removed) r "
+            "WHERE replaced->>r::text = r::text) "
             "AND EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'check_held_reports' "
             "AND (state = 'running' OR (state = 'queued' AND run_after <= now() AND %s))) "
             "AND NOT COALESCE((SELECT draining FROM cmap.worker_setting WHERE id), false)",
@@ -3432,6 +3444,32 @@ def _wait_for_held(conn: psycopg.Connection, row_ids: list[str]) -> None:
         time.sleep(HELD_POLL_SECONDS)
     if waited:
         logger.info("communities: waited %.0f s for held reports, %d left", waited, row[0])
+
+
+def _keep_returning_topics(
+    conn: psycopg.Connection, graph_version: int, row_ids: list[str]
+) -> set[str]:
+    """Move topics held for a check, or back from it, to this version (#1921).
+
+    The build read them while blank, so it kept none of them. Moved back or
+    blanked at the end, their checked text is lost or never read. Text resting
+    on a source now gone, or closed and not asked about, does not count.
+    """
+    return {
+        str(row[0])
+        for row in conn.execute(
+            "UPDATE cmap.community c SET graph_version = %s "
+            "WHERE c.id = ANY(%s::uuid[]) AND ("
+            "EXISTS (SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id) "
+            "OR (c.report_md IS NOT NULL AND c.source_ids IS NOT NULL AND NOT EXISTS ("
+            "SELECT 1 FROM unnest(c.source_ids) x "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = x "
+            "AND s.retracted_at IS NULL AND (s.visibility_scope = 'workspace' "
+            "OR x = ANY(COALESCE(c.cleared_ids, '{}'))))))) "
+            "RETURNING c.id::text",
+            (graph_version, row_ids),
+        ).fetchall()
+    }
 
 
 def run_communities(  # noqa: C901 - over the limit before the check existed
@@ -4613,6 +4651,21 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             break
         stats["reports"] += 1
 
+        returning = _keep_returning_topics(
+            conn,
+            graph_version,
+            [
+                cluster["row_id"]
+                for cluster in clusters
+                if cluster["row_id"]
+                and not cluster["kept"]
+                and (cluster["selected"] or cluster["reuse"])
+            ],
+        )
+        for cluster in clusters:
+            if cluster["row_id"] in returning:
+                cluster["kept"] = True
+
         # Wire the tree: level 0 under its function report (unassigned
         # clusters straight under the company), functions under the company.
         for function_id, parent_row in level1_rows.items():
@@ -4662,7 +4715,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             stats["communities_pruned"] = prune_old_versions(
                 conn, graph_version, selected
             )
-            commit_report([])
+        commit_report([])
         if not stats.get("l0_deferred"):
             conn.execute("DELETE FROM cmap.community_clustering")
             conn.commit()

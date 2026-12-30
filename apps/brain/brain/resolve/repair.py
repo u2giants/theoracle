@@ -415,7 +415,8 @@ def count_repairs(after: str = "") -> dict[str, Any]:
             "by_type": dict(Counter(g["type"] for g in groups)),
             "kept_apart": dict(skipped),
             "doubtful": len(doubtful),
-            "sample": groups[:SAMPLE],
+            # Both repair steps need every group, including moves via a duplicate.
+            "sample": groups,
             "doubtful_sample": doubtful[:SAMPLE],
         },
         "first_name": {
@@ -433,10 +434,10 @@ def count_repairs(after: str = "") -> dict[str, Any]:
                             "mentions": count,
                             "example_mention": m["example"][person],
                         }
-                        for person, count in m["to"].most_common(20)
+                        for person, count in m["to"].most_common()
                     ],
                 }
-                for m in moves[:SAMPLE]
+                for m in moves
             ],
         },
     }

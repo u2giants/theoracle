@@ -177,20 +177,25 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
     return bool(captured)
 
 
+LINKS = re.compile(r'https?://[^\s<>"]+', re.I)
+# What a removed password may stand for: one run of characters, never a link.
+_ONE_RUN = r"(?:(?!<link>)\S){4,200}?"
+
+
 def same_text(a: str | None, b: str | None) -> bool:
     """True when two copies read the same, whatever address each link leads to.
 
-    Bulk senders give every recipient their own tracking address for one link
-    (#2271). A link that only one copy has is still a difference. A password
-    already removed from one copy is not; one run of characters may stand for it.
+    Only for copies of one email in several mailboxes. Bulk senders give every
+    recipient their own tracking address for one link, sometimes on another host
+    (#2271, measured), and holding those hid ordinary emails: do not compare the
+    addresses again (#2395). A link that only one copy has is still a difference.
+    A password already removed from one copy is not; one run of characters may
+    stand for it, but never a link (#2875).
     """
-    first, second = (
-        " ".join(re.sub(r"https?://[^\s<>\"]+", "<link>", text or "", flags=re.I).split())
-        for text in (a, b)
-    )
+    first, second = (" ".join(LINKS.sub("<link>", text or "").split()) for text in (a, b))
     return first == second or any(
         PASSWORD_REMOVED in cut
-        and re.fullmatch(r"\S{4,200}?".join(map(re.escape, cut.split(PASSWORD_REMOVED))), whole)
+        and re.fullmatch(_ONE_RUN.join(map(re.escape, cut.split(PASSWORD_REMOVED))), whole)
         for cut, whole in ((first, second), (second, first))
     )
 
@@ -374,8 +379,28 @@ def remove_occurrence(
     live = usable_copies(conn, item_id)
     if live and reason == "folder_removal":
         return "copy_removed"
+    # #1921: a message found in Junk or Deleted Items takes its conversation off
+    # before a version without it exists, so the reports wait for that version.
+    # Lost access and erasure never wait.
+    junked = reason == "folder_removal" and evidence.get("folder") == "junk_or_deleted"
+    shared: frozenset[str] = frozenset()
+    held_versions: frozenset[str] = frozenset()
+    if not live:
+        versions = _thread_versions(conn, item_id)
+        if junked:
+            shared = _shared_files(conn, item_id, [sid for sid, _ in versions])
+            from brain.intake.private_reports import hold_removed  # noqa: PLC0415
+
+            held_versions = frozenset(sid for sid, stands in versions if stands)
+            hold_removed(conn, sorted(held_versions))
+        else:
+            _forget_waiting(conn, [sid for sid, _ in versions])
     _invalidate_item_sources(
-        conn, item_id, explicit_revocation=(reason != "folder_removal")
+        conn,
+        item_id,
+        explicit_revocation=(reason != "folder_removal"),
+        keep_held=held_versions,
+        spare=shared,
     )
     if live and reason != "mandatory_erasure":
         return "copy_removed"
@@ -403,6 +428,8 @@ def _withdraw(
     ).fetchone()
     if row is None:
         return
+    if reason in {"mandatory_erasure", "permission_loss"}:
+        _forget_waiting(conn, [sid for sid, _ in _thread_versions(conn, item_id)])
     if reason == "mandatory_erasure":
         conn.execute(
             "UPDATE cmap.mail_occurrence SET removed_at = COALESCE(removed_at, now()), "
@@ -415,6 +442,54 @@ def _withdraw(
         waiting = [item_id]
         while waiting:
             waiting += _erase_identical(conn, waiting.pop(), origin, evidence)
+
+
+def _thread_versions(conn: Any, item_id: str) -> list[tuple[str, bool]]:
+    """Every stored version of the message's conversation, and whether it still stands."""
+    key = conn.execute(
+        "SELECT thread_key FROM cmap.intake_item WHERE id = %s", (item_id,)
+    ).fetchone()[0]
+    return conn.execute(
+        "SELECT id::text, retracted_at IS NULL FROM cmap.source WHERE id = ANY(%s::uuid[])",
+        (thread_source_ids(conn, ORIGIN, key),),
+    ).fetchall()
+
+
+def _shared_files(conn: Any, item_id: str, versions: list[str]) -> frozenset[str]:
+    """The message's files that another live message still carries (#1921).
+
+    Deleting one email takes nothing from them, so reports resting on them stand.
+    Live means strictly: not withdrawn, restricted or held as secret, for mail a
+    usable copy, and a conversation other than this one, standing and open to the
+    company. ``versions`` are this conversation's sources.
+    """
+    rows = conn.execute(
+        "SELECT DISTINCT mine.source_id::text FROM cmap.intake_item i "
+        "JOIN cmap.source_parent_link mine ON mine.parent_type = 'message' "
+        "AND mine.origin = i.origin AND mine.parent_id = i.external_id "
+        "JOIN cmap.source s ON s.id = mine.source_id AND s.retracted_at IS NULL "
+        "AND s.visibility_scope = 'workspace' AND NOT s.id = ANY(%(versions)s::uuid[]) "
+        "WHERE i.id = %(item)s AND EXISTS (SELECT 1 FROM cmap.source_parent_link l "
+        "JOIN cmap.intake_item j ON j.origin = l.origin AND j.external_id = l.parent_id "
+        "AND j.retracted_at IS NULL AND NOT j.restricted_review "
+        "AND j.drop_reason IS DISTINCT FROM 'secret' "
+        "JOIN cmap.intake_thread t ON t.origin = j.origin AND t.thread_key = j.thread_key "
+        "JOIN cmap.source ts ON ts.id = t.source_id AND ts.retracted_at IS NULL "
+        "AND ts.visibility_scope = 'workspace' AND NOT ts.id = ANY(%(versions)s::uuid[]) "
+        "WHERE l.source_id = s.id AND l.parent_type = 'message' AND l.retracted_at IS NULL "
+        "AND (j.origin, j.thread_key) IS DISTINCT FROM (i.origin, i.thread_key) "
+        "AND (j.origin <> 'email' OR EXISTS (SELECT 1 FROM cmap.mail_occurrence o "
+        "LEFT JOIN cmap.mailbox_freshness f ON f.tenant_id = o.tenant_id "
+        "AND f.mailbox = o.mailbox WHERE o.intake_item_id = j.id AND o.removed_at IS NULL "
+        "AND COALESCE(f.state, 'fresh') <> 'denied')))",
+        {"item": item_id, "versions": versions},
+    ).fetchall()
+    return frozenset(r[0] for r in rows)
+
+
+def _forget_waiting(conn: Any, source_ids: list[str]) -> None:
+    """A report waiting on a deleted message does not outlive losing access or erasure."""
+    conn.execute("DELETE FROM cmap.held_report WHERE removed && %s::uuid[]", (source_ids,))
 
 
 def _erase_identical(
@@ -558,8 +633,12 @@ def invalidate_reports(
     map_eligible: bool = True,
     force_global: bool = False,
     clear_legacy_communities: bool = False,
+    keep_held: frozenset[str] = frozenset(),
 ) -> None:
-    """Invalidate shared reports globally or only where source lineage overlaps."""
+    """Invalidate shared reports globally or only where source lineage overlaps.
+
+    ``keep_held`` exempts only conversation versions awaiting a rebuild.
+    """
     if source_ids is None or force_global:
         advance_rights_version(conn, map_change=True, global_change=True)
         _clear_reports(conn, "")
@@ -573,11 +652,13 @@ def invalidate_reports(
 
     scoped_ids = sorted({str(sid) for sid in source_ids if sid})
     # A report waiting on the private-line check does not come back past this.
-    conn.execute(
-        "DELETE FROM cmap.held_report "
-        "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
-        (scoped_ids, scoped_ids),
-    )
+    withdrawn = [sid for sid in scoped_ids if sid not in keep_held]
+    if withdrawn:
+        conn.execute(
+            "DELETE FROM cmap.held_report "
+            "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
+            (withdrawn, withdrawn),
+        )
     advance_rights_version(
         conn, map_change=bool(map_eligible and scoped_ids), global_change=False
     )
@@ -655,10 +736,15 @@ def _item_sources(conn: Any, item_ids: Sequence[str]) -> list[tuple[str, bool, b
 
 
 def invalidate_items_sources(
-    conn: Any, item_ids: Sequence[str], *, explicit_revocation: bool = False
+    conn: Any,
+    item_ids: Sequence[str],
+    *,
+    explicit_revocation: bool = False,
+    keep_held: frozenset[str] = frozenset(),
+    spare: frozenset[str] = frozenset(),
 ) -> bool:
     rows = _item_sources(conn, item_ids)
-    live_rows = [(sid, is_map) for sid, is_map, is_live in rows if is_live]
+    live_rows = [(sid, is_map) for sid, is_map, is_live in rows if is_live and sid not in spare]
     if not live_rows and not explicit_revocation:
         return False
     live_all_ids = sorted({sid for sid, _ in live_rows})
@@ -669,6 +755,7 @@ def invalidate_items_sources(
         map_eligible=bool(live_map_ids),
         force_global=False,
         clear_legacy_communities=explicit_revocation,
+        keep_held=keep_held,
     )
     if live_all_ids:
         conn.execute(
@@ -681,10 +768,19 @@ def invalidate_items_sources(
 
 
 def _invalidate_item_sources(
-    conn: Any, item_id: str, *, explicit_revocation: bool = False
+    conn: Any,
+    item_id: str,
+    *,
+    explicit_revocation: bool = False,
+    keep_held: frozenset[str] = frozenset(),
+    spare: frozenset[str] = frozenset(),
 ) -> bool:
     return invalidate_items_sources(
-        conn, [item_id], explicit_revocation=explicit_revocation
+        conn,
+        [item_id],
+        explicit_revocation=explicit_revocation,
+        keep_held=keep_held,
+        spare=spare,
     )
 
 

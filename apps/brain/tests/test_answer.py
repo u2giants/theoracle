@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -1461,6 +1462,70 @@ def test_entity_signatures_find_what_the_index_walk_finds(
     finally:
         db.execute(state + "NULL")
         db.commit()
+
+
+def test_graph_step_scores_the_signature_pool_exactly(
+    answer_env: None, db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: choosing by signature first keeps the same nodes and links, and
+    reads the stored vectors of the chosen ones only."""
+    noise = random.Random(1920)
+    question = [noise.gauss(0, 1) for _ in range(_dims())]
+
+    def near(spread: float) -> str:
+        return vector_literal([v + spread * noise.gauss(0, 1) for v in question])
+
+    ids = [
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, embedding) "
+            "VALUES ('Step', %s, %s::vector) RETURNING id::text",
+            (f"pool {n}", near(0.3 + n * 0.2)),
+        ).fetchone()[0]
+        for n in range(40)
+    ]
+    bare = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Step', 'pool bare') RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    seed, others = ids[-1], [*ids[:-1], bare]
+    graph = answer_mod.connect_graph(get_settings())
+    graph.query("CREATE (:Entity {id: $id, type: 'Step', name: 'seed'})", {"id": seed})
+    for other in others:
+        graph.query(
+            "MATCH (a:Entity {id: $a}) "
+            "CREATE (a)-[:PRECEDES]->(:Entity {id: $b, type: 'Step', name: $b})",
+            {"a": seed, "b": other},
+        )
+    seeds = [{"id": seed, "type": "Step", "name": "seed", "description": ""}]
+    monkeypatch.setattr(answer_mod, "GRAPH_NODE_CAP", 5)
+    chosen: list[list[str]] = []
+    pick = answer_mod._nearest_by_signature
+
+    def spy(*args: Any) -> list[str]:
+        chosen.append(pick(*args))
+        return chosen[-1]
+
+    monkeypatch.setattr(answer_mod, "_nearest_by_signature", spy)
+    state = "UPDATE cmap.entity_signature_backfill SET done_at = "
+    try:
+        db.execute(state + "NULL")
+        db.commit()
+        exact = answer_mod._graph_context(seeds, get_settings(), question)
+        assert not chosen
+        db.execute(state + "now()")
+        db.commit()
+        monkeypatch.setattr(answer_mod, "GRAPH_EXACT_POOL", 15)
+        assert answer_mod._graph_context(seeds, get_settings(), question) == exact
+        assert len(chosen[0]) == 15
+        assert len(exact[0]) == 5
+    finally:
+        db.execute(state + "NULL")
+        db.commit()
+        graph.query(
+            "MATCH (a:Entity) WHERE a.id IN $ids DETACH DELETE a",
+            {"ids": [seed, *others]},
+        )
 
 
 def test_followup_inherits_function(
