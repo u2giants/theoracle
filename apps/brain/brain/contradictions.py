@@ -53,6 +53,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
+from brain.questions import pause_job_thread
 from brain.relation_lookup import relation_ids_touching
 from brain.resolve.waiting import SOURCE_SHARED, names_are_due
 from brain.seats import stage_model
@@ -304,6 +305,9 @@ def _load_relations(conn: Any, scan: ScanFile, source_id: str | None = None) -> 
     def read(where: str, *params: Any) -> list[dict[str, Any]]:
         rows = _relations(conn, where, params)
         scan.add(rows)
+        # A question in flight comes before the next read; nothing is held
+        # open here (#1920).
+        pause_job_thread()
         return rows
 
     scan.add_people(
