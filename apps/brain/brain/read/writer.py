@@ -95,6 +95,18 @@ def certain_locator(
     }
 
 
+def earlier_passages(conn: Any, chunk_ids: Sequence[str]) -> dict[str, list[str]]:
+    """Per passage, the texts before it that belong to the same long message."""
+    rows = conn.execute(
+        "SELECT c.id::text, array_agg(p.text ORDER BY p.ordinal) FROM cmap.chunk c "
+        "JOIN cmap.chunk p ON p.source_id = c.source_id AND p.ordinal < c.ordinal "
+        "AND p.ordinal >= c.ordinal - %s AND p.locator->>'turn' = c.locator->>'turn' "
+        "WHERE c.id = ANY(%s::uuid[]) GROUP BY c.id",
+        (MAX_BEFORE + 1, list(chunk_ids)),
+    ).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
 def certain_locators(passages: Sequence[tuple[Any, str]]) -> list[Any]:
     """``certain_locator`` for every whole passage of one source, given in order."""
     out: list[Any] = []
