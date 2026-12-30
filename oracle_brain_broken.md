@@ -81,6 +81,16 @@ Reports are written about groups of things that a formula puts together, and the
 
 A report also cannot say what it rests on. Its source list holds everything its writer was shown, including summaries that rest on thousands of emails: a median of 8,364 sources for a topic report and about 47,000 for a department. So when one private line is cut from one email, 119 to 201 reports are taken off view and read again. One cut that removed no old line still held 119 reports. (Chat "Fix Oracle blank reports (#1921)", measured December 29 and 30, [#3085](https://github.com/u2giants/theoracle/issues/3085).)
 
+**13. It does not keep who said a thing, and when. The design and the counts are proven; how many comparisons came out wrong is not measured.**
+The original messages are stored with their sender and time. The reading step does not use them as its unit: it cuts a conversation into passages, and a passage records only the sender and time of its first message. The conversation as a whole gets one date, the day it began ([ingest.py](apps/brain/brain/intake/ingest.py), `day=started`). Every statement found in it inherits that day.
+
+- In a sample of 467 email and ClickUp conversations, 34% ran longer than a week, and those held 71% of the messages. An answer given in week six counts as said in week one.
+- The step that compares statements calls a pair "changed over time" as soon as these two days differ, without weighing the words (only a rule against a practice is excepted; `_changed_over_time` in [contradictions.py](apps/brain/brain/contradictions.py)). So the 97% in problem 6 is mostly this rule at work, not something Oracle noticed. The order of the two statements can also be wrong.
+- Answers prefer recent sources by the same day, so a long conversation that is still active counts as old.
+- Emails repeat older emails, and some carry a log of dated notes for months. Before the repair, 54% of 237 traced decisions were dated more than a day too late, and 35% of 365 quotes had the wrong name stored with their passage ([#2764](https://github.com/u2giants/theoracle/issues/2764)).
+
+The repairs so far work out the sender and time afterwards, for decisions only, or hide a name that may be wrong. Without a true order of who said what, Oracle cannot see how long something waited or on whom. (Chat "Task 1: right speaker on decisions (#2764, #2042)", December 30.)
+
 ### C. How it learns, and how we build it
 
 **10. Nobody measures whether it is right, and it hardly learns. Proven.**
@@ -103,10 +113,31 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
-**13. It recognizes people by spelling, though it holds their exact address. Proven.**
+### D. How it runs
+
+**13. The heavy upkeep and the live answers share one machine, and upkeep starts from the whole pile. The set-up is proven; that it is why searches are lost is my reading.**
+Questions and all background work run in one program on one server, against one database with 2 GB of memory of its own for about 121 GB of data (December 26). The background work does not start from what changed: each report build reads all links and mentions again to see which reports to keep (about 17 GB a build, 9.5 GB after the change of December 30), and name matching loads 535,000 name fingerprints. On December 30, with both running, the program went from 1 GB of memory after a restart to 12 GB within 20 minutes ([#2901](https://github.com/u2giants/theoracle/issues/2901)).
+
+Search then does its work at question time: who may see a passage, whether it was withdrawn and whether a newer version replaced it are checked match by match. Its cost therefore depends on how much matches and on what is still in memory. One exact word lookup took 0.1 to 0.4 seconds with the data in memory, on words with up to about 20,000 matching passages. Read for the first time it took 0.3 seconds at 1,244 matches, 9.6 at 20,292 and over 30 at 96,548, against a limit of 8. The four searches lost in one run on December 30 were all this lookup running out of time ([#1920](https://github.com/u2giants/theoracle/issues/1920)).
+
+So the slow answers in section 3 have a second cause besides the size of the pile. Making background work pause or take smaller steps, as #1920 did, can move the collision but not remove it (my reading; the last of those changes is not measured yet). (Chat for #1920, December 30.)
+
+**14. A spreadsheet is read as if it were a letter. The counts are proven; the effect is my reading.**
+A sheet of orders is data: its meaning is in the columns, the totals and the change since last week. Oracle turns it into text, cuts it into passages and asks of each which names are in it, as it does with an email. It keeps no table it can add up: the reader that could turn rows into records exists, but no sheet has ever been set up for it.
+
+- 84 large workbooks hold 355,686 passages, about a quarter of all stored text, and roughly 2.6 million of the 11.3 million times a name was seen (estimate).
+- 241 saved answers rest on 962 facts. None comes from these files.
+- One weekly report gave 848 "decisions" with only 13 different titles: rows of a list, taken for choices somebody made.
+
+The repairs so far (read a sample of the rows, store equal rows once) make this cheaper. They do not make Oracle understand a sheet. (Chat "Task 4: files in emails and Teams", December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
+
+**15. What Oracle learns about reading does not reach what it has already read. Proven for one spreadsheet; that it holds for reading in general is my reading.**
+A better rule applies from the next file on. Each stored reading does note which instructions produced it, but the old names go only when the same file is read again, and somebody has to start that. Since December 24 a model reads only a sample of a long sheet. One order export was read the day before: today's rule skips 9,197 of its 9,217 passages, yet 120,777 old name sightings from those passages are still in the map. No relation, decision or finding rests on them. So the map is a mix of every rule Oracle ever had, and new reading instructions (#3070) would improve only what comes in later, unless the old reading is dealt with too. (Chat "Task 4: files in emails and Teams", counted December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
+
+**16. It recognizes people by spelling, though it holds their exact address. Proven.**
 Most mail says exactly who somebody is: one address, one person. Oracle keeps that list: 4,564 people and mailboxes by address, with whom they write to. Only 9 of them lead to a person in the map. The step that decides whether two names are the same ([resolve.py](apps/brain/brain/resolve/resolve.py)) never looks at the list. It compares spelling, then asks an AI. It even stores addresses as one more spelling, without the "@". Five people checked by hand on December 30 stand in the map twice, and each time both entries hold the same address. A better matching model does not cure this: the exact answer is already there and is not used. *(Task 7: double names and misplaced first names, December 30, 2026)*
 
-**14. It decides once, at first sight, for the whole company, and does not look again. Proven.**
+**17. It decides once, at first sight, for the whole company, and does not look again. Proven.**
 The first decision about a spelling becomes the rule for every later message ([resolve.py](apps/brain/brain/resolve/resolve.py), rules 1 and 2). A bare first name went to the first person found with it, and then followed that person everywhere, also in a message that names someone else with that first name in full. The count of December 26 found 183 such first names with 98,949 mentions in the wrong place, and 101 things that stand in the map twice. What Oracle learns later changes nothing by itself: the count ([repair.py](apps/brain/brain/resolve/repair.py)) and the repair are started by hand, a few names at a time. So the map does not get more right as it reads more; an early mistake grows with it. *(Task 7, December 30, 2026)*
 
 ## 3. Known faults that are only symptoms
@@ -122,7 +153,8 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | About two thirds of the private-talk checks on December 29 (8,400 of 12,562) read text already marked private, to see whether a report still tells it | 9 |
 | 57% of the text in the message checks that could be rebuilt had been read before | 3 |
 | The search for contradictions never ends | 6 |
-| Double names, wrong first names, wrong joins | 1, 3, 13, 14 |
+| Decisions dated weeks late, or stored under the name of another person ([#2764](https://github.com/u2giants/theoracle/issues/2764)) | 13 |
+| Double names, wrong first names, wrong joins | 1, 3, 16, 17 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
 | Which AI model matches names (Q215) | 1, 2: many of these names should not exist |
