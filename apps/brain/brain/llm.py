@@ -944,6 +944,13 @@ NEW_MESSAGE_KINDS = (
     "read_source", "classify_extract", "relations", "intake_ingest", "meeting_sweep",
     "cut_private_messages", "check_held_reports",
 )
+# The old work that asks Muse. It leaves the last dollars of the daily Muse stop to new
+# messages: name matching alone took all of them on 2026-12-26 (#520). The rest of the old
+# work asks other models, so it goes on.
+MUSE_OLD_WORK_KINDS = (
+    "decisions", "resolve", "contradictions", "count_private_descriptions",
+    "check_private_messages",
+)
 KEY_LEFT_SECONDS = 60.0
 _key_left_lock = threading.Lock()
 _key_left: tuple[float, float | None] | None = None  # (read at, dollars)
@@ -991,7 +998,7 @@ def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], dateti
     if decisions_wait_for_midnight(settings):
         new_york = ZoneInfo("America/New_York")
         tomorrow = datetime.now(new_york).date() + timedelta(days=1)
-        return ("decisions",), datetime.combine(tomorrow, datetime.min.time(), new_york)
+        return MUSE_OLD_WORK_KINDS, datetime.combine(tomorrow, datetime.min.time(), new_york)
     return (), None
 
 

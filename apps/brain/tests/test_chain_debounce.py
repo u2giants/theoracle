@@ -413,3 +413,35 @@ def test_a_step_that_waited_a_day_does_not_wait_for_linking(db: Any) -> None:
     )
     db.commit()
     assert not any(run_ensure_chain().values())
+
+
+def test_process_backlog_resumes_after_daily_cap_without_linking(db: Any) -> None:
+    """#2457: no resolve job arrives to restart the remaining documents."""
+    from brain.chain import run_ensure_chain
+
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload, started_at, finished_at) "
+        "VALUES ('process_pass', 'done', %s::jsonb, now(), now())",
+        (json.dumps({"runs_per_day": 1, "stats": {"sources": 100, "left": 3, "failed": 0}}),),
+    )
+    db.commit()
+    assert run_ensure_chain()["process_pass"] == 0
+
+    db.execute(
+        "UPDATE cmap.job SET created_at = now() - interval '25 hours' "
+        "WHERE kind = 'process_pass'"
+    )
+    db.commit()
+    assert run_ensure_chain()["process_pass"] == 1
+    assert run_ensure_chain()["process_pass"] == 0
+    assert db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'process_pass' AND state = 'queued'"
+    ).fetchall() == [({"runs_per_day": 1},)]
+
+    db.execute(
+        "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now(), "
+        "payload = %s::jsonb WHERE kind = 'process_pass' AND state = 'queued'",
+        (json.dumps({"stats": {"left": 0, "failed": 0}}),),
+    )
+    db.commit()
+    assert run_ensure_chain()["process_pass"] == 0

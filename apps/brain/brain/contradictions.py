@@ -23,7 +23,8 @@ each pair on the frontier seat (``prompts/contradiction_compare.md``, stage
   to an eligible evidence contributor in the relevant function.
 
 A PRECEDES cycle (entity-level, current relations only) is flagged as a
-``precedes_cycle`` contradiction without a model call. An interview answer
+``precedes_cycle`` contradiction without a model call; one of more than
+``MAX_CYCLE_STEPS`` steps is only counted in the job's stats. An interview answer
 that contradicts a document runs the same classifier immediately (the
 relations stage queues a scoped scan when the source is an interview answer).
 """
@@ -44,6 +45,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
+from brain.relation_lookup import relation_ids_touching
 from brain.resolve.waiting import SOURCE_OPEN, names_are_due
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -84,6 +86,9 @@ _CLASS_TO_KIND = {
 }
 
 # Kinds stored as open conflicts: shown, labelled in answers/reports, gap for F1.
+# On 2026-12-26 the live map had 147 loops of up to 3 steps and about 1,550 longer
+# ones. A longer loop is only counted, so it asks nobody a question.
+MAX_CYCLE_STEPS = 3
 CONFLICT_KINDS = (KIND_TRUE, KIND_POLICY_PRACTICE, KIND_CYCLE)
 
 CONFLICT_REL_TYPES = frozenset({"OWNS", "RESPONSIBLE_FOR", "PRECEDES", "APPROVES"})
@@ -727,6 +732,7 @@ def run_contradictions(
         "changed_over_time": 0,
         "same_or_refinement": 0,
         "cycles": 0,
+        "long_cycles": 0,
         "gaps": 0,
     }
     for rel_a, rel_b, group_kind in pending:
@@ -764,7 +770,9 @@ def run_contradictions(
             classification,
         )
 
-    cycles = precedes_cycles(relations)
+    found = precedes_cycles(relations)
+    cycles = [cycle for cycle in found if len(cycle["entities"]) <= MAX_CYCLE_STEPS]
+    stats["long_cycles"] = len(found) - len(cycles)
     with get_pool().connection() as conn:
         names = {
             str(row[0]): str(row[1])
@@ -1127,15 +1135,23 @@ def list_rows(
     return items
 
 
-def entity_contradictions(
-    conn: Any, entity_id: str, *, employee_id: str | None = None
-) -> list[dict[str, Any]]:
-    """Contradiction rows touching one entity that ``employee_id`` may read."""
+def _entity_contradictions_query(
+    entity_id: str, employee_id: str | None = None
+) -> tuple[str, list[Any]]:
+    """Index-friendly contradiction lookup for one entity (#2289)."""
+    rel_sql, rel_params = relation_ids_touching(entity_id)
     visible, visible_params = _both_sides_visible(employee_id)
-    rows = conn.execute(
+    sql = (
+        f"WITH touched AS MATERIALIZED ({rel_sql}), "
+        "ct_ids AS ("
+        "  SELECT ct.id FROM cmap.contradiction ct JOIN touched t ON t.id = ct.relation_a "
+        "  UNION "
+        "  SELECT ct.id FROM cmap.contradiction ct JOIN touched t ON t.id = ct.relation_b"
+        ") "
         "SELECT DISTINCT ct.id::text, ct.kind, ct.status, ct.summary, ct.resolution, "
         "sa.title, sb.title, sa.id::text, sb.id::text "
-        "FROM cmap.contradiction ct "
+        "FROM ct_ids "
+        "JOIN cmap.contradiction ct ON ct.id = ct_ids.id "
         "JOIN cmap.relation ra ON ra.id = ct.relation_a "
         "JOIN cmap.relation rb ON rb.id = ct.relation_b "
         "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
@@ -1145,14 +1161,17 @@ def entity_contradictions(
         "WHERE ct.status <> 'resolved' "
         "AND ct.kind NOT IN ('same', 'refinement') "
         f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) AND {visible} "
-        "AND EXISTS ("
-        "  SELECT 1 FROM cmap.relation r "
-        "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-        "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
-        "  AND m.entity_id = %s::uuid) "
-        "ORDER BY ct.kind, sa.title",
-        [*visible_params, entity_id],
-    ).fetchall()
+        "ORDER BY ct.kind, sa.title"
+    )
+    return sql, [*rel_params, *visible_params]
+
+
+def entity_contradictions(
+    conn: Any, entity_id: str, *, employee_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Contradiction rows touching one entity that ``employee_id`` may read."""
+    sql, params = _entity_contradictions_query(entity_id, employee_id)
+    rows = conn.execute(sql, params).fetchall()
     return [
         {
             "id": row[0],

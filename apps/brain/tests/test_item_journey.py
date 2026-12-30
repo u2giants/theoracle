@@ -198,6 +198,11 @@ def test_uncited_designflow_stage_records_are_added(monkeypatch):
     checked = []
 
     def execute(sql, params):
+        if "ANY(%s::uuid[])" in sql:
+            source_ids = params[0]
+            checked.extend(source_ids)
+            rows = [(sid, titles[sid]) for sid in source_ids if sid in titles]
+            return SimpleNamespace(fetchall=lambda: rows)
         assert "retracted_at IS NULL" in sql
         (source_id,) = params
         checked.append(source_id)

@@ -743,6 +743,7 @@ WITHOUT_RULE = {
         "_origin_passage_ids",  # ids only; the search on them applies the rule
         "_load_reports",  # which department reports exist; reports stay visible
         "_write_trace",  # keeps a record of an answer
+        "_name_only_sure_writers",  # only removes a name from a quote already shown
     },
     "api/colab.py": {"colab_status"},  # counts
     "api/decisions.py": {"distinct_decisions_sql"},  # the caller passes the rule

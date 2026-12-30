@@ -448,6 +448,10 @@ def test_describe_runs_once_per_count(
         "SELECT canonical_name, mention_count, source_count, embedding FROM cmap.entity"
     ).fetchone()
     assert row[:3] == ("Artwork Log", 3, 1)
+    # #1921: which sources the description was written from.
+    assert db.execute("SELECT description_sources::text[] FROM cmap.entity").fetchone()[
+        0
+    ] == [str(source)]
     refreshed = 0.001 * len("Artwork Log — Described.")
     assert float(str(row[3]).strip("[]").split(",")[0]) == pytest.approx(refreshed)
 
@@ -1616,6 +1620,9 @@ def test_a_common_name_is_described_from_a_bounded_number_of_shared_mentions(
     assert db.execute(
         "SELECT description, described_at_count, rewrite_sources FROM cmap.entity"
     ).fetchone() == ("Described.", 10, None)
+    assert db.execute("SELECT description_sources::text[] FROM cmap.entity").fetchone()[
+        0
+    ] == [str(shared)]
 
 
 def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
@@ -2383,3 +2390,266 @@ def test_passage_embeddings_are_cleared_in_slices(
         (sid,),
     ).fetchone() == (0, True)
 
+
+def test_shortlist_uses_binary_hnsw_without_ivfflat(db: Any) -> None:
+    """_shortlist uses entity_embedding_bq_hnsw_idx and ranks closest entities."""
+    near_vec = _unit("shortlist-near")
+    mid_vec = _at_cosine(near_vec, 0.85, "shortlist-mid")
+    far_vec = _at_cosine(near_vec, 0.25, "shortlist-far")
+    near_id = _admin_entity(db, "Product", "Near Item", near_vec)
+    mid_id = _admin_entity(db, "Product", "Mid Item", mid_vec)
+    _admin_entity(db, "Product", "Far Item", far_vec)
+    _admin_entity(db, "Process", "Wrong Type", near_vec)
+    source = _seed_text(db, "Near Item.", "shortlist-bq")
+    mention_id = _mention(db, source, "Product", "Near Item", near_vec)
+    mention = resolve_mod.Mention(
+        id=mention_id,
+        entity_type="Product",
+        surface_name="Near Item",
+        normalized_name="near item",
+        description=None,
+        quote="Near Item.",
+        source_title="shortlist-bq",
+        has_embedding=True,
+    )
+
+    class _RecordingConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.queries: list[tuple[str, Any]] = []
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            self.queries.append((sql, params))
+            return (
+                self._inner.execute(sql)
+                if params is None
+                else self._inner.execute(sql, params)
+            )
+
+    def _has_index(node: dict[str, Any], name: str) -> bool:
+        if node.get("Index Name") == name:
+            return True
+        return any(_has_index(child, name) for child in node.get("Plans", []))
+
+    from brain.db import run_sql
+    from brain.migrate import SQL_DIR
+
+    run_sql(SQL_DIR / "089_entity_embedding_binary_hnsw.sql")
+    db.execute("DROP INDEX IF EXISTS cmap.entity_embedding_ivfflat_idx")
+    db.commit()
+    try:
+        # Exercise both the cmap.entity fallback and the cmap.entity_vector path.
+        for use_entity_vector in (False, True):
+            if use_entity_vector:
+                db.execute(
+                    "UPDATE cmap.entity_vector_backfill SET done_at = now()"
+                )
+            else:
+                db.execute(
+                    "UPDATE cmap.entity_vector_backfill SET done_at = NULL"
+                )
+            rec = _RecordingConn(db)
+            rows = resolve_mod._shortlist(rec, mention, None)
+            ids = [str(row[0]) for row in rows]
+            assert ids[:2] == [near_id, mid_id]
+            assert all(str(row[1]) != "Wrong Type" for row in rows)
+            cand_query, cand_params = next(
+                (q, p) for q, p in rec.queries if "binary_quantize" in q
+            )
+            rerank_hit = any(
+                ("cmap.entity_vector" in q) == use_entity_vector
+                for q, _ in rec.queries
+                if "WITH near AS MATERIALIZED" in q
+            )
+            assert rerank_hit
+            db.execute("SET LOCAL enable_seqscan = off")
+            db.execute("SET LOCAL enable_sort = off")
+            plan = db.execute(
+                "EXPLAIN (FORMAT JSON) " + cand_query, cand_params
+            ).fetchone()[0][0]["Plan"]
+            assert _has_index(plan, "entity_embedding_bq_hnsw_idx")
+            assert not _has_index(plan, "entity_embedding_ivfflat_idx")
+            db.rollback()
+    finally:
+        db.rollback()
+
+
+@pytest.mark.parametrize(
+    ("entity_type", "surface", "short"),
+    [
+        ("Artifact", "1513", True),
+        ("Artifact", "#475", True),
+        ("Product", "13.8\"", True),
+        ("Product", "40\u2019", True),
+        ("Artifact", "($.42)", True),
+        ("Artifact", "10/8", True),
+        ("Artifact", "15133", False),
+        ("Artifact", "PO 1513", False),
+        ("Product", "7790 C", False),
+        ("Product", "K-107", False),
+        ("Product", "11x17", False),
+        ("Artifact", "", False),
+        ("Metric", "1513", False),
+        ("Customer", "1513", False),
+    ],
+)
+def test_what_counts_as_a_short_bare_number(
+    entity_type: str, surface: str, short: bool
+) -> None:
+    assert waiting.is_short_number(entity_type, surface) is short
+
+
+@pytest.mark.parametrize(
+    ("fact", "clear"),
+    [
+        ("PO 1513 is listed for Avery Gifts.", True),
+        ("Sales Order 7001 has PO Number 1513.", True),
+        ("P.O. #1513 shipped.", True),
+        ("Purchase order no. 1513 shipped.", True),
+        ("The row belongs to sales order 1513.", True),
+        ("Container size 1513 holds more.", True),
+        ("Invoice 1513 applies to Sales Order 200.", False),
+        ("Item 1513 is a frame.", False),
+        ("Pull request #1513 was merged.", False),
+        ("The frame is listed at store 1513.", False),
+        ("P.O. Box 1513 is the address.", False),
+        ("PO 15134 shipped.", False),
+        ("PO 1513.5 is no order.", False),
+        ("PO 1513-2 shipped.", False),
+        ("PO 1513/14 shipped.", False),
+        ("PO 1513 - shipped.", True),
+        ("The depot 1513 is closed.", False),
+        ("The subtotal is 1513.", False),
+    ],
+)
+def test_which_facts_say_what_a_number_is(fact: str, clear: bool) -> None:
+    assert waiting._says_what(fact, "1513") is clear
+
+
+def _note(db: Any, mention: str, note: str) -> None:
+    db.execute("UPDATE cmap.mention SET description = %s WHERE id = %s", (note, mention))
+    db.commit()
+
+
+def _fact(db: Any, about: str, other: str, text: str) -> str:
+    """A relation from ``other`` to ``about``, so the number is the far end."""
+    row = db.execute(
+        "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+        "description, stance, confidence, quote) SELECT chunk_id, %s, %s, 'APPLIES_TO', "
+        "%s, 'practice', 0.9, 'q' FROM cmap.mention WHERE id = %s RETURNING id::text",
+        (other, about, text, about),
+    ).fetchone()
+    db.commit()
+    return row[0]
+
+
+def _by_batch(source: str) -> None:
+    run_resolve()
+
+
+def _by_walk(source: str) -> None:
+    with resolve_mod.get_pool().connection() as conn:
+        corrections = resolve_mod.load_corrections(conn)
+    resolve_mod._link_known_names(corrections, resolve_mod.get_entity_vector_cache(), {})
+
+
+def _by_interview(source: str) -> None:
+    resolve_mod.resolve_source(source)
+
+
+@pytest.mark.parametrize("link", [_by_batch, _by_walk, _by_interview])
+def test_a_short_bare_number_is_linked_only_when_it_says_what_it_is(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None, link: Any
+) -> None:
+    """#768: one entry held a price, a store number and a pull request."""
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "a sheet with numbers", "bare-numbers")
+    order = _admin_entity(db, "Artifact", "1513", _unit("1513"))
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+        "VALUES (%s, 'Artifact', '1513', 'en', 'resolve'), "
+        "(%s, 'Artifact', 'po 1513', 'en', 'resolve') ON CONFLICT DO NOTHING",
+        (order, order),
+    )
+    buyer = _mention(db, source, "Customer", "Avery Gifts", _unit("avery"))
+    price, total, invoice, column, told, worded, gone = (
+        _mention(db, source, "Artifact", surface, _unit("n"))
+        for surface in ("$15.13", "1513", "1513", "1513", "1513", "PO 1513", "1513")
+    )
+    _fact(db, price, buyer, "The PO $15.13 is not a name.")
+    _fact(db, total, buyer, "The subtotal is 1513.")
+    _fact(db, invoice, buyer, "Invoice 1513 is for Avery Gifts.")
+    _note(db, column, "Listed under PO Number.")
+    _fact(db, told, buyer, "Avery Gifts sent PO 1513.")
+    withdrawn = _fact(db, gone, buyer, "Avery Gifts sent PO 1513.")
+    db.execute("UPDATE cmap.relation SET retracted_at = now() WHERE id = %s", (withdrawn,))
+    db.commit()
+
+    link(source)
+
+    assert {_entity_of(db, m) for m in (column, told, worded)} == {order}
+    assert {_entity_of(db, m) for m in (price, total, invoice, gone)} == {"None"}
+    assert db.execute(
+        "SELECT count(*) FROM cmap.mention WHERE waits_since IS NOT NULL"
+    ).fetchone() == (4,)
+    db.commit()
+
+
+def test_a_waiting_number_is_linked_once_a_fact_says_what_it_is(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None
+) -> None:
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "a sheet with numbers", "late-fact")
+    buyer = _mention(db, source, "Customer", "Avery Gifts", _unit("avery"))
+    known, late, other = (
+        _mention(db, source, "Artifact", "1513", _unit("n")) for _ in range(3)
+    )
+    _note(db, known, "Listed under PO Number.")
+    assert run_resolve()["numbers_aside"] == 2
+    assert not _due(db)
+    db.commit()
+
+    _fact(db, late, buyer, "PO 1513 is for Avery Gifts.")
+    assert run_resolve()["names_waiting"] == 1
+    assert _entity_of(db, late) == _entity_of(db, known) != "None"
+    assert _entity_of(db, other) == "None"
+
+
+def test_a_new_number_is_linked_once_a_later_fact_says_what_it_is(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None
+) -> None:
+    """No entry has this number yet, so its name alone never releases it."""
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "a sheet with numbers", "new-number")
+    buyer = _mention(db, source, "Customer", "Avery Gifts", _unit("avery"))
+    told, other = (_mention(db, source, "Artifact", "1513", _unit("n")) for _ in range(2))
+    run_resolve()
+    assert _entity_of(db, told) == _entity_of(db, other) == "None"
+    db.commit()
+
+    _fact(db, told, buyer, "PO 1513 is for Avery Gifts.")
+    _fact(db, other, buyer, "The subtotal is 1513.")
+    run_resolve()
+    assert _entity_of(db, told) != "None"
+    assert _entity_of(db, other) == "None"
+
+
+def test_a_number_a_person_decided_about_is_linked(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env, rare_wait: None
+) -> None:
+    """A correction always wins over what the map works out by itself."""
+    _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "a sheet with numbers", "decided")
+    order = _admin_entity(db, "Artifact", "PO 1513", _unit("po"))
+    record_correction(
+        db, target_kind="entity", target_key="1513|Artifact", action="merge",
+        payload={"pair": "po 1513|Artifact"},
+    )
+    db.commit()
+    mention = _mention(db, source, "Artifact", "1513", _unit("n"))
+    run_resolve()
+    assert _entity_of(db, mention) == order

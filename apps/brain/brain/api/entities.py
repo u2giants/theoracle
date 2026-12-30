@@ -270,6 +270,13 @@ _ENTITY_REF_COLUMNS = _TYPED_ENTITY_REF_COLUMNS + (
 )
 
 
+# Which questions follow a merge. A dismissed one is never asked again, and one
+# about a whole area lists up to 330,000 entities: the next build replaces it,
+# because the area's members change. Rewriting those lists for one person came
+# to 49 million ids on 2026-12-26 (#520).
+QUESTION_LIST_MOVES = "state <> 'dismissed' AND cardinality(entity_ids) <= 1000"
+
+
 def _check_merge_references(conn: Any, key: str, into: str, same_type: bool) -> None:
     if not same_type:
         for table, column in _TYPED_ENTITY_REF_COLUMNS + (
@@ -338,8 +345,9 @@ def _repoint_references(conn: Any, key: str, into: str) -> None:
         (key, into, key),
     )
     conn.execute(
-        "UPDATE cmap.open_question SET entity_ids = array_replace(entity_ids, %s::uuid, %s::uuid) "
-        "WHERE %s::uuid = ANY(entity_ids)",
+        "UPDATE cmap.open_question SET entity_ids = "  # noqa: S608
+        "array_replace(entity_ids, %s::uuid, %s::uuid) "
+        f"WHERE {QUESTION_LIST_MOVES} AND %s::uuid = ANY(entity_ids)",
         (key, into, key),
     )
 
