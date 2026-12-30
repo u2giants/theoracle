@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
-from brain import ai_cost
+from brain import ai_cost, daily_spending
 from brain import storage as storage_mod
 from brain import versions as versions_mod
 from brain.api.deps import User, admin_or_service, current_user, require_admin
@@ -1146,6 +1146,21 @@ def _job_row(row: tuple) -> dict[str, Any]:
     }
 
 
+class GoOnBody(BaseModel):
+    usd: float | None = Field(default=None, gt=0, le=1000)
+
+
+@router.post("/sources/spending/go-on")
+def spending_go_on(
+    body: GoOnBody, admin: Annotated[User, Depends(require_admin)]
+) -> dict[str, Any]:
+    """Let old work go on today although the daily AI limit is reached (Q202)."""
+    with get_pool().connection() as conn:
+        if not daily_spending.go_on(conn, admin.employee_id, body.usd):
+            raise HTTPException(status_code=409, detail="today's limit has not been reached")
+        return {"spending_report": daily_spending.report_today(conn)}
+
+
 @router.get("/sources/health")
 def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
     """Pipeline health for the sources admin panel (repair plan B4).
@@ -1304,6 +1319,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
             "SELECT (now() AT TIME ZONE 'America/New_York')::date::text"
         ).fetchone()
         cost_today = ai_cost.day_total(conn)
+        spending_report = daily_spending.report_today(conn)
         usage_rows = conn.execute(
             "SELECT payload -> 'usage' FROM cmap.job "
             "WHERE COALESCE((payload->>'queued_at')::timestamptz, created_at) "
@@ -1333,6 +1349,7 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
         "backlog": backlog,
         "steps_without_success": late_steps,
         "names_waiting": int(waiting_row[0]) if waiting_row is not None else None,
+        "spending_report": spending_report,
         "spend_today": {
             "day": str(day_row[0]),
             "timezone": "America/New_York",

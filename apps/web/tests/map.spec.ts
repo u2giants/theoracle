@@ -1619,3 +1619,59 @@ test('entity page shows a notice when a relation list is cut (#2289)', async ({
   await expect(notices).toHaveCount(1);
   await expect(notices.first()).toHaveText('showing 50 of 312');
 });
+
+// Q202: the day reached the spending limit. The administrator reads why and lets it go on.
+async function spendingReport(body: string | null): Promise<void> {
+  const { execFileSync } = await import('node:child_process');
+  const script =
+    "import os, sys, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
+    'conn.execute("DELETE FROM cmap.spending_report"); ' +
+    'sys.argv[1:] and conn.execute("INSERT INTO cmap.spending_report (day, limit_usd, body) ' +
+    "VALUES ((now() AT TIME ZONE 'America/New_York')::date, 75, %s)\", (sys.argv[1],)); " +
+    'conn.commit(); conn.close()';
+  execFileSync('uv', ['run', 'python', '-c', script, ...(body === null ? [] : [body])], {
+    cwd: resolve(WEB_DIR, '..', 'brain'),
+    env: { ...process.env, DATABASE_URL: e2eEnv.databaseUrl, FALKORDB_URL: e2eEnv.falkordbUrl },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+}
+
+test('health panel says why the spending limit was reached and lets today go on', async ({
+  page,
+  context,
+}) => {
+  await spendingReport(
+    [
+      'Oracle has spent $108 on AI today by 6:00 AM EST; a usual whole day costs $45. ' +
+        'The main reason is reading files and messages. Your daily limit is $75.',
+      'What it went to\n- Reading files and messages: $100\n- Matching names: $8.00',
+      'Why\n- Reading files and messages: $100, usually $15; 8 times as many questions to the AI.\n' +
+        '- 5,210 reading jobs finished, usually 530 on a whole day; 4,900 of them were left over ' +
+        'from the days before.\n- Failures are not the cause: 12 of 9,000 jobs failed and 40 were ' +
+        'tried more than once.',
+      'What still waits\n- Reading files and messages: 2,100 files or conversations, about $40.\n' +
+        '- One more hour at the present pace costs about $18; all the waiting work with a known ' +
+        'cost about $40.',
+      'Recommendation: let it go on today. The waiting work costs about $40 more.',
+    ].join('\n\n'),
+  );
+  try {
+    await signIn(context);
+    await page.goto('/map/sources');
+    const report = page.getByTestId('health-spending-report');
+    await expect(report).toContainText('The main reason is reading files', { timeout: 60_000 });
+    await expect(report).toContainText('spending limit of $75 was reached');
+    await expect(report.getByRole('button', { name: 'Set for today' })).toBeDisabled();
+    await report.screenshot({ path: resolve(SHOTS, '15-spending-report.png') });
+
+    await report.getByLabel('or only up to (dollars)').fill('120');
+    await report.getByRole('button', { name: 'Set for today' }).click();
+    const allowed = page.getByTestId('health-spending-allowed');
+    await expect(allowed).toContainText('goes on today up to $120');
+    await report.getByRole('button', { name: 'Go on today' }).click();
+    await expect(allowed).toContainText('without a limit');
+    await report.screenshot({ path: resolve(SHOTS, '16-spending-allowed.png') });
+  } finally {
+    await spendingReport(null);
+  }
+});

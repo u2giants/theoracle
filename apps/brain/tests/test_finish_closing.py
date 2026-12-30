@@ -235,6 +235,69 @@ def test_a_newer_open_copy_keeps_the_words(db: Any) -> None:
     assert _run(db, {"source_ids": [old]})["documents"] == 1
 
 
+def test_names_of_a_withdrawn_document_lose_descriptions_without_a_record(db: Any) -> None:
+    gone, other = _seed(db, "Leftover")
+    rebuilt, _ = _seed(db, "Rebuilt")
+    newer = source(db, "Newer version")
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now())",
+        (newer, rebuilt),
+    )
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = %s WHERE id = ANY(%s::uuid[])",
+        (DAY, [gone, rebuilt]),
+    )
+    db.execute(
+        "UPDATE cmap.entity SET description_sources = ARRAY[%s::uuid] "
+        "WHERE canonical_name = 'Leftover check'",
+        (other,),
+    )
+    db.commit()
+    before = _state(db, "Leftover")
+    counted = _run(db, {"withdrawn_names": True})
+    assert counted["documents"] == 1  # the rebuilt one has a newer version
+    assert (counted["rows"]["entity"], counted["rows"]["entity_stays"]) == (1, 1)
+    done = _run(db, {"withdrawn_names": True, "act": True})
+    assert done["no_record"] == counted["no_record"] - 1
+    after = _state(db, "Leftover")
+    assert {r[0]: r[1] for r in after["names"]}["T send"] == "None"
+    assert {r[0]: r[1] for r in after["names"]}["T check"] == "words"
+    assert after["steps"] == before["steps"] and after["reports"] == before["reports"]
+    assert _run(db, {"withdrawn_names": True})["documents"] == 0
+
+
+def test_the_most_mentioned_names_are_marked_and_keep_their_text(db: Any) -> None:
+    _seed(db, "Often")
+    db.execute(
+        "UPDATE cmap.entity SET mention_count = 900 WHERE canonical_name = 'Often file'"
+    )
+    db.commit()
+
+    def marked() -> list[Any]:
+        return db.execute(
+            "SELECT canonical_name, description FROM cmap.entity "
+            "WHERE rewrite_sources = '{}'::uuid[]"
+        ).fetchall()
+
+    assert _run(db, {"most_mentioned": 1})["names"] == 1 and marked() == []
+    assert _run(db, {"most_mentioned": 1, "act": True})["marked"] == 1
+    assert marked() == [("Often file", "words")]
+
+
+def test_every_closed_document_can_be_finished(db: Any) -> None:
+    closing, _ = _seed(db, "Other reason")
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'quarantined', quarantine_reason = 'other' "
+        "WHERE id = %s",
+        (closing,),
+    )
+    db.commit()
+    assert _run(db, {"private": True})["documents"] == 0
+    _run(db, {"closed": True, "act": True})
+    assert "private words" not in str(_state(db, "Other reason"))
+
+
 def test_the_payload_names_one_group(db: Any) -> None:
     for payload in ({}, {"act": True}, {"private": True, "withdrawn_since": DAY}):
         with pytest.raises(ValueError, match="give one of"):
