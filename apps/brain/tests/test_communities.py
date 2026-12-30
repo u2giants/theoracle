@@ -198,6 +198,42 @@ def test_community_bulk_reads_are_single_sequential_passes(db: Any) -> None:
     assert db.execute("SHOW enable_nestloop").fetchone()[0] == before
 
 
+def test_the_content_hash_relations_read_mention_once(db: Any) -> None:
+    """#1920: one row per relation with a resolved end, from one pass over mention."""
+    source = _seed_text(db, "Sample Vendor ships the order.", "once")
+    vendor = str(_entity(db, "Vendor", "Sample Vendor"))
+    shipper = _mention(db, source, "Vendor", "Sample Vendor", vendor)
+    unresolved = _mention(db, source, "Role", "Unknown Buyer", None)
+    nobody = _mention(db, source, "Role", "Another Buyer", None)
+    _relation(db, source, unresolved, shipper, "DEPENDS_ON", "one end")
+    _relation(db, source, shipper, shipper, "DEPENDS_ON", "itself")
+    _relation(db, source, unresolved, nobody, "DEPENDS_ON", "no end")
+    ids = {
+        description: str(relation)
+        for description, relation in db.execute(
+            "SELECT description, id FROM cmap.relation"
+        ).fetchall()
+    }
+    one_end, itself = ids["one end"], ids["itself"]
+
+    with communities_mod.bulk_read(db):
+        rows = db.execute(communities_mod._CONTENT_HASH_RELATIONS).fetchall()
+        plan = "\n".join(
+            row[0]
+            for row in db.execute("EXPLAIN " + communities_mod._CONTENT_HASH_RELATIONS)
+        )
+
+    assert {(row[0], row[2], row[3]) for row in rows} == {
+        (one_end, None, vendor),
+        (itself, vendor, vendor),
+    }
+    assert plan.count("on mention") == 1, plan
+    index = communities_mod._load_content_hash_index(db)
+    assert sorted(entry[0] for entry in index.rels_by_entity[vendor]) == sorted(
+        [one_end, itself]
+    )
+
+
 @pytest.mark.parametrize("withdrawals", [1, 2])
 @pytest.mark.parametrize("level", [1, 2])
 def test_a_parent_report_rejected_by_a_withdrawal_is_tried_once_more(
