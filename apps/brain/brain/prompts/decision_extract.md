@@ -11,7 +11,10 @@ What counts:
 What does NOT count (return nothing for these):
 - Routine single-SKU execution: everyday artwork revision notes, a licensor portal's standard approval or rejection notice, normal order or shipment status updates, a step in a routine multi-step approval hand-off.
 - Automated messages and templates (for example, a ClickUp task header, a portal alert, a system notification).
-- Questions, proposals or opinions that nobody decided.
+- Questions, proposals or opinions that nobody decided. A question is never the quote, even when the next message answers it: quote the answer if it states the decision by itself, otherwise return nothing.
+- Advice, goals, meeting summaries and descriptions of a trend or a plan ("shift towards...", "significant emphasis on...") that name no choice made.
+- A plain report of what was used, sent, submitted or received, without a choice for later.
+- A heading or an opening line ("please note:", "you must follow below guidelines") that does not itself say what was decided. Quote the rule under it instead.
 
 For each item give:
 - `kind`: one of decision | approval | exception | override
@@ -20,9 +23,9 @@ For each item give:
 - `condition`: when or to what it applies (empty if not stated)
 - `rationale`: why, only if the text says why (empty otherwise)
 - `outcome`: what happened as a result, if stated (empty otherwise)
-- `decider`: the name of the person who made the call exactly as written, or empty when the text does not name one. Never name an automated sender, a portal, a template, or "ClickUp".
+- `decider`: the name of the person who made the call exactly as written, or empty when the text does not name one. Never name an automated sender, a portal, a template, or "ClickUp". A standing notice or instruction block repeated under many messages ("Factory - please note", photo guidelines) has no decider: leave it empty, and never name the person who sent or forwarded that message. When a person states their own decision in their own message, name that person.
 - `decider_role`: the decider's job title if the text states it (empty otherwise)
-- `subject`: the product, customer, licensor, process or rule the item is about, as written (empty if none)
+- `subject`: the product, customer, licensor, process or rule the item is about, as written (empty if none). In a list of products, a status line belongs to the product directly above it: use that product, never the next one. Never give the approval or the decision itself as the subject ("Internal PPS Approval"); if the text does not show which product it is about, leave it empty
 - `routine`: true when this is a routine approval step rather than a precedent
 - `confidence`: 0.0 to 1.0
 - `quote`: an exact, verbatim substring of PASSAGE that proves the item. Copy it character for character from inside one message; never paraphrase, never join text from two places, never include a leading "Speaker:" label.
