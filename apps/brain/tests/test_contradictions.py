@@ -941,7 +941,7 @@ def test_every_statement_gets_its_turn_however_many_came_before() -> None:
     """The questions grow with the statements, and the last is compared too (#570)."""
     many = [_said(n) for n in range(300)]
     found = _pairs(many)
-    assert len(found) == (300 - 2) * COMPARED_WITH + 1
+    assert len(found) == sum(min(n, COMPARED_WITH) for n in range(300))
     seen = {pair_key(a, b) for a, b, _ in found}
     assert _pairs(many, seen=seen) == []  # nothing is put in the place of a judged pair
     late = _pairs([*many, _said(300)], seen=seen)
@@ -949,7 +949,10 @@ def test_every_statement_gets_its_turn_however_many_came_before() -> None:
     assert _pairs(many, "s299") == [p for p in found if p[1] == "r299"]
 
 
-def test_a_statement_meets_the_ones_most_likely_to_clash() -> None:
+def test_a_statement_meets_the_ones_most_likely_to_clash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("brain.contradiction_pairs.COMPARED_WITH", 2)
     new = "the test covers four of eight styles"
     others = [
         _said(1, description="the invoice was paid"),
@@ -999,14 +1002,17 @@ def test_a_policy_meets_a_practice_of_any_date_and_likely_clashes_come_first() -
         _said(10, stance="policy", **ends),
         _said(11, stance="policy", **ends),
         _said(12, stance="practice", effective_date=date(2026, 6, 1), **ends),
+        _said(13, stance="policy", effective_date=date(2026, 7, 1), **ends),
         _said(20, rel_type="OWNS", from_type="Role", from_entity="z", to_entity="y"),
         _said(21, rel_type="OWNS", from_type="Role", from_entity="z", to_entity="y"),
     ]
     found = [(int(a[1:]), int(b[1:]), kind) for a, b, kind in _pairs(relations)]
     assert found == [
         (20, 21, "pair"),
+        (12, 13, "stance"),
         (10, 12, "stance"),
         (11, 12, "stance"),
+        (10, 11, "policy"),  # two rules of one date; the one of July replaces them
         (5, 6, "statement"),
         (1, 3, "statement"),
         (3, 4, "statement"),
@@ -1668,11 +1674,11 @@ def test_a_run_asks_the_model_only_so_often(
     fake = _fake_classifier(monkeypatch, "same")
     monkeypatch.setattr(cx, "MAX_MODEL_PAIRS_PER_RUN", 4)
     first, second, third = (cx.run_contradictions() for _ in range(3))
-    # Four statements of one date: 0 + 1 + 2 + 2 questions; the fifth is a later date.
-    assert (first["left_for_next_run"], first["changed_over_time"]) == (1, 1)
+    # Four statements of one date: 0 + 1 + 2 + 3 questions; the fifth is a later date.
+    assert (first["left_for_next_run"], first["changed_over_time"]) == (2, 1)
     assert first["same_or_refinement"] == 4
-    assert (second["left_for_next_run"], second["compared"], third["compared"]) == (0, 1, 0)
-    assert len(fake.prompts) == 5
+    assert (second["left_for_next_run"], second["compared"], third["compared"]) == (0, 2, 0)
+    assert len(fake.prompts) == 6
 
 
 @pytest.mark.parametrize("length", [4, 9])

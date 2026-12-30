@@ -25,7 +25,7 @@ CONFLICT_REL_TYPES = frozenset({"OWNS", "RESPONSIBLE_FOR", "PRECEDES", "APPROVES
 STATEMENT_ENTITY_TYPES = frozenset({"Rule", "Metric"})
 # Earlier statements one statement is compared with. Pairs past these are given up
 # on purpose: when each was reached in the end, the scans never finished.
-COMPARED_WITH = 2
+COMPARED_WITH = 3
 # How many earlier statements of one name and date are looked at to pick them.
 LOOK_BACK = 200
 
@@ -66,6 +66,11 @@ _GROUPS = (
         "stance",
         f"SELECT from_entity || to_entity, '', {_ROW} FROM rel "
         "WHERE stance IN ('policy', 'practice') "
+        "ORDER BY from_entity, to_entity, created, id",
+    ),
+    (
+        "policy",
+        f"SELECT from_entity || to_entity, '', {_ROW} FROM rel WHERE stance = 'policy' "
         "ORDER BY from_entity, to_entity, created, id",
     ),
     *(
@@ -217,10 +222,11 @@ class ScanFile:
 
         Groups: same (from, to, rel_type) of kind OWNS/RESPONSIBLE_FOR/PRECEDES/
         APPROVES; policy-vs-practice stance pairs on the same (from, to), whatever
-        their dates; statements about the same Rule or Metric entity. In the first
-        and last a statement is compared within its own date, and each date with the
-        one before it, which records a change without a question. A scoped run keeps
-        only pairs that touch ``source_id``.
+        their dates; two policies on the same (from, to) and date (a later one takes
+        the place of an earlier); statements about the same Rule or Metric entity. In
+        the first and last a statement is compared within its own date, and each date
+        with the one before it, which records a change without a question. A scoped run
+        keeps only pairs that touch ``source_id``.
         """
         for place, (kind, query) in enumerate(_GROUPS):
             for _, rows in groupby(self._db.execute(query), key=itemgetter(0)):
@@ -234,6 +240,8 @@ class ScanFile:
                 ]
                 for day in days:
                     self._pick(place, kind, day, source_id)
+                if kind == "policy":
+                    continue
                 for before, after in pairwise(days):
                     self._keep(place, kind, before[0], after[0], source_id)
         return int(self._db.execute("SELECT count(*) FROM pair").fetchone()[0])
