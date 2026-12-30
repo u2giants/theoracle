@@ -379,6 +379,13 @@ refused files again and keeps only a yes. With `--by-hand` it allows a file a pe
   figure is shown to the check with its headings, whoever is named (Q126, Q157). If any may be pay, the file is held
   without passages instead of refused; `--pass ID` reads it after a person has looked. Do not limit this to staff names:
   freelancers and first names count too.
+- The recovery (`recover_days`) parks mail sent before `PARK_BEFORE` in the statement that marks it: `files_scanned_at`
+  is 2000-01-01, which means "parked on Q151, not opened". It is not a scan date. Do not mark first and park later: the next ordinary run would
+  open up to 100 of them. A batch is released by setting the field back to `NULL`.
+- `python -m brain.intake.held_files --sheets ID NAME ...` reads only the sheets of a workbook that a person chose
+  (#2586); the rest never becomes passages. The choice is kept as `read_sheets` on the file's links and a later look at
+  the email keeps it (`upsert_parent_link`). The chosen sheets still pass the private-paper check, a missing sheet name
+  fails the read instead of reading everything, and a workbook closed as private stays closed until a person opens it.
 - An unread file stays on `cmap.message_file` as `not_relevant:<reason>`. To judge an email again,
   clear `files_scanned_at` on its `cmap.intake_item` row.
 - With no answer from the model, nothing is read. The sweep stops and the emails wait.
@@ -536,3 +543,17 @@ A contradictions scan does not reach every pair, on purpose. Each distinct sente
 Evidence: apps/brain/brain/contradiction_pairs.py
 
 <!-- kb-decision {"id":"oracle.contradictions-scan-pairs-a-contradictions-scan-gives-up-pairs-on-purpose-570-3004","kind":"incident","scope":"contradictions-scan-pairs","authority":"application","date":"2026-12-30","status":"settled","source":"docs/agents/11-intentional-quirks.md#a-contradictions-scan-gives-up-pairs-on-purpose-570-3004","terms":["contradictions","COMPARED_WITH","left_for_next_run","pair limit"],"bindings":[],"includes":["A contradictions scan does not reach every pair, on purpose. Each distinct sentence meets at most 3 earlier ones of the same name and date (COMPARED_WITH), those most likely to clash, so a late one always gets its turn and the questions grow with the statements. Reaching every pair was a reviewer's wish (#570); it left 27,000 questions waiting and scans without end (#3004). The rest (left_for_next_run) is only a number: never let it start a full scan. Of 37 known disagreements, 36 are still asked."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
+## The Teams bot library holds back Zod, and three library overrides are deliberate (#2016)
+
+Code: `package.json`, `apps/web/lib/teams-bot-adapter.ts`
+
+- **Zod 3 stays inside `botbuilder`.** Do not force it to Zod 4 to clear the security alert: botbuilder 4.23.3 calls `.nonstrict()`, which Zod 4 removed, so the Teams bot would break. Our own code uses Zod 4.
+- **`pnpm.overrides` in the root `package.json`** lifts esbuild, htmlparser2 and uuid, because their parent packages still ask for flawed versions. Remove an override only when its parent asks for a fixed version itself.
+- **Check after a change here:** an unsigned message to the live bot route answers 500 with "Unauthorized Access" in the log. That is the normal refusal and shows that the library loads.
+
+Zod 3 stays inside botbuilder because it calls nonstrict, which Zod 4 removed; the root pnpm overrides lift esbuild, htmlparser2 and uuid until their parents ask for fixed versions.
+
+Evidence: package.json
+
+<!-- kb-decision {"id":"oracle.web-library-overrides-web-library-overrides","kind":"incident","scope":"web-library-overrides","authority":"application","date":"2026-12-30","status":"settled","source":"docs/agents/11-intentional-quirks.md#the-teams-bot-library-holds-back-zod-and-three-library-overrides-are-deliberate-2016","terms":["zod alert","botbuilder","pnpm overrides"],"bindings":[],"includes":["Zod 3 stays inside botbuilder because it calls nonstrict, which Zod 4 removed; the root pnpm overrides lift esbuild, htmlparser2 and uuid until their parents ask for fixed versions."],"excludes":[],"exception_to":[],"supersedes":[]} -->

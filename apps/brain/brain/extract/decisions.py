@@ -14,6 +14,8 @@ decisions, approvals, exceptions and overrides, then:
 * builds ``context_snapshot`` in Python/SQL with zero model tokens, from state
   dated at or before ``decided_at`` only; anything else is
   ``unknown_at_decision_time``;
+* dates a decision by the message that first said its quote, not by the first
+  message of the passage (#2764);
 * embeds ``summary + condition + outcome``;
 * is idempotent per ``(chunk_id, prompt_hash)`` through ``cmap.extraction``.
 """
@@ -24,6 +26,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -36,8 +39,9 @@ from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
 from brain.extract.normalize import normalize_name
-from brain.extract.relations import find_quote
+from brain.extract.relations import _QUOTE_FOLD, _normalize_quote, find_quote
 from brain.intake import email_files
+from brain.intake.ingest import speaker_of
 from brain.intake.private_papers import CHECKED_ORIGINS, closed_as_private
 from brain.llm import (
     is_account_or_route_error,
@@ -47,6 +51,8 @@ from brain.llm import (
     message_content,
     parse_json_reply,
 )
+from brain.read.transcript import EASTERN
+from brain.read.writer import certain_locator, earlier_passages
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 
@@ -74,6 +80,14 @@ _FUNCTIONS_READY_SQL = (
 )
 PENDING_PAGE = 500
 NAME_FILL_BATCH = 500
+REDATE_BATCH = 200
+# A shorter quote ("Approved.") can stand in several messages by chance.
+MIN_FIRST_SAID_CHARS = 30
+# The curly quote marks and the plain ones they become, for SQL translate().
+_FOLD_SQL = (
+    "".join(chr(int(mark)) for mark in _QUOTE_FOLD),
+    "".join(chr(p) if isinstance(p, int) else str(p) for p in _QUOTE_FOLD.values()),
+)
 MIN_CONFIDENCE = 0.5
 MAX_TOKENS = 4000
 UNKNOWN = "unknown_at_decision_time"
@@ -523,6 +537,45 @@ def _speaker(locator: dict[str, Any], text: str) -> str | None:
     return None
 
 
+def _as_written(text: str, quote: str) -> tuple[str, str]:
+    """``text`` with plain quote marks, and ``quote`` with the spaces it has there."""
+    text = text.translate(_QUOTE_FOLD)
+    words = map(re.escape, _normalize_quote(quote).split())
+    found = re.search(r"\s+".join(words), text)
+    return text, found[0] if found else quote
+
+
+def said_when(
+    conn: Any, src: SourceInfo, chunk: ChunkRow, before: Sequence[str], quote: str
+) -> tuple[str | None, datetime | None, str]:
+    """``(speaker, decided_at, precision)`` of the message that first said ``quote``.
+
+    A passage stores the sender and time of its first message only, and a reply
+    repeats the mail it answers (#2764). So the message is looked up in the
+    conversation; when it is not found, the passage's own first message counts.
+    Words that message may itself be quoting keep only its day.
+    """
+    speaker, locator, text = _speaker(chunk.locator, chunk.text), chunk.locator, chunk.text
+    if src.origin and src.external_ref:
+        folded = _normalize_quote(quote)
+        rows = conn.execute(
+            "SELECT author_ref, raw, LEAST(sent_at, now()), body_text FROM cmap.intake_item "
+            "WHERE origin = %s AND thread_key = %s AND sent_at IS NOT NULL "
+            "AND retracted_at IS NULL "
+            "AND strpos(regexp_replace(translate(body_text, %s, %s), '\\s+', ' ', 'g'), %s) > 0 "
+            "ORDER BY sent_at, id LIMIT 2",
+            (src.origin, src.external_ref, *_FOLD_SQL, folded),
+        ).fetchall()
+        if rows and (len(rows) == 1 or len(folded) >= MIN_FIRST_SAID_CHARS):
+            author, raw, sent_at, text = rows[0]
+            speaker, before = speaker_of(src.origin, author, raw or {}), ()
+            locator = {"speaker": speaker, "t0": sent_at.isoformat()}
+    at = chunk_time(locator, text)
+    day = at.astimezone(EASTERN).date() if at else src.effective_date
+    sure = certain_locator(locator, *_as_written(text, quote), before)
+    return speaker, *decided_at_for(sure, text, day)
+
+
 def write_chunk(
     conn: Any,
     src: SourceInfo,
@@ -559,15 +612,13 @@ def write_chunk(
             (chunk.chunk_id,),
         ).fetchall()
     )
-    speaker = _speaker(chunk.locator, chunk.text)
     function_id = _function_for_chunk(conn, chunk.chunk_id, src.source_id)
-    decided_at, precision = decided_at_for(
-        chunk.locator, chunk.text, src.effective_date
-    )
+    before = earlier_passages(conn, [chunk.chunk_id]).get(chunk.chunk_id, []) if kept else []
     written = 0
     for cand, vector in zip(kept, vectors, strict=True):
         if (cand.kind, cand.quote) in preserved:
             continue
+        speaker, decided_at, precision = said_when(conn, src, chunk, before, cand.quote)
         subject_id = _entity_by_name(
             conn,
             cand.subject,
@@ -702,6 +753,70 @@ def fill_names(conn: Any, limit: int = NAME_FILL_BATCH) -> int:
     return len(rows)
 
 
+def redate(conn: Any, after: str, limit: int) -> str | None:
+    """Date the next saved records by ``said_when``; the last id seen, None at the end.
+
+    No model is asked. A changed record gets the state known at its new time and
+    keeps its old date in ``context_snapshot.redated_from``. A decider goes, and is
+    kept there too, when a system message said the words.
+    """
+    rows = conn.execute(
+        "SELECT d.id::text, d.quote, d.decided_at, d.decided_at_precision, "
+        " d.context_snapshot, d.function_id::text, d.subject_entity_id::text, "
+        " c.id::text, c.text, c.locator, s.id::text, s.origin, s.external_ref, s.effective_date, "
+        " d.decider_text, d.decider_person_entity_id::text, d.decider_role_entity_id::text "
+        "FROM cmap.decision_record d JOIN cmap.chunk c ON c.id = d.chunk_id "
+        "JOIN cmap.source s ON s.id = d.source_id "
+        "WHERE d.id > %s::uuid AND d.retracted_at IS NULL "
+        "ORDER BY d.id LIMIT %s FOR UPDATE OF d",
+        (after, limit),
+    ).fetchall()
+    earlier = earlier_passages(conn, [row[7] for row in rows]) if rows else {}
+    for row in rows:
+        record_id, quote, old_at, old_precision, old, function_id, subject_id = row[:7]
+        chunk = ChunkRow(row[7], row[8], dict(row[9] or {}), None)
+        src = SourceInfo(row[10], row[11], row[12], row[13], "", False)
+        speaker, at, precision = said_when(
+            conn, src, chunk, earlier.get(chunk.chunk_id, []), quote
+        )
+        decider = row[14:]
+        unnamed = any(decider) and speaker is not None and is_system_author(speaker)
+        if (at, precision) == (old_at, old_precision) and not unnamed:
+            continue
+        snapshot, timing, policy_source_id, policy_chunk_id = build_snapshot(
+            conn,
+            source_id=src.source_id,
+            origin=src.origin,
+            external_ref=src.external_ref,
+            decided_at=at,
+            precision=precision,
+            function_id=function_id,
+            subject_entity_id=subject_id,
+        )
+        first = {
+            "decided_at": old_at.astimezone(UTC).isoformat() if old_at else None,
+            "decided_at_precision": old_precision,
+            **({"decider": decider} if unnamed else {}),
+        }
+        conn.execute(
+            "UPDATE cmap.decision_record SET decided_at = %s, decided_at_precision = %s, "
+            "context_snapshot = %s, snapshot_timing = %s, policy_source_id = %s, "
+            "policy_chunk_id = %s, decider_text = %s, decider_person_entity_id = %s, "
+            "decider_role_entity_id = %s WHERE id = %s",
+            (
+                at,
+                precision,
+                Json({"redated_from": first, **(old or {}), **snapshot}),
+                timing,
+                policy_source_id,
+                policy_chunk_id,
+                *(("", None, None) if unnamed else decider),
+                record_id,
+            ),
+        )
+    return rows[-1][0] if len(rows) == limit else None
+
+
 def _record_drops(
     conn: Any, source_id: str, drops: dict[str, int], written: int
 ) -> None:
@@ -827,11 +942,19 @@ def handle_decisions(job: dict[str, Any]) -> None:
     ``{"source_id": ...}`` extracts one source (queued after relations).
     ``{"function_id": ..., "limit": N}`` is the single-function pilot backfill
     Step 4.2 samples before decisions may reach answers.
+    ``{"redate": true}`` corrects the dates of all saved records, without a model.
     """
     with get_pool().connection() as conn:
         fill_names(conn)
         conn.commit()
     payload = job.get("payload") or {}
+    if payload.get("redate"):
+        after: str | None = "00000000-0000-0000-0000-000000000000"
+        while after:
+            with get_pool().connection() as conn:
+                after = redate(conn, after, REDATE_BATCH)
+                conn.commit()
+        return
     source_id = str(payload.get("source_id") or "")
     function_id = str(payload.get("function_id") or "")
     if source_id:

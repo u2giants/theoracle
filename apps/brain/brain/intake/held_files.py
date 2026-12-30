@@ -11,15 +11,23 @@ Run inside the brain container:
     python -m brain.intake.held_files                 the number of held files and their ids
     python -m brain.intake.held_files --release ID    lets one file go on to the map step
     python -m brain.intake.held_files --pass ID       a person found no pay in it: read it
+    python -m brain.intake.held_files --sheets ID NAME [NAME ...]
+                                                      read only these sheets of a workbook
 
 A second hold comes earlier: rows deep in such a file with names beside amounts that are, or
 could be, pay. That file is not searchable until a person has looked at it (Q126, Q157).
+
+``--sheets`` is for a workbook where a person chose whole sheets (#2586): raw data and private
+sheets stay out. The chosen sheets still pass the private-paper check, and a workbook closed as
+private stays closed after the reading, until a person opens it.
 """
 
 from __future__ import annotations
 
 import argparse
 from typing import Any
+
+from psycopg.types.json import Jsonb
 
 from brain.db import MAIN_LANE, get_pool, insert_job
 from brain.intake.private_papers import BY_HAND, PASSED, may_hide_pay
@@ -29,6 +37,7 @@ SENT_FROM, SENT_BEFORE = "2026-10-24T04:00:00Z", "2026-11-24T05:00:00Z"
 HELD = "held: too long for the map step, waiting for a release"  # cmap.source.read_error
 MAY_BE_PAY = "held: names beside amounts that may be pay, waiting for a person"
 RELEASED = "map_released"  # kept on the file's links to its emails
+READ_SHEETS = "read_sheets"  # the same, also when a message is looked at again (visibility.py)
 
 # Every live carrier is an email of that month, and nobody released the file.
 _OLD_MAIL_SQL = f"""
@@ -135,11 +144,57 @@ def pass_by_hand(source_id: str) -> bool:
     return True
 
 
+def choose_sheets(source_id: str, sheets: list[str]) -> bool:
+    """Read a workbook again, only these sheets; ``False`` when it is no attached workbook."""
+    with get_pool().connection() as conn:
+        found = conn.execute(
+            "UPDATE cmap.source SET read_state = 'queued', read_error = NULL "
+            "WHERE id = %s::uuid AND kind = 'xlsx' AND provider_item_type = 'attachment' "
+            "AND retracted_at IS NULL RETURNING id",
+            (source_id,),
+        ).fetchone()
+        marked = conn.execute(
+            "UPDATE cmap.source_parent_link SET locator = locator || "
+            "jsonb_build_object(%s::text, %s::jsonb) WHERE source_id = %s::uuid",
+            (READ_SHEETS, Jsonb(sheets), source_id),
+        ).rowcount
+        if found is None or not marked:
+            conn.rollback()
+            return False
+        insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
+        conn.commit()
+    return True
+
+
+def only_chosen_sheets(source_id: str, chunks: list[Any]) -> list[Any]:
+    """The passages of the sheets a person chose; all of them when nobody chose."""
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT locator->%s::text FROM cmap.source_parent_link "
+            "WHERE source_id = %s::uuid AND locator ? %s::text",
+            (READ_SHEETS, source_id, READ_SHEETS),
+        ).fetchall()
+    if not rows:
+        return chunks
+    wanted = {name for row in rows for name in row[0]}
+    missing = wanted - {c.locator.get("sheet") for c in chunks}
+    if missing:
+        raise ValueError(f"{len(missing)} chosen sheet(s) not found in the workbook")
+    return [c for c in chunks if c.locator.get("sheet") in wanted]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--release", metavar="ID")
     parser.add_argument("--pass", dest="passed", metavar="ID")
+    parser.add_argument("--sheets", nargs="+", metavar=("ID", "NAME"))
     args = parser.parse_args()
+    if args.sheets:
+        source_id, *names = args.sheets
+        if not names:
+            parser.error("--sheets needs an id and at least one sheet name")
+        print("done" if choose_sheets(source_id, names) else "not an attached workbook")
+        return
     if args.release or args.passed:
         done = release(args.release) if args.release else pass_by_hand(args.passed)
         print("done" if done else "not a file held for this")

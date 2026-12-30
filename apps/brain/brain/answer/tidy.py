@@ -248,6 +248,10 @@ def assemble(
             cut = cut and "\n" not in separator
             before = separator
             continue
+        # A table row whose text went takes its closing pipe with it.
+        if sentence.strip() == "|" and cut and (not pieces or pieces[-1].endswith("\n")):
+            cut, before = False, separator
+            continue
         found = _ITEM.match(sentence)
         if found or _BLANK_LINE.search(before):
             cut = False

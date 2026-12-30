@@ -654,6 +654,145 @@ def test_snapshot_excludes_post_decision_state_and_marks_unknown(
     assert lone_row["snapshot_timing"] == "post_hoc_backfill"
 
 
+APPROVAL = "We approve the new carton size for every lamp order from now on."
+JAN, FEB, MAR = (f"2026-0{month}-05T15:00:00+00:00" for month in (1, 2, 3))
+
+
+def _conversation(db: Any, *messages: tuple[str, str, str]) -> tuple[str, str]:
+    """A stored email conversation packed into one passage; its source and passage."""
+    thread = f"thread-{uuid.uuid4()}"
+    sid = _source(db, thread, origin="email", external_ref=thread, effective_date="2025-12-01")
+    for number, (name, at, body) in enumerate(messages):
+        raw = {"from": {"emailAddress": {"name": name}}}
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, "
+            "raw) VALUES ('email', %s, %s, %s, %s, %s)",
+            (f"{thread}-{number}", thread, at, body, json.dumps(raw)),
+        )
+    turns = [{"speaker": n, "text": body, "timestamp": at} for n, at, body in messages]
+    [passage] = read_message_thread(json.dumps(turns))
+    return sid, _chunk(db, sid, passage.text, passage.locator)
+
+
+def _dates(db: Any) -> list[tuple[str, str]]:
+    rows = db.execute(
+        "SELECT decided_at, decided_at_precision FROM cmap.decision_record ORDER BY created_at"
+    ).fetchall()
+    return [(at.astimezone(UTC).isoformat(), precision) for at, precision in rows]
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [
+        # A later message of the passage said it.
+        ([("Ann Lee", JAN, "Any news?"), ("Bo Chan", FEB, APPROVAL)], (FEB, "timestamp")),
+        # A reply repeats the mail it answers.
+        (
+            [("Bo Chan", JAN, APPROVAL), ("Ann Lee", MAR, f"Thanks.\nFrom: Bo Chan\n{APPROVAL}")],
+            (JAN, "timestamp"),
+        ),
+        # Forwarded from outside: said at some time before, so only the day is kept.
+        (
+            [("Ann Lee", JAN, "Any news?"), ("Bo Chan", FEB, f"See:\nFrom: Cy Diaz\n{APPROVAL}")],
+            ("2026-02-05T00:00:00+00:00", "date_only"),
+        ),
+    ],
+)
+def test_a_decision_is_dated_by_the_message_that_first_said_it(
+    models, db, monkeypatch, messages, expected
+) -> None:
+    sid, _ = _conversation(db, *messages)
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=APPROVAL)]))
+    assert dec.extract_source(sid)["written"] == 1
+    assert _dates(db) == [expected]
+
+
+def test_other_spaces_and_quote_marks_are_the_same_words(models, db, monkeypatch) -> None:
+    said = APPROVAL.replace("size for", "size\nfor").replace("lamp", "\u2018lamp\u2019")
+    sid, _ = _conversation(db, ("Ann Lee", JAN, "Any news?"), ("Bo Chan", FEB, said))
+    quote = APPROVAL.replace("lamp", "'lamp'")
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=quote)]))
+    dec.extract_source(sid)
+    assert _dates(db) == [(FEB, "timestamp")]
+
+
+@pytest.mark.parametrize(
+    ("first", "expected"),
+    [
+        ("Any news?", (FEB, "timestamp")),
+        ("Is it approved as submitted?", ("2026-01-05T00:00:00+00:00", "date_only")),
+    ],
+)
+def test_a_short_quote_counts_only_when_one_message_has_it(
+    models, db, monkeypatch, first, expected
+) -> None:
+    sid, _ = _conversation(
+        db, ("Ann Lee", JAN, first), ("Bo Chan", FEB, "It is approved as submitted")
+    )
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote="approved as submitted")]))
+    dec.extract_source(sid)
+    assert _dates(db) == [expected]
+
+
+def test_dating_again_takes_the_decider_off_a_system_message(models, db) -> None:
+    sid, cid = _conversation(db, ("Ann Lee", JAN, "Any news?"), ("Notifications", FEB, APPROVAL))
+    person = _person(db, "Bo Chan")
+    _record(db, sid, cid, decided_at=FEB)
+    db.execute(
+        "UPDATE cmap.decision_record SET quote = %s, subject_text = '', decider_text = 'Bo Chan', "
+        "decider_person_entity_id = %s",
+        (APPROVAL, person),
+    )
+    db.commit()
+    dec.handle_decisions({"payload": {"redate": True}})
+    assert db.execute(
+        "SELECT decider_text, decider_person_entity_id::text, "
+        "context_snapshot->'redated_from'->'decider' FROM cmap.decision_record"
+    ).fetchone() == ("", None, ["Bo Chan", person, None])
+
+
+def test_a_quote_in_no_stored_message_uses_its_passage(models, db, monkeypatch) -> None:
+    sid, _ = _conversation(db, ("Ann Lee", FEB, "Any news?"), ("Bo Chan", MAR, APPROVAL))
+    db.execute("UPDATE cmap.intake_item SET body_text = '' WHERE body_text = %s", (APPROVAL,))
+    db.commit()
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=APPROVAL)]))
+    dec.extract_source(sid)
+    assert _dates(db) == [("2026-02-05T00:00:00+00:00", "date_only")]
+
+
+@pytest.mark.parametrize(("author", "named"), [("Bo Chan", True), ("Notifications", False)])
+def test_only_the_message_that_decides_can_be_a_system_message(
+    models, db, monkeypatch, author, named
+) -> None:
+    sid, _ = _conversation(db, ("Notifications", JAN, "Task opened."), (author, FEB, APPROVAL))
+    person = _person(db, "Bo Chan")
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=APPROVAL, decider="Bo Chan")]))
+    dec.extract_source(sid)
+    assert _records(db)[0]["decider_person_entity_id"] == (person if named else None)
+
+
+def test_saved_decisions_are_dated_again_without_a_model(models, db, monkeypatch) -> None:
+    sid, cid = _conversation(db, ("Ann Lee", JAN, "Any news?"), ("Bo Chan", FEB, APPROVAL))
+    wrong, right = (_record(db, sid, cid, decided_at=at) for at in (JAN, FEB))
+    db.execute("UPDATE cmap.decision_record SET quote = %s", (APPROVAL,))
+    db.commit()
+    monkeypatch.setattr(dec, "_post_chat", Mock(side_effect=AssertionError("asked a model")))
+    monkeypatch.setattr(dec, "REDATE_BATCH", 1)
+    for _ in range(2):  # a second run changes nothing
+        dec.handle_decisions({"payload": {"redate": True}})
+        assert _dates(db) == [(FEB, "timestamp")] * 2
+        old = dict(
+            db.execute(
+                "SELECT id::text, context_snapshot->'redated_from' FROM cmap.decision_record"
+            ).fetchall()
+        )
+        assert old == {
+            wrong: {"decided_at": JAN, "decided_at_precision": "timestamp"},
+            right: None,
+        }
+        db.commit()
+
+
 def test_composite_chunk_source_fk_and_retraction_enforced(
     models, db, monkeypatch
 ) -> None:
