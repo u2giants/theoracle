@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | Name matching, descriptions and the answer check | Muse Ember 1.1 against DeepSeek V4.1 Flash 1214 on half-price and fp8 hosts | DeepSeek fp8 wins matching (60 against 47 of 80 hard calls, 39% cheaper), not adopted yet. Keep Ember for descriptions and the answer check. | [Record](2026-12-30-ember-deepseek-1214.md) |
 | 2026-12-30 | Lost searches and coverage, the 12-28 questions again (#1920) | Live service in two passes, under linking and contradiction checks; coverage against the 12-28 Full answers | Not met: 17 of 40 answers lost part of the search; 65 against 72 of 116 cited points, within noise | [2026-12-28-fresh-search.md](2026-12-28-fresh-search.md) |
 | 2026-12-30 | A second look at lines the deleted-mail question names | Muse Ember 1.1; with and without asking each named line again | Ship: 0 deleted-only lines stayed; 33 and 32 of 34 real wrong lines kept. | [Record](2026-12-30-deleted-mail-second-look.md) |
 | 2026-12-29 | A short sentence repeated word for word | Muse Ember 1.1; the confirming question against one written for repeats; repeats from 12 or from 4 characters | Ship the repeat question from 4 characters: 0 of 68 true lines lost; 1 of 7 real wrong lines still cut. | [Record](2026-12-29-confirm-a-short-repeat.md) |
