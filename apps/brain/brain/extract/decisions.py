@@ -315,7 +315,6 @@ def build_snapshot(
     decided_at: datetime | None,
     precision: str,
     function_id: str | None,
-    subject_entity_id: str | None,
 ) -> tuple[dict[str, Any], str, str | None, str | None]:
     """Point-in-time context (zero LLM tokens).
 
@@ -359,14 +358,13 @@ def build_snapshot(
     has_events = conn.execute(
         "SELECT to_regclass('cmap.process_event') IS NOT NULL"
     ).fetchone()[0]
-    if has_events and (function_id or subject_entity_id):
+    if has_events and function_id:
         rows = conn.execute(
             "SELECT id::text, activity, occurred_at, source_id::text, chunk_id::text "
             "FROM cmap.process_event WHERE occurred_at <= %s AND retracted_at IS NULL "
-            "AND (function_id = %s::uuid OR actor_person_entity_id = %s::uuid "
-            "  OR actor_role_entity_id = %s::uuid) "
+            "AND function_id = %s::uuid "
             "ORDER BY occurred_at DESC LIMIT 20",
-            (cutoff, function_id, subject_entity_id, subject_entity_id),
+            (cutoff, function_id),
         ).fetchall()
         if rows:
             events = [
@@ -547,6 +545,32 @@ def _as_written(text: str, quote: str) -> tuple[str, str]:
     return text, found[0] if found else quote
 
 
+# The start of a dated note in a running log, month first: "10.24.25 Bo: ..." or
+# "10.24.25 Bo - LIC Status: ...". In the saved decisions of 2026-12-30 nearly every
+# such note has one word before the colon; a sentence that names a date has more.
+_NOTE_DAY = re.compile(
+    r"[\s*•\[(-]*(\d{1,2})\s?[./-]\s?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?!\d)"
+    r"[\s-]*(?:[^\W\d_]+(?:[\s-]+lic\.?\s+status)?)?\s*[:：]",
+    re.IGNORECASE,
+)
+
+
+def _note_day(text: str, quote: str) -> date | None:
+    """The day written at the start of the line that says ``quote``, if it is a dated note."""
+    at = text.find(quote)
+    # The quote may hold the heading itself, so the match runs to the quote's end.
+    note = (
+        _NOTE_DAY.match(text[text.rfind("\n", 0, at) + 1 : at + len(quote)]) if at >= 0 else None
+    )
+    if note is None:
+        return None
+    month, day, year = map(int, note.groups())
+    try:
+        return date(year + 2000 if year < 100 else year, month, day)
+    except ValueError:
+        return None
+
+
 def said_when(
     conn: Any, src: SourceInfo, chunk: ChunkRow, before: Sequence[str], quote: str
 ) -> tuple[str | None, datetime | None, str]:
@@ -555,7 +579,8 @@ def said_when(
     A passage stores the sender and time of its first message only, and a reply
     repeats the mail it answers (#2764). So the message is looked up in the
     conversation; when it is not found, the passage's own first message counts.
-    Words that message may itself be quoting keep only its day.
+    Words that message may itself be quoting keep only its day, or the earlier day
+    written before them: mails carry a log of dated notes along for months.
     """
     speaker, locator, text = _speaker(chunk.locator, chunk.text), chunk.locator, chunk.text
     if src.origin and src.external_ref:
@@ -574,8 +599,11 @@ def said_when(
             locator = {"speaker": speaker, "t0": sent_at.isoformat()}
     at = chunk_time(locator, text)
     day = at.astimezone(EASTERN).date() if at else src.effective_date
-    sure = certain_locator(locator, *_as_written(text, quote), before)
-    return speaker, *decided_at_for(sure, text, day)
+    text, quote = _as_written(text, quote)
+    noted = _note_day(text, quote)
+    if noted and day and noted < day:
+        return speaker, *decided_at_for({}, text, noted)
+    return speaker, *decided_at_for(certain_locator(locator, text, quote, before), text, day)
 
 
 def write_chunk(
@@ -652,7 +680,6 @@ def write_chunk(
             decided_at=decided_at,
             precision=precision,
             function_id=function_id,
-            subject_entity_id=subject_id,
         )
         snapshot["evidence"] = {"source_id": src.source_id, "chunk_id": chunk.chunk_id}
         conn.execute(
@@ -764,7 +791,7 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
     """
     rows = conn.execute(
         "SELECT d.id::text, d.quote, d.decided_at, d.decided_at_precision, "
-        " d.context_snapshot, d.function_id::text, d.subject_entity_id::text, "
+        " d.context_snapshot, d.function_id::text, "
         " c.id::text, c.text, c.locator, s.id::text, s.origin, s.external_ref, s.effective_date, "
         " d.decider_text, d.decider_person_entity_id::text, d.decider_role_entity_id::text "
         "FROM cmap.decision_record d JOIN cmap.chunk c ON c.id = d.chunk_id "
@@ -773,15 +800,15 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
         "ORDER BY d.id LIMIT %s FOR UPDATE OF d",
         (after, limit),
     ).fetchall()
-    earlier = earlier_passages(conn, [row[7] for row in rows]) if rows else {}
+    earlier = earlier_passages(conn, [row[6] for row in rows]) if rows else {}
     for row in rows:
-        record_id, quote, old_at, old_precision, old, function_id, subject_id = row[:7]
-        chunk = ChunkRow(row[7], row[8], dict(row[9] or {}), None)
-        src = SourceInfo(row[10], row[11], row[12], row[13], "", False)
+        record_id, quote, old_at, old_precision, old, function_id = row[:6]
+        chunk = ChunkRow(row[6], row[7], dict(row[8] or {}), None)
+        src = SourceInfo(row[9], row[10], row[11], row[12], "", False)
         speaker, at, precision = said_when(
             conn, src, chunk, earlier.get(chunk.chunk_id, []), quote
         )
-        decider = row[14:]
+        decider = row[13:]
         unnamed = any(decider) and speaker is not None and is_system_author(speaker)
         if (at, precision) == (old_at, old_precision) and not unnamed:
             continue
@@ -793,7 +820,6 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
             decided_at=at,
             precision=precision,
             function_id=function_id,
-            subject_entity_id=subject_id,
         )
         first = {
             "decided_at": old_at.astimezone(UTC).isoformat() if old_at else None,
