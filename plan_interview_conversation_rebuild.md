@@ -45,7 +45,7 @@ Last recorded state, 2026-11-26 ([#518](https://github.com/u2giants/theoracle/is
 4. Restore normal settings: pause flags from `cmap.zz_pause_backup_20261110` with the exclusions listed in the 2026-11-26 comment, and `BRAIN_INTERVIEW_WEEKLY_CAP=2`. The old step to clear test questions aimed at Albert is done: none is still `open` (checked 2026-12-24).
 5. After the first broad tick, expect at most one new `cmap.interview_send` row per employee, every sent question to have a priority or a hand-assigned person (`target_employee_id`), and each recipient to be the suggested person or in the question's department. Otherwise switch the bot off at once.
 6. Re-file the two mis-filed answers in §6.3. No record shows this was done.
-7. Drop `cmap.zz_pause_backup_20261110` and `cmap.zz_flood_backup_20261110` only after 1 to 5 pass, then close #518 and #604. The third backup table is on [#2016](https://github.com/u2giants/theoracle/issues/2016).
+7. Drop `cmap.zz_pause_backup_20261110`, `cmap.zz_flood_backup_20261110` and `cmap.interview_send_flood_backup_20261110` only after 1 to 5 pass, then close #518 and #604.
 
 Natural context cut points: after Step 3 (plumbing done), after Step 6 (conversation
 works locally), after Step 9 (ready to deploy). Re-read the downstream steps before
