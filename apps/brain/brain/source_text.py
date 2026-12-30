@@ -145,8 +145,8 @@ REGISTER: dict[str, Rule] = {
     "intake_item": Rule("not_shown", "The collected message, kept to rebuild its conversation."),
     "held_report": Rule(
         "not_shown",
-        "A report's text while it is off view and asked about cut lines; erasing or "
-        "changing a source deletes it.",
+        "A report's text while it is off view and asked about cut or deleted lines; "
+        "erasing or changing a source deletes it, except a mail deletion it waits out.",
     ),
     "intake_thread": Rule("not_shown", "Conversation titles and verdicts for administrators."),
     "clickup_task_event": Rule("not_shown", "Collected task history, used to rebuild events."),

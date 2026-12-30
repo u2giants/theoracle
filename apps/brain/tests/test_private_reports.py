@@ -5,13 +5,16 @@ Every line here is invented.
 
 from __future__ import annotations
 
+import hashlib
 import json
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
 import pytest
 
 from brain.api import map as map_api
+from brain.config import get_settings
 from brain.db import get_pool, insert_job
 from brain.intake import ingest, private_reports
 from brain.intake.private_talk import PrivateTalkError
@@ -26,14 +29,26 @@ ORDINARY = "PO 4471 ships Friday."
 RETOLD = "Pat is away for some weeks."
 
 
-def _named(prompt: str, says: Any) -> dict[str, Any]:
-    """A reply that names the shown report lines ``says`` picks."""
+def _told(tells: Any) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": json.dumps({"tells": tells})}}]}
+
+
+def _named(prompt: str, says: Any, **quotes: Any) -> dict[str, Any]:
+    """A reply that names the shown report lines ``says`` picks.
+
+    Each is quoted whole from both sides; ``quotes`` replaces or (None) drops one.
+    """
+    if "\nREMOVED SENTENCE:\n" in prompt:  # the confirming question about a named line
+        return _told(True)
+    removed = prompt.split("\nREMOVED LINES:\n")[1].split("\n")[1].split("] ", 1)[1]
     shown = prompt.split("\nREPORT LINES:\n")[1].split("\n")
-    found = [
-        {"line": int(line[1 : line.index("]")]), "removed": 1}
-        for line in shown
-        if line.startswith("[") and says(line)
-    ]
+    found = []
+    for line in shown:
+        if not line.startswith("[") or not says(line):
+            continue
+        number, text = line[1:].split("] ", 1)
+        one = {"line": int(number), "removed": 1, "private": removed, "repeats": text} | quotes
+        found.append({k: v for k, v in one.items() if v is not None})
     return {"choices": [{"message": {"content": json.dumps({"found": found})}}]}
 
 
@@ -505,6 +520,19 @@ def test_a_report_on_a_closed_conversation_is_asked_about_its_private_lines(
     assert _ask_closed_job(db, write=True)["reports"] == 0 and len(judge) == once
 
 
+def test_a_line_named_with_a_closed_source_goes_without_a_second_question(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked_again = _confirming(monkeypatch, lambda: _told(False))
+    key, _ = chat
+    report, _source = _closed_by_hand(db, key, _laid_out(ORDINARY, "Pat is away."))
+    _ask_closed_job(db, write=True)
+    shown = _shown(db, report)[0]
+    assert "Pat is away" not in shown and ORDINARY in shown
+    assert asked_again == [] and _waiting(db) == 0
+
+
 def _cards() -> list[str]:
     """The reports the map's department cards show."""
     found = map_api.get_function_cards(None)["functions"]
@@ -587,7 +615,7 @@ def test_a_question_that_says_it_stays_hidden_and_is_dismissed(
     db.execute("UPDATE cmap.open_question SET question = %s WHERE question = 'Who ships?'", (RETOLD,))
     db.execute(
         "UPDATE cmap.held_report SET report_md = %s WHERE community_id = %s",
-        (_laid_out(ORDINARY, "Orders ship.", question=RETOLD), report),
+        (_laid_out(ORDINARY, "Orders ship.", question=RETOLD + "  "), report),
     )
     db.commit()
     _run(db)
@@ -624,3 +652,219 @@ def test_a_summary_that_says_it_blanks_the_report(
     report, _old, _new = _stored_then_cut(db, key, _laid_out(RETOLD, "Orders ship."), 0)
     _run(db)
     assert _shown(db, report)[0] is None
+
+
+# The shapes of the sentences live cuts: a person out with what waits on it, a team's
+# yearly leave, and the plain question beside them. Every name and word is made up.
+SHAPES = [
+    "Ana: @Mira Holt @Sana Iqbal - Dev is out until Monday so we will not get notes until he is back.",
+    "Ana: QBX team is OOO for their annual leave and should be back on 3-14.",
+    "Ana: But Can I send what we have to him?",
+]
+SHOWN = ["Notes wait because Dev is away until next week.", "Licensor notes are still awaited."]
+
+
+def _reply(monkeypatch: pytest.MonkeyPatch, **one: Any) -> list[tuple[int, int]] | None:
+    content = json.dumps({"found": [{"line": 1, "removed": 1} | one]})
+    body = {"choices": [{"message": {"content": content}}]}
+    monkeypatch.setattr(private_reports, "stage_chat", lambda *_a, **_k: body)
+    return private_reports.names(get_settings(), SHOWN, SHAPES)[0]
+
+
+@pytest.mark.parametrize(
+    ("private", "repeats"),
+    [
+        ("Dev is out until Monday", "Dev is away until next week"),
+        ("dev is out  until monday.", "“Dev is away until next week”"),
+    ],
+)
+def test_a_line_is_named_with_both_quotes_really_there(
+    monkeypatch: pytest.MonkeyPatch, private: str, repeats: str
+) -> None:
+    assert _reply(monkeypatch, private=private, repeats=repeats) == [(0, 0)]
+
+
+@pytest.mark.parametrize(
+    ("private", "repeats"),
+    [
+        (None, "Dev is away until next week"),
+        ("Dev is out until Monday", None),
+        ("", "Dev is away until next week"),
+        ("Dev is out until Monday", "."),
+        ("Dev is on leave", "Dev is away until next week"),  # invented
+        ("Dev is out until Monday", "Dev is on holiday"),  # invented
+        ("back on 3-14", "Dev is away until next week"),  # from another removed line
+        ("Dev is out until Monday", "Licensor notes are still awaited"),  # another report line
+        (["Dev is out"], "Dev is away until next week"),
+    ],
+)
+def test_a_line_stays_when_a_quote_is_missing_or_not_in_its_text(
+    monkeypatch: pytest.MonkeyPatch, private: Any, repeats: Any
+) -> None:
+    quotes = {k: v for k, v in {"private": private, "repeats": repeats}.items() if v is not None}
+    assert _reply(monkeypatch, **quotes) == []
+
+
+def test_marks_of_emphasis_do_not_spoil_a_quote() -> None:
+    assert private_reports._quoted("Dev’s leave", "- **Dev's** leave")
+    assert not private_reports._quoted("**", "anything")
+
+
+def test_a_report_named_without_quotes_comes_back_whole(
+    db: Any, asked: list[str], chat: tuple[str, list[bytes]], monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    def chat_(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        return _named(messages[0]["content"], lambda _line: True, repeats="not in the report")
+
+    monkeypatch.setattr(private_reports, "stage_chat", chat_)
+    key, _ = chat
+    report, _old, _new = _stored_then_cut(db, key, ORDINARY, 0)
+    _run(db)
+    assert _shown(db, report)[0] == ORDINARY
+    assert _waiting(db) == 0
+
+
+def test_an_answer_saved_in_the_old_shape_is_asked_again_and_does_not_blank(
+    db: Any, judge: list[str]
+) -> None:
+    """Before deleted mail, the saved answer was the report line numbers alone."""
+    lines, body = [f"Kim: {PRIVATE} {uuid4()}"], [f"- {ORDINARY}"]
+    parts = [
+        private_reports.PROMPT_PATH.read_text(encoding="utf-8"),
+        private_reports._numbered(lines),
+        private_reports._numbered(body),
+    ]
+    db.execute(
+        "INSERT INTO cmap.private_check (question_sha256, rule, marks, usd, stored) "
+        "VALUES (%s, 'report', '{\"found\": [0]}', 0, false)",
+        (hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest(),),
+    )
+    db.commit()
+    assert private_reports._judged(get_settings(), [], body, lines, False) == []
+    assert len(judge) == 1
+
+
+def _confirming(monkeypatch: pytest.MonkeyPatch, answer: Callable[[], dict[str, Any]]) -> list[str]:
+    """A model that names every line that says Pat, then answers as told."""
+    asked_again: list[str] = []
+
+    def chat_(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        if "\nREMOVED SENTENCE:\n" not in prompt:
+            return _named(prompt, lambda line: "Pat is away" in line)
+        asked_again.append(prompt)
+        return answer()
+
+    monkeypatch.setattr(private_reports, "stage_chat", chat_)
+    return asked_again
+
+
+def _fail() -> dict[str, Any]:
+    raise RuntimeError("no reply")
+
+
+@pytest.mark.parametrize(
+    ("answer", "goes"),
+    [
+        (lambda: _told(False), False),
+        (lambda: _told(True), True),
+        (lambda: _told("no"), True),  # not a yes or no
+        (lambda: {"choices": [{"message": {"content": "not json"}}]}, True),
+        (_fail, True),
+    ],
+)
+def test_a_named_line_stays_only_on_a_clear_no(
+    db: Any, monkeypatch: pytest.MonkeyPatch, answer: Callable[[], dict[str, Any]], goes: bool
+) -> None:
+    asked_again = _confirming(monkeypatch, answer)
+    lines = [f"Kim: {PRIVATE} {uuid4()}"]
+    body = [f"- {ORDINARY} {uuid4()}", f"- {RETOLD} {uuid4()}"]
+    gone = private_reports._judged(get_settings(), [], body, lines, False)
+    assert gone == ([body[1]] if goes else [])
+    # One question, about the named line and the removed line it was named with.
+    assert len(asked_again) == 1
+    assert lines[0] in asked_again[0] and body[1] in asked_again[0]
+    assert body[0] not in asked_again[0]
+
+
+def test_a_wrongly_named_summary_no_longer_blanks(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _confirming(monkeypatch, lambda: _told(False))
+    lines = [f"Kim: {PRIVATE} {uuid4()}"]
+    gone = private_reports._judged(get_settings(), [f"{RETOLD} {uuid4()}"], [ORDINARY], lines, False)
+    assert gone == []
+
+
+@pytest.mark.parametrize(
+    ("was", "removed"),
+    [("Re: Lunch", []), ("RE: RE: Lunch", []), ("re : Lunch", []), ("Fw: Lunch", ["Subject: Fw: Lunch"])],
+)
+def test_a_subject_that_differs_only_in_reply_marks_is_not_a_removed_line(
+    monkeypatch: pytest.MonkeyPatch, was: str, removed: list[str]
+) -> None:
+    said = {"old": (was, [("Ann", "Hello.")]), "new": ("RE: Lunch", [("Ann", "Hello.")])}
+    monkeypatch.setattr(private_reports, "_said", lambda _conn, source_id: said[source_id])
+    assert private_reports.removed_lines(None, ["old"], "new") == removed
+
+
+SIGNATURE = "Ann: Senior Merchandiser"
+SHORT_FACT = "Ann: Pat fired"
+
+
+@pytest.fixture()
+def repeats(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
+    """``_judged`` with a silent first question; the confirming ones it was asked."""
+    asked_about: list[tuple[str, str, str]] = []
+
+    def confirmed(_cfg: Any, removed: str, line: str, _stored: bool, path: Any) -> bool:
+        asked_about.append((removed, line, path.name))
+        return "fired" in removed or "lymphoma" in removed
+
+    monkeypatch.setattr(private_reports, "_asked", lambda *_a, **_k: [])
+    monkeypatch.setattr(private_reports, "_confirmed", confirmed)
+    return asked_about
+
+
+def _gone(body: list[str], lines: list[str], **kw: Any) -> list[str] | None:
+    return private_reports._judged(None, ["Sampling"], body, lines, False, **kw)
+
+
+@pytest.mark.parametrize(
+    "removed,line,goes",
+    [
+        (SIGNATURE, "Alice (Senior Merchandiser) sends artwork.", False),
+        (SHORT_FACT, "Pat fired; Ling follows up.", True),
+        # Three words, but too short for the word-for-word rule to see.
+        ("Ann: is on leave", "Pat is on leave until May.", False),
+    ],
+)
+def test_a_short_repeat_is_confirmed_before_it_is_cut(
+    repeats: list[tuple[str, str, str]], removed: str, line: str, goes: bool
+) -> None:
+    assert _gone([ORDINARY, line], [removed]) == ([line] if goes else [])
+    assert repeats == [(removed, line, "confirm_repeat.md")]
+
+
+def test_a_short_repeat_names_whole_words_only(repeats: list[tuple[str, str, str]]) -> None:
+    assert _gone(["The kiln was misfired."], [SHORT_FACT, "Ann: fired"]) == []
+    assert repeats == []
+
+
+def test_a_longer_repeat_and_a_closed_source_need_no_question(
+    repeats: list[tuple[str, str, str]],
+) -> None:
+    line = "Alice (Senior Merchandiser) sends artwork."
+    assert _gone([line], ["Ann: Alice (Senior Merchandiser) sends"]) == [line]
+    assert _gone([line], [SIGNATURE], whole=frozenset({SIGNATURE})) == [line]
+    assert repeats == []
+
+
+@pytest.mark.parametrize("fact,blank", [("Ann: lymphoma results", True), ("Ann: offer sheet", False)])
+def test_a_short_repeat_over_two_lines_is_asked_about(
+    repeats: list[tuple[str, str, str]], fact: str, blank: bool
+) -> None:
+    first, second = fact.split(": ")[1].split()
+    body = [f"Waiting on {first}", f"{second} for the file."]
+    assert _gone(body, [fact]) == (None if blank else [])
+    assert [name for _, _, name in repeats] == ["confirm_repeat.md"]

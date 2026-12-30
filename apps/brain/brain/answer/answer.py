@@ -43,6 +43,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -65,7 +66,7 @@ from psycopg.errors import QueryCanceled
 from psycopg_pool import PoolTimeout
 
 from brain import entity_vector, passage_index
-from brain.answer import calc, lexical
+from brain.answer import calc, lexical, tidy
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.answer.numbers import (
@@ -150,6 +151,10 @@ ENTITY_CANDIDATE_POOL = 1000
 # Smaller scopes keep the per-row test so Postgres can read the scope first.
 LARGE_ENTITY_SCOPE = 30_000
 GRAPH_NODE_CAP = 60
+# #1920: the graph step reaches up to about 12,000 entities, and each stored vector
+# is a disk page. Their cached signatures choose this many for the exact score. On
+# 18 real questions the lowest of the 60 kept sat at place 188 in that order.
+GRAPH_EXACT_POOL = 600
 GRAPH_EDGE_CAP = 150
 CHUNKS_RESTRICTED = 20
 CHUNKS_UNRESTRICTED = 25
@@ -696,7 +701,9 @@ _ABOUT_MATERIAL = re.compile(
 _LIMITS = tuple(
     (re.compile(rf"\b(?:{said})\b", re.I), re.compile(rf"\b(?:{kept})\b", re.I))
     for said, kept in (
-        (r"if|when(?:ever)?|once|provided that|as long as",
+        (r"if|when(?:ever)?|provided that|as long as",
+         r"if|unless|provided|when(?:ever)?|once|as long as"),
+        (r"once",
          r"if|unless|provided|when\w*|once|as long as|after|following|upon"),
         (r"unless|except(?:ions?)?|excluding|(?:aside|apart) from|other than",
          r"unless|except\w*|exclud\w*|(?:aside|apart) from|other than|only|solely|alone|without|until|if"),
@@ -717,13 +724,13 @@ _SPEAKER = re.compile(
     rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
 )
 _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
-_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?(?:(?:\*\*[^*]+\*\*:?|[A-Z][\w -]{1,30}:)\s*)?")
+_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?")
 
 
-def _loses_a_limit(
+def _lost_limit(
     original: str, rewritten: str, quotes: list[str], supported: bool = False
-) -> bool:
-    """Whether a rewrite says more than the sentence did, by leaving something out.
+) -> str | None:
+    """What a rewrite left out so that it says more than the sentence did, in one word.
 
     A condition, exception, name, number, date or speaker counts as lost when the
     rewrite has no word for it. When the quote itself has it, the check has seen
@@ -733,27 +740,38 @@ def _loses_a_limit(
     A ``supported`` sentence is rewritten only for its wording: its quotes hold all
     it says, so the second check misses nothing, and only a lost "proposed" counts.
     """
-    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1)
+    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1).replace("**", "")
     after = _MARKER.sub("", rewritten)
     if _PROPOSED.search(original) and not _PROPOSED.search(after):
-        return True
+        return "proposed"
     if supported:
-        return False
+        return None
     titles = " ".join(q.partition("\n")[0] for q in quotes if q.startswith("["))
     seen = "\n".join(q.partition("\n")[2] if q.startswith("[") else q for q in quotes)
     speaker = _SPEAKER.search(before)
     if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
-        return True
-    # A closing contrast ("not the whole order") only stresses what was said.
-    before = re.sub(r",(?: and)? (?:not|rather than)\b[^,;]*$", "", before.rstrip())
+        return "speaker"
+    # Per-unit wording already rules out doing the whole lot at once.
+    before = re.sub(
+        r"(\bper \w+), not the whole \w+ at once[.!]?\s*$", r"\1", before, flags=re.I
+    )
+    # Check a closing exclusion separately so "except" can stand for "not" here.
+    contrast = re.search(r",(?: and)? (?:not|rather than)\b(?=[^,;]*$)", before, re.I)
+    if contrast:
+        if not re.search(
+            r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
+            f"{after}\n{seen}", re.I,
+        ):
+            return "contrast"
+        before = before[:contrast.start()] + "," + before[contrast.end():]
     if any(
         said.search(before) and not kept.search(after) and not kept.search(seen)
         for said, kept in _LIMITS
     ):
-        return True
+        return "condition"
     numbers = [set(re.findall(r"\d+(?:[.,]\d+)*", text)) for text in (before, after, seen)]
     if numbers[0] - numbers[1] - numbers[2]:
-        return True
+        return "number"
     # A capital that opens a sentence or a quotation need not be a name.
     names = [
         name[0].removeprefix("A ")
@@ -763,12 +781,19 @@ def _loses_a_limit(
     first = re.match(r"[A-Z]\w+", before)
     if first and re.search(rf"[\w:]\s{first[0]}\b", f"{titles}\n{seen}"):
         names.append(first[0])
-    known = f"{after}\n{seen}".casefold()
-    return any(
+    known = set(re.findall(r"\w+", f"{after}\n{seen}".casefold()))
+    lost = any(
         words and not any(word in known for word in words)
         for name in names
         if (words := re.findall(r"\w{2,}", re.sub(r"\b(?:[A-Z]{1,3}|DATA)\b", "", name).casefold()))
     )
+    return "name" if lost else None
+
+
+def _loses_a_limit(
+    original: str, rewritten: str, quotes: list[str], supported: bool = False
+) -> bool:
+    return _lost_limit(original, rewritten, quotes, supported) is not None
 
 
 # Opens by pointing at the sentence before it.
@@ -1271,7 +1296,9 @@ def _fit_rewrite(original: str, rewritten: str) -> str:
     rewritten = re.sub(r"\s*[;,:]((?:\s*\[\d+\])+)\.?\s*$", r".\1", rewritten)
     marker = _LIST_PREFIX.match(original)
     if marker:
-        rewritten = marker[0] + _LIST_PREFIX.sub("", rewritten, count=1).lstrip()
+        if prefix := _LIST_PREFIX.match(rewritten):
+            rewritten = rewritten[prefix.end() :]
+        rewritten = marker[0] + rewritten.lstrip()
     return rewritten
 
 
@@ -1334,22 +1361,30 @@ def _check_and_rewrite(
     def needs_rewrite(index: int, verdict: str | None) -> bool:
         return (verdict in ("partly", "not") or index in copied) and index not in calc_ok
 
+    def refusal(
+        index: int, verdict: str | None, rewritten: str | None, quotes: list[str]
+    ) -> str | None:
+        """The guard that refuses a rewrite, as one word; None when none does."""
+        original = sentence_by_index[index]
+        if rewritten is None:
+            return "empty"
+        if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
+            return "markers"
+        if _copied(rewritten, withheld, shown):
+            return "wording"
+        if lost := _lost_limit(original, rewritten, quotes, verdict == "supported"):
+            return lost
+        if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
+            return "evidence"
+        # Only its wording was wrong, so every number and code must survive.
+        if verdict == "supported" and not _codes(original) <= _codes(rewritten):
+            return "code"
+        return None
+
     def worth_rechecking(
         index: int, verdict: str | None, rewritten: str | None, quotes: list[str]
     ) -> bool:
-        original = sentence_by_index[index]
-        if rewritten is None:
-            return False
-        if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
-            return False
-        if _copied(rewritten, withheld, shown):
-            return False
-        if _loses_a_limit(original, rewritten, quotes, verdict == "supported"):
-            return False
-        if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
-            return False
-        # Only its wording was wrong, so every number and code must survive.
-        return not (verdict == "supported" and not _codes(original) <= _codes(rewritten))
+        return refusal(index, verdict, rewritten, quotes) is None
 
     # #1920: each sentence goes check, rewrite, re-check on its own, so the step
     # lasts as long as its slowest sentence and not as long as three waves. What
@@ -1409,6 +1444,11 @@ def _check_and_rewrite(
         )
         rewrites.update(more)
         tokens += more_tokens
+        for index in failed:
+            if guard := refusal(
+                index, verdicts.get(index), rewrites.get(index), quotes_by_index[index]
+            ):
+                logger.info("rewrite refused: verdict=%s guard=%s", verdicts.get(index), guard)
         rechecks = [
             (index, rewrites[index], quotes_by_index[index])
             for index in failed
@@ -1449,6 +1489,11 @@ def _check_and_rewrite(
             rewrite=True,
         )
         tokens += more_tokens
+        for i, text in again.items():
+            if guard := refusal(i, verdicts.get(i), text, looks[i][0]):
+                logger.info(
+                    "rewrite refused: verdict=%s guard=%s attempt=2", verdicts.get(i), guard
+                )
         whole = [
             (i, text, looks[i][0])
             for i, text in again.items()
@@ -1561,7 +1606,7 @@ def _verify_support_inner(
                 supported_by_passage.add(index)
                 numbers[index] = found
             quotes_of[index] = [str(citations[n - 1]["quote"]) for n in found]
-    pieces: list[str] = []
+    out: dict[int, str] = {}  # what is shown of each sentence, by its place
     lost = uncited = 0
     kept_calc_ids: list[str] = []
     # A calculation whose sources cannot be shown takes its sentence with it.
@@ -1601,8 +1646,6 @@ def _verify_support_inner(
     for index, (sentence, separator) in enumerate(slices):
         if re.fullmatch(r"[\s.,;:!?]+", sentence):
             # The stop after a citation that closed its sentence already: no sentence.
-            if pieces and (not before_cut or "\n" in separator):
-                pieces[-1] = pieces[-1].rstrip() + separator
             before_cut = before_cut and "\n" not in separator
             continue
         # One that fails its own check is left out below, and counted there.
@@ -1612,14 +1655,12 @@ def _verify_support_inner(
             and (index in adopted or verdicts.get(index) == "supported")
             and _POINTS_BACK.match(sentence)
         )
-        count = len(pieces)
         if index in repeats or orphan:
-            if pieces and "\n" in separator:
-                pieces[-1] = pieces[-1].rstrip() + separator
+            pass
         elif index in adopted:
-            pieces.append(adopted[index] + separator)
+            out[index] = adopted[index]
         elif index in found_beside:
-            pieces.append(found_beside[index] + separator)
+            out[index] = found_beside[index]
         elif index in calc_failed or index in copied or (
             verdicts.get(index) != "supported"
             and (
@@ -1638,19 +1679,16 @@ def _verify_support_inner(
                 sentence.removesuffix(UNCITED_TAG).strip().strip("*_# ")
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
-                unknowns.append(_unknown_line(topic))
-            if pieces and "\n" in separator:
-                pieces[-1] = pieces[-1].rstrip() + separator
+                unknowns.append(_unknown_line(tidy.unmarked(topic)))
         elif index in calc_ok:
             kept_calc_ids.extend(calc.CALC_MARKER.findall(sentence))
-            pieces.append(calc.CALC_MARKER.sub(calc.CALC_TAG, sentence) + separator)
+            out[index] = calc.CALC_MARKER.sub(calc.CALC_TAG, sentence)
         else:
-            pieces.append(calc.CALC_MARKER.sub("", sentence) + separator)
-        before_cut = (
-            len(pieces) == count and index not in repeats and "\n" not in separator
-        )
+            out[index] = calc.CALC_MARKER.sub("", sentence)
+        before_cut = index not in out and index not in repeats and "\n" not in separator
     # A sentence cut without a space gets one back.
-    verified_md = re.sub(r"(\[\d+\])(?=[A-Za-z0-9])", r"\1 ", "".join(pieces)).strip()
+    joined = tidy.assemble(slices, out, quotes_of, _is_heading)
+    verified_md = re.sub(r"(\[\d+\])(?=[A-Za-z0-9])", r"\1 ", joined).strip()
     # Return the evidence that passed the check, including for a shared marker.
     for number in {n for i in supported_by_passage for n in numbers[i]}:
         cite = citations[number - 1]
@@ -1665,7 +1703,7 @@ def _verify_support_inner(
     # #520 H2: a draft that lost most of its statements did not answer the question,
     # nor did one made mostly of statements without a source. The two are counted
     # apart: a few remarks must not tip an answer that lost little.
-    kept = sum(1 for p in pieces if _has_factual_content(p))
+    kept = sum(1 for p in out.values() if _has_factual_content(p))
     _log_checks(
         [(i, text, quotes_of[i]) for i, text, _ in planned],
         verdicts,
@@ -1858,6 +1896,22 @@ def _route_functions(
 # ---------------------------------------------------------------- citations
 
 
+# The shared splitter cuts after these. It also cuts stored chunks and the private
+# filter's lines, so an answer's sentences are rejoined here.
+_ABBREVIATION = re.compile(r"\b(?:e\.g|i\.e|vs|approx)\.$", re.I)
+
+
+def _rejoined(sentences: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``sentences`` with one cut after an abbreviation made whole again."""
+    out: list[tuple[str, str]] = []
+    for sentence, separator in sentences:
+        if out and _ABBREVIATION.search(out[-1][0]) and "\n" not in out[-1][1]:
+            out[-1] = out[-1][0] + out[-1][1] + sentence, separator
+        else:
+            out.append((sentence, separator))
+    return out
+
+
 def _sentence_slices(text: str) -> list[tuple[str, str]]:
     """Split paragraphs and list items into sentences, keeping soft wraps intact."""
     out: list[tuple[str, str]] = []
@@ -1867,7 +1921,7 @@ def _sentence_slices(text: str) -> list[tuple[str, str]]:
         boundary = blocks[index + 1] if index + 1 < len(blocks) else ""
         marker = _BLOCK_PREFIX.match(body)
         prefix = marker[0] if marker else body[: len(body) - len(body.lstrip())]
-        sentences = sentence_slices(body[len(prefix) :]) or [("", "")]
+        sentences = _rejoined(sentence_slices(body[len(prefix) :])) or [("", "")]
         first, first_separator = sentences[0]
         sentences[0] = prefix + first, first_separator
         last, last_separator = sentences[-1]
@@ -2352,6 +2406,7 @@ def _name_lookup_ready(conn: Any) -> bool:
     return row is not None and int(row[0]) == len(lexical.NAME_LOOKUP_INDEXES)
 
 
+# Half precision here is intended: do not score from cmap.entity again (11-intentional-quirks.md).
 def _pool_distances_sql(conn: Any) -> str:
     """Each candidate's distance to the question; from the narrow copy once full.
 
@@ -2994,6 +3049,32 @@ def _optional(
     return result
 
 
+def _nearest_by_signature(
+    conn: Any,
+    vector: list[float],
+    entity_ids: list[str],
+    weights: dict[str, float],
+) -> list[str]:
+    """The ``GRAPH_EXACT_POOL`` ids whose signatures put them nearest, weighted."""
+    signature = "".join("1" if value > 0 else "0" for value in vector)
+    apart = {
+        str(entity_id): float(bits)
+        for entity_id, bits in conn.execute(
+            "SELECT entity_id::text, bits <~> %s::bit(1024) FROM cmap.entity_signature "
+            "WHERE entity_id = ANY(%s::uuid[])",
+            (signature, entity_ids),
+        ).fetchall()
+    }
+
+    def _estimate(entity_id: str) -> float:
+        if entity_id not in apart:
+            return 0.0  # no embedding, so the exact score is 0 too
+        angle = math.pi * apart[entity_id] / len(signature)
+        return math.cos(angle) * weights.get(entity_id, 1.0)
+
+    return sorted(entity_ids, key=lambda i: (-_estimate(i), i))[:GRAPH_EXACT_POOL]
+
+
 def _graph_context(
     entities: list[dict[str, Any]],
     settings: Settings,
@@ -3042,8 +3123,12 @@ def _graph_context(
             next_frontier.append(candidate)
         frontier = next_frontier
     sims: dict[str, float] = {}
+    scored = seen
     if seen:
         with get_pool().connection() as conn:
+            if len(seen) > GRAPH_EXACT_POOL and entity_vector.signatures_ready(conn):
+                pool = _nearest_by_signature(conn, vector, sorted(seen), kind_score)
+                scored = set(pool) | set(ids)  # the seeds are always scored exactly
             sim_rows = conn.execute(
                 # #1920: the narrow copy reads one page per entity.
                 "SELECT entity_id::text, 1 - (embedding <=> %s::halfvec(1024)) "
@@ -3051,7 +3136,7 @@ def _graph_context(
                 if entity_vector.ready(conn)
                 else "SELECT id::text, 1 - (embedding <=> %s::vector) FROM cmap.entity "
                 "WHERE id = ANY(%s::uuid[])",
-                (vector_literal(vector), sorted(seen)),
+                (vector_literal(vector), sorted(scored)),
             ).fetchall()
         for entity_id, sim in sim_rows:
             # An entity without an embedding (a person linked by name) scores 0.
@@ -3060,7 +3145,7 @@ def _graph_context(
     def _score(entity_id: str) -> float:
         return sims.get(entity_id, 0.0) * kind_score.get(entity_id, 1.0)
 
-    ranked = sorted(seen, key=lambda entity_id: (-_score(entity_id), entity_id))[
+    ranked = sorted(scored, key=lambda entity_id: (-_score(entity_id), entity_id))[
         :GRAPH_NODE_CAP
     ]
     ranked_ids = set(ranked)
@@ -3280,6 +3365,23 @@ def _chunk_row(row: Any) -> dict[str, Any]:
     }
 
 
+# The department test, tried passage by passage as the planner sees fit, and the
+# same test against the department's whole tagged set, read once. The second is
+# for linked documents holding more passages than FEW_PASSAGES: the planner
+# expected a few dozen from 14 documents, and looked 7,000 up one at a time
+# (6 s of 7, #1920). ``IS TRUE`` keeps the set a hashed test, which needs
+# work_mem: 128 MB of hash holds about 3 million tagged rows (1.8M in 2026).
+_FUNCTION_EXISTS = (
+    "EXISTS (SELECT 1 FROM cmap.chunk_function cf "
+    "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
+    "AND cf.weight >= %s)"
+)
+_FUNCTION_SET = (
+    "(c.id IN (SELECT cf.chunk_id FROM cmap.chunk_function cf "
+    "WHERE cf.function_id = ANY(%s::uuid[]) AND cf.weight >= %s)) IS TRUE"
+)
+
+
 def _retrieval_filters(
     include_history: bool,
     function_ids: list[str] | None,
@@ -3303,11 +3405,7 @@ def _retrieval_filters(
     if function_ids is not None:
         # #768 C1-BR: POP business rules are company-wide policy, so the
         # routed-function scope never hides them.
-        where += (
-            " AND (s.origin = 'business_rules' OR EXISTS (SELECT 1 FROM cmap.chunk_function cf "
-            "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
-            "AND cf.weight >= %s))"
-        )
+        where += f" AND (s.origin = 'business_rules' OR {_FUNCTION_EXISTS})"
         params.extend([function_ids, FUNCTION_WEIGHT_FLOOR])
     return superseded_sql, where, params
 
@@ -3797,6 +3895,7 @@ def _ranked_linked_rows(
     started = time.monotonic()
     stop = min(deadline, started + SEARCH_QUERY_TIMEOUT_MS / 1000)
     linked_where = where + " AND c.source_id = ANY(%s::uuid[])"
+    listing_where = linked_where.replace(_CURRENT_CHUNK, "")
     rows, others = passage_index.search(
         _open_statements(conn, lambda: stop, strategies, "passages_linked"),
         vector,
@@ -3807,8 +3906,9 @@ def _ranked_linked_rows(
         scoped=True,
         floor=SIMILARITY_FLOOR,
         limit=CHUNKS_RESTRICTED,
-        listing_where=linked_where.replace(_CURRENT_CHUNK, ""),
+        listing_where=listing_where,
         within=sources,
+        long_listing_where=listing_where.replace(_FUNCTION_EXISTS, _FUNCTION_SET),
     )
     logger.info(
         "linked search ranked %d documents in %.1fs",
@@ -5239,6 +5339,7 @@ def _say_search_cut(result: dict[str, Any]) -> dict[str, Any]:
     text = str(result.get("answer_md") or "")
     if not result.get("context_tokens"):
         text = ""  # nothing was read, so nothing can be said about the records
+        result["unknowns"] = []
     elif (
         result.get("answered", True)
         and not text.startswith(NOT_FULLY_ANSWERED)
