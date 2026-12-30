@@ -905,7 +905,7 @@ _HEADING_NUMBER = (
 )
 _BLOCK_PREFIX = re.compile(rf"{_HEADING_NUMBER}|{_LIST_MARKER}", re.MULTILINE)
 # The break before a table row; _rejoined takes it back under a header's divider line.
-_ROW_BREAK = r"\r?\n(?=[ \t]*\|)(?![ \t]*\|[ \t]*:?-)"
+_ROW_BREAK = rf"\r?\n(?=[ \t]*\|)(?!{tidy.TABLE_DIVIDER}\r?$)"
 _MARKDOWN_BOUNDARY = re.compile(
     rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_HEADING_NUMBER}|{_LIST_MARKER})|{_ROW_BREAK})",
     re.MULTILINE,
@@ -913,7 +913,7 @@ _MARKDOWN_BOUNDARY = re.compile(
 # "| 10." at the start of a table cell is its number, not a sentence.
 _CELL_NUMBER = re.compile(r"\|[ \t]*(?:\*\*)?\d{1,3}\.$")
 # A table's divider line: the header above it stays with the first row under it.
-_DIVIDER_END = re.compile(r"(?:^|\n)(?=[^\n]*\|)[ \t]*\|?[ \t]*:?-+[-:| \t]*$")
+_DIVIDER_END = re.compile(rf"(?:^|\n){tidy.TABLE_DIVIDER}$")
 
 
 def _has_factual_content(text: str) -> bool:

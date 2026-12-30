@@ -249,3 +249,18 @@ def test_a_heading_goes_when_every_bullet_under_it_went() -> None:
 def test_bold_that_wraps_a_line_is_not_left_as_stars() -> None:
     draft = "**Delays run long.\nSamples slip.** [1]"
     assert _without(draft, "Samples slip").rstrip() == "**Delays run long.**"
+
+
+def test_table_labels_follow_the_first_surviving_row() -> None:
+    lines = TABLE.splitlines()
+    assert _without(TABLE, "[1]") == "\n".join(lines[:2] + lines[3:])
+    assert _without(TABLE, "[1]", "[2]") == "\n".join(lines[:2] + lines[4:])
+    assert _without(TABLE, "[1]", "[2]", "[3]") == ""
+
+
+@pytest.mark.parametrize("cell", ["-12", "-"])
+def test_dash_led_table_rows_keep_their_own_evidence(cell: str) -> None:
+    row = f"| {cell} | The balance changed [4] |"
+    draft = TABLE + "\n" + row
+    assert answer._support_slices(draft)[-1][0] == row
+    assert _without(draft, "[3]") == TABLE.rsplit("\n", 1)[0] + "\n" + row
