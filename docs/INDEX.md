@@ -51,6 +51,7 @@ Read the summary; open a document only when it matches your task.
 | [docs/development.md](development.md) | current | Local setup and routine commands: prerequisites, .env.local, install, typecheck, build, tests and brain service development. | setting up, running or testing the repository locally |
 | [docs/knowledge-map.md](knowledge-map.md) | current | Decision sources and workflow boundaries for this project. | Starting work or recovering a decision |
 | [evals/bakeoffs/README.md](../evals/bakeoffs/README.md) | current | Index of every bake-off record in this repo. | looking for any model or tool comparison result |
+| [oracle_brain_broken.md](../oracle_brain_broken.md) | open | What is wrong with Oracle's brain at the root: one disease, its core design problems with proof, and which known faults are only symptoms. | before repairing, extending or paying for any part of the brain; when a fault looks like one more instance; deciding what Oracle should be built around |
 
 ## ops
 
