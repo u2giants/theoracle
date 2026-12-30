@@ -13,7 +13,7 @@ in a private notes folder off GitHub.
 
 ## Relation mix (`count_relations()`, the same numbers `/relations/quality` serves)
 
-Since #2293 the job `relation_quality` counts this once a night, or when an
+Since #2293 the job `relation_quality` counts this once a week (night to Sunday), or when an
 administrator asks, in reads of at most 30 seconds. The page and each eval run
 only show the stored result and its time; neither counts.
 

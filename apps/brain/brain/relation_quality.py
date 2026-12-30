@@ -11,7 +11,7 @@ links are not relations; they are reported separately as
 ``person_role_links``.
 
 Counting the whole map in one statement ran past four minutes and the page
-failed (#2293). So job ``relation_quality`` counts it once a night, or when an
+failed (#2293). So job ``relation_quality`` counts it once a week, or when an
 administrator asks, in short statements, and keeps the result in its own job
 record. The page only reads that.
 
@@ -49,7 +49,8 @@ ENTITIES_PER_READ = 5000
 READ_TIMEOUT = "30s"
 # The scope of the whole map, beside the function ids.
 ALL = ""
-# New York hours in which the daily count starts, when few people ask.
+# The weekly count starts in the night to Sunday, New York time: it reads the
+# disk for about half an hour, and the figure changes slowly.
 NIGHT_HOURS = range(1, 6)
 _FIRST = "00000000-0000-0000-0000-000000000000"
 
@@ -264,13 +265,16 @@ def being_counted(conn: Any) -> bool:
     )
 
 
-def _new_york_hour() -> int:
-    return datetime.now(ZoneInfo("America/New_York")).hour
+def _new_york_now() -> datetime:
+    return datetime.now(ZoneInfo("America/New_York"))
 
 
-def queue_nightly_count(conn: Any) -> bool:
-    """Queue the count of this night, once."""
-    return _new_york_hour() in NIGHT_HOURS and queue_count(conn, not_within_hours=12)
+def queue_weekly_count(conn: Any) -> bool:
+    """Queue the count of this week, once, in the night to Sunday."""
+    now = _new_york_now()
+    if now.isoweekday() != 7 or now.hour not in NIGHT_HOURS:
+        return False
+    return queue_count(conn, not_within_hours=12)
 
 
 def queue_count(conn: Any, *, not_within_hours: int = 0) -> bool:

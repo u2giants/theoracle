@@ -1070,7 +1070,7 @@ def run_eval(settings: Settings | None = None) -> dict[str, Any]:
         models["acceptance"] = acceptance_report(results, manifest, manifest_check)
     with get_pool().connection() as conn:
         # Step 3.4: keep the newest relation count beside the score. Reported
-        # only, never a gate failure. A nightly job counts it (#2293), so the
+        # only, never a gate failure. A weekly job counts it (#2293), so the
         # record says when the map judged here is a newer one.
         if (quality := stored_quality(conn)) is not None:
             quality["older_than_map"] = quality.get("graph_version") != version

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -214,16 +215,18 @@ def test_the_count_does_not_wait_behind_reads_or_hold_up_the_syncs() -> None:
     assert rq.JOB not in worker.scheduled_worker_kinds(5)
 
 
-def test_one_count_a_night(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_one_count_a_week(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     def counts() -> int:
         return int(
             db.execute("SELECT count(*) FROM cmap.job WHERE kind = 'relation_quality'").fetchone()[0]
         )
 
-    monkeypatch.setattr(rq, "_new_york_hour", lambda: 14)
-    chain.handle_ensure_chain({})
-    assert counts() == 0, "never by day"
-    monkeypatch.setattr(rq, "_new_york_hour", lambda: 2)
+    # The night to Saturday, Sunday by day, then the night to Sunday January 3, 2027.
+    for now in (datetime(2027, 1, 2, 2), datetime(2027, 1, 3, 14)):
+        monkeypatch.setattr(rq, "_new_york_now", lambda now=now: now)
+        chain.handle_ensure_chain({})
+        assert counts() == 0
+    monkeypatch.setattr(rq, "_new_york_now", lambda: datetime(2027, 1, 3, 2))
     chain.handle_ensure_chain({})
     chain.handle_ensure_chain({})
     assert counts() == 1
@@ -231,7 +234,7 @@ def test_one_count_a_night(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     chain.handle_ensure_chain({})
     assert counts() == 1
     db.execute(
-        "UPDATE cmap.job SET created_at = now() - interval '20 hours' "
+        "UPDATE cmap.job SET created_at = now() - interval '7 days' "
         "WHERE kind = 'relation_quality'"
     )
     db.commit()
