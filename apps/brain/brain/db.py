@@ -128,6 +128,7 @@ _stopping = threading.Event()
 _job_conns: dict[psycopg.Connection, threading.Event | None] = {}
 _job_conns_lock = threading.Lock()
 _job_mark: ContextVar[threading.Event | None] = ContextVar("job_cut_mark", default=None)
+_unmarked_cut = threading.Event()  # cut on a thread that carries no job's mark
 
 
 class Stopping(Exception):
@@ -139,8 +140,7 @@ def stopping() -> bool:
 
 
 def _mark_cut(mark: threading.Event | None) -> None:
-    if mark is not None:
-        mark.set()
+    (mark or _unmarked_cut).set()
 
 
 @contextmanager
@@ -152,7 +152,7 @@ def job_run() -> Iterator[Callable[[], bool]]:
     mark = threading.Event()
     token = _job_mark.set(mark)
     try:
-        yield mark.is_set
+        yield lambda: mark.is_set() or _unmarked_cut.is_set()
     finally:
         _job_mark.reset(token)
 

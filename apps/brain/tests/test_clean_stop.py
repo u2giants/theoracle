@@ -25,6 +25,7 @@ SLEEP = "SELECT pg_sleep(20)"
 def _running_again(db: Any) -> Iterator[None]:
     yield
     db_mod._stopping.clear()
+    db_mod._unmarked_cut.clear()
 
 
 def _running(db: Any) -> int:

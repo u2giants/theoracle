@@ -3,7 +3,6 @@
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import Context
 
 import pytest
 
@@ -30,20 +29,6 @@ def test_shutdown_during_checkout_returns_the_connection(monkeypatch: pytest.Mon
             pytest.fail("handed a connection to a stopping job")
         assert cut()
     assert returned and not db._job_conns and not getattr(db._held, "depth", 0)
-
-
-def test_an_unrelated_stop_does_not_discard_a_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(db, "_stopping", threading.Event())
-    pool = db._SharedPool(open=False)
-
-    def unrelated_work() -> None:
-        with pytest.raises(db.Stopping), pool.connection():
-            pytest.fail("started work during shutdown")
-
-    with db.job_run() as cut:
-        db.end_job_reads()
-        Context().run(unrelated_work)
-        assert not cut()
 
 
 def test_shutdown_during_result_write_retries_on_page_pool(monkeypatch: pytest.MonkeyPatch) -> None:
