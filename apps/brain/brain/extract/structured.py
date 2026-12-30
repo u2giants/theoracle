@@ -25,6 +25,7 @@ from psycopg.types.json import Json
 
 from brain.db import lock_entity_writes
 from brain.extract.normalize import normalize_name
+from brain.read.chunk import SAME_ROW_NOTE
 from brain.read.cleanup import drop_orphaned
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ HEADER_LABELS = ("Task name", "List", "Status", "Assignee", "Due date", "Depende
 # the "ClickUp: " speaker prefix added when turns are packed into passages.
 _SPEAKER_PREFIX = re.compile(r"^(?:ClickUp:\s+)?")
 _DEPENDENCY = re.compile(r"^\s*(\S+) depends on (\S+)\s*$")
+_SAME_ROWS = re.compile(re.escape(SAME_ROW_NOTE) + r"(\d+) times in all")
 _CUSTOM_FIELD_LINE = re.compile(r"^Field \[([^\]]+)\]\s+(.+?):\s*(.*)$")
 _CUSTOMER_FIELD_WORDS = {
     "customer",
@@ -651,7 +653,10 @@ def parse_markdown_table(
                 header = cells
             continue
         if cells is None:
-            continue  # prose around the table is not a row
+            # Equal rows are stored once with their count (#2586); other prose is no row.
+            if rows and (same := _SAME_ROWS.match(line)):
+                rows += [rows[-1]] * (int(same[1]) - 1)
+            continue
         if cells and set("".join(cells)) <= {"-", ":"}:
             continue
         rows.append((line, cells))
