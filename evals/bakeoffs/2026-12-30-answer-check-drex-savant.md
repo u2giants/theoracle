@@ -11,12 +11,12 @@ Albert named the three models (Q168) and asked whether Drex becomes the backup a
 the [first test](2026-12-30-decision-models-matching.md) Drex's 0.7 cutoff was chosen on the same items it was
 scored on, so this test uses new items and keeps that cutoff.
 
-## Recommendation
+## Decision
 
 - **Backup: Drex**, in place of GLM-5.3 Flash. It is right more often than Savant (90 against 76 of 118), lets
   about as many unsupported sentences through (24 against 23), and gives the same answer every time.
 - **First: keep Ember.** It lets the fewest through (16). Using Drex first would save about $0.23 per 1,000 checks.
-- Not adopted yet: Albert picks models. The check cannot call a decision model today, so it needs a small code
+- **Chosen by Albert** (Q168 A, 2026-12-30): Drex as backup, Ember first. Not live yet: the check cannot call a decision model today, so it needs a small code
   change. Drex's free plan allows 120 calls a minute: enough for a backup, tight for a first choice.
 
 ## Sample and truth

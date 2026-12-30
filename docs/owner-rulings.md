@@ -19,7 +19,7 @@ Albert's exact words, typed in chat:
 What each answer means:
 
 - **Q166, OpenRouter.** A was: "Yes. Create a key for tests only, with its own limit of $10 a day." Tests use that key, never Oracle's own. It is in 1Password as "OpenRouter API Key - The Oracle TESTS ONLY ($10 a day)".
-- **Q168, the check of each answer sentence.** The amount was left out; choice A on the page said at most $1, so $1 was the ceiling. That Drex's supplier keeps text for 30 days does not block using it here. The choice of backup and first model waits for his word on [the results](../evals/bakeoffs/2026-12-30-answer-check-drex-savant.md).
+- **Q168, the check of each answer sentence.** The amount was left out; choice A on the page said at most $1, so $1 was the ceiling. That Drex's supplier keeps text for 30 days does not block using it here. After [the results](../evals/bakeoffs/2026-12-30-answer-check-drex-savant.md) he answered at 4:10 PM EST: "Q168: A". A was: "Drex becomes the backup. Ember stays first. The AI makes the small change this needs in Oracle."
 
 ## 2026-12-30 ~2:30 PM EST — who sees late-sample figures, and waste before a higher limit (Q169, Q170)
 
