@@ -740,7 +740,7 @@ _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
 # A label counts only with its colon: "**Only sourcing** sees it" is no lead-in.
 # One that limits the sentence ("Except for Ross:") stays; ", not measured" does not.
 _LEAD_IN = re.compile(
-    r"\s*(?:[-*+]\s+)?(?:(?![^:]*(?<!, )\b(?i:only|except\w*|unless|if|not|before|after)\b[^:]*:)"
+    r"\s*(?:[-*+]\s+)?(?:(?![^:]*(?<!, )\b(?i:only|except\w*|unless|if|not|before|after|until|when|once|without)\b[^:]*:)"
     r"(?:\*\*[^*]+(?:\*\*:|:\*\*)|[A-Z][\w -]{1,30}:)\s*)?"
 )
 
@@ -770,10 +770,14 @@ def _lost_limit(
     if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
         return "speaker"
     # A closing contrast only stresses what was said ("per line, not the whole order"),
-    # unless it takes something out of "all". There "except" can stand for "not".
+    # unless it takes something out ("all samples, not ..."; "not those on hold").
+    # There "except" can stand for "not".
     contrast = re.search(r",(?: and)? (?:not|rather than)\b[^,;]*$", before, re.I)
     if contrast:
-        if re.search(r"\b(?:all|every|any|each)\b", before[:contrast.start()], re.I) and not re.search(
+        takes_out = re.search(r"\b(?:all|every|any|each)\b", before[:contrast.start()], re.I) or re.search(
+            r"\b(?:not|than) (?:those|the ones|any|if|when)\b", contrast[0], re.I
+        )
+        if takes_out and not re.search(
             r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
             f"{after}\n{seen}", re.I,
         ):
