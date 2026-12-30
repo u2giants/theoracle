@@ -29,8 +29,9 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from brain.db import MAIN_LANE, get_pool, insert_job
+from brain.db import MAIN_LANE, get_pool, insert_job, lock_entity_writes
 from brain.intake.private_papers import BY_HAND, PASSED, may_hide_pay
+from brain.read.cleanup import drop_orphaned, touched_entities
 
 MAX_PASSAGES = 600
 SENT_FROM, SENT_BEFORE = "2026-10-24T04:00:00Z", "2026-11-24T05:00:00Z"
@@ -146,13 +147,19 @@ def pass_by_hand(source_id: str) -> bool:
 
 def choose_sheets(source_id: str, sheets: list[str]) -> bool:
     """Read a workbook again, only these sheets; ``False`` when it is no attached workbook."""
+    if not sheets:
+        return False
     with get_pool().connection() as conn:
+        touched = touched_entities(conn, source_id)
+        if touched:
+            lock_entity_writes(conn)  # same lock order as the read pipeline
         found = conn.execute(
             "UPDATE cmap.source SET read_state = 'queued', read_error = NULL "
             "WHERE id = %s::uuid AND kind = 'xlsx' AND provider_item_type = 'attachment' "
             "AND retracted_at IS NULL RETURNING id",
             (source_id,),
         ).fetchone()
+        previous = _chosen_sheets(conn, source_id)
         marked = conn.execute(
             "UPDATE cmap.source_parent_link SET locator = locator || "
             "jsonb_build_object(%s::text, %s::jsonb) WHERE source_id = %s::uuid",
@@ -161,22 +168,36 @@ def choose_sheets(source_id: str, sheets: list[str]) -> bool:
         if found is None or not marked:
             conn.rollback()
             return False
+        if previous != set(sheets):
+            # Commit the new scope and retire the old passages together, even if
+            # the queued read fails. A pass covers only the previous selection.
+            conn.execute("DELETE FROM cmap.chunk WHERE source_id = %s::uuid", (source_id,))
+            drop_orphaned(conn, touched)
+            conn.execute(
+                "UPDATE cmap.source SET file_check = NULL, file_check_version = NULL, "
+                "file_check_at = NULL WHERE id = %s::uuid AND file_check = %s",
+                (source_id, PASSED),
+            )
         insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
         conn.commit()
     return True
 
 
+def _chosen_sheets(conn: Any, source_id: str) -> set[str] | None:
+    rows = conn.execute(
+        "SELECT locator->%s::text FROM cmap.source_parent_link "
+        "WHERE source_id = %s::uuid AND locator ? %s::text",
+        (READ_SHEETS, source_id, READ_SHEETS),
+    ).fetchall()
+    return {name for row in rows for name in row[0]} if rows else None
+
+
 def only_chosen_sheets(source_id: str, chunks: list[Any]) -> list[Any]:
     """The passages of the sheets a person chose; all of them when nobody chose."""
     with get_pool().connection() as conn:
-        rows = conn.execute(
-            "SELECT locator->%s::text FROM cmap.source_parent_link "
-            "WHERE source_id = %s::uuid AND locator ? %s::text",
-            (READ_SHEETS, source_id, READ_SHEETS),
-        ).fetchall()
-    if not rows:
+        wanted = _chosen_sheets(conn, source_id)
+    if wanted is None:
         return chunks
-    wanted = {name for row in rows for name in row[0]}
     missing = wanted - {c.locator.get("sheet") for c in chunks}
     if missing:
         raise ValueError(f"{len(missing)} chosen sheet(s) not found in the workbook")

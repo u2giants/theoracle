@@ -219,12 +219,12 @@ def _workbook(
     """A workbook with a summary, raw data and a pay sheet; and what the check was shown."""
     shown: list[list[str]] = []
 
-    def check(source_id: str, papers: list[list[str]]) -> str:
+    def check(papers: list[list[str]], name: str) -> str:
         shown.extend(papers)
         pay = any("Jane" in text for texts in papers for text in texts)
         return private_papers.PAY if pay else private_papers.PASSED
 
-    monkeypatch.setattr(pipeline, "check_new_text", check)
+    monkeypatch.setattr(private_papers, "verdict_on", check)
     monkeypatch.setattr(pipeline, "embed_and_store", lambda *a, **k: None)
     monkeypatch.setattr(
         pipeline.function_assign_mod, "assign_sources_functions", lambda *a, **k: None
@@ -275,11 +275,26 @@ def test_only_the_chosen_sheets_are_read_also_after_another_look_at_the_email(
 def test_a_chosen_private_sheet_is_still_refused(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sid, _ = _workbook(db, storage, monkeypatch)
+    sid, shown = _workbook(db, storage, monkeypatch)
+    assert held_files.choose_sheets(sid, ["Summary"])
+    db.execute(
+        "UPDATE cmap.source SET file_check = 'passed', file_check_version = 'hand' "
+        "WHERE id = %s::uuid", (sid,),
+    )
+    db.commit()
+    assert held_files.choose_sheets(sid, ["Summary"])
+    pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
+    assert not shown  # the same selection keeps its manual pass
+    assert _sheets(db, sid) == ["Summary"]
+
     assert held_files.choose_sheets(sid, ["Summary", "Staff"])
     pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
     db.commit()
+    assert any("Jane" in text for paper in shown for text in paper)
     assert _sheets(db, sid) == []
+    assert db.execute(
+        "SELECT file_check FROM cmap.source WHERE id = %s::uuid", (sid,)
+    ).fetchone() == ("private",)
 
 
 def test_a_workbook_closed_as_private_stays_closed_after_the_reading(
@@ -307,7 +322,11 @@ def test_a_sheet_name_that_is_not_there_reads_nothing(
     db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sid, _ = _workbook(db, storage, monkeypatch)
+    assert held_files.choose_sheets(sid, ["Raw"])
+    pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
+    assert _sheets(db, sid) == ["Raw"]
     assert held_files.choose_sheets(sid, ["Sumary"])
+    assert _sheets(db, sid) == []
     with pytest.raises(ValueError, match="not found"):
         pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
     db.commit()
