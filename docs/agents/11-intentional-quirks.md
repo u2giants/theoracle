@@ -529,6 +529,8 @@ Evidence: apps/brain/brain/sql/178_open_question_why_idx.sql
 
 ## The Teams bot library holds back Zod, and three library overrides are deliberate (#2016)
 
+Code: `package.json`, `apps/web/lib/teams-bot-adapter.ts`
+
 - **Zod 3 stays inside `botbuilder`.** Do not force it to Zod 4 to clear the security alert: botbuilder 4.23.3 calls `.nonstrict()`, which Zod 4 removed, so the Teams bot would break. Our own code uses Zod 4.
 - **`pnpm.overrides` in the root `package.json`** lifts esbuild, htmlparser2 and uuid, because their parent packages still ask for flawed versions. Remove an override only when its parent asks for a fixed version itself.
 - **Check after a change here:** an unsigned message to the live bot route answers 500 with "Unauthorized Access" in the log. That is the normal refusal and shows that the library loads.
