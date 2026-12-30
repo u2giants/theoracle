@@ -28,7 +28,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Sequence
+import time as clock
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -92,6 +93,7 @@ _FOLD_SQL = (
     "".join(chr(p) if isinstance(p, int) else str(p) for p in _QUOTE_FOLD.values()),
 )
 MIN_CONFIDENCE = 0.5
+NOTICES_SECONDS = 3600.0
 MAX_TOKENS = 4000
 UNKNOWN = "unknown_at_decision_time"
 DROP_REASONS = (
@@ -202,7 +204,9 @@ def _text(value: Any, limit: int = 2000) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
+def validate(
+    chunk_id: str, chunk_text: str, items: list[Any], notices: Collection[str] = ()
+) -> Validated:
     """Keep only well-formed items whose quote is verbatim in this chunk."""
     out = Validated()
     for raw in items:
@@ -234,7 +238,7 @@ def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
             out.drops["states_nothing"] += 1
             continue
         out.kept.append(
-            _borne_out(chunk_text, Candidate(
+            _borne_out(chunk_text, notices, Candidate(
                 kind=kind,
                 title=title,
                 summary=summary,
@@ -252,10 +256,27 @@ def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
     return out
 
 
-def _borne_out(chunk_text: str, cand: Candidate) -> Candidate:
+_notices: tuple[float, frozenset[str]] | None = None
+
+
+def standing_notices(conn: Any) -> frozenset[str]:
+    """Texts stored under many names; read once an hour per process."""
+    global _notices
+    if _notices is None or clock.monotonic() - _notices[0] > NOTICES_SECONDS:
+        rows = conn.execute(
+            "SELECT quote, coalesce(decider_text, ''), count(DISTINCT source_id) "
+            "FROM cmap.decision_record WHERE retracted_at IS NULL GROUP BY 1, 2"
+        ).fetchall()
+        _notices = clock.monotonic(), decision_check.standing(rows)
+    return _notices[1]
+
+
+def _borne_out(
+    chunk_text: str, notices: Collection[str], cand: Candidate
+) -> Candidate:
     """Empty a decider or subject the passage does not bear out; keep the decision."""
     if cand.decider and not decision_check.decider_borne_out(
-        cand.decider, chunk_text, cand.quote
+        cand.decider, chunk_text, cand.quote, notices
     ):
         cand.emptied["decider"] = cand.decider
         # A summary that still names this person would repeat the claim.
@@ -879,6 +900,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         return {"skipped": True}
     with pool.connection() as conn:
         chunks = eligible_chunks(conn, source_id, p_hash)
+        notices = standing_notices(conn) if chunks else frozenset()
     stage = seat_for(src.origin)
     drops = dict.fromkeys(DROP_REASONS, 0)
     written = 0
@@ -912,7 +934,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
-        result = validate(chunk.chunk_id, chunk.text, items)
+        result = validate(chunk.chunk_id, chunk.text, items, notices)
         for reason, count in result.drops.items():
             drops[reason] += count
         vectors: list[list[float]] = []

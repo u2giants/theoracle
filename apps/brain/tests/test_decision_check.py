@@ -12,6 +12,9 @@ NOTICE = (
     "* Use a white background.\n"
     "* From now on every sample is signed by the quality team.\n"
 )
+NOTICES = check.standing(
+    [("From now on every sample is signed by the quality team.", f"Sender {n}", 5) for n in range(6)]
+)
 BLUE = "We take the blue one from now on."
 CORNERS = "Send them without corners from now on."
 MAIL = (
@@ -31,6 +34,14 @@ MAIL = (
         ("Sam Beta", f"Sam Beta: 9.16.2026 Pat; {CORNERS}", CORNERS, False),
         ("Pat Alpha", MAIL, "You can go ahead with plan B.", True),
         ("Pat Sender", NOTICE, "From now on every sample is signed by the quality team.", False),
+        ("Kim", f"Sam Beta: Per Kim, {BLUE}", f"Per Kim, {BLUE}", True),
+        ("Kim", f"Sam Beta: As Kim mentioned, {BLUE}", BLUE, True),
+        ("Kim", f"Sam: On Monday Kim Gamma <kim@example.com> wrote:\n{BLUE}", BLUE, True),
+        ("kim", f"Sam Beta: hello\n10.14.26 kim: {BLUE}", BLUE, True),
+        ("Sam Beta", f"Sam Beta: hi\nKim Gamma: yes\nKim Gamma: {BLUE}", BLUE, False),
+        ("pat alpha", f"pat alpha: hello\n{BLUE}", BLUE, True),
+        ("Pat Alpha", f"Sam Beta: hi\nPat Alpha: Hi Sam\n{BLUE}", BLUE, True),
+        ("Pat Alpha", f"Pat Alpha: Terms\nPayment Term: {BLUE}", BLUE, True),
         ("Pat Alpha", "Pat Alpha: The planter was not approved.", "The planter was not approved.", False),
         ("Pat Alpha", "Pat Alpha: We don\u2019t take\nthe red one.", "We don't take the red one.", True),
         ("Pat Alpha", "Pat Alpha: New rules.\n* We will not requote old items.", "We will not requote old items.", True),
@@ -43,7 +54,16 @@ MAIL = (
 def test_a_decider_must_be_the_one_who_speaks(
     decider: str, passage: str, quote: str, kept: bool
 ) -> None:
-    assert check.decider_borne_out(decider, passage, quote) is kept
+    assert check.decider_borne_out(decider, passage, quote, NOTICES) is kept
+
+
+def test_only_words_sent_under_many_names_are_a_standing_notice() -> None:
+    signed = "Every sample is signed by the quality team"
+    many = [(signed, f"Sender {n}", 5) for n in range(6)]
+    assert check.standing(many) == {check.wording(signed)}
+    # One mail quoted in ninety replies, and short everyday words, are no notice.
+    assert check.standing([(signed, "Pat", 90), (signed, "Pat Alpha", 90)]) == frozenset()
+    assert check.standing([("Yes, go ahead", f"S {n}", 90) for n in range(9)]) == frozenset()
 
 
 def test_an_item_number_before_a_colon_is_not_a_speaker() -> None:
@@ -88,7 +108,7 @@ def _reply(**over: object) -> dict[str, object]:
 
 
 def test_an_unproven_name_leaves_the_record_and_its_summary() -> None:
-    [kept] = dec.validate("c1", NOTICE, [_reply()]).kept
+    [kept] = dec.validate("c1", NOTICE, [_reply()], NOTICES).kept
     assert (kept.decider, kept.decider_role, kept.subject) == ("", "", "sample")
     assert "Pat" not in kept.title + kept.summary
     assert kept.summary == kept.quote
