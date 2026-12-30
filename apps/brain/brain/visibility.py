@@ -76,16 +76,15 @@ def written_from_visible_sql(
     ``source_ids`` passes: where that means "not known", check it as well.
 
     A source that only gave way to a newer copy still counts while this employee
-    may open that copy and it retains the original passages (``replaced_visible_sql``).
-    A file not checked yet still counts: the switch hides files, not stored reports.
+    may open that copy (``replaced_visible_sql``). A file not checked yet still
+    counts: the switch hides files, not stored reports.
     """
     vis_sql, vis_params = source_visible_sql("seen", employee_id, unchecked_files=True)
     newer_sql, newer_params = replaced_visible_sql("used.id", employee_id)
     return (
         f"NOT EXISTS (SELECT 1 FROM unnest({alias}.source_ids) used(id) WHERE NOT EXISTS ("
         f"SELECT 1 FROM cmap.source seen WHERE seen.id = used.id AND {vis_sql}) "
-        f"AND NOT ({newer_sql} AND EXISTS ("
-        "SELECT 1 FROM cmap.chunk original WHERE original.source_id = used.id)))",
+        f"AND NOT {newer_sql})",
         vis_params + newer_params,
     )
 
@@ -108,10 +107,7 @@ def replaced_visible_sql(
         "JOIN cmap.source newest_copy ON newest_copy.id = replaced_copy.replaced_by "
         f"WHERE replaced_copy.id = {id_sql} "
         "AND replaced_copy.retracted_at IS NOT NULL "
-        f"AND replaced_copy.visibility_scope = 'workspace' AND {newest_sql} "
-        # A version link alone cannot carry text removed from a newer file.
-        "AND NOT EXISTS (SELECT c.text FROM cmap.chunk c WHERE c.source_id = replaced_copy.id "
-        "EXCEPT ALL SELECT c.text FROM cmap.chunk c WHERE c.source_id = newest_copy.id))",
+        f"AND replaced_copy.visibility_scope = 'workspace' AND {newest_sql})",
         params,
     )
 

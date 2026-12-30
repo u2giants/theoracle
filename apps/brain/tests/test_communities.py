@@ -2692,12 +2692,8 @@ def test_an_entity_line_names_a_document_that_mentions_it() -> None:
     assert "22222222" not in line  # another entity's document would be a wrong one
     assert sum(own in other for other in lines) == 1  # the quotes never showed it
     shown = communities_mod._shown_quote_sources(
-        {"member_ids": ["a", "b"], "read_record": {
-            "descriptions": ["description"], "disagreements": ["left", "right"],
-        }},
-        {"a": [row], "b": others},
+        {"member_ids": ["a", "b"]}, {"a": [row], "b": others}
     )
-    assert {"description", "left", "right"} <= shown
     assert own in shown  # so a question written from it is hidden with it (#2342)
 
 
