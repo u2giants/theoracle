@@ -1606,25 +1606,47 @@ def test_long_loop_prefers_workspace_evidence(length: int) -> None:
     assert cx.precedes_cycles([r for r in relations if r["id"] != "b-1"]) == []
 
 
-@pytest.mark.parametrize("source_id", [None, "answer"])
-@pytest.mark.parametrize("left", [0, 1])
-def test_scan_continues_only_unfinished_work_in_the_same_scope(
-    monkeypatch: pytest.MonkeyPatch, source_id: str | None, left: int
+@pytest.mark.parametrize(
+    ("source_id", "before", "left", "goes_on"),
+    [
+        ("answer", None, 5, True),
+        ("answer", None, 0, False),
+        (None, None, 5, False),
+        (None, 9, 5, True),
+        (None, 5, 5, False),
+        (None, 5, 9, False),  # as in 22 runs of 22 on the live map (#3004)
+        (None, 5, 0, False),
+    ],
+)
+def test_a_full_scan_goes_on_only_while_less_is_left(
+    db: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    source_id: str | None,
+    before: int | None,
+    left: int,
+    goes_on: bool,
 ) -> None:
-    from unittest.mock import MagicMock
+    def add(state: str, payload: dict[str, Any], ago: int) -> Any:
+        return db.execute(
+            "INSERT INTO cmap.job (kind, payload, state, finished_at) VALUES "
+            "('contradictions', %s::jsonb, %s, now() - make_interval(mins => %s)) RETURNING id",
+            (json.dumps(payload), state, ago),
+        ).fetchone()[0]
 
-    pool = MagicMock()
-    conn = pool.connection.return_value.__enter__.return_value
-    monkeypatch.setattr(cx, "get_pool", lambda: pool)
-    monkeypatch.setattr(cx, "run_contradictions", lambda **kw: {"left_for_next_run": left})
+    if before is not None:
+        add("done", {"stats": {"left_for_next_run": 1000}}, 90)
+        add("done", {"stats": {"left_for_next_run": before}}, 60)
+        add("done", {"source_id": "other", "stats": {"left_for_next_run": 1000}}, 30)
     payload = {"source_id": source_id} if source_id else {}
-    cx.handle_contradictions({"id": 17, "payload": payload})
-    inserts = [args for args, _ in conn.execute.call_args_list if "INSERT INTO cmap.job" in args[0]]
-    assert len(inserts) == left
-    if left:
-        continuation, job_id, scope = inserts[0][1]
-        assert (continuation.obj, job_id, scope) == (payload, 17, source_id)
-    conn.commit.assert_called_once()
+    job_id = add("running", payload, 0)
+    db.commit()
+    monkeypatch.setattr(cx, "run_contradictions", lambda **kw: {"left_for_next_run": left})
+    for _ in range(2):  # one waits at most
+        cx.handle_contradictions({"id": job_id, "payload": payload})
+    waiting = db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'contradictions' AND state = 'queued'"
+    ).fetchall()
+    assert waiting == ([(payload,)] if goes_on else [])
 
 
 def test_the_loop_search_ends_on_a_tangled_map() -> None:
