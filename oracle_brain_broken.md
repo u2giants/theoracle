@@ -1,5 +1,5 @@
 ---
-summary: "What is wrong with Oracle's brain at the root: one disease, eleven core design problems with proof, and which known faults are only symptoms."
+summary: "What is wrong with Oracle's brain at the root: one disease, its core design problems with proof, and which known faults are only symptoms."
 kind: living
 status: open
 read-when: before repairing, extending or paying for any part of the brain; when a fault looks like one more instance; deciding what Oracle should be built around
@@ -10,6 +10,13 @@ read-when: before repairing, extending or paying for any part of the brain; when
 Started December 30, 2026, by the coordinator chat for Albert Hazan. His order: "This looks like you are treating a symptom and not the disease. you are scratching the surface instead of finding the root cause. let's build a document to put all the core problems / logic problems we have with this system."
 
 This file lists causes, not single bugs, and holds no repair plan yet. Each problem is marked **Proven** (measured, or read in the code), **Partly proven**, or **My reading** (fits the evidence, not tested). Figures are live values of December 30, 2026, unless a date is given; shares of the largest tables come from the database's own samples. This repository is public: no names, no message text.
+
+**Every chat may add to this file.** Put in core faults of design, structure or logic, not single bugs:
+
+1. Start from the newest `main`, change only this file, and open one small pull request. Merge it yourself when the checks are green. On a conflict keep both sides.
+2. A new cause goes into section 2 under the next free number; more proof goes under the problem it belongs to; a fault that follows from a listed cause goes into section 3.
+3. Give the evidence (file, issue or measurement) and mark it Proven, Partly proven or My reading. End your addition with your chat's title and the date.
+4. Never delete another chat's finding. If you can disprove it, write that under it with the proof.
 
 ## 1. The disease
 
@@ -48,7 +55,7 @@ The purpose is written in [AGENTS.md section 0](AGENTS.md), for the people and A
 No list says "to run licensing, Oracle must know these things". So no step can say "this is not my job" or "this is still missing". Everything is equally worth reading, matching and paying for. The carried-over list of kinds is proven; that this lets the noise in is my reading.
 
 **3. It reads passages, not situations. Proven in the code; the effect is my reading.**
-Work at POP happens in situations: a sample is late, a buyer wants a change, an approval is waiting. A situation runs across emails, chats, tasks and system records for weeks. Oracle reads about 400 words at a time and stores separate statements. The map has no single place for "this sample, what was asked, by whom, what it waits for, how it ended". Oracle can trace an item through the systems, but that runs beside the map and does not shape it.
+Work at POP happens in situations: a sample is late, a buyer wants a change, an approval is waiting. A situation runs across emails, chats, tasks and system records for weeks. Oracle reads about 400 words at a time and stores separate statements. A conversation is stored as one whole version, so one new reply makes Oracle read the whole thread again. The map has no single place for "this sample, what was asked, by whom, what it waits for, how it ended". Oracle can trace an item through the systems, but that runs beside the map and does not shape it.
 
 **4. "Who is asking, and why" was built, run once and forgotten. Proven.**
 On December 17 Albert said the system must understand "who is asking the question and for their job why do they need this information". That day a step was built for exactly this. It ran once, for 26 minutes, over 155 requests, and was marked live. Nothing starts it by itself, and no reading, matching, report or answer step uses its results. Oracle holds 103,000 conversations. One part does live on: the learned job of each person, which some steps see.
@@ -72,6 +79,8 @@ An order that was "waiting" on Monday and "shipped" on Friday is normal life. Or
 **9. The big picture is a summary of the pile. Partly proven.**
 Reports are written about groups of things that a formula puts together, and the groups shift at every build, so nearly every report is rewritten even where nothing new was learned. In a check on December 25, 83 of 357 findings cited no document that mentions what they are about ([#2448](https://github.com/u2giants/theoracle/issues/2448)). Oracle has made 301 recommendations; all are still marked "proposed".
 
+A report also cannot say what it rests on. Its source list holds everything its writer was shown, including summaries that rest on thousands of emails: a median of 8,364 sources for a topic report and about 47,000 for a department. So when one private line is cut from one email, 119 to 201 reports are taken off view and read again. One cut that removed no old line still held 119 reports. (Chat "Fix Oracle blank reports (#1921)", measured December 29 and 30, [#3085](https://github.com/u2giants/theoracle/issues/3085).)
+
 ### C. How it learns, and how we build it
 
 **10. Nobody measures whether it is right, and it hardly learns. Proven.**
@@ -91,6 +100,9 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 - "Done" meant the code was merged, its tests passed and it ran once. Problem 4 shows what that is worth.
 - This coordinator did it too: "build reports nightly" and "pay only for names with a fact" were passed on as repairs.
 
+**12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
+Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
@@ -101,11 +113,15 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | About $24 of $45 spent on five kinds of work on December 29 bought nothing | 1, 2, 3, 9 |
 | 64% of the passages read that day were text it had already read: a new reply makes the whole thread new ([#3085](https://github.com/u2giants/theoracle/issues/3085)) | 3 |
 | Reports were rebuilt five times that day and checked for private words again each time | 9 |
+| About two thirds of the private-talk checks on December 29 (8,400 of 12,562) read text already marked private, to see whether a report still tells it | 9 |
+| 57% of the text in the message checks that could be rebuilt had been read before | 3 |
 | The search for contradictions never ends | 6 |
 | Double names, wrong first names, wrong joins | 1, 3 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
 | Which AI model matches names (Q215) | 1, 2: many of these names should not exist |
+
+**One symptom has a date.** The checks for private talk share a limit of $30 a month. At today's pace January needs $80 to $100, so the money runs out about January 10. New conversations then wait unread and reports held for a check stay hidden. This needs a decision before then, whatever happens to the causes.
 
 ## 4. What works and must be kept
 
@@ -132,4 +148,4 @@ A proposal is a cure only when the answer to each question is yes:
 - What Oracle should be built around instead of names. My reading: situations of work (an order, a sample, an approval, a request), with people, items and rules attached to them. Not tested.
 - How much of the present pile is worth keeping. Reading everything again would cost about $700 to $1,200, before matching and describing.
 - What staff would really ask. Only about 16 different recent questions have been seen.
-- What the release owner and the chat for #3070 would add. Both were asked on December 30; their findings go here.
+- How the map treats POP's own master lists, what the answer step understands about the asker, which results nobody uses, and how each of the 58 instructions compares with the purpose. The chat named under problem 12 is checking these.
