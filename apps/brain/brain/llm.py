@@ -951,6 +951,9 @@ MUSE_OLD_WORK_KINDS = (
     "decisions", "resolve", "contradictions", "count_private_descriptions",
     "check_private_messages",
 )
+# What waits at the daily limit for all AI together. Not function_assign: it also
+# places new messages.
+DAILY_LIMIT_KINDS = tuple(k for k in OLD_WORK_KINDS if k != "function_assign")
 KEY_LEFT_SECONDS = 60.0
 _key_left_lock = threading.Lock()
 _key_left: tuple[float, float | None] | None = None  # (read at, dollars)
@@ -995,11 +998,16 @@ def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], dateti
         if left < settings.brain_openrouter_key_answers_usd:
             return (*OLD_WORK_KINDS, *NEW_MESSAGE_KINDS), reset
         return OLD_WORK_KINDS, reset
-    if decisions_wait_for_midnight(settings):
-        new_york = ZoneInfo("America/New_York")
-        tomorrow = datetime.now(new_york).date() + timedelta(days=1)
-        return MUSE_OLD_WORK_KINDS, datetime.combine(tomorrow, datetime.min.time(), new_york)
-    return (), None
+    limit = settings.brain_old_work_daily_limit_usd
+    if limit is not None and ai_cost.all_ai_today() >= limit:
+        kinds = DAILY_LIMIT_KINDS
+    elif decisions_wait_for_midnight(settings):
+        kinds = MUSE_OLD_WORK_KINDS
+    else:
+        return (), None
+    new_york = ZoneInfo("America/New_York")
+    tomorrow = datetime.now(new_york).date() + timedelta(days=1)
+    return kinds, datetime.combine(tomorrow, datetime.min.time(), new_york)
 
 
 def credit_calls_blocked(base_url: str) -> bool:
