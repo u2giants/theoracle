@@ -99,7 +99,7 @@ def load_prompt() -> str:
 
 
 def prompt_hash() -> str:
-    """Hash of the prompt text; a prompt change re-runs every chunk once."""
+    """Hash of the prompt text; a later job on a source asks again when it changed."""
     sha = hashlib.sha256(load_prompt().encode("utf-8")).hexdigest()
     return hashlib.sha256(f"decisions:{sha}".encode()).hexdigest()
 
@@ -889,7 +889,8 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
 
     Only sources whose relations finished in the last 7 days; the older corpus
     is backfilled one function at a time (``function_id`` jobs), never all at
-    once.
+    once. A passage asked under an older prompt is not lost work: a changed
+    prompt reaches it through its own ``function_id`` job, not through here.
     """
     # Start from the finished relations jobs, newest first: scanning every
     # source against them ran into the statement timeout (#1921).
@@ -918,13 +919,12 @@ def pending_sources(conn: Any, limit: int = 50) -> list[str]:
             "AND EXISTS (SELECT 1 FROM cmap.chunk c WHERE c.source_id = s.id "
             f"  AND {_ELIGIBLE_CHUNK_SQL} "
             "  AND NOT EXISTS (SELECT 1 FROM cmap.extraction e WHERE e.chunk_id = c.id "
-            "  AND e.stage = 'decision' AND e.prompt_hash = %s)) "
+            "  AND e.stage = 'decision')) "
             "ORDER BY p.n LIMIT %s",
             (
                 recent[start : start + PENDING_PAGE],
                 list(ELIGIBLE_PASSAGE_KINDS),
                 _MENTION_PATTERN,
-                prompt_hash(),
                 limit - len(found),
             ),
         ).fetchall()

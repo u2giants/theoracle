@@ -289,6 +289,14 @@ def test_heal_pages_newest_first_and_keeps_the_selection_rules(monkeypatch, db) 
     )
     assert dec.pending_sources(db) == [newest, older]
     assert dec.pending_sources(db, limit=1) == [newest]
+    # A changed prompt does not send recent passages back by itself (#768).
+    db.execute(
+        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+        "SELECT id, 'decision', 'older-prompt', 'mock', '{}' FROM cmap.chunk WHERE source_id = %s",
+        (newest,),
+    )
+    assert dec.pending_sources(db) == [older]
+    assert dec.eligible_chunks(db, newest, dec.prompt_hash())
 
 
 def _message_chunk() -> Chunk:
