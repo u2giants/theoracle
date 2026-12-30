@@ -18,6 +18,8 @@ Albert asked for this test and named the four models. It reuses the frozen items
   cutoff, 17% cheaper. It misses more (24 against 3). Not adopted: Albert picks models.
 - **No decision model as a filter in front of DeepSeek.** The best safe one (Snap) saves about $1.40 a day.
 - **Answer check: keep Ember.** Drex comes close at a twentieth of the price, but its cutoff was chosen on the same items.
+- **Google may use and read our text** (Albert, 2026-12-30: "i don't mind if Google uses and reads our text. lets set
+  up the first 10,000 to go through the free channel"). Not built yet; it covers Gemini Decision 2 for name matching.
 - **Drex is not for company text yet.** The account shows standard data retention, not zero retention.
 
 ## Earlier tests
