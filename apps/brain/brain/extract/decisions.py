@@ -315,7 +315,6 @@ def build_snapshot(
     decided_at: datetime | None,
     precision: str,
     function_id: str | None,
-    subject_entity_id: str | None,
 ) -> tuple[dict[str, Any], str, str | None, str | None]:
     """Point-in-time context (zero LLM tokens).
 
@@ -359,14 +358,13 @@ def build_snapshot(
     has_events = conn.execute(
         "SELECT to_regclass('cmap.process_event') IS NOT NULL"
     ).fetchone()[0]
-    if has_events and (function_id or subject_entity_id):
+    if has_events and function_id:
         rows = conn.execute(
             "SELECT id::text, activity, occurred_at, source_id::text, chunk_id::text "
             "FROM cmap.process_event WHERE occurred_at <= %s AND retracted_at IS NULL "
-            "AND (function_id = %s::uuid OR actor_person_entity_id = %s::uuid "
-            "  OR actor_role_entity_id = %s::uuid) "
+            "AND function_id = %s::uuid "
             "ORDER BY occurred_at DESC LIMIT 20",
-            (cutoff, function_id, subject_entity_id, subject_entity_id),
+            (cutoff, function_id),
         ).fetchall()
         if rows:
             events = [
@@ -676,7 +674,6 @@ def write_chunk(
             decided_at=decided_at,
             precision=precision,
             function_id=function_id,
-            subject_entity_id=subject_id,
         )
         snapshot["evidence"] = {"source_id": src.source_id, "chunk_id": chunk.chunk_id}
         conn.execute(
@@ -788,7 +785,7 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
     """
     rows = conn.execute(
         "SELECT d.id::text, d.quote, d.decided_at, d.decided_at_precision, "
-        " d.context_snapshot, d.function_id::text, d.subject_entity_id::text, "
+        " d.context_snapshot, d.function_id::text, "
         " c.id::text, c.text, c.locator, s.id::text, s.origin, s.external_ref, s.effective_date, "
         " d.decider_text, d.decider_person_entity_id::text, d.decider_role_entity_id::text "
         "FROM cmap.decision_record d JOIN cmap.chunk c ON c.id = d.chunk_id "
@@ -797,15 +794,15 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
         "ORDER BY d.id LIMIT %s FOR UPDATE OF d",
         (after, limit),
     ).fetchall()
-    earlier = earlier_passages(conn, [row[7] for row in rows]) if rows else {}
+    earlier = earlier_passages(conn, [row[6] for row in rows]) if rows else {}
     for row in rows:
-        record_id, quote, old_at, old_precision, old, function_id, subject_id = row[:7]
-        chunk = ChunkRow(row[7], row[8], dict(row[9] or {}), None)
-        src = SourceInfo(row[10], row[11], row[12], row[13], "", False)
+        record_id, quote, old_at, old_precision, old, function_id = row[:6]
+        chunk = ChunkRow(row[6], row[7], dict(row[8] or {}), None)
+        src = SourceInfo(row[9], row[10], row[11], row[12], "", False)
         speaker, at, precision = said_when(
             conn, src, chunk, earlier.get(chunk.chunk_id, []), quote
         )
-        decider = row[14:]
+        decider = row[13:]
         unnamed = any(decider) and speaker is not None and is_system_author(speaker)
         if (at, precision) == (old_at, old_precision) and not unnamed:
             continue
@@ -817,7 +814,6 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
             decided_at=at,
             precision=precision,
             function_id=function_id,
-            subject_entity_id=subject_id,
         )
         first = {
             "decided_at": old_at.astimezone(UTC).isoformat() if old_at else None,
