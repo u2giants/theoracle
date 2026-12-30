@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
 from fastapi.testclient import TestClient
 from flow_seed import mention, source
 
-from brain import visibility
 from brain.visibility import shown_descriptions
 
 READER = "00000000-0000-4000-8000-0000000000a1"
@@ -45,20 +43,15 @@ def _written_from(db: Any, name: str, *source_ids: str) -> None:
     db.commit()
 
 
-def test_without_a_record_one_closed_document_hides_it(
-    db: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    name, first, _ = _seed(db)
-    assert shown_descriptions(db, [name]) == {name}
+def test_every_recorded_document_must_be_open_to_this_reader(db: Any) -> None:
+    name, first, second = _seed(db)
     _close(db, first, [READER])
+    assert shown_descriptions(db, [name]) == {name}  # no record: the job clears it
+    _written_from(db, name, first, second)
     assert shown_descriptions(db, [name]) == set()
     assert shown_descriptions(db, [name], READER) == {name}  # may open that document
     _close(db, first)
     assert shown_descriptions(db, [name], READER) == set()
-    db.execute("UPDATE cmap.source SET visibility_scope = 'workspace'")
-    assert shown_descriptions(db, [name]) == {name}
-    monkeypatch.setattr(visibility, "MAX_MENTIONS_CHECKED", 1)  # too many to check
-    assert shown_descriptions(db, [name]) == set()
 
 
 def test_with_a_record_only_its_documents_count(db: Any) -> None:
@@ -86,7 +79,8 @@ def test_no_reader_gives_a_hidden_description(
     from brain.api.mcp_capabilities import get_entity_context
     from brain.insights import _top_issues
 
-    name, first, _ = _seed(db)
+    name, first, second = _seed(db)
+    _written_from(db, name, first, second)
     db.execute(
         "INSERT INTO cmap.translation (kind, ref_id, field, lang, text) "
         "VALUES ('entity', %s, 'description', 'zh-CN', 'private words')",
