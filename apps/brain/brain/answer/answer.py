@@ -65,7 +65,7 @@ from psycopg.errors import QueryCanceled
 from psycopg_pool import PoolTimeout
 
 from brain import entity_vector, passage_index
-from brain.answer import calc, lexical
+from brain.answer import calc, lexical, tidy
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.answer.numbers import (
@@ -722,10 +722,10 @@ _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
 _LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?")
 
 
-def _loses_a_limit(
+def _lost_limit(
     original: str, rewritten: str, quotes: list[str], supported: bool = False
-) -> bool:
-    """Whether a rewrite says more than the sentence did, by leaving something out.
+) -> str | None:
+    """What a rewrite left out so that it says more than the sentence did, in one word.
 
     A condition, exception, name, number, date or speaker counts as lost when the
     rewrite has no word for it. When the quote itself has it, the check has seen
@@ -738,14 +738,14 @@ def _loses_a_limit(
     before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1).replace("**", "")
     after = _MARKER.sub("", rewritten)
     if _PROPOSED.search(original) and not _PROPOSED.search(after):
-        return True
+        return "proposed"
     if supported:
-        return False
+        return None
     titles = " ".join(q.partition("\n")[0] for q in quotes if q.startswith("["))
     seen = "\n".join(q.partition("\n")[2] if q.startswith("[") else q for q in quotes)
     speaker = _SPEAKER.search(before)
     if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
-        return True
+        return "speaker"
     # Per-unit wording already rules out doing the whole lot at once.
     before = re.sub(
         r"(\bper \w+), not the whole \w+ at once[.!]?\s*$", r"\1", before, flags=re.I
@@ -757,16 +757,16 @@ def _loses_a_limit(
             r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
             f"{after}\n{seen}", re.I,
         ):
-            return True
+            return "contrast"
         before = before[:contrast.start()] + "," + before[contrast.end():]
     if any(
         said.search(before) and not kept.search(after) and not kept.search(seen)
         for said, kept in _LIMITS
     ):
-        return True
+        return "condition"
     numbers = [set(re.findall(r"\d+(?:[.,]\d+)*", text)) for text in (before, after, seen)]
     if numbers[0] - numbers[1] - numbers[2]:
-        return True
+        return "number"
     # A capital that opens a sentence or a quotation need not be a name.
     names = [
         name[0].removeprefix("A ")
@@ -777,11 +777,18 @@ def _loses_a_limit(
     if first and re.search(rf"[\w:]\s{first[0]}\b", f"{titles}\n{seen}"):
         names.append(first[0])
     known = set(re.findall(r"\w+", f"{after}\n{seen}".casefold()))
-    return any(
+    lost = any(
         words and not any(word in known for word in words)
         for name in names
         if (words := re.findall(r"\w{2,}", re.sub(r"\b(?:[A-Z]{1,3}|DATA)\b", "", name).casefold()))
     )
+    return "name" if lost else None
+
+
+def _loses_a_limit(
+    original: str, rewritten: str, quotes: list[str], supported: bool = False
+) -> bool:
+    return _lost_limit(original, rewritten, quotes, supported) is not None
 
 
 # Opens by pointing at the sentence before it.
@@ -1349,22 +1356,30 @@ def _check_and_rewrite(
     def needs_rewrite(index: int, verdict: str | None) -> bool:
         return (verdict in ("partly", "not") or index in copied) and index not in calc_ok
 
+    def refusal(
+        index: int, verdict: str | None, rewritten: str | None, quotes: list[str]
+    ) -> str | None:
+        """The guard that refuses a rewrite, as one word; None when none does."""
+        original = sentence_by_index[index]
+        if rewritten is None:
+            return "empty"
+        if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
+            return "markers"
+        if _copied(rewritten, withheld, shown):
+            return "wording"
+        if lost := _lost_limit(original, rewritten, quotes, verdict == "supported"):
+            return lost
+        if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
+            return "evidence"
+        # Only its wording was wrong, so every number and code must survive.
+        if verdict == "supported" and not _codes(original) <= _codes(rewritten):
+            return "code"
+        return None
+
     def worth_rechecking(
         index: int, verdict: str | None, rewritten: str | None, quotes: list[str]
     ) -> bool:
-        original = sentence_by_index[index]
-        if rewritten is None:
-            return False
-        if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
-            return False
-        if _copied(rewritten, withheld, shown):
-            return False
-        if _loses_a_limit(original, rewritten, quotes, verdict == "supported"):
-            return False
-        if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
-            return False
-        # Only its wording was wrong, so every number and code must survive.
-        return not (verdict == "supported" and not _codes(original) <= _codes(rewritten))
+        return refusal(index, verdict, rewritten, quotes) is None
 
     # #1920: each sentence goes check, rewrite, re-check on its own, so the step
     # lasts as long as its slowest sentence and not as long as three waves. What
@@ -1424,6 +1439,11 @@ def _check_and_rewrite(
         )
         rewrites.update(more)
         tokens += more_tokens
+        for index in failed:
+            if guard := refusal(
+                index, verdicts.get(index), rewrites.get(index), quotes_by_index[index]
+            ):
+                logger.info("rewrite refused: verdict=%s guard=%s", verdicts.get(index), guard)
         rechecks = [
             (index, rewrites[index], quotes_by_index[index])
             for index in failed
@@ -1576,7 +1596,7 @@ def _verify_support_inner(
                 supported_by_passage.add(index)
                 numbers[index] = found
             quotes_of[index] = [str(citations[n - 1]["quote"]) for n in found]
-    pieces: list[str] = []
+    out: dict[int, str] = {}  # what is shown of each sentence, by its place
     lost = uncited = 0
     kept_calc_ids: list[str] = []
     # A calculation whose sources cannot be shown takes its sentence with it.
@@ -1616,8 +1636,6 @@ def _verify_support_inner(
     for index, (sentence, separator) in enumerate(slices):
         if re.fullmatch(r"[\s.,;:!?]+", sentence):
             # The stop after a citation that closed its sentence already: no sentence.
-            if pieces and (not before_cut or "\n" in separator):
-                pieces[-1] = pieces[-1].rstrip() + separator
             before_cut = before_cut and "\n" not in separator
             continue
         # One that fails its own check is left out below, and counted there.
@@ -1627,14 +1645,12 @@ def _verify_support_inner(
             and (index in adopted or verdicts.get(index) == "supported")
             and _POINTS_BACK.match(sentence)
         )
-        count = len(pieces)
         if index in repeats or orphan:
-            if pieces and "\n" in separator:
-                pieces[-1] = pieces[-1].rstrip() + separator
+            pass
         elif index in adopted:
-            pieces.append(adopted[index] + separator)
+            out[index] = adopted[index]
         elif index in found_beside:
-            pieces.append(found_beside[index] + separator)
+            out[index] = found_beside[index]
         elif index in calc_failed or index in copied or (
             verdicts.get(index) != "supported"
             and (
@@ -1653,19 +1669,16 @@ def _verify_support_inner(
                 sentence.removesuffix(UNCITED_TAG).strip().strip("*_# ")
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
-                unknowns.append(_unknown_line(topic))
-            if pieces and "\n" in separator:
-                pieces[-1] = pieces[-1].rstrip() + separator
+                unknowns.append(_unknown_line(tidy.unmarked(topic)))
         elif index in calc_ok:
             kept_calc_ids.extend(calc.CALC_MARKER.findall(sentence))
-            pieces.append(calc.CALC_MARKER.sub(calc.CALC_TAG, sentence) + separator)
+            out[index] = calc.CALC_MARKER.sub(calc.CALC_TAG, sentence)
         else:
-            pieces.append(calc.CALC_MARKER.sub("", sentence) + separator)
-        before_cut = (
-            len(pieces) == count and index not in repeats and "\n" not in separator
-        )
+            out[index] = calc.CALC_MARKER.sub("", sentence)
+        before_cut = index not in out and index not in repeats and "\n" not in separator
     # A sentence cut without a space gets one back.
-    verified_md = re.sub(r"(\[\d+\])(?=[A-Za-z0-9])", r"\1 ", "".join(pieces)).strip()
+    joined = tidy.assemble(slices, out, quotes_of, _is_heading)
+    verified_md = re.sub(r"(\[\d+\])(?=[A-Za-z0-9])", r"\1 ", joined).strip()
     # Return the evidence that passed the check, including for a shared marker.
     for number in {n for i in supported_by_passage for n in numbers[i]}:
         cite = citations[number - 1]
@@ -1680,7 +1693,7 @@ def _verify_support_inner(
     # #520 H2: a draft that lost most of its statements did not answer the question,
     # nor did one made mostly of statements without a source. The two are counted
     # apart: a few remarks must not tip an answer that lost little.
-    kept = sum(1 for p in pieces if _has_factual_content(p))
+    kept = sum(1 for p in out.values() if _has_factual_content(p))
     _log_checks(
         [(i, text, quotes_of[i]) for i, text, _ in planned],
         verdicts,
@@ -1873,6 +1886,22 @@ def _route_functions(
 # ---------------------------------------------------------------- citations
 
 
+# The shared splitter cuts after these. It also cuts stored chunks and the private
+# filter's lines, so an answer's sentences are rejoined here.
+_ABBREVIATION = re.compile(r"\b(?:e\.g|i\.e|vs|approx)\.$", re.I)
+
+
+def _rejoined(sentences: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``sentences`` with one cut after an abbreviation made whole again."""
+    out: list[tuple[str, str]] = []
+    for sentence, separator in sentences:
+        if out and _ABBREVIATION.search(out[-1][0]) and "\n" not in out[-1][1]:
+            out[-1] = out[-1][0] + out[-1][1] + sentence, separator
+        else:
+            out.append((sentence, separator))
+    return out
+
+
 def _sentence_slices(text: str) -> list[tuple[str, str]]:
     """Split paragraphs and list items into sentences, keeping soft wraps intact."""
     out: list[tuple[str, str]] = []
@@ -1882,7 +1911,7 @@ def _sentence_slices(text: str) -> list[tuple[str, str]]:
         boundary = blocks[index + 1] if index + 1 < len(blocks) else ""
         marker = _BLOCK_PREFIX.match(body)
         prefix = marker[0] if marker else body[: len(body) - len(body.lstrip())]
-        sentences = sentence_slices(body[len(prefix) :]) or [("", "")]
+        sentences = _rejoined(sentence_slices(body[len(prefix) :])) or [("", "")]
         first, first_separator = sentences[0]
         sentences[0] = prefix + first, first_separator
         last, last_separator = sentences[-1]
