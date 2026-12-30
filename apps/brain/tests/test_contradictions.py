@@ -1664,6 +1664,61 @@ def test_one_sentence_read_both_ways_asks_nobody(
     assert (stats["cycles"], stats["misread_cycles"], stats["gaps"]) == (1, 1, 1)
 
 
+def test_a_changed_rule_reaches_the_stored_loops(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each full scan judges stored loops again; what a person settled stays (#2857)."""
+    monkeypatch.setattr(cx, "_post_chat", FakeClassifier("same"))
+    source = _seed_source(db, "Mail", "2026-03-01")
+    other = _seed_source(db, "Manual", "2026-03-01")
+
+    def loop(name: str) -> None:
+        a, b = _seed_entity(db, f"{name} one", "Step"), _seed_entity(db, f"{name} two", "Step")
+        _seed_relation(db, source, a, b, "x", f"{name}: one, then two.", rel_type="PRECEDES")
+        _seed_relation(db, other, b, a, "y", f"{name}: two, then one.", rel_type="PRECEDES")
+
+    def state(name: str) -> tuple[Any, ...]:
+        db.rollback()
+        return db.execute(
+            "SELECT c.status, q.state FROM cmap.contradiction c, cmap.open_question q "
+            "WHERE c.kind = 'precedes_cycle' AND c.summary LIKE %s AND q.question LIKE %s",
+            (f"%{name} one%", f"%{name} one%"),
+        ).fetchone()
+
+    def become(name: str, kind: str) -> None:
+        db.execute(
+            "UPDATE cmap.mention SET entity_type = %s WHERE entity_id = "
+            "(SELECT id FROM cmap.entity WHERE canonical_name = %s)",
+            (kind, f"{name} two"),
+        )
+        db.commit()
+
+    names = ("Kept", "Changed", "Answered", "Given", "Resolved")
+    for name in names:
+        loop(name)
+    first = cx.run_contradictions()
+    assert (first["cycles"], first["loops_closed"], first["loop_questions_closed"]) == (5, 0, 0)
+    for change, name in (
+        ("cmap.open_question SET state = 'answered', answer = 'one first' WHERE question", "Answered"),
+        ("cmap.open_question SET target_employee_id = gen_random_uuid() WHERE question", "Given"),
+        ("cmap.contradiction SET status = 'resolved', resolution = 'a person' WHERE summary", "Resolved"),
+    ):
+        db.execute(f"UPDATE {change} LIKE %s", (f"%{name} one%",))
+    for name in names[1:]:
+        become(name, "Role")
+    again = cx.run_contradictions()
+    assert (again["loops_closed"], again["loop_questions_closed"]) == (2, 1)
+    assert state("Kept") == ("open", "open")
+    assert state("Changed") == ("explained", "dismissed")
+    assert state("Answered") == ("open", "answered")
+    assert state("Given") == ("explained", "open")
+    assert state("Resolved") == ("resolved", "open")
+
+    become("Changed", "Step")
+    assert cx.run_contradictions()["loops_reopened"] == 1
+    assert state("Changed") == ("open", "open")
+
+
 def test_a_run_asks_the_model_only_so_often(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
