@@ -592,10 +592,10 @@ def test_backup_is_not_held_to_the_first_models_copies(monkeypatch: pytest.Monke
     monkeypatch.setattr(llm, "_post_chat_to", send)
     llm.post_chat_with_rescue(
         {"model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
-         "provider": {"quantizations": ["fp8"], "data_collection": "deny"}},
+         "provider": {"quantizations": ["fp8"], "zdr": True}},
         settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", stage="resolve_match",
         fallback_model="meta-direct/muse-ember-1.1",
     )
-    assert sent[0]["provider"] == {"quantizations": ["fp8"], "data_collection": "deny"}
+    assert sent[0]["provider"] == {"quantizations": ["fp8"], "zdr": True}
     assert sent[-1]["model"] == "meta-direct/muse-ember-1.1"
-    assert sent[-1]["provider"] == {"data_collection": "deny"}
+    assert sent[-1]["provider"] == {"zdr": True}

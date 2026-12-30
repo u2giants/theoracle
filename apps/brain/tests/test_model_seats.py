@@ -545,7 +545,7 @@ def test_matching_names_has_its_own_seat(monkeypatch: pytest.MonkeyPatch) -> Non
         ("resolve", "meta-direct/muse-ember-1.1"),
     ]
     assert "provider" not in sent[0][1]
-    assert sent[1][1]["provider"] == {"quantizations": ["fp8"]}
+    assert sent[1][1]["provider"] == {"quantizations": ["fp8"], "zdr": True}
     assert sent[1][1]["reasoning"] == {"effort": "low"}
     assert "provider" not in sent[2][1]
 

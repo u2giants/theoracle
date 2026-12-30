@@ -212,9 +212,10 @@ def _post_chat(
     if stage == "resolve_match" and "deepseek" in settings.brain_frontier_model.lower():
         # Hosts that run a 4-bit copy matched worse than Ember in the test; the
         # 8-bit ones matched better (evals/bakeoffs/2026-12-30-ember-deepseek-1214.md).
+        # Only hosts that keep none of our text (Q208): none free means Ember answers.
         options = {
             "reasoning": {"effort": "low"},
-            "extra": {"provider": {"quantizations": ["fp8"]}},
+            "extra": {"provider": {"quantizations": ["fp8"], "zdr": True}},
         }
     return stage_chat(
         stage,
