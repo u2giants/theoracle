@@ -2189,6 +2189,74 @@ def test_a_calculation_that_loses_a_source_during_the_check_is_worked_out_again(
         assert out["unknowns"] == ["Could not verify a calculation."]
 
 
+def _lost_rollup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[str], set[str], _RollupPool]:
+    """The roll-up's sentences, and the pool behind them."""
+    rows = [
+        ("d1", "s1", "Licensing", "exception", False),
+        ("d2", "s2", "Licensing", "override", False),
+        ("d3", "s4", "Product", "exception", False),
+        ("d4", "s5", "Product", "approval", False),
+    ]
+    hidden: set[str] = set()
+    pool = _RollupPool(rows, hidden)
+    monkeypatch.setattr(answer_mod, "get_pool", lambda: pool)
+    monkeypatch.setattr(answer_mod, "load_functions", lambda _: [])
+    monkeypatch.setattr(
+        calc_mod, "visible_source_ids", lambda _emp=None: lambda ids: ids - hidden
+    )
+    calc_mod.reset()
+    lines = answer_mod._exception_rollup_lines("Where do we make the most exceptions?")
+    claims = [line.split(": ", 1)[1] for line in lines if line.startswith("VERIFIED")]
+    hidden.add("s5")
+    return claims, hidden, pool
+
+
+def test_a_failed_recount_reading_costs_only_its_sentences(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    claims, _hidden, pool = _lost_rollup(monkeypatch)
+    licensing, product = (next(c for c in claims if name in c) for name in ("Licensing", "Product"))
+    reads: list[str] = []
+    real = pool.execute
+
+    def execute(sql: str, params: Any = None) -> Any:
+        if "cmap.decision_record" in sql:
+            reads.append(sql)
+            raise TimeoutError
+        return real(sql, params)
+
+    monkeypatch.setattr(pool, "execute", execute)
+    out = answer_mod._verify_support(
+        {
+            "answer_md": f"{licensing}\n\n{product}\n\n{claims[-1]}",
+            "citations": [],
+            "unknowns": [],
+        },
+        get_settings(),
+        {},
+    )
+    assert "recorded in Licensing" in out["answer_md"]
+    assert "recorded in Product" not in out["answer_md"]
+    assert "Recommended first" not in out["answer_md"]
+    assert out["unknowns"] == ["Could not verify a calculation."]
+    assert len(reads) == 1
+    assert "could not be worked out again: TimeoutError" in caplog.text
+
+
+def test_a_lost_calculation_named_twice_is_said_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    claims, _hidden, _pool = _lost_rollup(monkeypatch)
+    out = answer_mod._verify_support(
+        {"answer_md": f"{claims[-1]}\n\n- {claims[-1]}", "citations": [], "unknowns": []},
+        get_settings(),
+        {},
+    )
+    assert out["answer_md"].count("review exceptions in Licensing") == 1
+    assert [c["kind"] for c in out["calculations"]] == ["first_action"]
+    assert out["unknowns"] == []
+
+
 def test_calculation_left_out_when_titles_cannot_be_read(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -1568,8 +1568,10 @@ def _shown_calculations(
     calc_ok: set[int],
     calc_failed: set[int],
     verified_at: str,
-) -> tuple[dict[str, dict[str, Any]], dict[int, str], list[str]]:
-    """The references to show, and the sentences worked out again with their ids.
+) -> tuple[dict[str, dict[str, Any]], dict[int, str], list[str], set[int]]:
+    """The references to show, the sentences worked out again, and their ids.
+
+    The last value holds the places that would only say one of them a second time.
 
     A source hidden while the answer is checked takes its calculation with it. That
     calculation is worked out again from what the reader may still see (#1921); the
@@ -1592,21 +1594,32 @@ def _shown_calculations(
     calc_failed |= unshown
     reworked: dict[int, str] = {}
     ids_again: list[str] = []
+    done: set[str] = set()  # the lost calculations already said again
+    said_again: set[int] = set()
     for index in sorted(calc_failed):
-        again = _reworked_sentence(slices[index][0])
-        if again is None:
+        named = calc.CALC_MARKER.findall(slices[index][0])
+        if len(named) == 1 and named[0] in done:
+            said_again.add(index)
             continue
-        sentence, calc_id = again
-        shown = build([calc_id])
+        try:
+            again = _reworked_sentence(slices[index][0])
+            if again is None:
+                continue
+            sentence, calc_id = again
+            shown = build([calc_id])
+        except Exception as exc:  # noqa: BLE001 - the sentence stays out, as before
+            logger.warning("a calculation could not be worked out again: %s", type(exc).__name__)
+            break  # a slow database must not be waited for once per calculation
         if calc_id in shown:
             references |= shown
             reworked[index] = calc.CALC_MARKER.sub(calc.CALC_TAG, sentence)
             ids_again.append(calc_id)
-    calc_failed.difference_update(reworked)
+            done.add(named[0])
+    calc_failed.difference_update(reworked.keys() | said_again)
     calc_ok.update(reworked)
     if reworked:
         logger.info("calculations worked out again: %d", len(reworked))
-    return references, reworked, ids_again
+    return references, reworked, ids_again, said_again
 
 
 def _reworked_sentence(sentence: str) -> tuple[str, str] | None:
@@ -1622,11 +1635,7 @@ def _reworked_sentence(sentence: str) -> tuple[str, str] | None:
     visible = calc.visible_source_ids(_EMPLOYEE_ID.get())
     if visible(old.source_ids()) == old.source_ids():
         return None  # it failed for another reason
-    try:
-        new = old.rework()
-    except Exception as exc:  # noqa: BLE001 - the sentence stays out, as before
-        logger.warning("a calculation could not be worked out again: %s", type(exc).__name__)
-        return None
+    new = old.rework()
     if new is None:
         return None
     marker = calc.register(new)
@@ -1729,7 +1738,7 @@ def _verify_support_inner(
             quotes_of[index] = [str(citations[n - 1]["quote"]) for n in found]
     out: dict[int, str] = {}  # what is shown of each sentence, by its place
     lost = uncited = 0
-    references, reworked, kept_calc_ids = _shown_calculations(
+    references, reworked, kept_calc_ids, said_again = _shown_calculations(
         slices, calc_ok, calc_failed, verified_at
     )
     adopted = {index: text for index, text in adopted.items() if index not in reworked}
@@ -1751,6 +1760,7 @@ def _verify_support_inner(
     )
     # A sentence worked out again takes its place, and is no one's repeat.
     adopted.update(reworked)
+    repeats |= said_again
     before_cut = False  # the sentence before this one, in its paragraph, was left out
     for index, (sentence, separator) in enumerate(slices):
         if re.fullmatch(r"[\s.,;:!?]+", sentence):
