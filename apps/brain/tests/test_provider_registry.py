@@ -110,6 +110,67 @@ def test_text_goes_to_hosts_that_keep_nothing_when_the_model_has_one(monkeypatch
     assert provider_registry.apply_to_payload(payload, ("text",)).get("provider") == expected
 
 
+_DEEPSEEK_1214 = "deepseek/deepseek-v4.1-flash-1214"
+_EIGHT_BIT = {"quantizations": ["fp8"], "zdr": True}
+
+
+@pytest.mark.parametrize("model", [_DEEPSEEK_1214, f"openrouter/{_DEEPSEEK_1214}", f"{_DEEPSEEK_1214}:batch"])
+@pytest.mark.parametrize("ruled", [False, True])
+def test_deepseek_1214_goes_to_8_bit_hosts_that_keep_nothing(monkeypatch, model, ruled):
+    rule = {"model_id": _DEEPSEEK_1214, "provider_slug": "bad", "status": "block", "task_scope": "*"}
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [rule] if ruled else [])
+    monkeypatch.setattr(provider_registry, "endpoint_tags", lambda _model: [])
+    sent = provider_registry.apply_to_payload({"model": model}, ("text",))
+    assert sent["provider"] == _EIGHT_BIT | ({"ignore": ["bad"], "sort": "price"} if ruled else {})
+    assert provider_registry.apply_to_payload(sent, ("text",)) == sent
+
+
+def test_deepseek_1214_keeps_other_host_settings_and_a_callers_own_choice(monkeypatch):
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    for asked, expected in (
+        ({"require_parameters": True}, {"require_parameters": True} | _EIGHT_BIT),
+        ({"quantizations": ["fp4"]}, {"quantizations": ["fp4"], "zdr": True}),
+    ):
+        payload = {"model": _DEEPSEEK_1214, "provider": asked}
+        assert provider_registry.apply_to_payload(payload, ("text",))["provider"] == expected
+        assert payload["provider"] is asked
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "google/gemini-decision-2"],
+)
+def test_other_models_are_not_held_to_8_bit_hosts(monkeypatch, model):
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    payload = {"model": model, "messages": []}
+    assert provider_registry.apply_to_payload(payload, ("text",)) == payload
+
+
+def test_backup_model_on_openrouter_is_not_held_to_8_bit_hosts(monkeypatch):
+    """The whole path: DeepSeek has no host, a different model answers on OpenRouter."""
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    sent = []
+
+    def post(url, *, json, **_kwargs):
+        sent.append((url, json))
+        request = provider_registry.httpx.Request("POST", url)
+        if json["model"] == _DEEPSEEK_1214:
+            return provider_registry.httpx.Response(404, json={"error": {"code": 404}}, request=request)
+        body = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        return provider_registry.httpx.Response(200, json=body, request=request)
+
+    monkeypatch.setattr(llm.httpx, "post", post)
+    llm.post_chat_with_rescue(
+        {"model": f"openrouter/{_DEEPSEEK_1214}", "messages": [{"role": "user", "content": "x"}]},
+        settings=Settings(openrouter_api_key="test"), timeout=1, error_cls=RuntimeError,
+        label="test", stage="reports", fallback_model="openrouter/z-ai/glm-5.3-flash",
+    )
+    assert {url for url, _ in sent} == {"https://openrouter.ai/api/v1/chat/completions"}
+    assert sent[0][1]["provider"] == _EIGHT_BIT
+    assert sent[-1][1]["model"] == "z-ai/glm-5.3-flash"
+    assert "provider" not in sent[-1][1]
+
+
 def test_no_retention_list_keeps_the_last_good_copy_when_a_read_fails(monkeypatch):
     reads = []
 

@@ -240,6 +240,12 @@ Code: `ProviderReporter`, `ObservationStore`, `flush_observations`
 - A lost connection keeps its batch and retries (1 to 60 seconds). A full queue drops its oldest. `GET /health` → `provider_reports` counts `queued`, `sent`, `failed` and `dropped` since start-up.
 - The shutdown flush (5 seconds) runs in the FastAPI lifespan, because uvicorn raises SIGTERM again before code after `uvicorn.run` executes.
 
+Every request for the December DeepSeek Flash model through OpenRouter asks for 8-bit (fp8) hosts that keep no text. The default sits in _MODEL_HOST_DEFAULTS and is added by apply_to_payload when the request is sent, so a backup call to another model never carries it; a setting the caller names itself wins.
+
+Evidence: apps/brain/brain/provider_registry.py
+
+<!-- kb-decision {"id":"oracle.deepseek-hosts-deepseek-uses-8-bit-hosts-that-keep-no-text","kind":"incident","scope":"deepseek-hosts","authority":"application","date":"2026-12-30","status":"settled","source":"docs/agents/11-intentional-quirks.md#provider-outcomes-go-through-one-worker-and-one-connection-popcreshared-db8153-2026-12-24","terms":["DeepSeek","fp8","quantizations","zdr","OpenRouter hosts"],"bindings":[],"includes":["Every request for the December DeepSeek Flash model through OpenRouter asks for 8-bit (fp8) hosts that keep no text. The default sits in _MODEL_HOST_DEFAULTS and is added by apply_to_payload when the request is sent, so a backup call to another model never carries it; a setting the caller names itself wins."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
 ### Reports after a withdrawal are assembled, not rewritten; only the most-sourced topics per area are reported (#1921, 2026-12-22)
 
 Code: `compose_fallbacks`, `L0_TOPICS_PER_AREA`, `retract_or_delete_source_data`, `invalidate_reports`
