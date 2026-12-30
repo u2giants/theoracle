@@ -683,9 +683,9 @@ def seed_decisions(db: Any) -> dict[str, Any]:
     db.execute(
         "INSERT INTO cmap.decision_record (kind, title, summary, rationale_text, "
         "source_id, chunk_id, quote, confidence, decided_at, decided_at_precision, "
-        "policy_source_id) VALUES ('exception', %s, "
+        "policy_source_id, decider_text) VALUES ('exception', %s, "
         "'A late pre-production sample was accepted once.', 'the ship window moved', "
-        "%s, %s, %s, 0.9, '2026-03-10', 'date_only', %s)",
+        "%s, %s, %s, 0.9, '2026-03-10', 'date_only', %s, 'Pat Example')",
         (DECISION_TITLE, source, chunk, DECISION_QUOTE, old_policy),
     )
     db.execute(

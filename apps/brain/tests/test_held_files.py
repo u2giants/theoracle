@@ -211,3 +211,110 @@ def test_a_sheet_with_too_many_names_is_held_without_asking(
     monkeypatch.setattr(private_papers, "_ask", lambda *a: pytest.fail("asked"))
     rows = [f"| {chr(97 + n % 26)}{chr(97 + n // 26)} sample | 1.50 |" for n in range(600)]
     assert private_papers.may_hide_pay([rows])
+
+
+def _workbook(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch, **cols: Any
+) -> tuple[str, list[list[str]]]:
+    """A workbook with a summary, raw data and a pay sheet; and what the check was shown."""
+    shown: list[list[str]] = []
+
+    def check(source_id: str, papers: list[list[str]]) -> str:
+        shown.extend(papers)
+        pay = any("Jane" in text for texts in papers for text in texts)
+        return private_papers.PAY if pay else private_papers.PASSED
+
+    monkeypatch.setattr(pipeline, "check_new_text", check)
+    monkeypatch.setattr(pipeline, "embed_and_store", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pipeline.function_assign_mod, "assign_sources_functions", lambda *a, **k: None
+    )
+    chunks = [
+        Chunk({"sheet": "Summary"}, "| Week | Units |", 5),
+        Chunk({"sheet": "Raw"}, "| Store | Units |", 5),
+        Chunk({"sheet": "Staff"}, "| Jane | 1,250.00 |", 5),
+    ]
+    monkeypatch.setattr(pipeline, "read_chunks", lambda *a, **k: chunks)
+    storage.upload("s/book.xlsx", b"x", "application/octet-stream")
+    sid = _file(db, 0, NEW, kind="xlsx", storage_path="s/book.xlsx", **cols)
+    return sid, shown
+
+
+def _sheets(db: Any, sid: str) -> list[str]:
+    return [
+        row[0]
+        for row in db.execute(
+            "SELECT locator->>'sheet' FROM cmap.chunk WHERE source_id = %s::uuid ORDER BY ordinal",
+            (sid,),
+        ).fetchall()
+    ]
+
+
+def test_only_the_chosen_sheets_are_read_also_after_another_look_at_the_email(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid, shown = _workbook(db, storage, monkeypatch)
+    assert held_files.choose_sheets(sid, ["Summary"])
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'read_source' AND payload->>'source_id' = %s",
+        (sid,),
+    ).fetchone() == (1,)
+    parent = db.execute(
+        "SELECT parent_id FROM cmap.source_parent_link WHERE source_id = %s::uuid", (sid,)
+    ).fetchone()[0]
+    _link(db, sid, "email", parent)  # the same email is looked at again
+    db.commit()
+
+    pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
+    db.commit()
+
+    assert _sheets(db, sid) == ["Summary"]
+    assert shown == [["| Week | Units |"]]
+
+
+def test_a_chosen_private_sheet_is_still_refused(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid, _ = _workbook(db, storage, monkeypatch)
+    assert held_files.choose_sheets(sid, ["Summary", "Staff"])
+    pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
+    db.commit()
+    assert _sheets(db, sid) == []
+
+
+def test_a_workbook_closed_as_private_stays_closed_after_the_reading(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed = {
+        "file_check": "private",
+        "file_check_version": "hand",
+        "visibility_scope": "restricted",
+        "quarantine_reason": "private_paper",
+    }
+    sid, _ = _workbook(db, storage, monkeypatch, **closed)
+    assert held_files.choose_sheets(sid, ["Summary"])
+    pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
+    db.commit()
+    assert _sheets(db, sid) == ["Summary"]
+    assert db.execute(
+        "SELECT file_check, file_check_version, visibility_scope, quarantine_reason "
+        "FROM cmap.source WHERE id = %s::uuid",
+        (sid,),
+    ).fetchone() == ("private", "hand", "restricted", "private_paper")
+
+
+def test_a_sheet_name_that_is_not_there_reads_nothing(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid, _ = _workbook(db, storage, monkeypatch)
+    assert held_files.choose_sheets(sid, ["Sumary"])
+    with pytest.raises(ValueError, match="not found"):
+        pipeline.handle_read_source({"id": None, "payload": {"source_id": sid}})
+    db.commit()
+    assert _sheets(db, sid) == []
+
+
+def test_only_an_attached_workbook_can_have_chosen_sheets(db: Any) -> None:
+    sid = _file(db, 1, NEW)  # a PDF
+    assert not held_files.choose_sheets(sid, ["Summary"])
+    assert _state(db, sid) == ("extracting", None)

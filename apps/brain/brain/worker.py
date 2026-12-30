@@ -64,6 +64,7 @@ from brain.intake.business_rules import (
     maybe_queue_business_rules_sync,
 )
 from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
+from brain.intake.finish_closing import handle_finish_closing
 from brain.intake.ingest import (
     handle_cut_private_messages,
     handle_intake_ingest,
@@ -153,6 +154,7 @@ HANDLERS: dict[str, Handler] = {
     "check_private_messages": handle_check_private_messages,
     "cut_private_messages": handle_cut_private_messages,
     "check_held_reports": handle_check_held_reports,
+    "finish_closing": handle_finish_closing,
 }
 
 # Kinds whose permanent failure must still get the employee a reply (#604).
@@ -312,6 +314,8 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "count_private_descriptions",
     "check_private_messages",
     "cut_private_messages",
+    # Text of closed documents stays readable until it has run (#2263).
+    "finish_closing",
     # Reports wait off view for it. It shares the cut's worker, so it runs after
     # a cut run has finished and asks each report once about all of its lines.
     "check_held_reports",
@@ -638,29 +642,31 @@ def record_result(
     """
     for attempt in range(1, FINISH_ATTEMPTS + 1):
         try:
-            if isinstance(progress, AttachmentReadDeferred):
-                with get_pool().connection() as conn:
-                    conn.execute(
-                        "UPDATE cmap.job SET state = 'queued', started_at = NULL, "
-                        "attempts = GREATEST(attempts - 1, 0), "
-                        "run_after = now() + make_interval(secs => %s), error = NULL "
-                        "WHERE id = %s AND state = 'running'",
-                        (ATTACHMENT_BATCH_POLL_SECONDS, job_id),
-                    )
-                    conn.commit()
-                return "queued"
-            if progress is not None:
-                return _finish_flat_claim(job_id, progress)
-            if billing_wait and error is not None:
-                _requeue_billing_wait(job_id, error)
-                return "queued"
-            if pool_wait and error is not None:
-                if _requeue_pool_wait(job_id, error):
+            # Shutdown can begin during an earlier attempt to save the result.
+            with page_connections() if stopping() else nullcontext():
+                if isinstance(progress, AttachmentReadDeferred):
+                    with get_pool().connection() as conn:
+                        conn.execute(
+                            "UPDATE cmap.job SET state = 'queued', started_at = NULL, "
+                            "attempts = GREATEST(attempts - 1, 0), "
+                            "run_after = now() + make_interval(secs => %s), error = NULL "
+                            "WHERE id = %s AND state = 'running'",
+                            (ATTACHMENT_BATCH_POLL_SECONDS, job_id),
+                        )
+                        conn.commit()
                     return "queued"
-                pool_wait = False
-            if non_retryable:
-                return finish_job(job_id, error, non_retryable=True)
-            return finish_job(job_id, error)
+                if progress is not None:
+                    return _finish_flat_claim(job_id, progress)
+                if billing_wait and error is not None:
+                    _requeue_billing_wait(job_id, error)
+                    return "queued"
+                if pool_wait and error is not None:
+                    if _requeue_pool_wait(job_id, error):
+                        return "queued"
+                    pool_wait = False
+                if non_retryable:
+                    return finish_job(job_id, error, non_retryable=True)
+                return finish_job(job_id, error)
         except Exception as exc:
             logger.warning(
                 "could not record job %s result (try %d): %s", job_id, attempt, exc
@@ -1108,11 +1114,10 @@ def run_worker(
                 logger.info("job %s left for the next start", job["id"])
                 continue
             # A job that finished is recorded, also while stopping (#1920).
-            with page_connections() if stopping() else nullcontext():
-                state = record_result(
-                    job["id"], error, progress, non_retryable=non_retryable,
-                    pool_wait=pool_wait, billing_wait=billing_wait,
-                )
+            state = record_result(
+                job["id"], error, progress, non_retryable=non_retryable,
+                pool_wait=pool_wait, billing_wait=billing_wait,
+            )
             if error is not None:
                 after_job_failed(job, state)
     finally:

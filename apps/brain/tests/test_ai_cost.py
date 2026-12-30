@@ -48,10 +48,10 @@ def test_concurrent_muse_calls_share_the_first_spending_read(monkeypatch: pytest
     pool = MagicMock()
     fetch = pool.connection.return_value.__enter__.return_value.execute.return_value.fetchone
 
-    def read() -> tuple[float]:
+    def read() -> tuple[float, float]:
         reading.set()
         assert release.wait(5)
-        return (36.0,)
+        return (36.0, 80.0)
 
     fetch.side_effect = read
     monkeypatch.setattr(ai_cost, "get_pool", lambda: pool)
@@ -66,6 +66,7 @@ def test_concurrent_muse_calls_share_the_first_spending_read(monkeypatch: pytest
         finally:
             release.set()
         assert first.result() == second.result() == 36.0
+        assert ai_cost.all_ai_today() == 80.0
     fetch.assert_called_once()
 
 
@@ -233,3 +234,22 @@ def test_failed_save_is_kept_and_saved_once_later(db: Any, monkeypatch: pytest.M
     today = ai_cost.day_total(db)
     assert today["usd"] == pytest.approx(0.5 + 2 * (1000 * 1e-7 + 100 * 5e-7))
     assert (today["ai_calls"], today["not_priced_calls"]) == (3, 0)
+
+
+def test_the_day_counts_muse_over_both_routes_and_all_ai(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#520: from December 28, 2026 Muse was paid at Meta, which no limit counted."""
+    rows = (("meta/muse-ember-1.1", "meta", 45.0), ("meta/muse-ember-1.1", "openrouter", 16.0),
+            ("openai/gpt-6-luna", "straitly", 5.0))
+    for model, provider, usd in rows:
+        db.execute(
+            "INSERT INTO cmap.ai_cost_daily (day, stage, model, provider, calls, input_tokens, "
+            "cached_tokens, output_tokens, usd, unpriced_calls) VALUES "
+            "((now() AT TIME ZONE 'America/New_York')::date, 'resolve', %s, %s, 1, 0, 0, 0, %s, 0)",
+            (model, provider, usd),
+        )
+    db.commit()
+    monkeypatch.setattr(ai_cost, "_spent", None)
+    assert ai_cost.muse_openrouter_today() == 16.0
+    assert ai_cost.all_ai_today() == 66.0
+    today = ai_cost.day_total(db)
+    assert (today["usd"], today["muse_usd"]) == (66.0, 61.0)
