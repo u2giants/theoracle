@@ -123,6 +123,21 @@ def test_nothing_is_replaced_once_the_page_stops_barring_it() -> None:
     assert st.in_pop_words("QC sign-off", frozenset()) == "QC sign-off"
 
 
+def test_a_word_staff_use_is_never_swapped_for_another() -> None:
+    """Owner, 2026-12-30: "if staff use both then they're both ok"."""
+    text = (
+        "The picks and selections went to the factory, the vendor and the supplier with a "
+        "mockup, a comp view, the SKU and the style number."
+    )
+    assert st.in_pop_words(text, BARRED) == text
+    both = st.parse_page(
+        "| Term | Meaning | Also fine | Do not use |\n|---|---|---|---|\n"
+        "| **Factory** | Makes the goods. | vendor, supplier | none |\n"
+    )
+    assert both[0]["aliases"] == ["vendor", "supplier"]
+    assert con.render_wording(both, "Ask the vendor or the supplier.") == ""
+
+
 def test_an_answer_keeps_its_numbers_sources_and_sentences() -> None:
     from brain.answer.answer import _support_slices
 

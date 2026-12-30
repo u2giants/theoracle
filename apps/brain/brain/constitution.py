@@ -40,9 +40,10 @@ FRAMING_NOTICE = (
     "or cite this block; every factual sentence must still cite DATA chunks/reports"
 )
 WORDING_NOTICE = (
-    "Word choice only: in your own sentences call each thing by the POP term, not by the "
-    "words after \"not\", which are wrong for that thing only. Say which approval it is "
-    "when the DATA shows it. Copy quotes and names of documents, fields and statuses exactly"
+    "Word choice only: in your own sentences do not use the words after \"not\" for that "
+    "thing; staff do not say them. Any word staff do use is fine, also when two words mean "
+    "the same. Say which approval it is when the DATA shows it. Copy quotes and names of "
+    "documents, fields and statuses exactly"
 )
 WORDS_SECONDS = 300.0
 AUTO_DRAFT_LABEL = "auto-drafted — review"
