@@ -237,7 +237,7 @@ def test_eval_fixture_mean_at_least_08(
     }
     assert stored[0][3] == run["graph_version"]
     models = stored[0][4]
-    assert "catch_all_share" in models["relation_quality"]["overall"]
+    assert "relation_quality" not in models  # none counted yet, and a run counts nothing
     assert models == run["models"]
     assert models["answer"] == "test/chat-model"
     assert models["grade"] == "test/eval-model"
@@ -666,7 +666,14 @@ def test_gate_detects_drop(
     load_seed()
     approve_all_questions(db)
     _replay(monkeypatch)
+    # A count of an earlier map is kept beside the score, and marked as such.
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, finished_at, payload) VALUES ('relation_quality', "
+        "'done', now(), '{\"result\": {\"graph_version\": -1}}')"
+    )
+    db.commit()
     good = run_eval()
+    assert good["models"]["relation_quality"]["older_than_map"] is True
     assert good["mean_score"] >= 0.8
     assert gate.run_gate().passed is True
 

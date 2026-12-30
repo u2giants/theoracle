@@ -335,6 +335,20 @@ def test_billing_refusal_without_a_fallback_alerts_and_fails(db: Any, billing: d
     assert "waiting" in billing["alerts"][0]
 
 
+def test_a_refused_key_is_not_called_a_billing_problem(
+    db: Any, billing: dict[str, Any]
+) -> None:
+    refused = RuntimeError("HTTP 401: Incorrect API key provided")
+    refused.http_status = 401  # type: ignore[attr-defined]
+    settings = _settings(brain_web_base_url="https://web.invalid", brain_shared_token="test-token")
+    for _ in range(2):
+        route_guard.report_billing_refusal(
+            "meta", refused, settings, fallback_model="the same model through OpenRouter")
+    [alert] = billing["alerts"]
+    assert alert.startswith("Meta refuses our key. Oracle is using the same model through OpenRouter")
+    assert "billing" not in alert and "credit" not in alert
+
+
 def test_billing_alert_that_failed_is_sent_on_the_next_refusal(
     db: Any, billing: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

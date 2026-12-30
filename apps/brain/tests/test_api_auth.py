@@ -175,6 +175,7 @@ AUTHORITY_ROUTES = [
     ("delete", f"/authority-rules/{uuid4()}"),
     ("patch", f"/flows/{uuid4()}/lifecycle"),
     ("get", "/relations/quality"),
+    ("post", "/relations/quality/count"),
 ]
 
 
@@ -245,8 +246,4 @@ def test_relation_quality_admin_response(client: Any, admin_headers: dict[str, s
     assert invalid.status_code == 400
     response = client.get(path, headers=admin_headers)
     assert response.status_code == 200
-    body = response.json()
-    assert body["overall"]["total"] == 0
-    assert body["overall"]["coverage"]["Person"]["with_relation"] == 0
-    assert isinstance(body["functions"], list)
-    assert body["person_role_links"] == 0
+    assert response.json() == {"counted_at": None, "counting": False}

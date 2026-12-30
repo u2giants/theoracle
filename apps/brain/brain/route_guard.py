@@ -196,6 +196,8 @@ def report_billing_refusal(
 ) -> None:
     """Alert the owner once that ``provider`` refuses Oracle's calls over billing (#1922).
 
+    Also when Meta refuses both keys themselves (Q135); the text then says so.
+
     OpenAI and Anthropic credit running out is routine (owner ruling
     2026-12-11), so those alert only when no fallback model takes the work.
     """
@@ -295,6 +297,7 @@ def stopped_stages(provider: str, settings: Any) -> list[str]:
 
 def _billing_alert_text(
     guard: dict[str, Any], message: str, when: str, stopped: list[str] | None = None,
+    *, key_refused: bool = False,
 ) -> str:
     fallback = guard["fallback_model"]
     now = "" if fallback == "none" else f"Oracle is using {fallback} meanwhile. "
@@ -307,6 +310,12 @@ def _billing_alert_text(
         return "\n".join([
             f"Oracle reached today's spending stop for Muse through OpenRouter. {now}",
             _sanitize(message), f"Time: {when}.", "It goes on by itself after midnight in New York.",
+        ])
+    if key_refused:
+        return "\n".join([
+            f"{guard['provider'].capitalize()} refuses our key. {now}",
+            f"Error: {_sanitize(message)}", f"Time: {when}.",
+            "Oracle tries the key again every 5 minutes and returns to it by itself once it is accepted.",
         ])
     return "\n".join([
         f"{guard['provider']} is refusing Oracle's calls because of billing. {now}",
@@ -345,6 +354,7 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
     error: str | None = None
     try:
         from brain.db import get_pool  # noqa: PLC0415
+        from brain.llm import is_billing_refusal  # noqa: PLC0415
 
         with get_pool(settings).connection(timeout=3) as conn:
             if guard["reason"] == BILLING_REFUSAL and conn.execute(
@@ -371,7 +381,10 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
             except Exception as exc_stages:  # noqa: BLE001 - the alert goes out without the list
                 logger.warning("could not list the stages %s stops: %s", guard["provider"], exc_stages)
                 stopped = None
-            text = _billing_alert_text(guard, message, when, stopped)
+            text = _billing_alert_text(
+                guard, message, when, stopped,
+                key_refused=status in (401, 403) and not is_billing_refusal(exc),
+            )
         send_to_owner(text, settings)
         with get_pool(settings).connection() as conn:
             conn.execute("UPDATE cmap.model_route_guard SET notified_at=now(), notify_error=NULL WHERE id=%s", (guard.get("id"),))

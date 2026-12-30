@@ -240,6 +240,12 @@ Code: `ProviderReporter`, `ObservationStore`, `flush_observations`
 - A lost connection keeps its batch and retries (1 to 60 seconds). A full queue drops its oldest. `GET /health` → `provider_reports` counts `queued`, `sent`, `failed` and `dropped` since start-up.
 - The shutdown flush (5 seconds) runs in the FastAPI lifespan, because uvicorn raises SIGTERM again before code after `uvicorn.run` executes.
 
+Every request for the December DeepSeek Flash model through OpenRouter asks for 8-bit (fp8) hosts that keep no text. The default sits in _MODEL_HOST_DEFAULTS and is added by apply_to_payload when the request is sent, so a backup call to another model never carries it; a setting the caller names itself wins.
+
+Evidence: apps/brain/brain/provider_registry.py
+
+<!-- kb-decision {"id":"oracle.deepseek-hosts-deepseek-uses-8-bit-hosts-that-keep-no-text","kind":"incident","scope":"deepseek-hosts","authority":"application","date":"2026-12-30","status":"settled","source":"docs/agents/11-intentional-quirks.md#provider-outcomes-go-through-one-worker-and-one-connection-popcreshared-db8153-2026-12-24","terms":["DeepSeek","fp8","quantizations","zdr","OpenRouter hosts"],"bindings":[],"includes":["Every request for the December DeepSeek Flash model through OpenRouter asks for 8-bit (fp8) hosts that keep no text. The default sits in _MODEL_HOST_DEFAULTS and is added by apply_to_payload when the request is sent, so a backup call to another model never carries it; a setting the caller names itself wins."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
 ### Reports after a withdrawal are assembled, not rewritten; only the most-sourced topics per area are reported (#1921, 2026-12-22)
 
 Code: `compose_fallbacks`, `L0_TOPICS_PER_AREA`, `retract_or_delete_source_data`, `invalidate_reports`
@@ -559,3 +565,12 @@ Zod 3 stays inside botbuilder because it calls nonstrict, which Zod 4 removed; t
 Evidence: package.json
 
 <!-- kb-decision {"id":"oracle.web-library-overrides-web-library-overrides","kind":"incident","scope":"web-library-overrides","authority":"application","date":"2026-12-30","status":"settled","source":"docs/agents/11-intentional-quirks.md#the-teams-bot-library-holds-back-zod-and-three-library-overrides-are-deliberate-2016","terms":["zod alert","botbuilder","pnpm overrides"],"bindings":[],"includes":["Zod 3 stays inside botbuilder because it calls nonstrict, which Zod 4 removed; the root pnpm overrides lift esbuild, htmlparser2 and uuid until their parents ask for fixed versions."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
+## A row repeated down a sheet is stored once, with a count (#2586)
+
+Code: `_same_rows_once`, `apps/brain/brain/read/office.py`; `SAME_ROW_NOTE`, `apps/brain/brain/read/chunk.py`
+
+- Looks like: a sheet or CSV passage holds fewer rows than its range says, and a line that is not a table row stands under one row: "(The row above stands 2500 times in all, in rows 3 to 2502.)".
+- Actually: three or more word-for-word equal rows directly under each other are kept as one row and that note. Two equal rows stay two rows, and equal rows that are not neighbours all stay.
+- Why: forms filled down empty lines gave thousands of equal passages (one quote sheet: 6,368 passages, 933 different). The count is of rows, not of passages: passages overlap by at least a row, so counting passages would be wrong and equal order lines could not be added up.
+- Do not change: keep the note in the text, where every answer reads it, and keep `_ROW_START` in `private_papers.py` in step with it, or a figure in the last column stops being seen by the private check.

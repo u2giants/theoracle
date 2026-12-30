@@ -24,6 +24,18 @@ What the answer means:
 - **Retention:** whether the host keeps the text does not decide the choice of this model.
 - **Free channel accepted (~3:22 PM EST, relayed by the coordinating session):** "still use the free channel". He was first told that Google asks users of its free channel not to send confidential or personal information, and that people there may read the text. The first 10,000 matching calls of a Pacific day may use it ([#3071](https://github.com/u2giants/theoracle/issues/3071)).
 
+## 2026-12-30 ~2:30 PM EST — who sees late-sample figures, and waste before a higher limit (Q169, Q170)
+
+Albert's exact words, typed in chat:
+
+"Q169: A"
+"Q170: We first have to root out waste. i have a feeling we're sending garbage to the LLMs and burning money."
+
+What each answer means:
+
+- **Q169, late samples.** A was: "Every POP employee who can use Oracle." They get the causes and the figures per factory and Licensor in chat answers. The question promised, and it still holds: no staff member is named as the cause, no emails or mailboxes are shown, and factories and other outsiders never see it.
+- **Q170, background reading on the Muse model through OpenRouter.** Not raised to $70 a day; it stays at $36. Finding what is sent to the AI models for nothing comes first (#3070). Ask about a higher limit only after that.
+
 ## 2026-12-30 ~12:55 PM EST — daily limit for all AI together (Q202)
 
 Albert's exact words, typed in chat:
