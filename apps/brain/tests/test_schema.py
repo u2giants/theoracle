@@ -127,6 +127,7 @@ EXPECTED_TABLES = {
     "conversation",  # added by #520 H4 (sql/104_conversations.sql)
     "conversation_turn",  # added by #520 H4 (sql/104_conversations.sql)
     "answer_feedback",  # added by #520 G4 (sql/120_answer_feedback.sql)
+    "rollup_change",  # added by #1920 (sql/190_rollup_change.sql)
 }
 
 
