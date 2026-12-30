@@ -116,7 +116,9 @@ STANDIN_RULE = "standin"  # in cmap.private_check: a recorded decision that pass
 def _passage_key(texts: list[str]) -> str:
     """One passage by the rules' wording and its own lines, whatever stands beside it."""
     asked = private_talk.questions(_turns(texts), ORIGIN)
-    words = "".join(q.sha for q in asked) + json.dumps(_PAY_OR_BILL, sort_keys=True)
+    screens = (private_papers.SSN, private_papers.PAY_CUE, _AMOUNT)
+    pay_rules = (private_papers.QUESTION, _PAY_OR_BILL, [(p.pattern, p.flags) for p in screens])
+    words = "".join(q.sha for q in asked) + json.dumps(pay_rules, sort_keys=True)
     return hashlib.sha256(words.encode("utf-8")).hexdigest()
 
 
