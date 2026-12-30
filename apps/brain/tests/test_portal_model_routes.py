@@ -410,4 +410,4 @@ def test_meta_keys_are_tried_before_openrouter(
     call()
     call()
     assert sent[3:] == ["second", "router", "router"]
-    assert reported == (["meta"] if status == 402 else [])
+    assert reported == ["meta"], "the owner hears of it either way"
