@@ -104,6 +104,15 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
+### D. How it runs
+
+**13. The heavy upkeep and the live answers share one machine, and upkeep starts from the whole pile. The set-up is proven; that it is why searches are lost is my reading.**
+Questions and all background work run in one program on one server, against one database with 2 GB of memory of its own for about 121 GB of data (December 26). The background work does not start from what changed: each report build reads all links and mentions again to see which reports to keep (about 17 GB a build, 9.5 GB after the change of December 30), and name matching loads 535,000 name fingerprints. On December 30, with both running, the program went from 1 GB of memory after a restart to 12 GB within 20 minutes ([#2901](https://github.com/u2giants/theoracle/issues/2901)).
+
+Search then does its work at question time: who may see a passage, whether it was withdrawn and whether a newer version replaced it are checked match by match. Its cost therefore depends on how much matches and on what is still in memory. One exact word lookup took 0.1 to 0.4 seconds with the data in memory, on words with up to about 20,000 matching passages. Read for the first time it took 0.3 seconds at 1,244 matches, 9.6 at 20,292 and over 30 at 96,548, against a limit of 8. The four searches lost in one run on December 30 were all this lookup running out of time ([#1920](https://github.com/u2giants/theoracle/issues/1920)).
+
+So the slow answers in section 3 have a second cause besides the size of the pile. Making background work pause or take smaller steps, as #1920 did, can move the collision but not remove it (my reading; the last of those changes is not measured yet). (Chat for #1920, December 30.)
+
 ### E. Found in the second search (December 30, code and live counts; chat "Overspending Oracle job misunderstanding, issues 3070 and 3071")
 
 **14. It guesses who and what things are, although POP's records already say so. Proven.**
