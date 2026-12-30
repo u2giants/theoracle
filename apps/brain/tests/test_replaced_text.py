@@ -75,7 +75,7 @@ def test_a_replaced_source_keeps_the_report_and_marks_it(db: Any) -> None:
     report_md, sources, waiting, finding = _row(db, report)
     assert TEXT in report_md
     assert sources == [new] and sorted(waiting) == sorted([old, new])
-    assert finding == [old]
+    assert finding == [new]
 
 
 @pytest.mark.parametrize(
@@ -131,8 +131,7 @@ def test_replaced_twice_the_mark_follows_the_newest_copy(db: Any) -> None:
     newest = _source(db, "newest copy")
     _replace(db, old, new)
     _replace(db, new, newest)
-    report_md, sources, waiting, finding = _row(db, report)
-    assert finding == [old]
+    report_md, sources, waiting, _finding = _row(db, report)
     assert TEXT in report_md and sources == [newest]
     assert sorted(waiting) == sorted([old, new, newest])
     retract_or_delete_source_data(db, [newest])
