@@ -156,6 +156,10 @@ Admin actions added by Phase A (brain API, reached through the web proxy and the
 A source's `read_state` is one of `queued`, `reading`, `extracting`, `read`, `partial`, `failed`
 (`apps/brain/brain/read/state.py`). The hourly `ensure_chain` job (`apps/brain/brain/chain.py`)
 re-queues pipeline work left behind.
+Reports (`communities`) are built once a night, from 1 AM in New York (`chain.queue_communities`,
+#3085). A build runs sooner only when none ran since that hour (a failed or missed night), after an
+admin's **Rebuild map**, or to finish one that stopped part way. A withdrawal blanks its reports at
+once and does not wait for the build.
 
 ## Feature flags
 
