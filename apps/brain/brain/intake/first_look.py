@@ -129,6 +129,17 @@ def _note(sha: str, kind: str, said: float, found: int | None) -> None:
         )
 
 
+def cleared(sha: str) -> bool:
+    """True when the kept answer to this question is a clear no the seat never read."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM cmap.private_check "
+            "WHERE question_sha256 = %s AND rule = %s AND NOT marks ? 'found'",
+            (hashlib.sha256(f"{RULE}:{sha}".encode()).hexdigest(), RULE),
+        ).fetchone()
+    return row is not None
+
+
 def read[T](
     cfg: Settings,
     kind: str,

@@ -145,7 +145,33 @@ def test_a_report_is_looked_at_first_only_for_private_lines(
     assert read == [private_reports.PROMPT_PATH, deleted] and len(looks["sent"]) == 2
 
 
+@pytest.mark.parametrize("cleared", [False, True])
+def test_lines_of_a_source_closed_as_private_get_no_first_look(
+    looks: dict[str, Any], monkeypatch: pytest.MonkeyPatch, cleared: bool
+) -> None:
+    kept: list[list[str]] = []
+
+    def cached(parts: list[str], _stored: bool, ask: Any) -> Any:
+        kept.append(parts)
+        return ask()[0]
+
+    monkeypatch.setattr(private_reports, "names", lambda *_a: ([(1, 0)], 0.001))
+    monkeypatch.setattr(private_reports, "_cached", cached)
+    monkeypatch.setattr(first_look, "cleared", lambda _sha: cleared)
+    paper = "The licence for the Harbor line ends in March."
+    body = ["That licence runs out in the spring."]
+    left = private_reports._judged(
+        get_settings(), ["Title"], body, [paper], False, whole=frozenset([paper])
+    )
+    assert left == body and kept and looks["sent"] == []
+    # A clear no kept from before the source was closed is not taken either.
+    assert all((parts[-1] == "closed") is cleared for parts in kept)
+
+
 def test_a_clear_no_is_on_record_without_text(db: Any) -> None:
+    assert not first_look.cleared("cd" * 32)
+    first_look._note("cd" * 32, first_look.REPORT, 0.01, None)
+    assert first_look.cleared("cd" * 32)
     sha = "ab" * 32
     first_look._note(sha, first_look.REPORT, 0.0123456, 2)
     row = db.execute(
@@ -154,5 +180,6 @@ def test_a_clear_no_is_on_record_without_text(db: Any) -> None:
         (f"first_look:{sha}",),
     ).fetchone()
     assert row == ({"kind": "report", "p": 0.01235, "found": 2}, 0)
+    assert not first_look.cleared(sha)
     db.execute("DELETE FROM cmap.private_check WHERE rule = 'first_look'")
     db.commit()
