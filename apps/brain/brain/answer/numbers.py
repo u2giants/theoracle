@@ -216,7 +216,8 @@ def _late_claims(question: str, employee_id: str | None) -> list[_LateClaim]:
             f"Sample batches over the planned time for {p['step_words']}: {name}",
             p["over"],
             f"the past year, out of {p['batches']}",
-            f"{whose}{p['over']} of {p['batches']} sample batches took longer than planned for "
+            f"{whose}{p['over']} of {p['batches']} sample batches with known dates for this "
+            f"step took longer than planned for "
             f"{p['step_words']}, by a median of {p['days_over']:g} "
             f"{'day' if p['days_over'] == 1 else 'days'}"
             + (f" (suggestion: {advice[0].lower()}{advice[1:]})" if advice else ""),
