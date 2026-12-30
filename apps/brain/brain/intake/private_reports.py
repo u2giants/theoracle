@@ -435,8 +435,15 @@ def _rests_on_deleted(
         for line in deleted
         if count_units(one := _sentence(line)) >= EXACT_WORDS and len(one) >= EXACT_CHARS
     ]
+    # Keep the same context the first question saw, including lines already cut.
+    groups = {n: group for group in _groups(texts) for n in group}
     gone: set[int] = set()
     for n in sorted({n for n, _ in named}):
+        target = texts[n]
+        if len(groups[n]) > 1:
+            target = "\n".join(
+                ("[target] " if i == n else "[context] ") + texts[i] for i in groups[n]
+            )
         stated = [words for words in remaining if words and words in texts[n]]
         # A summary line states no finding: any source the report cites may say it.
         others = dict.fromkeys(
@@ -450,12 +457,12 @@ def _rests_on_deleted(
             # The first question often names a line for a signature, a greeting or a
             # shared word, and the next one presumes it was right (#1921).
             if not _repeated(texts[n], sure) and not _confirmed(
-                cfg, "\n".join(part), texts[n], stored, TELLS_PATH
+                cfg, "\n".join(part), target, stored, TELLS_PATH
             ):
                 continue
             kept = False
             for stretch in _stretches(list(others)):
-                said = _said_still(cfg, part, texts[n], stretch, stored)
+                said = _said_still(cfg, part, target, stretch, stored)
                 if said is None:
                     return None
                 if said:
