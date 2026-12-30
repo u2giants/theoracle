@@ -574,3 +574,10 @@ Code: `_same_rows_once`, `apps/brain/brain/read/office.py`; `SAME_ROW_NOTE`, `ap
 - Actually: three or more word-for-word equal rows directly under each other are kept as one row and that note. Two equal rows stay two rows, and equal rows that are not neighbours all stay.
 - Why: forms filled down empty lines gave thousands of equal passages (one quote sheet: 6,368 passages, 933 different). The count is of rows, not of passages: passages overlap by at least a row, so counting passages would be wrong and equal order lines could not be added up.
 - Do not change: keep the note in the text, where every answer reads it, and keep `_ROW_START` in `private_papers.py` in step with it, or a figure in the last column stops being seen by the private check.
+
+## A decision model drops conversations, and the filter's own model only sorts
+
+- Looks like: the `intake_gate` model puts a conversation in a "drop" group, and it is kept as routine anyway. Two models judge one conversation.
+- Actually: a decision model first asks Albert's question, "does this have to do with the operations of a wholesale importing company?" (`brain/intake/work_look.py`). Only a clear no (below 0.1) is dropped. The `intake_gate` model then sorts the rest into company knowledge and routine, and its "drop" means routine.
+- Why: Albert decided on December 30, 2026 that a decision model does this filtering. On 300 real conversations it lost 2 with business talk where GPT-6 Luna lost 23. But of 51 with company knowledge it found 9 where Luna found 41, so Luna keeps the sorting ([record](../../evals/bakeoffs/2026-12-30-decision-model-about-the-work.md)).
+- Do not change: another decision model needs its own test and cutoff; until then `TESTED_MODELS` leaves the seat to decide alone. A failed question leaves the conversation waiting.
