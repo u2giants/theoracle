@@ -57,6 +57,8 @@ No list says "to run licensing, Oracle must know these things". So no step can s
 **3. It reads passages, not situations. Proven in the code; the effect is my reading.**
 Work at POP happens in situations: a sample is late, a buyer wants a change, an approval is waiting. A situation runs across emails, chats, tasks and system records for weeks. Oracle reads about 400 words at a time and stores separate statements. A conversation is stored as one whole version, so one new reply makes Oracle read the whole thread again. The map has no single place for "this sample, what was asked, by whom, what it waits for, how it ended". Oracle can trace an item through the systems, but that runs beside the map and does not shape it.
 
+Processes show the same. Each document adds its steps to whatever process carries the same name, so the story of one job and the way the work is always done end up in one pile. One such process had grown to 122 steps, and a later step then judged it to be a single case. That later step ([flow_understanding.py](apps/brain/brain/flow_understanding.py)) has to work out from the pile what it was about; its own notes speak of one sample request that became a 500-step "process". (Chat "Task 9: process steps from documents (#520, #2263)", December 30.)
+
 **4. "Who is asking, and why" was built, run once and forgotten. Proven.**
 On December 17 Albert said the system must understand "who is asking the question and for their job why do they need this information". That day a step was built for exactly this. It ran once, for 26 minutes, over 155 requests, and was marked live. Nothing starts it by itself, and no reading, matching, report or answer step uses its results. Oracle holds 103,000 conversations. One part does live on: the learned job of each person, which some steps see.
 
@@ -103,6 +105,15 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
+**13. Oracle mixes many documents into one text and does not keep what it was made from. Proven; that this is why the cleaning never ends is a reading.**
+A fact keeps its quote and source. The texts people read mostly do not: a name's description, a process step, a report. Three consequences:
+
+- About 330,000 of the descriptions (estimated from a 2% sample) have no record of the documents behind them. The record exists only since December 26. So nobody can say whether such a text is still true, or what must go when a document is withdrawn.
+- Forgetting one document takes a separate rule for each of dozens of tables ([source_text.py](apps/brain/brain/source_text.py)). A document that skips those steps leaves its words behind, and 2,556 process steps take theirs from documents that have been withdrawn.
+- Each page and answer has to check for itself whether a text may be shown. Five places that give out descriptions did not check what the text was written from; that was repaired in the code on December 30 ([#2263](https://github.com/u2giants/theoracle/issues/2263)).
+
+(Chat "Task 9: process steps from documents (#520, #2263)", December 30.)
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
@@ -119,6 +130,7 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | Double names, wrong first names, wrong joins | 1, 3 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
+| The same step stored twice in one process, and the repairs that join them | 3 |
 | Which AI model matches names (Q215) | 1, 2: many of these names should not exist |
 
 **One symptom has a date.** The checks for private talk share a limit of $30 a month. At today's pace January needs $80 to $100, so the money runs out about January 10. New conversations then wait unread and reports held for a check stay hidden. This needs a decision before then, whatever happens to the causes.
