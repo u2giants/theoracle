@@ -49,10 +49,10 @@ def test_concurrent_muse_calls_share_the_first_spending_read(monkeypatch: pytest
     pool = MagicMock()
     fetch = pool.connection.return_value.__enter__.return_value.execute.return_value.fetchone
 
-    def read() -> tuple[float, float]:
+    def read() -> tuple[float, float, float]:
         reading.set()
         assert release.wait(5)
-        return (36.0, 80.0)
+        return (36.0, 80.0, 0.0)
 
     fetch.side_effect = read
     monkeypatch.setattr(ai_cost, "get_pool", lambda: pool)

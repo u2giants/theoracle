@@ -302,8 +302,8 @@ def flush() -> bool:
 
 _SPENT_CACHE_SECONDS = 60.0
 _spent_lock = threading.Lock()
-# (read again after, (Muse through OpenRouter, all AI together)) in dollars
-_spent: tuple[float, tuple[float, float]] | None = None
+# (read again after, (Muse through OpenRouter, all AI together, today's own limit)) in dollars
+_spent: tuple[float, tuple[float, float, float]] | None = None
 
 
 def muse_openrouter_today() -> float:
@@ -319,26 +319,34 @@ def all_ai_today() -> float:
     return _spent_today()[1]
 
 
-def _spent_today() -> tuple[float, float]:
+def allowed_today() -> float:
+    """The limit an administrator set for today only: 0 when nobody did, else dollars or no end."""
+    return _spent_today()[2]
+
+
+def _spent_today() -> tuple[float, float, float]:
     global _spent
     with _spent_lock:
         now = time.monotonic()
         if _spent is None or now >= _spent[0]:
-            dollars = _read_spending(_spent[1] if _spent else (0.0, 0.0))
+            dollars = _read_spending(_spent[1] if _spent else (0.0, 0.0, 0.0))
             _spent = (now + _SPENT_CACHE_SECONDS, dollars)
         return _spent[1]
 
 
-def _read_spending(last_known: tuple[float, float]) -> tuple[float, float]:
+def _read_spending(last_known: tuple[float, float, float]) -> tuple[float, float, float]:
     try:
         with get_pool().connection(timeout=2) as conn:
             row = conn.execute(
                 "SELECT COALESCE(sum(usd) FILTER (WHERE provider = 'openrouter' "
-                "AND model LIKE 'meta/muse-%'), 0), COALESCE(sum(usd), 0) "
+                "AND model LIKE 'meta/muse-%'), 0), COALESCE(sum(usd), 0), "
+                "COALESCE((SELECT COALESCE(r.allowed_usd, 'Infinity') FROM cmap.spending_report r "
+                "WHERE r.day = (now() AT TIME ZONE 'America/New_York')::date "
+                "AND r.allowed_at IS NOT NULL), 0) "
                 "FROM cmap.ai_cost_daily "
                 "WHERE day = (now() AT TIME ZONE 'America/New_York')::date"
             ).fetchone()
-        return (float(row[0]), float(row[1])) if row else (0.0, 0.0)
+        return (float(row[0]), float(row[1]), float(row[2])) if row else (0.0, 0.0, 0.0)
     except Exception as exc:  # noqa: BLE001
         logger.warning("today's AI spending not read: %s", type(exc).__name__)
         return last_known
