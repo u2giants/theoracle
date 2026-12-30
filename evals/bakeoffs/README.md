@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | Checking that an answer's sentence is supported, fresh items (Q168) | Drex Max v2.5, Muse Ember 1.1, SubQ Savant 1.5 | Recommended, not adopted: Drex as backup (90 of 118 right against Savant's 76). Keep Ember first: 16 wrongly accepted against Drex's 24. | [Record](2026-12-30-answer-check-drex-savant.md) |
 | 2026-12-30 | Private talk: a decision model as the first look | Drex Max v2.5, Gemini Decision 2, D1.3 Ultra, SubQ Snap 1.3 against Muse Ember 1.1 | Recommended, not adopted: D1.3 Ultra first, Ember on the rest. 0 of 79 private stretches and 1 of 236 made-up facts missed; saves $1.60 to $2.70 a day. Not alone. | [Record](2026-12-30-decision-models-private-talk.md) |
 | 2026-12-30 | Connections in messages: skip threads without any | Drex Max v2.5, Gemini Decision 2, D1.3 Ultra, SubQ Snap 1.3 against Muse Ember 1.1 | Do not adopt: empty threads are 15% and cost a sixth of the others, so the saving is about zero. | [Record](2026-12-30-decision-models-connections.md) |
 | 2026-12-30 | Name descriptions: skip needless rewrites | Drex Max v2.5, Gemini Decision 2, D1.3 Ultra, SubQ Snap 1.3 against Muse Ember 1.1 | Do not adopt: asking costs as much as it saves; most descriptions are first texts. | [Record](2026-12-30-decision-models-descriptions.md) |
