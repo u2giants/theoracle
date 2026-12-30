@@ -448,6 +448,10 @@ def test_describe_runs_once_per_count(
         "SELECT canonical_name, mention_count, source_count, embedding FROM cmap.entity"
     ).fetchone()
     assert row[:3] == ("Artwork Log", 3, 1)
+    # #1921: which sources the description was written from.
+    assert db.execute("SELECT description_sources::text[] FROM cmap.entity").fetchone()[
+        0
+    ] == [str(source)]
     refreshed = 0.001 * len("Artwork Log — Described.")
     assert float(str(row[3]).strip("[]").split(",")[0]) == pytest.approx(refreshed)
 
@@ -1616,6 +1620,9 @@ def test_a_common_name_is_described_from_a_bounded_number_of_shared_mentions(
     assert db.execute(
         "SELECT description, described_at_count, rewrite_sources FROM cmap.entity"
     ).fetchone() == ("Described.", 10, None)
+    assert db.execute("SELECT description_sources::text[] FROM cmap.entity").fetchone()[
+        0
+    ] == [str(shared)]
 
 
 def test_new_names_get_in_when_restarts_keep_cutting_the_walk(

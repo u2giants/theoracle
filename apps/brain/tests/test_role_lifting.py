@@ -14,8 +14,10 @@ from test_flows import _grounded_step, _pick, _seed_flow_source, fake_process_pa
 from brain import contradictions as cx
 from brain.config import get_settings
 from brain.extract.normalize import normalize_name
+from brain.migrate import build_concurrent_indexes
 from brain.process_pass import handle_process_pass
-from brain.resolve.roles import lift_person_roles
+from brain.resolve import roles
+from brain.resolve.roles import lift_done, lift_due, lift_person_roles
 
 PROCESS = "Artwork submission"
 STEP = "Send artwork to licensor"
@@ -344,6 +346,71 @@ def test_extracted_role_only_when_consistent(db: Any) -> None:
     db.commit()
 
 
+def test_role_edges_read_by_their_index_give_the_same_lift(db: Any) -> None:
+    """#1920 (sql/177): the edge types are written into the query; nothing else changes."""
+    seeded = _seed_flow_source(db, "edge-index", PROCESS, [STEP])
+    chunk_id = db.execute(
+        "SELECT id FROM cmap.chunk WHERE source_id = %s", (seeded["source_id"],)
+    ).fetchone()[0]
+
+    def entity(entity_type: str) -> str:
+        return str(
+            db.execute(
+                "INSERT INTO cmap.entity (entity_type, canonical_name) "
+                "VALUES (%s, %s) RETURNING id::text",
+                (entity_type, uuid4().hex),
+            ).fetchone()[0]
+        )
+
+    def mention(entity_id: str, entity_type: str) -> str:
+        return str(
+            db.execute(
+                "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+                "normalized_name, quote, entity_id) VALUES (%s, %s, 'x', 'x', 'x', %s) "
+                "RETURNING id",
+                (chunk_id, entity_type, entity_id),
+            ).fetchone()[0]
+        )
+
+    person, wanted, other = entity("Person"), entity("Role"), entity("Role")
+
+    def edge(role: str, rel_type: str, status: str = "current", gone: bool = False) -> None:
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, "
+            "rel_type, description, stance, confidence, quote, status, retracted_at) "
+            "VALUES (%s, %s, %s, %s, '', 'report', 0.9, 'x', %s, "
+            "CASE WHEN %s THEN now() END)",
+            (chunk_id, mention(person, "Person"), mention(role, "Role"), rel_type, status, gone),
+        )
+
+    edge(wanted, "PERFORMS")
+    edge(wanted, "OWNS")
+    edge(wanted, "PERFORMS", gone=True)  # still 'current': counted, as before
+    edge(other, "DEPENDS_ON")
+    edge(other, "PERFORMS", status="superseded")
+    before = db.execute(
+        "SELECT fm.entity_id::text, array_agg(DISTINCT tm.entity_id::text) "
+        "FROM cmap.relation r "
+        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+        "WHERE r.rel_type = ANY(%s) AND r.status = 'current' AND fm.entity_id = %s "
+        "GROUP BY fm.entity_id",
+        (list(roles.ROLE_EDGE_TYPES), person),
+    ).fetchall()
+    assert before == [(person, [wanted])]
+    assert roles._extracted_candidates(db)[person] == wanted
+
+    db.rollback()
+    build_concurrent_indexes()  # tests apply the schema without them
+    db.execute("SET LOCAL enable_seqscan = off")
+    plan = db.execute(
+        "EXPLAIN SELECT r.to_mention_id, r.from_mention_id FROM cmap.relation r "
+        f"WHERE {roles._ROLE_EDGES}"
+    ).fetchall()
+    assert any("relation_role_edge_idx" in line for (line,) in plan), plan
+    db.rollback()
+
+
 def test_gap_target_uses_evidence_contributor_not_mention_count(db: Any) -> None:
     """#474: the evidence contributor is suggested by name, not the most-mentioned person."""
     topic = str(
@@ -523,3 +590,98 @@ def test_directory_sync_lifts_roles(db: Any, monkeypatch: pytest.MonkeyPatch) ->
     finally:
         db.execute("DELETE FROM public.employees WHERE email = %s", (rows[0]["email"],))
         db.commit()
+
+
+def _commit(db: Any) -> None:
+    """Commit and publish this session's write counters at once."""
+    db.execute("SELECT pg_stat_force_next_flush()")
+    db.commit()
+
+
+def _settle(db: Any) -> None:
+    """Lift until nothing is due: the lift's own writes count as one more change."""
+    for _ in range(3):
+        stamp = lift_due(db)
+        if stamp is None:
+            db.commit()
+            return
+        lift_person_roles(db)
+        _commit(db)
+        lift_done(stamp)
+    raise AssertionError("an unchanged database keeps asking for a lift")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE public.employees SET role = 'Buyer' WHERE id = %(employee)s",
+        "UPDATE public.employees SET disabled_at = now() WHERE id = %(employee)s",
+        "INSERT INTO cmap.employee_flags (employee_id, job_title) VALUES (%(employee)s, 'Buyer')",
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang) "
+        "VALUES (%(person)s, 'Person', 'synthetic nickname', 'en')",
+        "DELETE FROM cmap.entity_alias WHERE entity_id = %(person)s",
+        "INSERT INTO cmap.entity (entity_type, canonical_name) VALUES ('Person', 'Synthetic Other')",
+        "UPDATE cmap.mention SET entity_id = NULL WHERE entity_id = %(person)s",
+        "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, description, stance, confidence, quote) "
+        "SELECT chunk_id, id, id, 'OWNS', '', 'policy', 0.9, '' FROM cmap.mention WHERE entity_id = %(person)s",
+        "UPDATE cmap.relation SET valid_to = now()",
+        "DELETE FROM cmap.relation",
+        "DELETE FROM cmap.person_role_map WHERE person_entity_id = %(person)s",
+    ],
+)
+def test_lift_is_due_only_after_an_input_changes(db: Any, change: str) -> None:
+    emp = _employee(db, "Robin Synthetic", "Designer")
+    try:
+        person = _person(db, "Robin Synthetic")
+        source_id = _seed_flow_source(db, "due", PROCESS, [STEP])["source_id"]
+        _add_person_mention(db, source_id, person, "Robin Synthetic")
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, description, stance, confidence, quote) "
+            "SELECT chunk_id, id, id, 'PERFORMS', '', 'policy', 0.9, '' FROM cmap.mention WHERE entity_id = %s",
+            (person,),
+        )
+        _commit(db)
+        _settle(db)
+        assert lift_due(db) is None
+        db.commit()
+
+        db.execute(change, {"employee": emp, "person": person})
+        _commit(db)
+        assert lift_due(db) is not None
+        db.commit()
+    finally:
+        _cleanup(db, [emp])
+
+
+def test_lift_is_due_again_after_the_safety_time(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _settle(db)
+    assert lift_due(db) is None
+    monkeypatch.setattr(roles, "SAFETY_LIFT_SECONDS", 0)
+    assert lift_due(db) is not None
+    db.commit()
+
+
+def test_unchanged_directory_sync_reads_no_relations(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from brain import directory_sync as ds
+    from brain.config import Settings
+
+    monkeypatch.setattr(ds, "fetch_directory_rows", lambda conn: [])
+    monkeypatch.setattr(ds.psycopg, "connect", lambda *a, **k: contextlib.nullcontext(None))
+    lifts: list[int] = []
+    real = lift_person_roles
+    monkeypatch.setattr(roles, "lift_person_roles", lambda conn: lifts.append(1) or real(conn))
+    cfg = Settings(
+        dflow_directory_sync_enabled=True,
+        dflow_directory_database_url="postgresql://unused.invalid/db",
+        database_url=get_settings().database_url,
+    )
+    monkeypatch.setattr(roles, "_lifted", None)
+    for _ in range(4):
+        ds.run_directory_sync(cfg)
+    assert 1 <= len(lifts) <= 2

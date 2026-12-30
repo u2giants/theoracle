@@ -150,6 +150,8 @@ def test_ingest_reassembles_without_deleting_the_retracted_version(
         (True,),
         None,
     ]
+    # No report waits on the version before this one.
+    conn.execute.return_value.fetchall.return_value = []
     monkeypatch.setattr(ingest, "email_visibility", lambda _c, _k, *v: v)
     monkeypatch.setattr(ingest, "_items", lambda *_: [row("surviving note", 0)])
     monkeypatch.setattr(ingest, "thread_source_ids", lambda *_: ["earlier-source"])

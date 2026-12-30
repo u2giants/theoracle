@@ -7,6 +7,7 @@ come from evals/bakeoffs/2026-12-24-meeting-fluff.md.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 from collections.abc import Callable
@@ -116,7 +117,11 @@ def drop_fluff(text: str, ask: Ask) -> str:
         results = [ask(w[2], w[3]) for w in windows]
     else:
         with ThreadPoolExecutor(max_workers=min(THREADS, len(windows))) as pool:
-            results = list(pool.map(lambda w: ask(w[2], w[3]), windows))
+            futures = [
+                pool.submit(contextvars.copy_context().run, ask, w[2], w[3])
+                for w in windows
+            ]
+            results = [future.result() for future in futures]
 
     # Populate fluff strictly sequentially so cross-window _always_kept checks stay exact.
     fluff: set[int] = set()

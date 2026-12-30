@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -39,8 +41,76 @@ def _shared_client() -> httpx.Client:
         return _SHARED_CLIENT
 
 
-def _request_timeout(timeout: float, deadline: float, clock_fn: Callable[[], float]) -> float:
-    return min(timeout, max(0.1, deadline - clock_fn()))
+_READ_BUDGET: ContextVar[Callable[[], float]] = ContextVar("batch_read_budget")
+
+
+@contextmanager
+def _read_budget(timeout: float, deadline: float, clock_fn: Callable[[], float]) -> Iterator[float]:
+    def remaining() -> float:
+        left = deadline - clock_fn()
+        if left <= 0:
+            raise TimeoutError
+        return min(timeout, left)
+
+    token = _READ_BUDGET.set(remaining)
+    try:
+        yield remaining()
+    finally:
+        _READ_BUDGET.reset(token)
+
+
+def _bound_stream_reads(event: str, info: dict[str, Any]) -> None:
+    # HTTP core caches one timeout for the whole body. Wrap each new TCP/TLS
+    # stream once, looking up the current request's budget even on pooled reuse.
+    if not event.endswith((".connect_tcp.complete", ".start_tls.complete")):
+        return
+    stream = info["return_value"]
+    read = stream.read
+
+    def bounded_read(max_bytes: int, timeout: float | None = None) -> bytes:
+        left = _READ_BUDGET.get()()
+        return read(max_bytes, timeout=left if timeout is None else min(timeout, left))
+
+    stream.read = bounded_read
+
+
+class _ResponseData:
+    __slots__ = ("status_code", "text")
+
+    def __init__(self, status_code: int, text: str) -> None:
+        self.status_code = status_code
+        self.text = text
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+def _request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    deadline: float,
+    clock_fn: Callable[[], float],
+    json_body: dict[str, Any] | None = None,
+) -> _ResponseData:
+    with _read_budget(timeout, deadline, clock_fn) as budget, client.stream(
+        method,
+        url,
+        headers=headers,
+        json=json_body,
+        timeout=budget,
+        extensions={"trace": _bound_stream_reads},
+    ) as response:
+        chunks: list[bytes] = []
+        for chunk in response.iter_bytes():
+            if clock_fn() >= deadline:
+                raise TimeoutError
+            chunks.append(chunk)
+        text = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+        return _ResponseData(response.status_code, text)
 
 
 class AnthropicBatchError(RuntimeError):
@@ -157,13 +227,15 @@ def _run(
     clock_fn: Callable[[], float],
     sleep_fn: Callable[[float], None],
 ) -> dict[str, Any]:
-    if clock_fn() >= deadline:
-        raise TimeoutError
-    created = client.post(
+    created = _request(
+        client,
+        "POST",
         BATCHES_URL,
         headers=headers,
-        json={"requests": [{"custom_id": _CUSTOM_ID, "params": _native_request(body)}]},
-        timeout=_request_timeout(timeout, deadline, clock_fn),
+        json_body={"requests": [{"custom_id": _CUSTOM_ID, "params": _native_request(body)}]},
+        timeout=timeout,
+        deadline=deadline,
+        clock_fn=clock_fn,
     )
     if created.status_code >= 300:
         raise AnthropicBatchError(
@@ -185,10 +257,14 @@ def _run(
             if clock_fn() >= poll_deadline:
                 raise TimeoutError
             delay = min(delay * 2, 30.0)
-            polled = client.get(
+            polled = _request(
+                client,
+                "GET",
                 f"{BATCHES_URL}/{batch_id}",
                 headers=headers,
-                timeout=_request_timeout(timeout, poll_deadline, clock_fn),
+                timeout=timeout,
+                deadline=poll_deadline,
+                clock_fn=clock_fn,
             )
             if polled.status_code >= 300:
                 raise AnthropicBatchError(f"batch poll returned HTTP {polled.status_code}")
@@ -196,21 +272,27 @@ def _run(
     except (TimeoutError, httpx.HTTPError, ValueError, AttributeError, AnthropicBatchError):
         if clock_fn() < deadline:
             try:
-                client.post(
+                _request(
+                    client,
+                    "POST",
                     f"{BATCHES_URL}/{batch_id}/cancel",
                     headers=headers,
-                    timeout=_request_timeout(timeout, deadline, clock_fn),
+                    timeout=timeout,
+                    deadline=deadline,
+                    clock_fn=clock_fn,
                 )
             except (httpx.HTTPError, TimeoutError):
                 pass
         raise
-    if clock_fn() >= deadline:
-        raise TimeoutError
     results_url = batch.get("results_url") or f"{BATCHES_URL}/{batch_id}/results"
-    got = client.get(
+    got = _request(
+        client,
+        "GET",
         str(results_url),
         headers=headers,
-        timeout=_request_timeout(timeout, deadline, clock_fn),
+        timeout=timeout,
+        deadline=deadline,
+        clock_fn=clock_fn,
     )
     if got.status_code >= 300:
         raise AnthropicBatchError(f"batch results returned HTTP {got.status_code}")

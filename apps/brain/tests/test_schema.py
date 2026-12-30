@@ -538,3 +538,25 @@ def test_title_and_merge_fk_indexes_exist_and_are_used() -> None:
                 "WHERE id >= '00000000-0000-4000-9000-000000000000'::uuid "
                 "AND id <= '00000000-0000-4000-9000-ffffffffffff'::uuid"
             )
+
+
+def test_waiting_short_numbers_have_their_own_index() -> None:
+    """#1920: the check of every resolve run reads the short numbers, not all waiting names."""
+    from brain.resolve.waiting import _TOLD_SQL, NUMBER_TYPES
+
+    run_migrate()
+    with psycopg.connect(get_settings().database_url, connect_timeout=5) as conn:
+        conn.execute("SET LOCAL lock_timeout = '10s'")
+        # On an almost empty table any other index can look cheaper.
+        for (name,) in conn.execute(
+            "SELECT indexrelid::regclass::text FROM pg_index "
+            "WHERE indrelid = 'cmap.mention'::regclass AND NOT indisunique "
+            "AND indexrelid <> 'cmap.mention_waiting_short_number_idx'::regclass"
+        ).fetchall():
+            conn.execute(f"DROP INDEX {name}")
+        conn.execute("SET LOCAL enable_seqscan = off")
+        plan = conn.execute(
+            "EXPLAIN (FORMAT JSON) " + _TOLD_SQL, (list(NUMBER_TYPES),)
+        ).fetchone()[0][0]["Plan"]
+        conn.rollback()
+    assert "mention_waiting_short_number_idx" in _plan_walk(plan)[1]

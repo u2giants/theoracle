@@ -115,11 +115,12 @@ def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
             name=t, flow_bearing=True, entity_by_key={}, evidence_by_key={}
         ),
     )
-    everyone = threading.Barrier(len(names), timeout=10)
+    everyone = threading.Barrier(process_pass.MAX_FAILURES_IN_A_ROW, timeout=10)
     held: list[int] = []
 
     def fake_model(context: Any, _settings: Any):
-        everyone.wait()  # breaks unless all of them are asked at the same time
+        if context.name != "s3":  # the fourth waits for the failure count
+            everyone.wait()
         held.append(pool.open)
         if context.name == "s1":
             raise process_pass.ProcessPassError("unreadable reply")
@@ -164,7 +165,30 @@ def test_process_pass_documents_wait_for_the_model_together(monkeypatch):
     with pytest.raises(process_pass.ProcessPassError) as refused:
         process_pass.run_process_pass(settings=SimpleNamespace(brain_process_pass_parallel=4))
     assert refused.value is refusal
-    assert notes == [("s1", "unnamed"), ("s2", "unnamed"), ("s3", "unnamed")]
+    assert notes == [("s1", "unnamed"), ("s2", "unnamed")]
+
+
+def test_process_pass_rechecks_access_after_loading_other_documents(monkeypatch):
+    pool = _Pool()
+    shared = {"first", "second"}
+    sent = []
+
+    def load(conn, target):
+        if target == "second":
+            shared.remove("first")
+        return SimpleNamespace(name=target, flow_bearing=True)
+
+    monkeypatch.setattr(process_pass, "get_pool", lambda: pool)
+    monkeypatch.setattr(
+        process_pass,
+        "_pending_source_ids",
+        lambda conn, h, target: [target] if target in shared else [],
+    )
+    monkeypatch.setattr(process_pass, "_load_context", load)
+    monkeypatch.setattr(process_pass, "_call_model", lambda ctx, cfg: sent.append(ctx.name) or {})
+    answers = process_pass._read_documents(["first", "second"], "h", SimpleNamespace())
+    assert sent == ["second"]
+    assert [answer[0] for answer in answers] == sent
 
 
 def test_pending_chunks_is_bounded_with_timeout(monkeypatch: Any):
@@ -281,10 +305,13 @@ def test_private_talk_releases_connection_before_model(monkeypatch: pytest.Monke
     monkeypatch.setattr(private_talk, "stage_model", lambda *a, **k: "test-model")
     monkeypatch.setattr(private_talk, "MONTHLY_USD", 30.0)
 
-    def fake_chat(*_a: Any, **_k: Any) -> dict[str, Any]:
+    def fake_chat(_seat: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
         seen.append((pool.open, pool.lock_held))
+        reply = '{"private": [{"first": 0, "last": 0, "kind": "health"}]}'
+        if '{"answer": "whole"}' in messages[0]["content"]:  # about the whole conversation
+            reply = '{"answer": "lines"}'
         return {
-            "choices": [{"message": {"content": '{"private": [{"first": 0, "last": 0, "kind": "health"}]}'}}],
+            "choices": [{"message": {"content": reply}}],
             "usage": {"cost": 0.001},
         }
 
@@ -300,10 +327,11 @@ def test_private_talk_releases_connection_before_model(monkeypatch: pytest.Monke
     page = private_talk.business_of_page(None, ["Out for knee surgery.", "Steps: pack box"])
     assert page == {1: "Steps: pack box"}
 
-    assert seen == [(0, False), (0, False)]
+    # The email, whether it is private as a whole, and the page.
+    assert seen == [(0, False)] * 3
     assert pool.open == 0
     inserts = [q for q in pool.queries if q[0].startswith("INSERT INTO cmap.private_check")]
-    assert len(inserts) == 2
+    assert len(inserts) == 3
 
 
 def test_passwords_releases_connection_before_model(monkeypatch: pytest.MonkeyPatch) -> None:

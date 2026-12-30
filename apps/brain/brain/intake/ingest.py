@@ -58,7 +58,6 @@ from brain.intake.private_talk import (
 )
 from brain.intake.retract import (
     lock_intake_source_changes,
-    queue_thread_reassembly,
     retract_or_delete_source_data,
     thread_source_ids,
 )
@@ -781,16 +780,26 @@ def _link_version(
     """Record that ``source_id`` took the place of the conversation's version before it.
 
     Also when it was stored earlier: without the link nothing leads to the version
-    before it any more, and it stays open (#520). A version that is current again
-    is superseded by none of the later ones.
+    before it any more, and it stays open (#520). On a return to an earlier version,
+    break only the paths back to it from the outgoing version. Other conversations
+    may still need their links to the same text.
     """
     if old_source is None or str(old_source) == source_id:
         return
+    from brain.intake.private_reports import arrived  # noqa: PLC0415
+
+    arrived(conn, str(old_source), source_id)
     if stored_before:
         conn.execute(
-            "DELETE FROM cmap.source_version "
-            "WHERE supersedes_source_id = %s AND origin = 'intake_update'",
-            (source_id,),
+            "WITH RECURSIVE history(id) AS ("
+            "  SELECT %s::uuid UNION "
+            "  SELECT v.supersedes_source_id FROM cmap.source_version v "
+            "  JOIN history h ON v.source_id = h.id "
+            "  WHERE v.origin = 'intake_update' AND v.supersedes_source_id <> %s"
+            ") DELETE FROM cmap.source_version "
+            "WHERE supersedes_source_id = %s AND origin = 'intake_update' "
+            "AND source_id IN (SELECT id FROM history)",
+            (old_source, source_id, source_id),
         )
     conn.execute(
         "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
@@ -1327,7 +1336,9 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
             raise ValueError("from_job is not a finished check_private_messages job")
     report = row[0]
     covered = report.get("covered") or {}
-    found = [*covered, *report["cut_threads"]]
+    again = payload.get("again")
+    found = again or [*covered, *report["cut_threads"]]
+    changing: list[str] = []
     for one in found[start : start + CUT_PER_JOB]:
         if report.get("old_copies"):
             with get_pool().connection() as conn:
@@ -1335,11 +1346,17 @@ def handle_cut_private_messages(job: dict[str, Any]) -> None:
                 conn.commit()
         else:
             outcome = _cut_one_pooled(one, now)
+            if outcome == "waiting" and money_stop() is None:
+                changing.append(one)
         counts[outcome] = counts.get(outcome, 0) + 1
     end = min(start + CUT_PER_JOB, len(found))
     with get_pool().connection() as conn:
         if end < len(found):
             insert_job(conn, CUT_KIND, {"from_job": payload["from_job"], "start": end})
+        if changing and not again:
+            # It changed while it was checked. Once more as a cut: an ordinary read
+            # does not check an old conversation. Still changing then: only counted.
+            insert_job(conn, CUT_KIND, {"from_job": payload["from_job"], "again": changing})
         conn.execute(
             "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
             (Json({"report": {**counts, "end": end, "of": len(found)}}), job["id"]),
@@ -1367,10 +1384,6 @@ def _cut_one_pooled(thread_id: str, now: datetime) -> str:
             raise
         logger.warning("%s: thread %s failed: %s", CUT_KIND, thread_id, type(exc).__name__)
         return "failed"
-    if outcome == "waiting" and money_stop() is None:
-        with get_pool().connection() as conn:
-            queue_thread_reassembly(conn, origin, key)
-            conn.commit()
     return outcome
 
 

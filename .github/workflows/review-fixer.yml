@@ -1,15 +1,14 @@
 name: review-fixer
 
 # Automatic fixer for `review-finding` issues (popcre/ai-devops
-# plan_skinny-review.md, stage G, #2075). The trusted fixer code comes from
-# popcre/ai-devops main; it fixes real findings on review-fix/<issue> or closes
-# the issue as not planned with evidence. PR updates only retire stale
-# automatic fix PRs; they never start another model run (#2171).
+# plan_skinny-review.md, stage G, #2075). The fixer follows popcre/ai-devops's
+# tested @ci-stable tag (popcre/ai-devops#3984). It fixes real findings on
+# review-fix/<issue> or closes the issue as not planned with evidence.
+# Brain CI retires fixes whose source changed. The scheduled sweep handles
+# fixes whose source has merged.
 # Push and delete triggers were removed (step 1.5, popcre/ai-devops#2402).
 
 on:
-  pull_request_target:
-    types: [synchronize, closed]
   issues:
     types: [labeled, closed]
   schedule:
@@ -36,20 +35,15 @@ permissions:
 
 jobs:
   fix:
-    # Fork PRs never invoke the trusted fixer with base-repo write tokens
-    # (same guard as u2giants/popdam3). Repository Actions policy 29328 allows
-    # pull_request_target for this workflow only (GitHub blocks it on public
-    # repositories by default since 2026-12-02).
     if: >-
-      (github.event_name != 'issues' ||
-        (github.event.action == 'labeled' &&
-          (github.event.label.name == 'review-finding' || github.event.label.name == 'ci-red')) ||
-        github.event.action == 'closed') &&
-      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.fork == false)
-    uses: popcre/ai-devops/.github/workflows/review-fixer.yml@main
+      github.event_name != 'issues' ||
+      (github.event.action == 'labeled' &&
+       (github.event.label.name == 'review-finding' || github.event.label.name == 'ci-red')) ||
+      github.event.action == 'closed'
+    uses: popcre/ai-devops/.github/workflows/review-fixer.yml@ci-stable
     with:
       issue: ${{ github.event.issue.number || inputs.issue }}
-      runner_labels: '["self-hosted", "edge-dev4"]'
+      runner_labels: '["self-hosted", "ai-devops-ai"]'
     permissions:
       contents: read
       issues: write

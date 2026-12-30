@@ -43,7 +43,7 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "passwords.md"
 
 _WORD = re.compile(
     r"pass\s?word|\bpass[ :=]+(?=\S*\d)|pass\s?code|passwd|\bpwd?\b"
-    r"|\blog[ -]?in\b|\bsign[ -]?in\b|credential|user\s?name"
+    r"|\blog[ -]?in\b|\bsign[ -]?in\b|\bauthentication\b|credential|user\s?name"
     r"|(?<![A-Za-z])(api|access|secret|security|license|product|activation|private|system)[ _-]?keys?\b"
     r"|(?<![A-Za-z])(token|secret)s?\b|verification|\b(2fa|mfa|otp|pin)\b|one[- ]time"
     r"|密码|口令|验证码|账号|contrase[nñ]a|\bclave\b",

@@ -213,6 +213,27 @@ def test_drop_fluff_runs_windows_in_parallel_with_exact_parity() -> None:
     assert 30 in expected_fluff
 
 
+def test_drop_fluff_preserves_contextvars_in_worker_threads() -> None:
+    from brain import llm
+
+    raw = "\n".join(f"Ann: Line {n}." for n in range(23))
+    seen: list[bool] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(3, timeout=5.0)
+
+    def ask(_state: str, _questions: dict[str, Any]) -> dict[str, Any]:
+        barrier.wait()
+        with lock:
+            seen.append(llm.is_background())
+        return {}
+
+    assert llm.is_background() is False
+    with llm.background_pricing():
+        clean.drop_fluff(raw, ask)
+    assert seen == [True, True, True]
+    assert llm.is_background() is False
+
+
 def test_clean_pending_keeps_raw_text_and_survives_a_bad_row(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

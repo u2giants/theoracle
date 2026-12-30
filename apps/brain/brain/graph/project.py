@@ -540,6 +540,7 @@ def _load_edges(
             "to": to_id,
             "rel_type": rel_type,
             "weight": len(group["sources"]),
+            "source_ids": sorted(group["sources"]),
             "score": round(sum(group["source_weights"].values()), 4),
             "authority_sources": len(group["authority_sources"]),
             "source_roles": sorted(group["source_roles"]),

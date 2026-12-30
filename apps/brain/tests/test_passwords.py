@@ -528,6 +528,8 @@ def test_a_number_stays_when_nothing_speaks_for_a_password(marks_codes: None, ma
         (f"PW: {ITEM}",),
         (f"PIN {ORDER}",),
         (f"login {ITEM}",),
+        (f"Your authentication code is {ITEM}",),
+        ("contact user2@example.test", f"Your authentication code is {ITEM}"),
         (f"Wi-Fi: {ITEM}",),
         ("what is the wifi password?", f"it is {ITEM}"),
         (f"I tried {ITEM} and {PW}", *["ok"] * 9, "that is the login"),

@@ -19,6 +19,8 @@ from tests.test_intake_screen import T0
 PRIVATE = "Pat is out for knee surgery."
 PAPER = "Here is my tax return."
 LINK = "https://example.test/sign/123"
+ALL_PRIVATE = "Kim's raise"  # a conversation with these words is about nothing else
+WHOLE = '{"answer": "whole"}'
 
 
 @pytest.fixture()
@@ -28,6 +30,9 @@ def asked(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
         prompt = messages[0]["content"]
+        if WHOLE in prompt:  # the question about the whole conversation
+            said = WHOLE if ALL_PRIVATE in prompt else '{"answer": "lines"}'
+            return {"choices": [{"message": {"content": said}}], "usage": {"cost": 0.0001}}
         prompts.append(prompt)
         found = [
             {"first": int(n), "last": int(n), "kind": kind}
@@ -66,6 +71,68 @@ def test_a_message_left_empty_goes_and_a_wholly_private_one_gives_nothing(
     assert _texts(db, PRIVATE, "Ship it") == ["Ship it"]
     note = "[1 attached file(s) read separately]"
     assert _texts(db, PRIVATE, f"{PRIVATE}\n{note}") == []
+    db.rollback()
+
+
+@pytest.mark.parametrize(
+    ("origin", "said", "left"),
+    [
+        ("email", "whole", 0),
+        ("teams_chat", "unsure", 0),
+        ("teams_chat", "no answer", 0),
+        ("email", "lines", 1),
+        ("clickup", "whole", 1),
+    ],
+)
+def test_a_conversation_about_a_private_matter_is_left_out_whole(
+    db: Any,
+    asked: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    said: str,
+    left: int,
+) -> None:
+    line_check = private_talk.stage_chat
+    calls: list[str] = []
+
+    def chat(stage: str, messages: list[dict[str, Any]], *a: Any, **k: Any) -> dict[str, Any]:
+        if WHOLE not in messages[0]["content"]:
+            return line_check(stage, messages, *a, **k)
+        calls.append(messages[0]["content"])
+        return {"choices": [{"message": {"content": json.dumps({"answer": said})}}]}
+
+    monkeypatch.setattr(private_talk, "stage_chat", chat)
+    turns = private_talk.with_title(_turns(PRIVATE, f"See you {uuid4()}"), "Next week")
+    result = drop_private(db, turns, origin)
+    assert result is not None and result.lines == 1
+    assert len(private_talk.split_title(result.turns)[1]) == left
+    if origin == "clickup":
+        assert calls == []
+    else:
+        assert f"Subject: Next week\nNext week\n[private] {PRIVATE}\nSee you" in calls[0]
+        asks = 2 if said == "no answer" else 1  # an unusable reply is tried twice, not kept
+        assert len(calls) == asks
+        assert drop_private(db, turns, origin) == result
+        assert len(calls) == (4 if said == "no answer" else 1)
+    db.rollback()
+
+
+def test_a_conversation_without_a_private_line_is_not_asked_about(
+    db: Any, asked: list[str]
+) -> None:
+    said = f"{ALL_PRIVATE} is a design name {uuid4()}"
+    assert _texts(db, said) == [said]
+    db.rollback()
+
+
+def test_numbers_the_model_missed_go_too(db: Any, asked: list[str]) -> None:
+    iban = "GB82 WEST 1234 5698 7654 32"  # the example from the standard
+    form = f"Account Number:\n12345678\n{iban}\nRouting: 021000021\nPO 12345678"
+    # A supplier's bank details stay; beside a person's paper they are taken for private.
+    assert _texts(db, form) == [form]
+    assert _texts(db, PAPER, form) == ["Account Number:\nPO 12345678"]
+    social = "Her number is 219-09-9999"
+    assert _texts(db, f"PO 4471\n{social}\nTel 212-555-0123") == ["PO 4471\nTel 212-555-0123"]
     db.rollback()
 
 
@@ -284,7 +351,7 @@ def test_the_stored_job_counts_and_changes_no_source(
 
     report = private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render, price)
     assert report["counts"]["reread_passages"] == 1 and report["reread_usd"] >= 0
-    assert report["stopped"] == "limit" and report["usd"] == 0.001
+    assert report["stopped"] == "limit" and report["usd"] == 0.0011
     assert report["kinds"] == {"health": 1} and len(report["cut_threads"]) == 1
     assert report["counts"]["cut_conversations"] == 1 and report["counts"]["left_out"] == 0
     assert len(saved) == 1
@@ -296,6 +363,47 @@ def test_the_stored_job_counts_and_changes_no_source(
     db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
     db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
     db.commit()
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_the_stored_job_lists_the_conversations_it_would_leave_out(
+    db: Any,
+    asked: list[str],
+    chat: tuple[str, list[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+    answered: bool,
+) -> None:
+    key, _ = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    title = "UPDATE cmap.intake_thread SET title = %s WHERE thread_key = %s RETURNING id::text"
+    thread = db.execute(title, (ALL_PRIVATE, key)).fetchone()[0]
+    db.commit()
+    line_check = private_talk.stage_chat
+
+    def chat_down(stage: str, messages: list[dict[str, Any]], *a: Any, **k: Any) -> dict[str, Any]:
+        if WHOLE in messages[0]["content"]:
+            raise PrivateTalkError("no route")
+        return line_check(stage, messages, *a, **k)
+
+    if not answered:
+        monkeypatch.setattr(private_talk, "stage_chat", chat_down)
+    cfg = ingest.get_settings()
+    try:
+        report = private_talk.check_stored(
+            cfg,
+            {"max_usd": 1, "threads": [thread]},
+            lambda conn, origin, k: ingest.stored_turns(conn, origin, k, T0),
+            lambda turns, tier: ingest.reread_price(cfg, turns, tier),
+        )
+        listed = "whole" if answered else "unsure"
+        assert report[f"{listed}_threads"] == report["cut_threads"] == [thread]
+        assert report["counts"][listed] == report["counts"]["left_out"] == 1
+        assert report["counts"]["reread_passages"] == 0
+    finally:
+        db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
+        db.commit()
 
 
 def _more(db: Any, key: str, text: str) -> None:
@@ -901,6 +1009,8 @@ def test_ingest_releases_lock_before_rechecking_changed_turns(
     def fake_chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
         prompt = messages[0]["content"]
         seen.append((pool.open, pool.lock_held, prompt))
+        if WHOLE in prompt:  # the question about the whole conversation
+            return {"choices": [{"message": {"content": '{"answer": "lines"}'}}], "usage": {"cost": 0.001}}
         found = [
             {"first": int(n), "last": int(n), "kind": "health"}
             for n, line in re.findall(r"^\[(\d+)\] (.*)$", prompt.split("<<<\n")[1], re.M)
@@ -919,7 +1029,7 @@ def test_ingest_releases_lock_before_rechecking_changed_turns(
     outcome, _ = ingest.ingest_thread(None, "teams_chat", "k1", "t", T0)
     assert outcome == "created"
     assert pool.rollbacks == 1
-    assert len(seen) == 2
+    assert len(seen) == 3  # both versions, then the whole conversation
     assert all(op == 0 and not held for op, held, _ in seen)
     assert "Monday" in seen[1][2]
     assert uploaded and PRIVATE.encode() not in uploaded[-1] and b"Monday" in uploaded[-1]
@@ -1044,6 +1154,8 @@ def test_private_talk_caches_prompt_reuses_lines_and_batches_inserts(
 
     def fake_chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
         prompt = messages[0]["content"]
+        if WHOLE in prompt:  # the question about the whole conversation
+            return {"choices": [{"message": {"content": '{"answer": "lines"}'}}], "usage": {"cost": 0.001}}
         found = [
             {"first": int(n), "last": int(n), "kind": "health"}
             for n, line in re.findall(r"^\[(\d+)\] (.*)$", prompt.split("<<<\n")[1], re.M)
@@ -1079,7 +1191,7 @@ def test_private_talk_caches_prompt_reuses_lines_and_batches_inserts(
     res = drop_private(None, turns, "email")
     assert res is not None and res.lines == 1
     assert line_calls == 1
-    assert len(inserts) == 1
+    assert len(inserts) == 2  # the lines in one batch, then the whole conversation
     assert "unnest(" in inserts[0][0]
     assert len(inserts[0][1][0]) == 2  # 2 questions in 1 batch INSERT
 
@@ -1094,7 +1206,7 @@ def test_private_talk_caches_prompt_reuses_lines_and_batches_inserts(
     assert report["counts"]["conversations"] == 1
     assert report["counts"]["cut_conversations"] == 1
     assert line_calls == 1
-    assert len(inserts) == 1
+    assert len(inserts) == 2  # the lines in one batch, then the whole conversation
     assert "unnest(" in inserts[0][0]
     assert len(inserts[0][1][0]) == 2
 
@@ -1107,7 +1219,7 @@ def test_capped_commits_password_cuts_and_cut_race_requeues(
 
     commits = 0
     rollbacks = 0
-    requeued: list[tuple[str, str]] = []
+    requeued: list[tuple[str, dict[str, Any]]] = []
 
     class _Conn:
         def commit(self) -> None:
@@ -1155,12 +1267,20 @@ def test_capped_commits_password_cuts_and_cut_race_requeues(
     assert outcome == "capped"
     assert commits == 1 and rollbacks == 0
 
-    monkeypatch.setattr(ingest, "ingest_thread", lambda *_a, **_k: ("waiting", 0))
+    monkeypatch.setattr(ingest, "_cut_one_pooled", lambda one, _now: "waiting" if one == "t1" else "versioned")
     monkeypatch.setattr(ingest, "money_stop", lambda: None)
     monkeypatch.setattr(
-        ingest,
-        "queue_thread_reassembly",
-        lambda _conn, origin, key: requeued.append((origin, key)) or True,
+        ingest, "insert_job", lambda _conn, kind, payload: requeued.append((kind, payload))
     )
-    assert ingest._cut_one_pooled("t1", T0) == "waiting"
-    assert requeued == [("teams_chat", "k1")]
+    report = {"cut_threads": ["t1", "t2"]}
+    monkeypatch.setattr(
+        _Conn, "execute", lambda *_a: SimpleNamespace(fetchone=lambda: (report,))
+    )
+    ingest.handle_cut_private_messages({"id": "j1", "payload": {"from_job": "c1"}})
+    again = {"from_job": "c1", "again": ["t1"]}
+    assert requeued == [(ingest.CUT_KIND, again)]  # still a cut, so the check stays forced
+    ingest.handle_cut_private_messages({"id": "j2", "payload": again})
+    assert len(requeued) == 1
+    monkeypatch.setattr(ingest, "money_stop", lambda: "spent")
+    ingest.handle_cut_private_messages({"id": "j3", "payload": {"from_job": "c1"}})
+    assert len(requeued) == 1

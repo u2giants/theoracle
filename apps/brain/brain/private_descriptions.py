@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 KIND = "count_private_descriptions"
 KINDS = frozenset(
-    "health family pay tax retirement bank job performance legal password tax_unnamed".split()
+    "health leave family pay tax retirement bank job performance legal password tax_unnamed".split()
 )
 FIRST = "00000000-0000-0000-0000-000000000000"
 PAGE = 1000  # items read at a time

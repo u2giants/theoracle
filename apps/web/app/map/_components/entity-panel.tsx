@@ -140,41 +140,52 @@ export function EntityPanel({
       {Object.keys(entity.neighbours).length > 0 && (
         <div className="space-y-3">
           <h3 className="text-sm font-semibold">Connections</h3>
-          {Object.entries(entity.neighbours).map(([relType, group]) => (
-            <section key={relType} className="space-y-2">
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                {relType.replaceAll('_', ' ').toLowerCase()}
-              </h4>
-              {group.map((neighbour) => {
-                const fromId = neighbour.direction === 'out' ? entity.id : neighbour.entity_id;
-                const toId = neighbour.direction === 'out' ? neighbour.entity_id : entity.id;
-                return (
-                  <div key={`${neighbour.entity_id}-${neighbour.direction}`} className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Link
-                        href={`/map/entity/${neighbour.entity_id}`}
-                        className="text-sm font-medium underline"
-                      >
-                        {neighbour.direction === 'in' ? '← ' : '→ '}
-                        {neighbour.name}
-                      </Link>
-                      <span className="text-xs text-muted-foreground">{neighbour.type}</span>
-                      <MarkWrongButton
-                        isAdmin={isAdmin}
-                        itemType="relation"
-                        itemId={relationItemId(fromId, toId, relType)}
-                      />
+          {Object.entries(entity.neighbours).map(([relType, group]) => {
+            const total = entity.neighbour_totals?.[relType] ?? group.length;
+            return (
+              <section key={relType} className="space-y-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  {relType.replaceAll('_', ' ').toLowerCase()}
+                </h4>
+                {group.length < total && (
+                  <p className="text-xs text-amber-800" data-testid="neighbour-notice">
+                    showing {group.length} of {total}
+                  </p>
+                )}
+                {group.map((neighbour) => {
+                  const fromId = neighbour.direction === 'out' ? entity.id : neighbour.entity_id;
+                  const toId = neighbour.direction === 'out' ? neighbour.entity_id : entity.id;
+                  return (
+                    <div
+                      key={`${neighbour.entity_id}-${neighbour.direction}`}
+                      className="space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Link
+                          href={`/map/entity/${neighbour.entity_id}`}
+                          className="text-sm font-medium underline"
+                        >
+                          {neighbour.direction === 'in' ? '← ' : '→ '}
+                          {neighbour.name}
+                        </Link>
+                        <span className="text-xs text-muted-foreground">{neighbour.type}</span>
+                        <MarkWrongButton
+                          isAdmin={isAdmin}
+                          itemType="relation"
+                          itemId={relationItemId(fromId, toId, relType)}
+                        />
+                      </div>
+                      <ul className="space-y-1">
+                        {neighbour.quotes.map((quote, index) => (
+                          <QuoteLink key={`${quote.chunk_id}-${index}`} quote={quote} />
+                        ))}
+                      </ul>
                     </div>
-                    <ul className="space-y-1">
-                      {neighbour.quotes.map((quote, index) => (
-                        <QuoteLink key={`${quote.chunk_id}-${index}`} quote={quote} />
-                      ))}
-                    </ul>
-                  </div>
-                );
-              })}
-            </section>
-          ))}
+                  );
+                })}
+              </section>
+            );
+          })}
         </div>
       )}
       {entity.mentions.length > 0 && (
