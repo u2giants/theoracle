@@ -545,17 +545,23 @@ def _as_written(text: str, quote: str) -> tuple[str, str]:
     return text, found[0] if found else quote
 
 
-# The start of a dated note in a running log, month first: "10.24.25 Liz: ...".
-# In 150 decisions of 2026-12-30 no such note had a first number above 12.
+# The start of a dated note in a running log, month first: "10.24.25 Bo: ..." or
+# "10.24.25 Bo - LIC Status: ...". In the saved decisions of 2026-12-30 nearly every
+# such note has one word before the colon; a sentence that names a date has more.
 _NOTE_DAY = re.compile(
-    r"[\s*•\[(-]*(\d{1,2})\s?[./-]\s?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?!\d)[^:：]{0,45}[:：]"
+    r"[\s*•\[(-]*(\d{1,2})\s?[./-]\s?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?!\d)"
+    r"[\s-]*(?:[^\W\d_]+(?:[\s-]+lic\.?\s+status)?)?\s*[:：]",
+    re.IGNORECASE,
 )
 
 
 def _note_day(text: str, quote: str) -> date | None:
     """The day written at the start of the line that says ``quote``, if it is a dated note."""
     at = text.find(quote)
-    note = _NOTE_DAY.match(text[text.rfind("\n", 0, at) + 1 : at]) if at >= 0 else None
+    # The quote may hold the heading itself, so the match runs to the quote's end.
+    note = (
+        _NOTE_DAY.match(text[text.rfind("\n", 0, at) + 1 : at + len(quote)]) if at >= 0 else None
+    )
     if note is None:
         return None
     month, day, year = map(int, note.groups())
