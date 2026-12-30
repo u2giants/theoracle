@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from brain import ai_cost, daily_spending
 from brain.config import Settings
-from brain.db import insert_job
+from brain.db import INTAKE_BACKFILL_LANE, INTERVIEW_LANE, insert_job
 from brain.intake.ingest import ingest_thread
 from brain.worker import claim_next_job
 
@@ -90,15 +90,19 @@ def test_at_the_limit_old_reading_waits_and_new_reading_goes_on(
 ) -> None:
     old = _job(db, "old", arrived=5, written=5, kind=kind)
     imported = _job(db, "imported", arrived=0, written=900, kind=kind)
+    backfill = _job(db, "backfill", arrived=5, written=5, kind=kind)
+    interview = _job(db, "interview", arrived=5, written=None, kind=kind)
+    for job, lane in ((backfill, INTAKE_BACKFILL_LANE), (interview, INTERVIEW_LANE)):
+        db.execute("UPDATE cmap.job SET lane = %s WHERE id = %s", (lane, job))
     # Began in 2019; somebody answered in it today.
     answered = _job(db, "answered", arrived=0, written=0, kind=kind)
     upload = _job(db, "upload", arrived=0, written=None, kind=kind)
     daily_spending.check_daily_spending()
-    assert _due(db) == {answered, upload}
+    assert _due(db) == {answered, upload, interview}
     claimed = claim_next_job(kinds=(kind,))
     assert claimed is not None and str(claimed["id"]) in {answered, upload}, "not behind the old ones"
     until = db.execute(
-        "SELECT DISTINCT run_after FROM cmap.job WHERE id = ANY(%s::uuid[])", ([old, imported],)
+        "SELECT DISTINCT run_after FROM cmap.job WHERE id = ANY(%s::uuid[])", ([old, imported, backfill],)
     ).fetchall()
     db.commit()
     tomorrow = datetime.now(NEW_YORK).date() + timedelta(days=1)

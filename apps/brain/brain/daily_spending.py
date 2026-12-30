@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 from brain import ai_cost, route_guard
 from brain.config import Settings, get_settings
-from brain.db import MAIN_LANE, get_pool
+from brain.db import INTERVIEW_LANE, get_pool
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +128,7 @@ def _hold(until: datetime) -> int:
     """Move the queued reading of old material to ``until``; the mark keeps its own date.
 
     Old is what arrived, or whose newest message was sent, over ``OLD_AFTER_DAYS`` ago.
+    In every lane but the interviews: imports of old material have one of their own.
     Only jobs that are due: one parked for another reason keeps its date. A new message
     in a conversation is stored as a new version with its own job, so it never waits here.
     """
@@ -135,13 +136,13 @@ def _hold(until: datetime) -> int:
         "WITH old AS (SELECT j.id FROM cmap.job j JOIN cmap.source s "
         "ON s.id = CASE WHEN j.payload->>'source_id' ~ '^[0-9a-fA-F-]{36}$' "
         "THEN (j.payload->>'source_id')::uuid END "
-        "WHERE j.state = 'queued' AND j.run_after <= now() AND j.lane = %s AND j.kind = ANY(%s) "
+        "WHERE j.state = 'queued' AND j.run_after <= now() AND j.lane <> %s AND j.kind = ANY(%s) "
         f"AND LEAST(s.created_at, {_NEWEST_MESSAGE}) < now() - make_interval(days => %s) "
         "LIMIT %s FOR UPDATE OF j SKIP LOCKED) "
         "UPDATE cmap.job j SET run_after = %s, "
         "payload = j.payload || jsonb_build_object(%s::text, j.run_after) "
         "FROM old WHERE j.id = old.id",
-        (MAIN_LANE, list(READING_KINDS), OLD_AFTER_DAYS, BATCH, until, MARK),
+        (INTERVIEW_LANE, list(READING_KINDS), OLD_AFTER_DAYS, BATCH, until, MARK),
     )
     if held:
         logger.info("%d old reading jobs wait at the daily spending limit", held)
