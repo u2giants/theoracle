@@ -200,3 +200,42 @@ def test_bold_a_rewrite_dropped_goes_back_inside_the_bullet(
     draft: str, part: str, rewrite: str, left: str
 ) -> None:
     assert _reworded(draft, {part: rewrite}) == left
+
+
+TABLE = (
+    "| Stage | What happens |\n|---|---|\n"
+    "| 9. Ship | The goods leave the port. [1] |\n"
+    "| 10. Mass production | The factory runs the order. [2] |\n"
+    "| 1. Idea | A concept is drawn. [3] |"
+)
+
+
+def test_a_number_at_the_start_of_a_table_cell_ends_no_sentence() -> None:
+    slices = answer._support_slices(TABLE)
+    assert "".join(s + sep for s, sep in slices) == TABLE
+    assert [s for s, _ in slices if "[2]" in s] == [
+        "| 10. Mass production | The factory runs the order. [2]"
+    ]
+
+
+def test_a_table_row_left_out_takes_no_row_break_with_it() -> None:
+    slices = answer._support_slices(TABLE)
+    shown = {i: s for i, (s, _) in enumerate(slices) if "[2]" not in s}
+    out = tidy.assemble(slices, shown, {}, answer._is_heading)
+    assert out.split("\n") == [
+        "| Stage | What happens |",
+        "|---|---|",
+        "| 9. Ship | The goods leave the port. [1] |",
+        "| 1. Idea | A concept is drawn. [3] |",
+    ]
+    last = {i: s for i, (s, _) in enumerate(slices) if "[3]" not in s}
+    assert tidy.assemble(slices, last, {}, answer._is_heading).rstrip().endswith(
+        "| 10. Mass production | The factory runs the order. [2] |"
+    )
+
+
+@pytest.mark.parametrize("divider", ["|---|---|", "|---|---| ", "| --- | --- |", "| :-- | --: |", "|---|---"])
+def test_a_table_header_is_never_cut_from_its_first_row(divider: str) -> None:
+    text = f"| Stage | What happens |\n{divider}\n| Ship | The goods leave the port. [1] |"
+    first = answer._support_slices(text)[0][0]
+    assert first.startswith("| Stage") and "The goods leave" in first

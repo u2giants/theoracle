@@ -526,3 +526,17 @@ cmap.open_question.entity_ids lists are large (about 2 GB in all on 2026-12-29),
 Evidence: apps/brain/brain/sql/178_open_question_why_idx.sql
 
 <!-- kb-decision {"id":"oracle.held-report-question-lookup-report-questions-are-matched-on-why-first-entity-lists-after-1920","kind":"incident","scope":"held-report-question-lookup","authority":"application","date":"2026-12-29","status":"settled","source":"docs/agents/11-intentional-quirks.md#report-questions-are-matched-on-why-first-entity-lists-after-1920","terms":["open_question","entity_ids","IS TRUE","held report"],"bindings":[],"includes":["cmap.open_question.entity_ids lists are large (about 2 GB in all on 2026-12-29), so a report join compares them as (q.entity_ids = h.entity_ids) IS TRUE after why has matched; a plain equality makes it a join key and every list is unpacked on every call. why has a hash index (sql/178) because it is free text that can outgrow a btree. Measured on live: one lookup 14.6 s and 2,066 MB read as a join key, 0.24 s and 8 MB with IS TRUE before the index."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
+## The Teams bot library holds back Zod, and three library overrides are deliberate (#2016)
+
+Code: `package.json`, `apps/web/lib/teams-bot-adapter.ts`
+
+- **Zod 3 stays inside `botbuilder`.** Do not force it to Zod 4 to clear the security alert: botbuilder 4.23.3 calls `.nonstrict()`, which Zod 4 removed, so the Teams bot would break. Our own code uses Zod 4.
+- **`pnpm.overrides` in the root `package.json`** lifts esbuild, htmlparser2 and uuid, because their parent packages still ask for flawed versions. Remove an override only when its parent asks for a fixed version itself.
+- **Check after a change here:** an unsigned message to the live bot route answers 500 with "Unauthorized Access" in the log. That is the normal refusal and shows that the library loads.
+
+Zod 3 stays inside botbuilder because it calls nonstrict, which Zod 4 removed; the root pnpm overrides lift esbuild, htmlparser2 and uuid until their parents ask for fixed versions.
+
+Evidence: package.json
+
+<!-- kb-decision {"id":"oracle.web-library-overrides-web-library-overrides","kind":"incident","scope":"web-library-overrides","authority":"application","date":"2026-12-30","status":"settled","source":"docs/agents/11-intentional-quirks.md#the-teams-bot-library-holds-back-zod-and-three-library-overrides-are-deliberate-2016","terms":["zod alert","botbuilder","pnpm overrides"],"bindings":[],"includes":["Zod 3 stays inside botbuilder because it calls nonstrict, which Zod 4 removed; the root pnpm overrides lift esbuild, htmlparser2 and uuid until their parents ask for fixed versions."],"excludes":[],"exception_to":[],"supersedes":[]} -->
