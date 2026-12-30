@@ -70,9 +70,9 @@ FILES_UNEXPLAINED_DAYS = 30
 UNEXPLAINED_WAIT = "files_wait_unexplained"
 MIN_BATCHES = 5  # fewer says nothing about how a step usually runs
 # Who gets these counts in a chat answer: "everyone", "totals" (everyone the totals,
-# admins also factory, licensor and product type) or "admins". Admins only until the
-# owner rules on it (Q169, #2197).
-CHAT_AUDIENCE = "admins"
+# admins also factory, licensor and product type) or "admins". Every active employee,
+# and nobody else: owner ruling 2026-12-30 (Q169 A, #2197).
+CHAT_AUDIENCE = "everyone"
 
 SUBMITTED = ("Concept Submitted", "Concept Resubmitted")
 APPROVED = ("Concept Approved", "Concept approved with Changes")

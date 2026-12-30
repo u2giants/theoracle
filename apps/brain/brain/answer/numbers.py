@@ -147,13 +147,13 @@ class _LateClaim(NamedTuple):
 
 def _late_level(conn: Any, employee_id: str | None) -> str:
     """What this reader may be told: "names", "totals" or nothing."""
-    if late_samples.CHAT_AUDIENCE == "everyone":
-        return "names"
-    admin = employee_id is not None and conn.execute(
-        "SELECT 1 FROM public.employees WHERE id = %s AND is_admin AND disabled_at IS NULL",
+    row = employee_id is not None and conn.execute(
+        "SELECT is_admin FROM public.employees WHERE id = %s AND disabled_at IS NULL",
         (employee_id,),
     ).fetchone()
-    if admin:
+    if not row:  # no employee: a question without a name, or an account that was closed
+        return ""
+    if row[0] or late_samples.CHAT_AUDIENCE == "everyone":
         return "names"
     return "totals" if late_samples.CHAT_AUDIENCE == "totals" else ""
 
@@ -216,7 +216,8 @@ def _late_claims(question: str, employee_id: str | None) -> list[_LateClaim]:
             f"Sample batches over the planned time for {p['step_words']}: {name}",
             p["over"],
             f"the past year, out of {p['batches']}",
-            f"{whose}{p['over']} of {p['batches']} sample batches took longer than planned for "
+            f"{whose}{p['over']} of {p['batches']} sample batches with known dates for this "
+            f"step took longer than planned for "
             f"{p['step_words']}, by a median of {p['days_over']:g} "
             f"{'day' if p['days_over'] == 1 else 'days'}"
             + (f" (suggestion: {advice[0].lower()}{advice[1:]})" if advice else ""),

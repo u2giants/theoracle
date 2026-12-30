@@ -492,7 +492,7 @@ def test_chat_tells_each_reader_what_the_setting_allows(
     from brain.answer import calc
     from brain.answer.numbers import late_sample_items
 
-    assert ls.CHAT_AUDIENCE == "admins"  # until the owner answers Q169
+    assert ls.CHAT_AUDIENCE == "everyone"  # owner ruling 2026-12-30, Q169 A
     monkeypatch.setattr(ls, "CHAT_AUDIENCE", audience)
     monkeypatch.setattr(ls, "WINDOW_DAYS", 36500)
     for n in range(5):
@@ -504,6 +504,15 @@ def test_chat_tells_each_reader_what_the_setting_allows(
         assert ("5 of 5 sample batches judged in the past year were late" in text) == bool(level)
         for name in ("Acme", "MARVEL", "Plain Canvas"):
             assert (name in text) == (level == "names"), (reader, name)
+    # Nobody without an active employee account gets them, whatever the setting.
+    assert late_sample_items(WHY, None) == ([], [])
+    db.execute("UPDATE public.employees SET disabled_at = now() WHERE id = %s", (EMPLOYEE,))
+    db.commit()
+    try:
+        assert late_sample_items(WHY, EMPLOYEE) == ([], [])
+    finally:
+        db.execute("UPDATE public.employees SET disabled_at = NULL WHERE id = %s", (EMPLOYEE,))
+        db.commit()
 
 
 def test_chat_counts_are_checked_again_and_only_for_late_samples(
@@ -538,7 +547,8 @@ def test_chat_counts_are_checked_again_and_only_for_late_samples(
     assert said[:3] == [
         "6 of 7 sample batches judged in the past year were late.",
         "Of the 6 late sample batches, the main cause was the factory in 5, and is not known in 1.",
-        "For Plain Canvas, 5 of 5 sample batches took longer than planned for making the sample "
+        "For Plain Canvas, 5 of 5 sample batches with known dates for this step took "
+        "longer than planned for making the sample "
         "at the factory, by a median of 6 days "
         "(suggestion: plan 12 days for this stage for Plain Canvas, not 6).",
     ]
