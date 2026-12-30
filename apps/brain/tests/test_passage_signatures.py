@@ -689,6 +689,13 @@ def test_reaching_linked_passages_from_their_documents_finds_the_same(
     )
     hidden = _passage(db, "Held note.", "narrow-held", visibility_scope="quarantined")
     unlinked = _passage(db, "Unlinked note.", "narrow-unlinked")
+    faint = _passage(db, "Barely tagged note.", "narrow-faint", theta=0.2)
+    rule = _passage(db, "Company rule.", "narrow-rule", theta=0.3, origin="business_rules")
+    db.execute(
+        "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 0.1, 'auto')",
+        (_chunk(db, faint), functions["licensing"]),
+    )
     for source, key in (
         (open_, "licensing"), (copy, "licensing"), (private, "licensing"),
         (other, "logistics"), (hidden, "licensing"), (unlinked, "licensing"),
@@ -699,7 +706,7 @@ def test_reaching_linked_passages_from_their_documents_finds_the_same(
             (_chunk(db, source), functions[key]),
         )
     db.commit()
-    linked = [open_, copy, other, private, hidden]
+    linked = [open_, copy, other, private, hidden, faint, rule]
     scope = [functions["licensing"]] if department else None
 
     few_rows, few_also, few_ran = _linked(db, linked, employee, scope)
@@ -708,6 +715,10 @@ def test_reaching_linked_passages_from_their_documents_finds_the_same(
 
     assert "cmap.chunk k CROSS" in few_ran[1] and "cmap.chunk k CROSS" not in many_ran[1]
     assert (few_rows, few_also) == (many_rows, many_also)
+    # The long list asks for the department's tagged passages once, as a set.
+    assert all(("c.id IN (SELECT cf.chunk_id" in sql) is False for sql in few_ran)
+    assert ("c.id IN (SELECT cf.chunk_id" in many_ran[1]) == department
+    assert rule in few_rows and (faint in few_rows) == (not department)
     assert open_ in few_rows or copy in few_rows
     assert (private in few_rows) == (employee == ALICE)
     assert (other in few_rows) == (not department)

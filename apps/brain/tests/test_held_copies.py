@@ -52,6 +52,8 @@ def test_the_mildest_difference_is_named(a: str, b: str, kind: str) -> None:
         ("see <https://t1.co/abc> now", "see  <HTTP://t2.co/xyz?u=9>\r\nnow", True),
         ("see <https://t.co/a>now", "see <https://t.co/b>never", False),
         ("see https://t.co/a", "see", False),
+        (f"use {mail_copies.PASSWORD_REMOVED} now", "use https://t.co/a now", False),
+        (f"use {mail_copies.PASSWORD_REMOVED} now", "use Blue42x now", True),
         ("pay 100", "pay 900", False),
         ("Pay", "pay", False),
     ],

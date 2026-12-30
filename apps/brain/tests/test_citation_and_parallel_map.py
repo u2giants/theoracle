@@ -129,8 +129,8 @@ def test_dropped_list_item_leaves_no_dangling_number(monkeypatch: pytest.MonkeyP
         get_settings(),
         {},
     )
-    assert result["answer_md"] == "2. Confirmed date [1]"
-    assert result["unknowns"] == ["Could not verify: 1. Unverified date"]
+    assert result["answer_md"] == "1. Confirmed date [1]"
+    assert result["unknowns"] == ["Could not verify: Unverified date"]
 
 
 def test_soft_wrap_keeps_qualification_with_citation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -150,7 +150,7 @@ def test_soft_wrap_keeps_qualification_with_citation(monkeypatch: pytest.MonkeyP
     assert len(seen) == 1 and "For orders above $500," in seen[0]
     assert "manager approval is required" in seen[0]
     assert result["answer_md"] == "- For orders above $500, manager approval is required. [1]"
-    assert result["unknowns"] == ["Could not verify: - Shipping time"]
+    assert result["unknowns"] == ["Could not verify: Shipping time"]
 
 
 @pytest.mark.parametrize("draft", ["250 [1]", "250 [1]."])

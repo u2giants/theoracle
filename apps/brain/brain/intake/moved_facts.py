@@ -12,7 +12,8 @@ from typing import Any
 
 from brain.db import insert_job
 from brain.extract.relations import find_quote
-from brain.intake.retract import lock_intake_source_changes
+from brain.intake.retract import _queue_project, lock_intake_source_changes
+from brain.resolve.bitemporal import sync_relation_retraction
 
 NOTE = "facts_moved"  # in cmap.source.read_notes of the withdrawn copy
 
@@ -108,7 +109,7 @@ def move_facts(conn: Any, facts: list[tuple[Any, str]]) -> dict[str, Any]:
 
 
 def bring_back(conn: Any, source_id: str) -> str:
-    """Undo the withdrawal of a covered copy; it is read again. The caller commits.
+    """Undo the withdrawal of a covered copy; reuse its original passages. The caller commits.
 
     Only with the note every such withdrawal leaves: a version replaced by one without
     its private lines has ``replaced_by`` too, and must never open again.
@@ -130,6 +131,14 @@ def bring_back(conn: Any, source_id: str) -> str:
             "decided_at) VALUES (%s, %s, 'intake_update', %s) ON CONFLICT DO NOTHING",
             (source_id, note["newer_than"], note["decided_at"]),
         )
+    # Withdrawal kept the passages and mirrored the source retraction onto
+    # their facts. Reverse that before removing the transferred copies.
+    conn.execute(
+        "UPDATE cmap.source SET retracted_at = NULL, replaced_by = NULL, "
+        "read_notes = read_notes - %s::text WHERE id = %s",
+        (NOTE, source_id),
+    )
+    sync_relation_retraction(conn, [source_id])
     conn.execute("DELETE FROM cmap.relation WHERE id = ANY(%s::uuid[])", (note["facts"],))
     conn.execute(  # a later reading may use the name for a fact of its own
         "DELETE FROM cmap.mention m WHERE m.id = ANY(%s::uuid[]) AND NOT EXISTS ("
@@ -137,10 +146,8 @@ def bring_back(conn: Any, source_id: str) -> str:
         "SELECT 1 FROM cmap.relation r WHERE r.to_mention_id = m.id)",
         (note["names"],),
     )
-    conn.execute(
-        "UPDATE cmap.source SET retracted_at = NULL, replaced_by = NULL, "
-        "read_state = 'queued', read_error = NULL, read_notes = read_notes - %s::text WHERE id = %s",
-        (NOTE, source_id),
-    )
-    insert_job(conn, "read_source", {"source_id": source_id})
+    # A full reread would cascade-delete those facts. Only the passage
+    # vectors were cleared, so rebuild them without running extraction.
+    insert_job(conn, "reembed", {"missing_only": True, "source_id": source_id})
+    _queue_project(conn, {"restored_source_id": source_id})
     return "brought_back"
