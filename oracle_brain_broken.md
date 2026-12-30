@@ -105,8 +105,8 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
-**13. Oracle mixes many documents into one text and does not keep what it was made from. Proven; that this is why the cleaning never ends is a reading.**
-A fact keeps its quote and source. The texts people read mostly do not: a name's description, a process step, a report. Three consequences:
+**13. Oracle mixes many documents into one text and cannot say which words came from which. Proven in the code; the size is an estimate.**
+A fact keeps its quote and source. The texts people read are mixed from many documents, and that link gets lost. Most descriptions of names list no documents at all. Process steps and reports list theirs, but not which words came from which (for reports, see problem 9). Three consequences:
 
 - About 330,000 of the descriptions (estimated from a 2% sample) have no record of the documents behind them. The record exists only since December 26. So nobody can say whether such a text is still true, or what must go when a document is withdrawn.
 - Forgetting one document takes a separate rule for each of dozens of tables ([source_text.py](apps/brain/brain/source_text.py)). A document that skips those steps leaves its words behind, and 2,556 process steps take theirs from documents that have been withdrawn.
