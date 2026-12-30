@@ -1,7 +1,8 @@
 """Function assignment for sources, chunks and entities (repair plan C2).
 
-Job ``function_assign`` (queued after ``resolve``) classifies every chunk
-against the curated function list (``cmap.function``, repair C1) with a model
+The reading asks for a passage's functions in the request it sends before its costly
+call (``area_question``, ``write_area``; #3115). Job ``function_assign`` (queued after
+``resolve``) classifies every chunk that has none yet against the curated function list (``cmap.function``, repair C1) with a model
 call on the flat seat — multi-label, 0–3 functions with weights — then rolls
 the chunk rows up: a source's functions are the weighted union of its chunks'
 rows, an entity's functions are the weighted union of the chunks that mention
@@ -218,6 +219,20 @@ def decision_function_criteria(functions: list[dict[str, Any]]) -> dict[str, str
     return criteria
 
 
+AREA = "primary_function"
+
+
+def area_question(functions: list[dict[str, Any]]) -> dict[str, Any]:
+    """The multiple-choice question that sorts one passage into the business functions."""
+    return {
+        AREA: {
+            "type": "choice",
+            "instructions": "Pick the business function most relevant to this passage.",
+            "criteria": decision_function_criteria(functions),
+        }
+    }
+
+
 def scores_to_weights(
     scores: dict[str, Any],
     known: dict[str, str],
@@ -245,18 +260,10 @@ def _call_decision_classify(
     """Classify chunk functions via OpenRouter Decisions; return None to fall back."""
     if not decisions_available(settings):
         return None
-    criteria = decision_function_criteria(functions)
-    questions = {
-        "primary_function": {
-            "type": "choice",
-            "instructions": "Pick the business function most relevant to this passage.",
-            "criteria": criteria,
-        }
-    }
     try:
         raw = post_decision(
             chunk_text,
-            questions,
+            area_question(functions),
             settings=settings,
             error_cls=FunctionAssignError,
             label="function assign",
@@ -267,9 +274,7 @@ def _call_decision_classify(
             exc,
         )
         return None
-    probs = ((raw.get("answers") or {}).get("primary_function") or {}).get(
-        "probabilities"
-    )
+    probs = ((raw.get("answers") or {}).get(AREA) or {}).get("probabilities")
     if not isinstance(probs, dict):
         return None
     return probs, (decision_model(settings) or "decision")
@@ -803,6 +808,47 @@ def _classify_and_write(
         )
         conn.commit()
     return written
+
+
+def functions_to_ask(conn: Any, source_id: str) -> list[dict[str, Any]]:
+    """The functions to ask about while this source is read; none when a fixed rule sorts it."""
+    row = conn.execute("SELECT origin FROM cmap.source WHERE id = %s", (source_id,)).fetchone()
+    if row is None or row[0] == DESIGNFLOW_LICENSING_ORIGIN:
+        return []
+    return load_functions(conn)
+
+
+def write_area(
+    conn: Any,
+    chunk_id: str,
+    scores: dict[str, Any],
+    model: str,
+    functions: list[dict[str, Any]],
+    settings: Settings,
+) -> None:
+    """Store what the reading was told about one passage, as this job would have."""
+    items = _with_speakers(
+        conn,
+        conn.execute(
+            "SELECT c.id::text, c.text, c.locator, s.department_hint, s.origin, "
+            "c.source_id::text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE c.id = %s",
+            (chunk_id,),
+        ).fetchall(),
+    )
+    if not items:
+        return
+    priors = _hint_prior(conn, items[0]["department_hint"])
+    priors.update(_speaker_priors(conn, items[0]["speaker"]))
+    known = {item["key"]: item["id"] for item in functions}
+    evidence = scores_to_weights(
+        scores, known, threshold=settings.brain_decision_function_threshold
+    )
+    weights = merge_priors(evidence, priors)
+    payload = {"functions": [{"key": key, "weight": w} for key, w in weights.items()]}
+    _write_chunk_functions(
+        conn, chunk_id, weights, known, function_assign_prompt_hash(), model, payload
+    )
 
 
 def entity_counts(conn: Any) -> dict[str, dict[str, int]]:

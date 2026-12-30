@@ -41,6 +41,7 @@ from brain.extract.structured import (
     parse_clickup_header,
 )
 from brain.extract.tables import save_plan, source_plan, without_blank_columns
+from brain.function_assign import AREA, area_question, functions_to_ask, write_area
 from brain.intake import email_files, held_files
 from brain.intake.private_papers import closed_as_private
 from brain.job_usage import record_job_usage
@@ -193,6 +194,8 @@ class ChunkOutcome:
     records: list[ModelRecord] = field(default_factory=list)
     skipped_chatter: bool = False
     extract_done: bool = False
+    # The business area's probabilities, and the model that gave them (#3115).
+    area: tuple[dict[str, Any], str] | None = None
 
 
 @dataclass(frozen=True)
@@ -410,6 +413,10 @@ class _CallCounters:
         self.lock = threading.Lock()
         self.usage: dict[str, int] = {}
         self.prior_frontier_calls = prior_frontier_calls
+        # What the area question chooses from; empty when it is not asked.
+        self.functions: list[dict[str, Any]] = []
+        # A ClickUp header is read in other words than it is stored in.
+        self.header_id: str | None = None
 
     def bump(self, key: str, amount: int = 1) -> None:
         with self.lock:
@@ -431,16 +438,20 @@ class _CallCounters:
 
 
 def _call_decision_classify(
-    text: str, counters: _CallCounters
-) -> tuple[dict[str, Any], str] | None:
-    """Classify one chunk with OpenRouter Decisions; return None to fall back."""
+    text: str, counters: _CallCounters, functions: list[dict[str, Any]]
+) -> tuple[dict[str, Any], str, dict[str, Any] | None] | None:
+    """The kind and business area of one chunk by OpenRouter Decisions; None to fall back.
+
+    Both questions go in one request, before the costly reading call. An unusable
+    area is left to job ``function_assign``.
+    """
     if not decisions_available(counters.settings):
         return None
     counters.bump("decision_classify_calls")
     try:
         raw = post_decision(
             text,
-            classify_questions(),
+            classify_questions() | (area_question(functions) if functions else {}),
             settings=counters.settings,
             error_cls=FlatError,
             label="flat classify",
@@ -448,7 +459,8 @@ def _call_decision_classify(
     except FlatError as exc:
         logger.warning("decision classify failed (%s); falling back to flat model", exc)
         return None
-    ans = (raw.get("answers") or {}).get("passage_kind")
+    answers = raw.get("answers") or {}
+    ans = answers.get("passage_kind")
     if not isinstance(ans, dict):
         return None
     top_label = ans.get("choice")
@@ -456,7 +468,13 @@ def _call_decision_classify(
     if not isinstance(top_label, str) or not isinstance(probs, dict):
         return None
     used = decision_model(counters.settings) or "decision"
-    return {"top_label": top_label, "scores": probs}, used
+    area = answers.get(AREA)
+    picked = area.get("probabilities") if isinstance(area, dict) else None
+    return (
+        {"top_label": top_label, "scores": probs},
+        used,
+        picked if functions and isinstance(picked, dict) else None,
+    )
 
 
 def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
@@ -513,9 +531,13 @@ def _process_chunk(
         top_label, scores = _classify_half(classify_done)
     else:
         top_label, scores = None, {}
-        decision_res = _call_decision_classify(text, counters)
+        decision_res = _call_decision_classify(
+            text, counters, [] if chunk_id == counters.header_id else counters.functions
+        )
         if decision_res is not None:
-            response, used_model = decision_res
+            response, used_model, area = decision_res
+            if area is not None:
+                outcome.area = (area, used_model)
             top_label, scores = _classify_half(response)
             outcome.records.append(
                 ModelRecord(
@@ -628,8 +650,8 @@ def _replace_previous(conn: Any, outcome: ChunkOutcome) -> None:
     drop_orphaned(conn, touched)
 
 
-def _write_outcome(outcome: ChunkOutcome) -> None:
-    """Write one chunk's records and mentions in a single transaction."""
+def _write_outcome(outcome: ChunkOutcome, counters: _CallCounters | None = None) -> None:
+    """Write one chunk's records, mentions and business area in a single transaction."""
     pool = get_pool()
     with pool.connection() as conn:
         if outcome.passage_kind is not None:
@@ -674,6 +696,11 @@ def _write_outcome(outcome: ChunkOutcome) -> None:
                     if mention.vector is not None
                     else None,
                 ),
+            )
+        if outcome.area is not None and counters is not None:
+            scores, model = outcome.area
+            write_area(
+                conn, outcome.chunk_id, scores, model, counters.functions, counters.settings
             )
         conn.commit()
 
@@ -764,6 +791,10 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
     counters = _CallCounters(settings, prior_calls)
 
     header = _clickup_header_chunk(source_id)
+    counters.header_id = header[0] if header is not None else None
+    if decisions_available(settings):
+        with get_pool().connection() as conn:
+            counters.functions = functions_to_ask(conn, source_id)
     read = generation if sliced else _source_generation(source_id)
     table = source_plan(source_id, read[0] if read else None)
     while True:
@@ -814,7 +845,7 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
             fatal=(FlatCapReached,),
         )
         _embed_outcomes([outcome], counters)
-        _write_outcome(outcome)
+        _write_outcome(outcome, counters)
         return outcome
 
     last_ordinal = after
