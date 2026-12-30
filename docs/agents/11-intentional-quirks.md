@@ -462,7 +462,7 @@ Code: `card_shown_sql`, `written_from_visible_sql`, `_already_decided`, `apps/br
 
 - A card is shown only while the reader may read every document its finding came from. Its status never changes, so it comes back when the documents can be read again. An administrator gets no exception.
 - An empty `source_ids` on `cmap.recommendation` means "not known", and the card is hidden from everyone. This is so for cards written before December 25, 2026. Do not fill the list from the documents a card cites: other documents may have shaped its words.
-- The words of a hidden card are not compared, embedded or sent to a model. A decided hidden card still blocks a repeat, by its area and documents.
+- The words of a hidden card are not compared, embedded or sent to a model. A decided hidden card still blocks the same finding or problem in its area, by a key of the exact words (`finding_keys`, `problem_key`). A reworded repeat is not blocked: matching by documents also silenced other problems from the same documents (#3050).
 
 ## A password sent without a label is taken out before a message is stored (Q115, 2026-12-25)
 
