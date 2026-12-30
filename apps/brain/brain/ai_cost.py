@@ -17,7 +17,9 @@ import math
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from datetime import date, datetime
 from typing import Any
@@ -77,6 +79,20 @@ class _Price:
 
     def of(self, sent: int, cached: int, received: int) -> float:
         return (sent - cached) * self.input + cached * self.cached + received * self.output
+
+
+# Work that borrows another job's model setting, under its own name in the totals.
+_work: ContextVar[str | None] = ContextVar("ai_cost_work", default=None)
+
+
+@contextmanager
+def counted_as(work: str) -> Iterator[None]:
+    """Count the AI calls inside this block as ``work``, whatever setting they use."""
+    token = _work.set(work)
+    try:
+        yield
+    finally:
+        _work.reset(token)
 
 
 _lock = threading.Lock()
@@ -157,7 +173,7 @@ def record(*, stage: str, model: str, provider: str, data: Any, batch: bool = Fa
         else:
             total.unpriced_calls = 1
         key = _Key(
-            datetime.now(_NEW_YORK).date(), stage, catalog_id(model, provider), provider,
+            datetime.now(_NEW_YORK).date(), _work.get() or stage, catalog_id(model, provider), provider,
             batch or reply.get("service_tier") == "flex",
         )
         with _lock:
