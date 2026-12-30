@@ -547,8 +547,8 @@ def test_chat_counts_are_checked_again_and_only_for_late_samples(
     assert said[:3] == [
         "6 of 7 sample batches judged in the past year were late.",
         "Of the 6 late sample batches, the main cause was the factory in 5, and is not known in 1.",
-        "For Plain Canvas, 5 of 5 sample batches with known dates for this step took "
-        "longer than planned for making the sample "
+        "For Plain Canvas, 5 of 5 sample batches included in this step's calculation "
+        "took longer than planned for making the sample "
         "at the factory, by a median of 6 days "
         "(suggestion: plan 12 days for this stage for Plain Canvas, not 6).",
     ]
