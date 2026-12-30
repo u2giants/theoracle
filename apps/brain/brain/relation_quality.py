@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from psycopg.types.json import Json
+from psycopg.types.json import Jsonb
 
 from brain.db import get_pool
 from brain.questions import pause_job_thread
@@ -249,7 +249,7 @@ def handle_relation_quality(job: dict[str, Any]) -> None:
     with get_pool().connection() as conn:
         conn.execute(
             "UPDATE cmap.job SET payload = jsonb_set(payload, '{result}', %s) WHERE id = %s",
-            (Json(result), job["id"]),
+            (Jsonb(result), job["id"]),
         )
         conn.commit()
     logger.info("relation quality counted: %s", result["overall"])
