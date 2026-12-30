@@ -61,6 +61,7 @@ MAX_BACKOFF_SECONDS = 1800  # the 30-minute rule: no hold may exceed this
 BASE_BACKOFF_SECONDS = 300
 MAX_INTERVAL_SECONDS = 1800
 CLICKUP_PROBE_LIMIT = 25
+TASK_FILES_PER_JOB = 100
 _NOT_DEPARTED = (
     "AND NOT EXISTS (SELECT 1 FROM public.employees e "
     "WHERE e.id = r.employee_id AND e.disabled_at IS NOT NULL) "
@@ -142,6 +143,34 @@ def _people(person: Person) -> list[tuple[str, str]]:
     return [(person.email, person.display_name)]
 
 
+def _queue_task_files(conn: Any, task_ids: list[str]) -> None:
+    """Fetch the files of tasks just stored; one waiting pass per task (#2555).
+
+    Caller commits, together with the tasks.
+    """
+    waiting = {
+        r[0]
+        for r in conn.execute(
+            "SELECT jsonb_array_elements_text(payload->'task_ids') FROM cmap.job "
+            "WHERE kind = 'intake_collect' AND state = 'queued' "
+            "AND payload->>'mode' = 'clickup_content' AND payload->>'pass' = 'new_tasks'"
+        ).fetchall()
+    }
+    ids = [t for t in task_ids if t not in waiting]
+    for start in range(0, len(ids), TASK_FILES_PER_JOB):
+        payload = {
+            "mode": "clickup_content",
+            "pass": "new_tasks",
+            "include_docs": False,
+            "include_fields_refresh": False,
+            "task_ids": ids[start : start + TASK_FILES_PER_JOB],
+        }
+        conn.execute(
+            "INSERT INTO cmap.job (kind, payload, lane) VALUES ('intake_collect', %s, %s)",
+            (Json(payload), INTAKE_BACKFILL_LANE),
+        )
+
+
 def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResult:
     from brain.intake import clickup, clickup_docs
 
@@ -155,13 +184,23 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
         clickup_docs.refresh_spaces(conn, c)
         conn.commit()  # hold no lock across the task requests
         counts = clickup.Counts()
+        changed: list[str] = []
         for task, items in clickup.collect(
             c, _people(person), since, counts, skip_unmatched=True
         ):
+            known = conn.execute(
+                "SELECT raw->>'date_updated' FROM cmap.intake_item "
+                "WHERE origin = 'clickup' AND external_id = %s",
+                (f"task:{task['id']}:header",),
+            ).fetchone()
+            if known is None or known[0] != str(task.get("date_updated") or ""):
+                changed.append(str(task["id"]))
             clickup.store_task(conn, task, items)
             out.deleted += clickup.gone_comments(conn, str(task["id"]), items, counts)
             out.seen.add(str(task["id"]))
             out.threads_written += 1
+    # In the transaction that stores the tasks, so none loses its files.
+    _queue_task_files(conn, changed)
     return out
 
 

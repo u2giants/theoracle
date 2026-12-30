@@ -196,6 +196,8 @@ def report_billing_refusal(
 ) -> None:
     """Alert the owner once that ``provider`` refuses Oracle's calls over billing (#1922).
 
+    Also when Meta refuses both keys themselves (Q135); the text then says so.
+
     OpenAI and Anthropic credit running out is routine (owner ruling
     2026-12-11), so those alert only when no fallback model takes the work.
     """
@@ -252,8 +254,7 @@ MUSE_DAILY_STOP = "openrouter muse daily stop"
 def stopped_stages(provider: str, settings: Any) -> list[str]:
     """Stages with no model left to call while ``provider`` refuses over billing.
 
-    A stage that a safety block already moved to this provider has used its one
-    backup, so it stops even though its own seat is elsewhere (#1922).
+    A moved stage can still use its POP Admin backup if a route is unguarded.
     """
     from brain import llm, seats  # noqa: PLC0415
 
@@ -263,6 +264,11 @@ def stopped_stages(provider: str, settings: Any) -> list[str]:
             if key and (name := llm.provider_name(url)) != provider and url not in llm._credit_out_until
             and not (provider == MUSE_DAILY_STOP and name == "openrouter" and "muse-" in model.lower())
         ]
+
+    def usable_backup(stage: str, model: str | None) -> bool:
+        if not model:
+            return False
+        return any(active_guard(stage, route, model) is None for route in open_routes(model))
 
     stopped = []
     for stage in seats.STAGES:
@@ -279,15 +285,19 @@ def stopped_stages(provider: str, settings: Any) -> list[str]:
             guard["fallback_model"] if guard and guard["stage"] != "*"
             else seats.stage_fallback_model(settings, stage, primary_model=model)
         )
-        if backup and not open_routes(backup) and guard and guard["stage"] != "*":
+        if usable_backup(stage, backup):
+            continue
+        if backup and guard and guard["stage"] != "*":
             backup = seats.backup_for_moved_stage(settings, stage, model, backup)
-        if not backup or not open_routes(backup):
-            stopped.append(stage)
+            if usable_backup(stage, backup):
+                continue
+        stopped.append(stage)
     return stopped
 
 
 def _billing_alert_text(
     guard: dict[str, Any], message: str, when: str, stopped: list[str] | None = None,
+    *, key_refused: bool = False,
 ) -> str:
     fallback = guard["fallback_model"]
     now = "" if fallback == "none" else f"Oracle is using {fallback} meanwhile. "
@@ -301,6 +311,12 @@ def _billing_alert_text(
             f"Oracle reached today's spending stop for Muse through OpenRouter. {now}",
             _sanitize(message), f"Time: {when}.", "It goes on by itself after midnight in New York.",
         ])
+    if key_refused:
+        return "\n".join([
+            f"{guard['provider'].capitalize()} refuses our key. {now}",
+            f"Error: {_sanitize(message)}", f"Time: {when}.",
+            "Oracle tries the key again every 5 minutes and returns to it by itself once it is accepted.",
+        ])
     return "\n".join([
         f"{guard['provider']} is refusing Oracle's calls because of billing. {now}",
         f"Error: {_sanitize(message)}", f"Time: {when}.",
@@ -308,14 +324,37 @@ def _billing_alert_text(
     ])
 
 
+def send_to_owner(text: str, settings: Any) -> None:
+    """Send ``text`` to the owner through Oracle's Teams bot; raises when it did not go."""
+    base = getattr(settings, "brain_web_base_url", None)
+    token = getattr(settings, "brain_shared_token", None)
+    if not base or not token:
+        raise RuntimeError("Brain web URL or shared token is not configured")
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool(settings).connection(timeout=3) as conn:
+        owner = conn.execute(
+            "SELECT e.id::text, ei.auth_user_id::text, e.email "
+            "FROM public.employees e JOIN public.employee_identities ei ON ei.employee_id=e.id "
+            "WHERE e.is_admin=true AND e.disabled_at IS NULL "
+            "ORDER BY (lower(e.email)='albert@popcre.com') DESC, e.created_at ASC LIMIT 1"
+        ).fetchone()
+    if not owner:
+        raise RuntimeError("no active admin identity is available")
+    response = httpx.post(
+        f"{base.rstrip('/')}/api/teams/bot/proactive",
+        json={"employee_id": owner[0], "text": text},
+        headers={"x-brain-token": token, "x-user-id": owner[1]}, timeout=20.0,
+    )
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(f"Teams proactive route returned HTTP {response.status_code}")
+
+
 def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: Any) -> bool:
     error: str | None = None
     try:
-        base = getattr(settings, "brain_web_base_url", None)
-        token = getattr(settings, "brain_shared_token", None)
-        if not base or not token:
-            raise RuntimeError("Brain web URL or shared token is not configured")
         from brain.db import get_pool  # noqa: PLC0415
+        from brain.llm import is_billing_refusal  # noqa: PLC0415
 
         with get_pool(settings).connection(timeout=3) as conn:
             if guard["reason"] == BILLING_REFUSAL and conn.execute(
@@ -326,14 +365,6 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
                 # A flapping account does not alert every time. Recorded as an
                 # error, so a lasting outage alerts once the window has passed.
                 raise RuntimeError("the owner was alerted about this account recently")
-            owner = conn.execute(
-                "SELECT e.id::text, ei.auth_user_id::text, e.email "
-                "FROM public.employees e JOIN public.employee_identities ei ON ei.employee_id=e.id "
-                "WHERE e.is_admin=true AND e.disabled_at IS NULL "
-                "ORDER BY (lower(e.email)='albert@popcre.com') DESC, e.created_at ASC LIMIT 1"
-            ).fetchone()
-        if not owner:
-            raise RuntimeError("no active admin identity is available")
         code, status, request_id, message = _error_info(exc)
         when = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %I:%M %p %Z")
         stage = "all stages" if guard["stage"] == "*" else guard["stage"]
@@ -350,14 +381,11 @@ def notify_owner_of_guard(guard: dict[str, Any], exc: BaseException, settings: A
             except Exception as exc_stages:  # noqa: BLE001 - the alert goes out without the list
                 logger.warning("could not list the stages %s stops: %s", guard["provider"], exc_stages)
                 stopped = None
-            text = _billing_alert_text(guard, message, when, stopped)
-        response = httpx.post(
-            f"{base.rstrip('/')}/api/teams/bot/proactive",
-            json={"employee_id": owner[0], "text": text},
-            headers={"x-brain-token": token, "x-user-id": owner[1]}, timeout=20.0,
-        )
-        if not 200 <= response.status_code < 300:
-            raise RuntimeError(f"Teams proactive route returned HTTP {response.status_code}")
+            text = _billing_alert_text(
+                guard, message, when, stopped,
+                key_refused=status in (401, 403) and not is_billing_refusal(exc),
+            )
+        send_to_owner(text, settings)
         with get_pool(settings).connection() as conn:
             conn.execute("UPDATE cmap.model_route_guard SET notified_at=now(), notify_error=NULL WHERE id=%s", (guard.get("id"),))
             conn.commit()

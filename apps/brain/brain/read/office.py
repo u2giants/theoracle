@@ -26,12 +26,14 @@ import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, timedelta
 from functools import partial
+from itertools import groupby
 from threading import BoundedSemaphore
 from typing import Any
 
 from PIL import Image
 
 from brain.read.chunk import (
+    SAME_ROW_NOTE,
     WINDOW_TOKENS,
     Chunk,
     count_tokens,
@@ -474,6 +476,37 @@ def _pack_with_headers(
     return chunks
 
 
+# The same row this many times in a row is stored once, with its count (#2586).
+MIN_SAME_ROWS = 3
+
+
+def _same_rows_once(
+    units: Sequence[str], numbers: Sequence[int]
+) -> tuple[list[str], list[int], list[int]]:
+    """Store a run of word-for-word equal rows as one row and a note.
+
+    Returns the units and the first and last row number each stands for. A form
+    filled down 2,500 empty lines gave 2,500 equal passages. The count is of
+    rows, not passages, so equal order lines can still be added up.
+    """
+    kept: list[str] = []
+    firsts: list[int] = []
+    lasts: list[int] = []
+    for unit, run in groupby(zip(units, numbers, strict=True), key=lambda pair: pair[0]):
+        rows = [number for _unit, number in run]
+        if len(rows) < MIN_SAME_ROWS:
+            kept += [unit] * len(rows)
+            firsts += rows
+            lasts += rows
+            continue
+        kept.append(
+            f"{unit}\n{SAME_ROW_NOTE}{len(rows)} times in all, in rows {rows[0]} to {rows[-1]}.)"
+        )
+        firsts.append(rows[0])
+        lasts.append(rows[-1])
+    return kept, firsts, lasts
+
+
 def _grid_chunks(
     rows: Sequence[Sequence[str]],
     numbers: Sequence[int],
@@ -495,10 +528,11 @@ def _grid_chunks(
     header, units, first_row_is_header = _table_parts(rows, column_names)
     offset = 1 if first_row_is_header else 0
     first_column, last_column = column_names[0], column_names[-1]
+    units, firsts, lasts = _same_rows_once(units, numbers[offset:])
 
     def locator(first: int, last: int) -> dict[str, Any]:
-        top = numbers[0] if first == 0 else numbers[first + offset]
-        bottom = numbers[last + offset]
+        top = numbers[0] if first == 0 else firsts[first]
+        bottom = lasts[last]
         return {**base_locator, "range": f"{first_column}{top}:{last_column}{bottom}"}
 
     if not units:

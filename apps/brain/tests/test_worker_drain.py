@@ -370,6 +370,7 @@ def test_main_leaves_relations_to_dedicated_workers(workers: int) -> None:
     ):
         settings.return_value.brain_relations_workers = workers
         settings.return_value.brain_main_readers = 0
+        settings.return_value.brain_old_work_daily_limit_usd = None
         worker.run_worker(stop, MAIN_LANE)
 
     assert claims.call_count == 2

@@ -33,7 +33,7 @@ from starlette.concurrency import run_in_threadpool
 
 from brain.config import get_settings
 from brain.db import get_pool
-from brain.mail_privacy import redact_mail
+from brain.mail_privacy import pin_batch_rights, redact_mail
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +406,8 @@ def _dispatch_body(body: Any) -> Response:
             return JSONResponse(_error(None, INVALID_REQUEST, "empty batch"), status_code=400)
         if len(body) > 50:
             return JSONResponse(_error(None, INVALID_REQUEST, "batch exceeds 50 messages"), status_code=400)
+        if len(body) > 1:
+            pin_batch_rights()
         replies = [r for r in (_dispatch(m) for m in body) if r is not None]
         return JSONResponse(replies) if replies else Response(status_code=202)
     reply = _dispatch(body)

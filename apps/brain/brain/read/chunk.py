@@ -19,6 +19,8 @@ from brain.text_util import sentence_spans
 
 WINDOW_TOKENS = 400
 OVERLAP_TOKENS = 60
+# Begins the line under a table row that stands several times in a row (#2586).
+SAME_ROW_NOTE = "(The row above stands "
 
 _TOKENIZER = tiktoken.get_encoding("cl100k_base")
 

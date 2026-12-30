@@ -259,6 +259,29 @@ def test_old_work_that_asks_muse_waits_near_the_daily_stop(monkeypatch: pytest.M
     assert llm.kinds_waiting_for_money(Settings()) == ((), None)
 
 
+def test_old_work_waits_at_the_daily_limit_for_all_ai(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#520: whichever account pays; an empty setting changes nothing."""
+    monkeypatch.setattr(llm, "openrouter_key_left", lambda _s: 90.0)
+    monkeypatch.setattr(llm, "decisions_wait_for_midnight", lambda _s: False)
+    spent = {"usd": 1000.0}
+    allowed = {"usd": 0.0}
+    monkeypatch.setattr(llm.ai_cost, "all_ai_today", lambda: spent["usd"])
+    monkeypatch.setattr(llm.ai_cost, "allowed_today", lambda: allowed["usd"])
+    monkeypatch.setenv("BRAIN_OLD_WORK_DAILY_LIMIT_USD", "")
+    assert Settings().brain_old_work_daily_limit_usd is None
+    assert llm.kinds_waiting_for_money(Settings()) == ((), None)
+    limited = Settings(brain_old_work_daily_limit_usd=75)
+    kinds, until = llm.kinds_waiting_for_money(limited)
+    assert {"decisions", "resolve", "contradictions"} <= set(kinds) <= set(llm.OLD_WORK_KINDS)
+    assert not set(kinds) & {*llm.NEW_MESSAGE_KINDS, "function_assign", "communities", "interview_reply"}
+    assert until is not None and until.hour == 0
+    allowed["usd"] = 1000.01  # an administrator let this day go on
+    assert llm.kinds_waiting_for_money(limited) == ((), None)
+    allowed["usd"] = 0.0
+    spent["usd"] = 74.99
+    assert llm.kinds_waiting_for_money(limited) == ((), None)
+
+
 def test_bulk_work_leaves_the_keys_last_dollars_to_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     """#1922: the provider's own number decides, whoever spent the rest."""
     settings = Settings(openrouter_api_key="k")
@@ -344,7 +367,7 @@ def test_muse_through_openrouter_stops_at_the_daily_amount(
 
 
 @pytest.mark.parametrize("status", [401, 402])
-def test_second_meta_key_takes_over_when_only_the_first_is_refused(
+def test_meta_keys_are_tried_before_openrouter(
     routes: dict[str, str], monkeypatch: pytest.MonkeyPatch, status: int,
 ) -> None:
     """Q135: both Meta keys, then OpenRouter."""
@@ -353,6 +376,8 @@ def test_second_meta_key_takes_over_when_only_the_first_is_refused(
     routes["muse-ember-1.1"] = "meta-direct"
     monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _s: {"muse-ember-1.1": "openrouter"})
     monkeypatch.setattr(llm, "meta_backup_api_key", lambda _s: "second")
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    monkeypatch.setattr(llm, "_credit_out_model", {})
     monkeypatch.setattr(provider_registry, "zero_retention_models", frozenset)
     monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
     monkeypatch.setattr(route_guard, "active_guard", lambda *_a: None)
@@ -386,9 +411,8 @@ def test_second_meta_key_takes_over_when_only_the_first_is_refused(
     call()
     assert sent == ["first", "second", "second"], "a refused key is not asked again at once"
     assert reported == [], "nothing stopped, so nobody is alerted"
-    if status == 402:
-        refused.add("second")
-        call()
-        call()
-        assert sent[3:] == ["second", "router", "router"]
-        assert reported == ["meta"]
+    refused.add("second")
+    call()
+    call()
+    assert sent[3:] == ["second", "router", "router"]
+    assert reported == ["meta"], "the owner hears of it either way"

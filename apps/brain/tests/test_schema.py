@@ -73,6 +73,7 @@ EXPECTED_TABLES = {
     "correction",  # added by repair step G1 (sql/026_corrections.sql)
     "correction_note",  # added by sql/042_employee_corrections.sql
     "source_version",  # added by repair step D2 (sql/028_source_versions.sql)
+    "spending_report",  # added by #520, Q202 (sql/183_spending_report.sql)
     "relation_fact",  # added by #1920 (sql/113_relation_fact.sql)
     "relation_fact_dirty",  # added by #1920 (sql/113_relation_fact.sql)
     "chunk_kind",  # added by #1920 (sql/105_chunk_kind.sql)
@@ -560,3 +561,32 @@ def test_waiting_short_numbers_have_their_own_index() -> None:
         ).fetchone()[0][0]["Plan"]
         conn.rollback()
     assert "mention_waiting_short_number_idx" in _plan_walk(plan)[1]
+
+
+def test_deleting_a_passage_or_a_name_scans_no_large_table() -> None:
+    """#2586: each table that points at the deleted row is searched once per row."""
+    run_migrate()
+    with psycopg.connect(get_settings().database_url, connect_timeout=5) as conn:
+        missing = {
+            (table, column)
+            for table, column in conn.execute(
+                "SELECT c.conrelid::regclass::text, a.attname FROM pg_constraint c "
+                "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1] "
+                "WHERE c.contype = 'f' "
+                "AND c.confrelid IN ('cmap.chunk'::regclass, 'cmap.entity'::regclass) "
+                "AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.conrelid "
+                "AND i.indisvalid AND i.indkey[0] = a.attnum)"
+            ).fetchall()
+        }
+    # Small tables, or searched only when a name is deleted (under 15 ms each).
+    assert missing <= {
+        ("cmap.decision_record", "decider_person_entity_id"),
+        ("cmap.decision_record", "decider_role_entity_id"),
+        ("cmap.flow_step", "performer_entity_id"),
+        ("cmap.flow_step", "step_entity_id"),
+        ("cmap.flow_step", "system_entity_id"),
+        ("cmap.party", "person_entity_id"),
+        ("cmap.process_flow", "process_entity_id"),
+        ("cmap.person_role_map", "previous_role_entity_id"),
+        ("cmap.metric_def", "entity_id"),
+    }

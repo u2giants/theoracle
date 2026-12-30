@@ -49,6 +49,7 @@ type Health = {
   backlog?: { stage: string; queued: number; running: number; oldest_queued_minutes: number | null; waits_until?: string | null }[];
   steps_without_success?: { stage: string; last_success_at: string | null }[];
   names_waiting?: number | null;
+  spending_report?: SpendingReportData | null;
   spend_today: {
     day: string;
     timezone: string;
@@ -58,7 +59,17 @@ type Health = {
     usd?: number;
     ai_calls?: number;
     not_priced_calls?: number;
+    muse_usd?: number;
   };
+};
+
+type SpendingReportData = {
+  reached_at: string;
+  limit_usd: number;
+  text: string | null;
+  sent_at: string | null;
+  allowed_at: string | null;
+  allowed_usd: number | null;
 };
 
 type Connector = {
@@ -180,6 +191,76 @@ function ConnectorStrip({
         ))}
       </ul>
     </div>
+  );
+}
+
+// Q202: the day reached the spending limit. Why, and a way to go on today only.
+function SpendingReport({
+  report,
+  onChanged,
+}: {
+  report: SpendingReportData;
+  onChanged: () => void;
+}) {
+  const [amount, setAmount] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function goOn(usd: number | null) {
+    setBusy(true);
+    setError(null);
+    try {
+      await brainPost('sources/spending/go-on', { usd });
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'request failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const higher = Number(amount);
+  return (
+    <section className="rounded-md border border-amber-300 p-3" data-testid="health-spending-report">
+      <h4 className="text-sm font-medium">
+        Today&apos;s AI spending limit of ${report.limit_usd} was reached at{' '}
+        {formatNy(report.reached_at)}
+      </h4>
+      <p className="mt-2 whitespace-pre-line text-sm">{report.text ?? 'The reasons are being collected.'}</p>
+      {report.allowed_at && (
+        <p className="mt-2 text-sm font-medium" data-testid="health-spending-allowed">
+          {report.allowed_usd === null
+            ? 'Old work goes on today without a limit.'
+            : `Old work goes on today up to $${report.allowed_usd}.`}{' '}
+          Allowed {formatNy(report.allowed_at)}. The usual limit is back at midnight.
+        </p>
+      )}
+      <div className="mt-3 flex flex-wrap items-end gap-2">
+        <Button size="sm" disabled={busy} onClick={() => void goOn(null)}>
+          Go on today
+        </Button>
+        <label className="text-xs text-muted-foreground">
+          or only up to (dollars)
+          <input
+            type="number"
+            min={1}
+            max={1000}
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            className="ml-2 w-24 rounded-md border px-2 py-1 text-sm text-foreground"
+          />
+        </label>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy || !(higher > report.limit_usd && higher <= 1000)}
+          onClick={() => void goOn(higher)}
+        >
+          Set for today
+        </Button>
+      </div>
+      {error && <p className="mt-1 text-xs text-red-700">{error}</p>}
+    </section>
   );
 }
 
@@ -383,6 +464,10 @@ export function HealthPanel() {
         )}
         {health && (
           <>
+            {health.spending_report && (
+              <SpendingReport report={health.spending_report} onChanged={() => void refresh()} />
+            )}
+
             <div data-testid="health-sources-by-state">
               <h4 className="text-sm font-medium">Sources by read state</h4>
               <div className="mt-2 flex flex-wrap gap-2">
@@ -417,7 +502,7 @@ export function HealthPanel() {
                         {b.stage}: {b.queued.toLocaleString()} queued · {b.running} running
                         {b.oldest_queued_minutes != null && ` · oldest ${b.oldest_queued_minutes} min`}
                         {b.waits_until &&
-                          ` · waiting on purpose until ${new Date(b.waits_until).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}: the AI spending limit for the day is near, and what is left is kept for answers and new messages`}
+                          ` · waiting on purpose until ${new Date(b.waits_until).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}: an AI spending limit for the day is near or reached, and the rest is kept for answers and new messages`}
                       </li>
                     ))}
                   </ul>
@@ -484,10 +569,12 @@ export function HealthPanel() {
               </p>
               {health.spend_today.usd !== undefined && (
                 <p className="mt-1 text-sm" data-testid="health-cost-today">
-                  About ${health.spend_today.usd.toFixed(2)} for{' '}
+                  All AI together today: about ${health.spend_today.usd.toFixed(2)} for{' '}
                   {(health.spend_today.ai_calls ?? 0).toLocaleString()} AI calls (estimate)
                   {(health.spend_today.not_priced_calls ?? 0) > 0 &&
                     `, including ${health.spend_today.not_priced_calls?.toLocaleString()} unpriced`}
+                  {health.spend_today.muse_usd !== undefined &&
+                    `. Of that, the Muse model: $${health.spend_today.muse_usd.toFixed(2)}`}
                 </p>
               )}
             </div>

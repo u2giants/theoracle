@@ -703,6 +703,43 @@ def test_a_rule_printed_under_many_emails_is_stored_once(
     assert stored() == [("signed for", 2), ("weighed", 2)]
 
 
+def test_one_shared_sentence_does_not_make_two_steps_one() -> None:
+    """#520: a different step that quotes the same sentence was lost in the stored one."""
+
+    def draft(given: str, output: str) -> process_pass_mod.FlowStepDraft:
+        return process_pass_mod.FlowStepDraft(
+            ordinal=1, model_ordinal=1, step_entity_id=None, performer_entity_id=None,
+            system_entity_id=None, input=given, output=output, decision="", branch_of=None,
+            typical_duration="", evidence_ids=["new"],
+        )
+
+    rule = "pack two cartons keep one and send the other"
+    words = {"input": "Finished cartons", "output": "Two cartons packed, one kept and one sent"}
+
+    def left(row: dict[str, str], new: process_pass_mod.FlowStepDraft) -> tuple[int, list[str]]:
+        stored = {"ordinal": 1, "step_entity_id": None, "evidence_relation_ids": ["old"], **row}
+        rest = process_pass_mod._add_repeats([stored], [new], {"old": rule, "new": rule})
+        return len(rest), stored["evidence_relation_ids"]  # type: ignore[return-value]
+
+    again = draft("Cartons that are finished", "Two packed cartons; one is kept and one is sent")
+    other = draft("Rejected delivery", "The whole process is repeated")
+    assert left(words, again) == (0, ["old", "new"])
+    assert left(words, other) == (1, ["old"])
+    for given in ("", "Finished carton"):
+        approved = {"input": given, "output": "Carton approved"}
+        assert left(approved, draft(given, "Carton rejected")) == (1, ["old"])
+        assert left(approved, draft(given, "Carton approved")) == (0, ["old", "new"])
+    # Chinese has no spaces, and some steps hold only short words.
+    chinese = {"input": "成品纸箱两箱", "output": "一箱留底,一箱寄出"}
+    assert left(chinese, draft("两箱成品纸箱", "留底一箱,寄出一箱")) == (0, ["old", "new"])
+    assert left(chinese, draft("客户退货", "重新检验全部货物")) == (1, ["old"])
+    short = {"input": "QC box", "output": "2 pcs out"}
+    assert left(short, draft("QC box", "2 pcs out")) == (0, ["old", "new"])
+    assert left({"output": "Pay VAT"}, draft("", "Pay VAT")) == (0, ["old", "new"])
+    # A stored step that lost its words takes them from the source that quotes it.
+    assert left({}, other) == (0, ["new", "old"])
+
+
 # ----------------------------------------- contradiction FK guard (#752)
 
 

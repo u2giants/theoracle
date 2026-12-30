@@ -53,8 +53,9 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
+from brain.questions import pause_job_thread
 from brain.relation_lookup import relation_ids_touching
-from brain.resolve.waiting import SOURCE_OPEN, names_are_due
+from brain.resolve.waiting import SOURCE_SHARED, names_are_due
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.visibility import source_visible_sql, written_from_visible_sql
@@ -108,8 +109,8 @@ MAX_DISAGREEMENTS = 10
 # Passages whose relations one statement reads. The whole map in one statement
 # no longer finishes within the 2-minute limit (#520).
 CHUNKS_PER_READ = 500
-# Model calls one run may make. The other pairs wait for the next run, which
-# skips what is stored.
+# Model calls one run may make, newest statements first. The other pairs wait for the
+# next run, which skips what is stored; an old rest that stays is only a number.
 MAX_MODEL_PAIRS_PER_RUN = 300
 
 
@@ -245,21 +246,21 @@ def classify_pair(
 
 
 def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
-    """Current, entity-resolved relations a pair or a loop can be made of, without
-    their words: only pairs that are compared need those (``_with_words``).
+    """Current, entity-resolved relations a pair or a loop can be made of.
 
     A source closed to everyone (a private paper) is never compared."""
     rows = conn.execute(
         "SELECT r.id::text, r.rel_type, r.stance, fm.entity_id::text, tm.entity_id::text, "
         "fm.entity_type, tm.entity_type, c.source_id::text, s.effective_date, "
-        "s.visibility_scope, s.created_at "
+        "s.visibility_scope, s.created_at, r.quote, r.description, "
+        "(s.authority_tier = 'authoritative')::int "
         "FROM cmap.relation r "
         "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
         "JOIN cmap.chunk c ON c.id = r.chunk_id "
         "JOIN cmap.source s ON s.id = c.source_id "
         f"WHERE {where} AND r.status = 'current' AND r.valid_to IS NULL "
-        f"AND r.retracted_at IS NULL AND {SOURCE_OPEN} "
+        f"AND r.retracted_at IS NULL AND {SOURCE_SHARED} "
         "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
         # What ScanFile groups by; the rest of the map is in no pair.
         "AND (r.rel_type = ANY(%s) OR r.stance IN ('policy', 'practice') "
@@ -286,6 +287,9 @@ def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str,
             "effective_date": row[8],
             "visibility_scope": str(row[9]),
             "source_created_at": row[10],
+            "quote": str(row[11]),
+            "description": str(row[12]),
+            "authority": row[13],
         }
         for row in rows
     ]
@@ -301,8 +305,19 @@ def _load_relations(conn: Any, scan: ScanFile, source_id: str | None = None) -> 
     def read(where: str, *params: Any) -> list[dict[str, Any]]:
         rows = _relations(conn, where, params)
         scan.add(rows)
+        # A question in flight comes before the next read; nothing is held
+        # open here (#1920).
+        pause_job_thread()
         return rows
 
+    scan.add_people(
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT lower(substring(canonical_name FROM '\\w+')) "
+            "FROM cmap.entity WHERE entity_type = 'Person'"
+        ).fetchall()
+        if row[0]
+    )
     if source_id is None:
         last = "00000000-0000-0000-0000-000000000000"
         while chunks := [
@@ -348,7 +363,7 @@ def _with_words(
             "SELECT r.id::text, r.description, r.quote, s.title FROM cmap.relation r "
             "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source s ON s.id = c.source_id "
             "WHERE r.id = ANY(%s::uuid[]) AND r.status = 'current' AND r.valid_to IS NULL "
-            f"AND r.retracted_at IS NULL AND {SOURCE_OPEN}",
+            f"AND r.retracted_at IS NULL AND {SOURCE_SHARED}",
             ([rel_a["id"], rel_b["id"]],),
         ).fetchall()
     }
@@ -792,22 +807,6 @@ def run_contradictions(
     return stats
 
 
-def _goes_on(conn: Any, job_id: Any, source_id: Any, left: int) -> bool:
-    """Whether the next run follows at once: always for one source, and for the
-    whole map only while fewer pairs are left than after the scan before. Every
-    scan finds new pairs, so it went round without end (#3004)."""
-    if source_id or not left:
-        return bool(left)
-    before = conn.execute(
-        "SELECT (payload->'stats'->>'left_for_next_run')::int FROM cmap.job "
-        "WHERE kind = 'contradictions' AND state = 'done' AND id <> %s "
-        "AND NOT payload ? 'source_id' AND payload->'stats' ? 'left_for_next_run' "
-        "ORDER BY finished_at DESC LIMIT 1",
-        (job_id,),
-    ).fetchone()
-    return before is not None and left < before[0]
-
-
 def handle_contradictions(job: dict[str, Any]) -> None:
     """Job ``contradictions``: classify pairs and flag cycles."""
     payload = job.get("payload") or {}
@@ -820,15 +819,16 @@ def handle_contradictions(job: dict[str, Any]) -> None:
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
                 (Json(stats), job_id),
             )
-            if _goes_on(conn, job_id, source_id, stats["left_for_next_run"]):
-                # Same scope, skipping verdicts already stored by this run. Else the
-                # chain queues the next full scan, after newer linking.
+            if source_id and stats["left_for_next_run"]:
+                # Same source, skipping verdicts already stored by this run. A full
+                # scan never goes on by itself: every one finds new pairs, so it went
+                # round without end (#3004). The chain queues the next after linking.
                 conn.execute(
                     "INSERT INTO cmap.job (kind, payload) "
                     "SELECT 'contradictions', %s::jsonb WHERE NOT EXISTS ("
                     "SELECT 1 FROM cmap.job WHERE kind = 'contradictions' AND state = 'queued' "
                     "AND id <> %s AND payload->>'source_id' IS NOT DISTINCT FROM %s::text)",
-                    (Json({"source_id": source_id} if source_id else {}), job_id, source_id),
+                    (Json({"source_id": source_id}), job_id, source_id),
                 )
             conn.commit()
     logger.info("contradictions job=%s stats=%s", job_id, stats)

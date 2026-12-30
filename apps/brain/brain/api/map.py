@@ -35,7 +35,7 @@ from brain.mail_privacy import TITLE_SHOWN_SQL
 from brain.read.writer import certain_locators
 from brain.relation_lookup import relation_ids_touching
 from brain.translate import translations_for
-from brain.visibility import source_visible_sql
+from brain.visibility import shown_descriptions, source_visible_sql
 
 router = APIRouter()
 
@@ -739,6 +739,7 @@ def get_entity(
         ).fetchone()[0]
         if not has_visible_backing:
             raise HTTPException(status_code=404, detail="entity not found")
+        described = bool(shown_descriptions(conn, [key], user.employee_id))
         aliases = [
             str(item[0])
             for item in conn.execute(
@@ -830,7 +831,7 @@ def get_entity(
         "id": str(row[0]),
         "type": str(row[1]),
         "canonical_name": str(row[2]),
-        "description": str(row[3] or ""),
+        "description": str(row[3] or "") if described else "",
         "mention_count": int(row[4]),
         "source_count": int(row[5]),
         "aliases": aliases,
@@ -857,7 +858,7 @@ def get_entity(
         "neighbour_totals": neighbour_totals,
         "functions": functions,
         "contradictions": contradictions,
-        "translations": translations_for("entity", key),
+        "translations": translations_for("entity", key) if described else {},
     }
 
 

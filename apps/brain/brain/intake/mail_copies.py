@@ -21,6 +21,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from psycopg.types.json import Json
 
@@ -197,6 +198,49 @@ def same_text(a: str | None, b: str | None) -> bool:
         PASSWORD_REMOVED in cut
         and re.fullmatch(_ONE_RUN.join(map(re.escape, cut.split(PASSWORD_REMOVED))), whole)
         for cut, whole in ((first, second), (second, first))
+    )
+
+
+# A path part or field name that says a link opens one invoice, payment or document.
+_DOCUMENT = re.compile(
+    r"(?:e?invoices?|inv|payments?|pay|bills?|receipts?|statements?|checkout|"
+    r"documents?|docs?|purchase_?orders?)(?:_?(?:id|no|num|number))?",
+    re.I,
+)
+
+
+def _document(url: str) -> tuple[Any, ...] | None:
+    """What a link says it opens, without the recipient's own fields; None if it does not say."""
+    try:
+        parts = urlsplit(url.rstrip(".,;:!?)]}'"))
+        fields = parse_qsl(parts.query)
+    except ValueError:
+        return None
+    for _, value in fields:  # a mail filter's wrapper carries the real address
+        if re.match(r"https?://", value, re.I):
+            return _document(value)
+    path = [unquote(part) for part in parts.path.split("/") if part]
+    named = sorted((k.lower(), v) for k, v in fields if _DOCUMENT.fullmatch(k.replace("-", "_")))
+    if any(_DOCUMENT.fullmatch(part.replace("-", "_")) for part in path):
+        return tuple(path), named
+    return ((), named) if named else None
+
+
+def other_document(a: str | None, b: str | None) -> bool:
+    """True when a link of one copy names another invoice, payment or document (#2395).
+
+    DO NOT call this from ``same_text`` or ``record_occurrence``, and do not widen
+    ``_DOCUMENT``, before the count of ordinary emails it would hide is written on
+    #2395. Comparing addresses there hid ordinary emails and had to be taken out twice
+    (#2809, #2972). It only counts, and keeps a hidden email from being restored.
+
+    A tracking address names none, so it never counts. Texts with another number
+    of links are for ``same_text`` to tell apart.
+    """
+    first, second = (LINKS.findall(text or "") for text in (a, b))
+    return len(first) == len(second) and any(
+        None not in (one := _document(x), two := _document(y)) and one != two
+        for x, y in zip(first, second, strict=True)
     )
 
 
