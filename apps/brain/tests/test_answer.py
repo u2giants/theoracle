@@ -2092,6 +2092,97 @@ def test_a_source_hidden_during_the_check_drops_only_what_rests_on_it(
     assert "src-" not in caplog.text
 
 
+class _RollupPool:
+    """Decision rows and source titles; a hidden source is in neither."""
+
+    def __init__(self, rows: list[tuple[Any, ...]], hidden: set[str]) -> None:
+        self.rows, self.hidden = rows, hidden
+
+    def connection(self) -> Any:
+        from contextlib import nullcontext
+
+        return nullcontext(self)
+
+    def transaction(self) -> Any:
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    def execute(self, sql: str, params: Any = None) -> Any:
+        if "cmap.decision_record" in sql:
+            found = [row for row in self.rows if row[1] not in self.hidden]
+        elif "s.title" in sql:
+            found = [(sid, sid) for sid in params[0] if sid not in self.hidden]
+        else:
+            found = []
+        return Mock(fetchall=lambda: found)
+
+
+@pytest.mark.parametrize(
+    "gone, product, action",
+    [
+        # One record that was no exception, as in the live case: the area is counted again.
+        ({"s5"}, "about 1 recorded in Product in the last 12 months among 1 decisions", "Licensing"),
+        # The whole area gone: its count stays out.
+        ({"s4", "s5"}, None, "Licensing"),
+        # The leading area gone: the advice is the new one.
+        (
+            {"s1", "s2"},
+            "about 1 recorded in Product in the last 12 months among 2 decisions",
+            "Product and Sampling (tied)",
+        ),
+    ],
+)
+def test_a_calculation_that_loses_a_source_during_the_check_is_worked_out_again(
+    monkeypatch: pytest.MonkeyPatch, gone: set[str], product: str | None, action: str
+) -> None:
+    """#1921: the number comes from what the reader may still see."""
+    rows = [
+        ("d1", "s1", "Licensing", "exception", False),
+        ("d2", "s2", "Licensing", "override", False),
+        ("d3", "s3", "Sampling", "exception", False),
+        ("d4", "s4", "Product", "exception", False),
+        ("d5", "s5", "Product", "approval", False),
+    ]
+    hidden: set[str] = set()
+    monkeypatch.setattr(answer_mod, "get_pool", lambda: _RollupPool(rows, hidden))
+    monkeypatch.setattr(answer_mod, "load_functions", lambda _: [])
+    calc_mod.reset()
+    lines = answer_mod._exception_rollup_lines("Where do we make the most exceptions?")
+    claims = [line.split(": ", 1)[1] for line in lines if line.startswith("VERIFIED")]
+    product_claim = next(c for c in claims if "recorded in Product" in c)
+
+    seen: list[int] = []
+
+    def visible_for(_emp: str | None = None) -> Any:
+        if seen:
+            hidden.update(gone)  # after the check, before the references
+        seen.append(1)
+        return lambda ids: ids - hidden
+
+    monkeypatch.setattr(calc_mod, "visible_source_ids", visible_for)
+    out = answer_mod._verify_support(
+        {
+            "answer_md": f"- {product_claim}\n\n{claims[-1]}",
+            "citations": [],
+            "unknowns": [],
+        },
+        get_settings(),
+        {},
+    )
+    assert f"review exceptions in {action} " in out["answer_md"]
+    used = {s["source_id"] for c in out["calculations"] for s in c["input_sources"]}
+    assert used and not used & gone
+    if product:
+        assert f"not confirmed: {product} (calculated)." in out["answer_md"]
+        assert sorted(c["kind"] for c in out["calculations"]) == ["count", "first_action"]
+        assert out["unknowns"] == []
+    else:
+        assert "recorded in Product" not in out["answer_md"]
+        assert [c["kind"] for c in out["calculations"]] == ["first_action"]
+        assert out["unknowns"] == ["Could not verify a calculation."]
+
+
 def test_calculation_left_out_when_titles_cannot_be_read(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
