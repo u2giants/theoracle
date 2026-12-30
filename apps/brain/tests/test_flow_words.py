@@ -354,3 +354,63 @@ def test_copying_a_quote_looks_its_mention_up_by_key(db: Any) -> None:
     )
     db.rollback()
     assert "Index Cond: (id = COALESCE(" in plan, plan
+
+
+def test_readers_give_a_step_only_to_who_may_open_its_document(db: Any) -> None:
+    """#2263: past processes in an answer, and ``get_process_flow``."""
+    from brain.answer import answer as answer_mod
+    from brain.api.mcp_capabilities import get_process_flow
+
+    flow, _ = _seed(db)
+    db.execute("UPDATE cmap.process_flow SET scope = 'case' WHERE id = %s", (flow["id"],))
+    allowed, stranger = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+
+    def answered(employee_id: str | None) -> str:
+        token = answer_mod._EMPLOYEE_ID.set(employee_id)
+        try:
+            return "\n".join(answer_mod._flow_items(None, include_history=True))
+        finally:
+            answer_mod._EMPLOYEE_ID.reset(token)
+
+    def served() -> tuple[str, list[int]]:
+        got = get_process_flow({"flow": flow["id"]})
+        return str(got["flow"]), [s["ordinal"] for s in got["steps"]]
+
+    assert "private words" in answered(None)
+    named, steps = served()
+    assert "Synthetic approval" in named and "private words" in named and steps == [1, 2, 3]
+    # Closed directly in the table, so the stored words are still there.
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[%s]::uuid[] WHERE id = %s",
+        (allowed, flow["source"]),
+    )
+    db.commit()
+    assert "Synthetic approval" in answered(allowed) and "private words" in answered(allowed)
+    for reader in (stranger, None):
+        # Step 2 has an open document as proof, but its words are the closed one's.
+        given = answered(reader)
+        assert "private words" not in given and "Synthetic approval" not in given
+        assert "open words" in given
+    named, steps = served()
+    assert "private words" not in named and "Synthetic approval" not in named and steps == [3]
+
+
+def test_a_name_only_closed_documents_mention_is_not_served(db: Any) -> None:
+    """#2263: ``get_entity_context`` gave its description to anyone."""
+    from brain.api.mcp import CapabilityError
+    from brain.api.mcp_capabilities import get_entity_context
+
+    flow, _ = _seed(db)
+    name = db.execute(
+        "UPDATE cmap.entity SET description = 'private words' "
+        "WHERE canonical_name = 'Synthetic send' RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    assert "private words" in str(get_entity_context({"entity_id": name}))
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (flow["source"],)
+    )
+    db.commit()
+    with pytest.raises(CapabilityError, match="no such entity"):
+        get_entity_context({"entity_id": name})

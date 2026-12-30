@@ -982,3 +982,36 @@ def test_words_before_a_colon_count_toward_a_long_line(
         report_md=f"## Employees facing termination\n{line}",
     )
     assert gone == [] and len(asked_again) == 1
+
+
+def test_a_short_line_is_shown_to_the_first_question_with_its_heading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shown: list[list[str]] = []
+
+    def first(_cfg: Any, report: list[str], *_: Any) -> list[tuple[int, int]]:
+        shown.append(report)
+        return []
+
+    monkeypatch.setattr(private_reports, "_asked", first)
+    long = "- " + "carton " * private_reports.HEADED_WORDS
+    md = f"## Employees facing termination\n- Jordan Taylor\n{long}"
+    private_reports._judged(
+        get_settings(), [], ["- Jordan Taylor", long], ["Kim: something else entirely"], False,
+        ["Kim: another thing altogether"], report_md=md,
+    )
+    headed = ["Employees facing termination: - Jordan Taylor", long]
+    assert shown == [headed, headed]  # the private-line question, then the deleted-mail one
+
+
+def test_words_running_over_two_lines_are_asked_about_though_one_line_holds_them_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(private_reports, "_asked", lambda *_: [])
+    monkeypatch.setattr(
+        private_reports, "_confirmed", lambda _cfg, _removed, line, *_: seen.append(line)
+    )
+    body = ["The teal lamp ships soon and the teal", "lamp was the one."]
+    private_reports._judged(get_settings(), [], body, ["Kim: teal lamp"], False)
+    assert "\n".join(body) in seen
