@@ -531,6 +531,24 @@ def test_the_number_cleanup_unlinks_and_is_undone(db: Any, numbers_wait: None) -
     db.commit()
 
 
+def test_the_number_cleanup_still_counts_a_file_its_email_did_not_allow(
+    db: Any, numbers_wait: None
+) -> None:
+    """Such a file's names wait, but what is linked already is shown and counted."""
+    made = _numbers(db)
+    db.execute(
+        "UPDATE cmap.source SET read_state = 'skipped', read_error = 'skipped:email_text' "
+        "WHERE visibility_scope = 'workspace'"
+    )
+    db.commit()
+    result = _run(db, _job(db, step="numbers", apply=True))
+    assert (result["mentions"], result["facts"]) == (4, 3)
+    assert db.execute(
+        "SELECT canonical_name FROM cmap.entity WHERE id = %s", (made["entries"]["order"],)
+    ).fetchone() == ("1264",)
+    db.commit()
+
+
 def test_a_join_leaves_dismissed_and_whole_area_questions(db: Any) -> None:
     keep, twin = _twins(db)
     for question, state, others in (("gone", "dismissed", 0), ("area", "open", 1000)):
