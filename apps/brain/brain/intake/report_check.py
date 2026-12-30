@@ -8,6 +8,8 @@ summary that fails means the report cannot stand. No line is ever logged.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import uuid
@@ -35,6 +37,15 @@ _PAY_OR_BILL = {
     kind: private_papers.PAY_CRITERIA.get(kind) or private_papers.CRITERIA[kind]
     for kind in (private_papers.PAY, "person_work_bill", private_papers.BUSINESS)
 }
+# A report line about a sample or mold fee often names who quoted or collects it.
+_PAY_OR_BILL["person_work_bill"] += (
+    " Not what a factory or supplier charges for a sample, mold or tooling."
+)
+_PAY_OR_BILL[private_papers.BUSINESS] += (
+    " Also no: factory sample fees, mold and tooling costs, invoices, expenses and royalties "
+    "the company pays a factory or supplier, also when a person quotes or collects "
+    "that money."
+)
 
 
 def _speaks_of_money(text: str) -> bool:
@@ -99,6 +110,53 @@ def private_texts(texts: list[str], *, stored: bool = False) -> set[int] | None:
     return bad | {n for n, text in enumerate(texts) if n not in bad and _pay(text)}
 
 
+STANDIN_RULE = "standin"  # in cmap.private_check: a recorded decision that passed
+
+
+def _passage_key(texts: list[str]) -> str:
+    """One passage by the rules' wording and its own lines, whatever stands beside it."""
+    asked = private_talk.questions(_turns(texts), ORIGIN)
+    screens = (private_papers.SSN, private_papers.PAY_CUE, _AMOUNT)
+    pay_rules = (private_papers.QUESTION, _PAY_OR_BILL, [(p.pattern, p.flags) for p in screens])
+    words = "".join(q.sha for q in asked) + json.dumps(pay_rules, sort_keys=True)
+    return hashlib.sha256(words.encode("utf-8")).hexdigest()
+
+
+def passed_before(passages: list[list[str]]) -> list[bool]:
+    """Which passages passed already, from what is kept: no model is asked."""
+    keys = [_passage_key(passage) for passage in passages]
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT question_sha256 FROM cmap.private_check WHERE question_sha256 = ANY(%s)",
+            (keys,),
+        ).fetchall()
+    kept = {row[0] for row in rows}
+    return [key in kept for key in keys]
+
+
+def read_passages(passages: list[list[str]]) -> list[bool] | None:
+    """Which passages may be kept, keeping each that passes; None when not asked.
+
+    One that fails is not kept: it stays unread and is asked again.
+    """
+    bad = private_texts([text for passage in passages for text in passage])
+    if bad is None:
+        return None
+    answers, start = [], 0
+    for passage in passages:
+        answers.append(not bad.intersection(range(start, start + len(passage))))
+        start += len(passage)
+    with get_pool().connection() as conn:
+        for passage, ok in zip(passages, answers, strict=True):
+            if ok:
+                conn.execute(
+                    "INSERT INTO cmap.private_check (question_sha256, rule, marks) "
+                    "VALUES (%s, %s, '{}'::jsonb) ON CONFLICT DO NOTHING",
+                    (_passage_key(passage), STANDIN_RULE),
+                )
+    return answers
+
+
 class CheckUnavailableError(RuntimeError):
     """The check cannot be asked now, so a build writes nothing more (#1921)."""
 
@@ -139,12 +197,51 @@ _WRITTEN_SQL = (
 )
 
 
+def split_report(report_md: str) -> tuple[list[str], list[str]]:
+    """A report's title and summary lines, and its lines that can be left out."""
+    head, _, rest = report_md.partition("\n## ")
+    # The first line of ``rest`` is what is left of a section heading.
+    lines = [t for t in rest.split("\n")[1:] if t.strip() and not t.startswith("## ")]
+    return [t for t in head.split("\n") if t.strip() and not t.startswith("# ")], lines
+
+
+def without(report_md: str, findings: Any, gone: list[str]) -> tuple[str, list[Any]]:
+    """A report with the ``gone`` lines taken out, and the findings they state."""
+    lines = report_md.split("\n")
+    # Keep a boundary at each cut so adjacent lines cannot recreate a finding.
+    remaining = "\n".join("\0" if line in gone else line for line in lines)
+    kept = []
+    for finding in findings or []:
+        text = str(finding.get("text") or "")
+        if "\n" in text:
+            if text in report_md and text not in remaining:
+                continue
+        elif text and any(text in line for line in gone):
+            continue
+        kept.append(finding)
+    return "\n".join(line for line in lines if line not in gone), kept
+
+
+def asked_in(line: str) -> str:
+    """The open question a report line shows."""
+    return line.removeprefix("- ").strip()
+
+
+def dismiss_questions(conn: Any, gone: list[str]) -> None:
+    """Dismiss the open questions among the ``gone`` lines."""
+    conn.execute(
+        "UPDATE cmap.open_question SET state = 'dismissed' "
+        "WHERE state IN ('open', 'asked') AND question = ANY(%s)",
+        ([asked_in(line) for line in gone],),
+    )
+
+
 def _parts(
     conn: Any, community_id: str, title: str | None, report_md: str
 ) -> tuple[list[str], list[str]]:
     """A stored report as its head (cannot be left out) and its other lines."""
-    head, _, rest = report_md.partition("\n## ")
-    heads = [str(title or ""), *head.split("\n")]
+    head, lines = split_report(report_md)
+    heads = [str(title or ""), *head]
     heads += [
         r[0]
         for r in conn.execute(
@@ -153,8 +250,6 @@ def _parts(
             (community_id,),
         ).fetchall()
     ]
-    # The first line of ``rest`` is what is left of a section heading.
-    lines = [t for t in rest.split("\n")[1:] if t.strip() and not t.startswith("## ")]
     return [t for t in heads if t.strip() and not t.startswith("# ")], lines
 
 
@@ -200,27 +295,14 @@ def _apply(community_id: str, title: str | None, report_md: str, findings: Any) 
             )
             return "blanked" if done else "changed"
         gone = [lines[n - len(heads)] for n in sorted(bad)]
-        kept = [
-            f
-            for f in findings or []
-            if not (f.get("text") and any(str(f["text"]) in line for line in gone))
-        ]
+        text, kept = without(report_md, findings, gone)
         done = conn.execute(
             "UPDATE cmap.community SET report_md = %s, findings = %s "
             "WHERE id = %s::uuid AND report_md = %s",
-            (
-                "\n".join(line for line in report_md.split("\n") if line not in gone),
-                Json(kept),
-                community_id,
-                report_md,
-            ),
+            (text, Json(kept), community_id, report_md),
         ).rowcount
         if done:
-            conn.execute(
-                "UPDATE cmap.open_question SET state = 'dismissed' "
-                "WHERE state IN ('open', 'asked') AND question = ANY(%s)",
-                ([line.removeprefix("- ") for line in gone],),
-            )
+            dismiss_questions(conn, gone)
         return "cut" if done else "changed"
 
 

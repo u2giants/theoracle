@@ -49,12 +49,13 @@ def _claims(metric: dict[str, Any]) -> list[tuple[str, str, str, float]]:
     if len(set(values)) < 2:
         return claims
     time = metric["unit"] in ("days", "hours", "minutes")
-    span = f"{month_name(months[0][0])} to {month_name(months[-1][0])}"
+    names = [month_name(period) for period, _ in months]
+    recorded = f"{', '.join(names[:-1])} and {names[-1]}"
     for word, value in (("Longest" if time else "Highest", max(values)),
                         ("Shortest" if time else "Lowest", min(values))):
         if values.count(value) == 1:  # two equal months: neither is "the" longest
             period = months[values.index(value)][0]
-            scope = f"{month_name(period)}, of the months {span},"
+            scope = f"{month_name(period)}, of the recorded months {recorded},"
             claims.append((f"{word} {metric['name']}", scope, period, value))
     return claims
 
@@ -117,8 +118,10 @@ _ASKS_LATE_SAMPLES = re.compile(
 _LATE_MEANS = (
     "What the late sample counts mean: a batch is the samples of one Licensor approved and "
     "photographed on the same days. It is late when it took longer than the DesignFlow stage "
-    f"times plus {late_samples.FILES_ALLOWED_DAYS} days to send our files, which is our working "
-    "assumption. Waiting for a customer's order is not lateness. The main cause is the step "
+    "times plus the days we actually took to send our files, up to "
+    f"{late_samples.FILES_ALLOWED_DAYS} days. If the send date is unknown, we assume the full "
+    "allowance. This limit is a working assumption. Waiting for a customer's order is not "
+    "lateness. The main cause is the step "
     "furthest over its time. Where the records cannot tell, the cause is not known."
 )
 

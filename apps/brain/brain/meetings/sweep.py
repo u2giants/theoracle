@@ -11,6 +11,7 @@ talk is then taken out and Oracle reads the rest (``private.py``; Albert, Q115,
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import json
 import logging
@@ -41,6 +42,7 @@ MAX_NEW_PER_RUN = 200
 MAX_SUMMARIES_PER_RUN = 40
 # One user at a time, listing the tenant took about 30 minutes (Nov-Dec 2026).
 LISTING_THREADS = 6
+SUMMARY_THREADS = 4
 REQUIRED_ROLES = ("OnlineMeetingTranscript.Read.All", "CallTranscripts.Read.All")
 SUMMARY_INPUT_CHARS = 60_000
 SUMMARY_INSTRUCTIONS = (
@@ -324,20 +326,38 @@ def summarize_pending(cfg: Settings) -> dict[str, int]:
             + pending_order("summarized_at"),
             (MAX_SUMMARIES_PER_RUN // 2, MAX_SUMMARIES_PER_RUN),
         ).fetchall()
-    for row_id, text in rows:
+    if not rows:
+        return {"summarized": 0, "summary_failed": 0}
+
+    def _run_summary(row: tuple[Any, str]) -> tuple[Any, str | None, str | None]:
+        row_id, text = row
         try:
-            summary, err = summarize(text, cfg), None
-            done += 1
+            return row_id, summarize(text, cfg), None
         except Exception as exc:  # one bad row must not stop the rest
-            summary, err = None, str(exc)[:500]
-            failed += 1
-        with pool.connection() as conn:
+            return row_id, None, str(exc)[:500]
+
+    if len(rows) == 1:
+        results = [_run_summary(rows[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(SUMMARY_THREADS, len(rows))) as executor:
+            futures = [
+                executor.submit(contextvars.copy_context().run, _run_summary, row)
+                for row in rows
+            ]
+            results = [future.result() for future in futures]
+
+    with pool.connection() as conn:
+        for row_id, summary, err in results:
+            if err is None:
+                done += 1
+            else:
+                failed += 1
             conn.execute(
                 "UPDATE cmap.transcript_candidate SET summary = %s, summary_error = %s, "
                 "summarized_at = now(), updated_at = now() WHERE id = %s",
                 (summary, err, row_id),
             )
-            conn.commit()
+        conn.commit()
     return {"summarized": done, "summary_failed": failed}
 
 

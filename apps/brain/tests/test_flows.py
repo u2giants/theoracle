@@ -666,6 +666,43 @@ def test_only_a_statement_about_it_can_disagree() -> None:
     ]
 
 
+def test_a_rule_printed_under_many_emails_is_stored_once(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#520: steps without a Step entity were added again by every email."""
+    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
+    get_settings.cache_clear()
+    names = ["Weigh the carton", "Sign for the carton"]
+    ids = _seed_flow_source(db, "one", "Carton dispatch", names)["entity_ids"]
+    _seed_flow_source(db, "two", "Carton dispatch", names, ids)
+    db.commit()
+
+    def builder(entities: list[dict], evidence: list[dict], prompt: str) -> dict[str, Any]:
+        return {
+            "about": "way_of_working", "title": "Carton dispatch", "trigger": "", "outcome": "",
+            "process_key": next(i["key"] for i in entities if i["type"] == "Process"),
+            "steps": [
+                _grounded_step({"key": ""}, evidence, n, output=words)
+                for n, words in enumerate(("weighed", "signed for"), start=1)
+            ],
+        }
+
+    fake_process_pass(monkeypatch, builder)
+
+    def stored() -> list[tuple[str, int]]:
+        rows = db.execute(
+            "SELECT output, cardinality(evidence_relation_ids) FROM cmap.flow_step ORDER BY 1"
+        ).fetchall()
+        db.commit()
+        return [(str(output), int(proofs)) for output, proofs in rows]
+
+    sources = dict(db.execute("SELECT title, id::text FROM cmap.source").fetchall())
+    db.commit()
+    for tag in ("one", "two"):
+        handle_process_pass({"payload": {"source_id": sources[f"flows {tag}"]}})
+    assert stored() == [("signed for", 2), ("weighed", 2)]
+
+
 # ----------------------------------------- contradiction FK guard (#752)
 
 
@@ -888,7 +925,7 @@ def test_one_bad_document_does_not_stop_the_process_pass(
     db.commit()
     bad.update("0123")
     asked = len(fake.prompts)
-    monkeypatch.setenv("BRAIN_PROCESS_PASS_PARALLEL", "3")
+    monkeypatch.setenv("BRAIN_PROCESS_PASS_PARALLEL", "8")
     get_settings.cache_clear()
     with pytest.raises(process_pass_mod.ProcessPassError):
         process_pass_mod.run_process_pass()
@@ -1077,3 +1114,27 @@ def test_a_flow_without_its_own_process_goes_to_the_closest_name(db: Any) -> Non
     for title in ("Introduction to edge home", "Urgent approval", "Resample approval"):
         assert process(title) is None, title
     db.commit()
+
+
+def test_process_names_follow_renames_and_current_type(db: Any) -> None:
+    context = SimpleNamespace(title="", entity_by_key={})
+
+    def process(title: str) -> str | None:
+        return process_pass_mod._attribute_process({"title": title}, context, db)
+
+    entity_id = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description) "
+        "VALUES ('Process', 'The Sample Approvals', '') RETURNING id::text"
+    ).fetchone()[0]
+    assert process("Sample approval") == entity_id
+    # A rename preserves the previous name as the only alias.
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang) "
+        "VALUES (%s, 'Process', 'buyer review', 'en')",
+        (entity_id,),
+    )
+    assert process("Sample approval") == entity_id
+    assert process("Buyer review") == entity_id
+    db.execute("UPDATE cmap.entity SET entity_type = 'Role' WHERE id = %s", (entity_id,))
+    assert process("Buyer review") is None
+    assert process("Sample approval") is None

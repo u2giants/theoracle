@@ -40,6 +40,15 @@ def test_support_check_prompt_contract() -> None:
     assert "{{evidence}}" in text
 
 
+def test_rule_heading_supplies_subject_but_not_licensing_duty() -> None:
+    """Keep both verdicts from the decision-only quote in the checker instructions."""
+    rules = (PROMPTS_DIR / "support_check.md").read_text(encoding="utf-8").split("DATA:")[0]
+    assert "Starting production before licensor approval" in rules
+    assert "me or sales decides" in rules
+    assert '"supported" — Albert or Sales decides whether to start production' in rules
+    assert '"not" — Licensing must bring each such case to Albert or Sales before production starts' in rules
+
+
 def test_support_rewrite_prompt_contract() -> None:
     """The H1 rewrite prompt names its JSON contract and template slots."""
     text = (PROMPTS_DIR / "support_rewrite.md").read_text(encoding="utf-8")

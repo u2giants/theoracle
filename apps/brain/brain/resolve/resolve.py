@@ -57,6 +57,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from brain import embed as embed_mod
+from brain import entity_vector
 from brain.config import Settings, get_settings
 from brain.corrections import (
     Corrections,
@@ -89,7 +90,10 @@ from brain.resolve.waiting import (
     MENTION_WAITS,
     SOURCE_OPEN,
     rare_names_may_wait,
+    release_told_numbers,
+    set_numbers_aside,
     set_rare_aside,
+    unclear_numbers,
     waiting_count,
 )
 from brain.seats import stage_model
@@ -574,6 +578,31 @@ def _commit_known(
         )
 
 
+def _undecided(
+    rows: list[tuple[str, str, str, str, str | None]], corrections: Corrections
+) -> list[tuple[str, str, str, str | None]]:
+    """(id, type, surface, note) of the names no person has decided about."""
+    return [
+        (mid, etype, surface, note)
+        for mid, etype, surface, name, note in rows
+        if not corrections.merge_partners(key := mention_key(name, etype))
+        and not corrections.has_blocking_pair(key)
+    ]
+
+
+def _without_unclear_numbers(
+    mentions: list[Mention], corrections: Corrections, stats: dict[str, int]
+) -> list[Mention]:
+    """The mentions to link; a bare number that could mean anything waits (#768)."""
+    named = [
+        (m.id, m.entity_type, m.surface_name, m.normalized_name, m.description)
+        for m in mentions
+    ]
+    aside = set_numbers_aside(_undecided(named, corrections))
+    stats["numbers_aside"] = stats.get("numbers_aside", 0) + len(aside)
+    return [m for m in mentions if m.id not in aside]
+
+
 def _corrected_names(corrections: Corrections) -> set[tuple[str, str]]:
     """Both sides of a merge, split or rejection need ordinary matching."""
     return {
@@ -610,14 +639,20 @@ def _link_waiting_names(
     with get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT m.id::text, m.entity_type, m.surface_name, m.normalized_name, "
-            "a.entity_id::text FROM cmap.mention m JOIN cmap.entity_alias a "
+            "a.entity_id::text, m.description "
+            "FROM cmap.mention m JOIN cmap.entity_alias a "
             "ON a.entity_type = m.entity_type AND a.normalized_name = m.normalized_name "
             "JOIN cmap.chunk c ON c.id = m.chunk_id "
             "JOIN cmap.source s ON s.id = c.source_id "
             f"WHERE {MENTION_WAITS} AND {SOURCE_OPEN}"
         ).fetchall()
+    # A number read before its facts is linked once a fact says what it is.
+    unclear = unclear_numbers(
+        _undecided([(*row[:4], row[5]) for row in rows], corrections)
+    )
+    known = [row[:5] for row in rows if row[0] not in unclear]
     try:
-        _commit_known(rows, corrections, vec_cache, found)
+        _commit_known(known, corrections, vec_cache, found)
     finally:
         stats["waiting_linked"] = found.get("alias", 0)
         refresh_marked_counts()
@@ -647,7 +682,7 @@ def _link_known_names(
             with get_pool().connection() as conn:
                 rows = conn.execute(
                     "SELECT m.id::text, m.entity_type, m.surface_name, "
-                    "m.normalized_name, a.entity_id::text "
+                    "m.normalized_name, a.entity_id::text, m.description "
                     "FROM cmap.chunk c JOIN cmap.mention m "
                     f"ON m.chunk_id = c.id AND {MENTION_DUE} "
                     "JOIN cmap.entity_alias a ON a.entity_type = m.entity_type "
@@ -655,9 +690,14 @@ def _link_known_names(
                     "WHERE c.source_id = ANY(%s::uuid[])",
                     ([sid for _, sid in page],),
                 ).fetchall()
+            numbers = set_numbers_aside(
+                _undecided([(*row[:4], row[5]) for row in rows], corrections)
+            )
+            stats["numbers_aside"] = stats.get("numbers_aside", 0) + len(numbers)
+            known = [row[:5] for row in rows if row[0] not in numbers]
             # Only the ordinary batch checks corrections, prior mentions and
             # spelling variants before deciding which unknown names can wait.
-            _commit_known(rows, corrections, vec_cache, found)
+            _commit_known(known, corrections, vec_cache, found)
             start += UNRESOLVED_PAGE_SOURCES
             _save_known_after(page[-1])
         if start >= len(sources):
@@ -937,17 +977,49 @@ def _shortlist(
         ).fetchall()
     if not mention.has_embedding:
         return []
-    # The mention's vector is a scalar subquery so the entity embedding index
-    # can order the scan (a joined column cannot); the iterative scan may
-    # return rows slightly out of order, so they are re-sorted.
+    row = conn.execute(
+        "SELECT embedding::text FROM cmap.mention WHERE id = %s",
+        (mention.id,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        return []
+    vec = str(row[0])
+    # Two-stage lookup matching answer._select_entities (#2665): shortlist with
+    # the compact binary-quantized HNSW index (sql/089), then rerank exact
+    # cosine distance via cmap.entity_vector (sql/158) once ready.
+    candidate_limit = max(SHORTLIST_K * 8, 64)
+    conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+    conn.execute(f"SET LOCAL hnsw.ef_search = {candidate_limit}")
+    candidate_ids = [
+        r[0]
+        for r in conn.execute(
+            "SELECT e.id FROM cmap.entity e "
+            "WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
+            "ORDER BY binary_quantize(e.embedding)::bit(1024) "
+            "<~> binary_quantize(%s::vector)::bit(1024) LIMIT %s",
+            (mention.entity_type, vec, candidate_limit),
+        ).fetchall()
+    ]
+    if not candidate_ids:
+        return []
+    if entity_vector.ready(conn):
+        return conn.execute(
+            "WITH near AS MATERIALIZED ("
+            "SELECT ev.entity_id AS id, ev.embedding <=> %s::halfvec(1024) AS distance "
+            "FROM cmap.entity_vector ev WHERE ev.entity_id = ANY(%s::uuid[]) "
+            "ORDER BY distance LIMIT %s"
+            ") SELECT e.id, e.canonical_name, e.description "
+            "FROM near JOIN cmap.entity e ON e.id = near.id ORDER BY near.distance",
+            (vec, candidate_ids, SHORTLIST_K),
+        ).fetchall()
     return conn.execute(
         "WITH near AS MATERIALIZED ("
         "SELECT e.id, e.canonical_name, e.description, "
-        "e.embedding <=> (SELECT embedding FROM cmap.mention WHERE id = %s) AS distance "
-        "FROM cmap.entity e WHERE e.entity_type = %s AND e.embedding IS NOT NULL "
+        "e.embedding <=> %s::vector AS distance "
+        "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
         "ORDER BY distance LIMIT %s"
         ") SELECT id, canonical_name, description FROM near ORDER BY distance",
-        (mention.id, mention.entity_type, SHORTLIST_K),
+        (vec, candidate_ids, SHORTLIST_K),
     ).fetchall()
 
 
@@ -974,8 +1046,10 @@ def _create_entity(conn: psycopg.Connection, mention: Mention) -> str:
     if mention.entity_type != "Person":
         name = title_case(name)
     row = conn.execute(
-        "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding) "
-        "SELECT %s, %s, %s, embedding FROM cmap.mention WHERE id = %s RETURNING id",
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding, "
+        "description_sources) "
+        "SELECT %s, %s, %s, m.embedding, ARRAY[c.source_id] FROM cmap.mention m "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id WHERE m.id = %s RETURNING id",
         (mention.entity_type, name, mention.description or mention.quote, mention.id),
     ).fetchone()
     return str(row[0])
@@ -1519,6 +1593,7 @@ def _describe(  # noqa: C901 - over the limit before the check existed
             names_u = [p[3] for p in prepared]
             descs_u = [p[4] for p in prepared]
             counts_u = [p[2] for p in prepared]
+            read_u = ["{" + ",".join(sorted(sources_by_eid[eid])) + "}" for eid in eids_u]
             vecs_u = [vector_literal(v) for v in vectors]
 
             with _describe_conn(conn, lock=True) as wconn:
@@ -1561,13 +1636,17 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                     # The mark goes only when new text is stored.
                     "rewrite_sources = CASE WHEN v.descr = '' "
                     "THEN e.rewrite_sources END, "
+                    # The record goes with the text it is of.
+                    "description_sources = CASE WHEN v.descr = '' "
+                    "THEN e.description_sources ELSE v.read_from::uuid[] END, "
                     "embedding = v.vec "
-                    "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[]) "
-                    "AS v(id, name, descr, mcount, vec) "
+                    "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::int[], %s::vector[], "
+                    "%s::text[]) "
+                    "AS v(id, name, descr, mcount, vec, read_from) "
                     "WHERE e.id = v.id AND v.id = ANY(%s::uuid[]) "
                     "RETURNING e.id::text, e.entity_type, e.described_at_count, "
                     "e.rewrite_sources IS NOT NULL",
-                    (eids_u, names_u, descs_u, counts_u, vecs_u, sorted(usable)),
+                    (eids_u, names_u, descs_u, counts_u, vecs_u, read_u, sorted(usable)),
                 ).fetchall()
                 for eid_s, _et, _mc, _nm, canon_desc, desc, desc_zh, _fn in prepared:
                     if eid_s not in usable:
@@ -1848,11 +1927,14 @@ def _commit_wave(
                 descs = [m.description or m.quote for m, _ in remaining_new]
                 mids = [m.id for m, _ in remaining_new]
                 inserted = conn.execute(
-                    "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding) "
-                    "SELECT q.entity_type, q.canonical_name, q.description, m.embedding "
+                    "INSERT INTO cmap.entity (entity_type, canonical_name, description, embedding, "
+                    "description_sources) "
+                    "SELECT q.entity_type, q.canonical_name, q.description, m.embedding, "
+                    "CASE WHEN c.id IS NOT NULL THEN ARRAY[c.source_id] END "
                     "FROM unnest(%s::int[], %s::text[], %s::text[], %s::text[], %s::uuid[]) "
                     "AS q(ord, entity_type, canonical_name, description, mention_id) "
                     "LEFT JOIN cmap.mention m ON m.id = q.mention_id "
+                    "LEFT JOIN cmap.chunk c ON c.id = m.chunk_id "
                     "ORDER BY q.ord "
                     "RETURNING id::text, described_at_count",
                     (ords, etypes, cnames, descs, mids),
@@ -1987,9 +2069,11 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
     """Resolve up to ``limit`` mentions using in-memory indexing and parallel waves."""
     with get_pool().connection() as conn:
         mentions = _load_unresolved(conn, limit=limit)
-        loaded = len(mentions)
-        if not mentions:
-            return 0
+    loaded = len(mentions)
+    if not mentions:
+        return 0
+    mentions = _without_unclear_numbers(mentions, corrections, stats)
+    with get_pool().connection() as conn:
         index = ResolveIndex.load(conn)
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
@@ -2493,6 +2577,7 @@ def _resolve_loop(
     try:
         mentions = _load_unresolved(conn, source_id, limit)
         loaded = len(mentions)
+        mentions = _without_unclear_numbers(mentions, corrections, stats)
         slow_in_a_row = 0
         # The caller holds the entity lock throughout: handing it over mid-way
         # let another writer delete mentions this list still names (#1136).
@@ -2530,6 +2615,8 @@ def run_resolve(
     with get_pool().connection() as conn:
         corrections = load_corrections(conn)
         _resume_corrected_names(conn, corrections)
+    if release_told_numbers():
+        _walk_after.clear()  # they may be behind the batch's saved source
     vec_cache = get_entity_vector_cache(cfg)
     walked = dict(_walk_after)
     # A walk a restart cut short goes on first: a batch can take longer than the
@@ -2537,6 +2624,7 @@ def run_resolve(
     if not _known_after:
         _load_known_after()
     written = 0
+    model_errors = (ResolveError, embed_mod.EmbedError, httpx.HTTPError)
     if _known_after:
         try:
             written = _describe(
@@ -2546,7 +2634,7 @@ def run_resolve(
                 only_marked=True,
                 awaited_limit=DESCRIBE_BEFORE_WALK,
             )
-        except (ResolveError, httpx.HTTPError) as exc:
+        except model_errors as exc:
             # The walk needs no model, so it goes on (#768).
             logger.warning("resolve: descriptions before the walk stopped: %s", exc)
     walk_open = walk_first and bool(_known_after)
@@ -2561,7 +2649,7 @@ def run_resolve(
         _walk_after.clear()
         _walk_after.update(walked)
         # Known names need no model: a refused call must not stop them (#768).
-        if isinstance(exc, (ResolveError, httpx.HTTPError)) and not walk_open:
+        if isinstance(exc, model_errors) and not walk_open:
             _link_known_names(corrections, vec_cache, stats)
             logger.info("resolve: the model failed; stats=%s", stats)
         raise
@@ -2664,7 +2752,7 @@ def handle_resolve(job: dict[str, Any]) -> None:
             conn.execute(
                 "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "
                 "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' "
-                "AND state = 'queued')"
+                "AND state = 'queued' AND payload->>'mode' IS DISTINCT FROM 'count_repairs')"
             )
             conn.commit()
     _enqueue_project()

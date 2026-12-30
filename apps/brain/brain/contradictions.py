@@ -23,7 +23,8 @@ each pair on the frontier seat (``prompts/contradiction_compare.md``, stage
   to an eligible evidence contributor in the relevant function.
 
 A PRECEDES cycle (entity-level, current relations only) is flagged as a
-``precedes_cycle`` contradiction without a model call. An interview answer
+``precedes_cycle`` contradiction without a model call; one of more than
+``MAX_CYCLE_STEPS`` steps is only counted in the job's stats. An interview answer
 that contradicts a document runs the same classifier immediately (the
 relations stage queues a scoped scan when the source is an interview answer).
 """
@@ -33,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +45,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
+from brain.relation_lookup import relation_ids_touching
 from brain.resolve.waiting import SOURCE_OPEN, names_are_due
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -83,6 +86,9 @@ _CLASS_TO_KIND = {
 }
 
 # Kinds stored as open conflicts: shown, labelled in answers/reports, gap for F1.
+# On 2026-12-26 the live map had 147 loops of up to 3 steps and about 1,550 longer
+# ones. A longer loop is only counted, so it asks nobody a question.
+MAX_CYCLE_STEPS = 3
 CONFLICT_KINDS = (KIND_TRUE, KIND_POLICY_PRACTICE, KIND_CYCLE)
 
 CONFLICT_REL_TYPES = frozenset({"OWNS", "RESPONSIBLE_FOR", "PRECEDES", "APPROVES"})
@@ -97,9 +103,6 @@ CHUNKS_PER_READ = 500
 # Model calls one run may make. The other pairs wait for the next run, which
 # skips what is stored.
 MAX_MODEL_PAIRS_PER_RUN = 300
-# Longest loop of steps looked for. The number of loops grows about fourfold
-# with each step, so an unlimited search never ends on the real map.
-MAX_CYCLE_STEPS = 3
 
 
 class ContradictionError(RuntimeError):
@@ -441,41 +444,50 @@ def _already_seen(conn: Any, rel_a_id: str, rel_b_id: str) -> bool:
 
 
 def precedes_cycles(relations: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Entity-level cycles among current PRECEDES relations (self-loops count),
-    of at most ``MAX_CYCLE_STEPS`` steps.
+    """Find one shortest loop per first and last step link, including self-loops.
 
-    Each cycle is returned once, rotated to start at its lowest entity id:
-    ``{'entities': [entity ids in walk order], 'edges': [relation ids]}`` where
-    ``edges[i]`` connects ``entities[i]`` to ``entities[(i + 1) % n]``.
+    Starting at the lowest entity keeps rotations unique. Breadth-first search
+    visits each reachable step once per first link, so tangled maps need no
+    length cutoff. Only the first and last sources can be access-checked by
+    readers (#2148), so intermediate links must be workspace-visible.
     """
-    edges: dict[str, list[tuple[str, str]]] = {}
+    def evidence_rank(rel: dict[str, Any]) -> tuple[bool, str]:
+        return rel.get("visibility_scope") != "workspace", rel["id"]
+
+    edges: dict[str, dict[str, dict[str, Any]]] = {}
     for rel in relations:
         if rel["rel_type"] != "PRECEDES":
             continue
-        edges.setdefault(rel["from_entity"], []).append((rel["to_entity"], rel["id"]))
-    for members in edges.values():
-        members.sort(key=lambda item: item[1])
-    cycles: dict[tuple[str, ...], dict[str, Any]] = {}
-    for start in sorted(edges):
-        stack: list[tuple[str, list[str], list[str]]] = [(start, [start], [])]
-        while stack:
-            node, path, edge_ids = stack.pop()
-            for nxt, rel_id in edges.get(node, []):
-                walk_edges = edge_ids + [rel_id]
-                if nxt == start:
-                    key = tuple(sorted(walk_edges))
-                    if key in cycles:
-                        continue
-                    offset = path.index(min(path))
-                    cycles[key] = {
-                        "entities": path[offset:] + path[:offset],
-                        "edges": walk_edges[offset:] + walk_edges[:offset],
-                    }
-                    continue
-                if nxt in path or len(path) >= MAX_CYCLE_STEPS:
-                    continue
-                stack.append((nxt, path + [nxt], walk_edges))
-    return list(cycles.values())
+        outgoing = edges.setdefault(rel["from_entity"], {})
+        target = rel["to_entity"]
+        old = outgoing.get(target)
+        # Prefer publicly supported evidence regardless of statement order.
+        if old is None or evidence_rank(rel) < evidence_rank(old):
+            outgoing[target] = rel
+
+    cycles = []
+    for start, outgoing in edges.items():
+        for first, link in outgoing.items():
+            if first < start:
+                continue
+            if first == start:
+                cycles.append({"entities": [start], "edges": [link["id"]]})
+                continue
+            queue = deque([(first, [start, first], [link["id"]])])
+            visited = {first}
+            while queue:
+                node, path, edge_ids = queue.popleft()
+                for nxt, rel in edges.get(node, {}).items():
+                    if nxt == start:
+                        cycles.append({"entities": path, "edges": edge_ids + [rel["id"]]})
+                    elif (
+                        nxt > start
+                        and nxt not in visited
+                        and rel.get("visibility_scope", "workspace") == "workspace"
+                    ):
+                        visited.add(nxt)
+                        queue.append((nxt, path + [nxt], edge_ids + [rel["id"]]))
+    return cycles
 
 
 def _cycle_record(
@@ -720,6 +732,7 @@ def run_contradictions(
         "changed_over_time": 0,
         "same_or_refinement": 0,
         "cycles": 0,
+        "long_cycles": 0,
         "gaps": 0,
     }
     for rel_a, rel_b, group_kind in pending:
@@ -757,7 +770,9 @@ def run_contradictions(
             classification,
         )
 
-    cycles = precedes_cycles(relations)
+    found = precedes_cycles(relations)
+    cycles = [cycle for cycle in found if len(cycle["entities"]) <= MAX_CYCLE_STEPS]
+    stats["long_cycles"] = len(found) - len(cycles)
     with get_pool().connection() as conn:
         names = {
             str(row[0]): str(row[1])
@@ -770,7 +785,6 @@ def run_contradictions(
             ).fetchall()
         }
         rel_by_id = {rel["id"]: rel for rel in relations}
-        told: set[tuple[str, ...]] = set()
         for cycle in cycles:
             rel_a_id, rel_b_id, summary, names_label = _cycle_record(cycle, names)
             if rel_a_id not in rel_by_id or rel_b_id not in rel_by_id:
@@ -782,10 +796,6 @@ def run_contradictions(
                 for edge in cycle["edges"][1:-1]
             ):
                 continue
-            # Other statements of the same loop add nothing.
-            if tuple(cycle["entities"]) in told:
-                continue
-            told.add(tuple(cycle["entities"]))
             conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('precedes_cycle'), hashtext(%s))",
                 (summary,),
@@ -840,6 +850,16 @@ def handle_contradictions(job: dict[str, Any]) -> None:
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
                 (Json(stats), job_id),
             )
+            if stats["left_for_next_run"]:
+                # The chain waits for a newer resolve. Continue this same scope
+                # independently, skipping verdicts already stored by this run.
+                conn.execute(
+                    "INSERT INTO cmap.job (kind, payload) "
+                    "SELECT 'contradictions', %s::jsonb WHERE NOT EXISTS ("
+                    "SELECT 1 FROM cmap.job WHERE kind = 'contradictions' AND state = 'queued' "
+                    "AND id <> %s AND payload->>'source_id' IS NOT DISTINCT FROM %s::text)",
+                    (Json({"source_id": source_id} if source_id else {}), job_id, source_id),
+                )
             conn.commit()
     logger.info("contradictions job=%s stats=%s", job_id, stats)
 
@@ -1115,15 +1135,23 @@ def list_rows(
     return items
 
 
-def entity_contradictions(
-    conn: Any, entity_id: str, *, employee_id: str | None = None
-) -> list[dict[str, Any]]:
-    """Contradiction rows touching one entity that ``employee_id`` may read."""
+def _entity_contradictions_query(
+    entity_id: str, employee_id: str | None = None
+) -> tuple[str, list[Any]]:
+    """Index-friendly contradiction lookup for one entity (#2289)."""
+    rel_sql, rel_params = relation_ids_touching(entity_id)
     visible, visible_params = _both_sides_visible(employee_id)
-    rows = conn.execute(
+    sql = (
+        f"WITH touched AS MATERIALIZED ({rel_sql}), "
+        "ct_ids AS ("
+        "  SELECT ct.id FROM cmap.contradiction ct JOIN touched t ON t.id = ct.relation_a "
+        "  UNION "
+        "  SELECT ct.id FROM cmap.contradiction ct JOIN touched t ON t.id = ct.relation_b"
+        ") "
         "SELECT DISTINCT ct.id::text, ct.kind, ct.status, ct.summary, ct.resolution, "
         "sa.title, sb.title, sa.id::text, sb.id::text "
-        "FROM cmap.contradiction ct "
+        "FROM ct_ids "
+        "JOIN cmap.contradiction ct ON ct.id = ct_ids.id "
         "JOIN cmap.relation ra ON ra.id = ct.relation_a "
         "JOIN cmap.relation rb ON rb.id = ct.relation_b "
         "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
@@ -1133,14 +1161,17 @@ def entity_contradictions(
         "WHERE ct.status <> 'resolved' "
         "AND ct.kind NOT IN ('same', 'refinement') "
         f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) AND {visible} "
-        "AND EXISTS ("
-        "  SELECT 1 FROM cmap.relation r "
-        "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-        "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
-        "  AND m.entity_id = %s::uuid) "
-        "ORDER BY ct.kind, sa.title",
-        [*visible_params, entity_id],
-    ).fetchall()
+        "ORDER BY ct.kind, sa.title"
+    )
+    return sql, [*rel_params, *visible_params]
+
+
+def entity_contradictions(
+    conn: Any, entity_id: str, *, employee_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Contradiction rows touching one entity that ``employee_id`` may read."""
+    sql, params = _entity_contradictions_query(entity_id, employee_id)
+    rows = conn.execute(sql, params).fetchall()
     return [
         {
             "id": row[0],

@@ -7,6 +7,8 @@ export type BrainRequest = {
   json?: unknown;
   /** Sent as an upload; the browser sets the content type and its boundary. */
   form?: FormData;
+  /** Cancels the underlying fetch request when aborted. */
+  signal?: AbortSignal;
 };
 
 function text(value: unknown): string | null {
@@ -24,9 +26,10 @@ export function errorText(body: unknown, status: number): string {
 }
 
 export async function brainRequest<T>(path: string, options: BrainRequest = {}): Promise<T> {
-  const { method = 'GET', json, form } = options;
+  const { method = 'GET', json, form, signal } = options;
   const init: RequestInit = { method };
   if (method === 'GET') init.cache = 'no-store';
+  if (signal) init.signal = signal;
   if (form) {
     init.body = form;
   } else if (json !== undefined) {

@@ -154,6 +154,25 @@ _COPIES = (
 )
 
 
+# The same copies, reached from the named documents (one parameter). The list
+# above reads both passage tables whole, about 250 MB, however few documents are
+# asked about; from the documents it reads their passages only (#1920). Past this
+# many passages the look-ups cost more than the two tables, so those keep it.
+#
+# Each chunk looks up its own row, and the wording forces that: a lateral with
+# OFFSET 0 cannot be flattened into a join. As a plain join the planner's row
+# estimate decided, and it matched 250 chunks against the whole 110 MB key index,
+# 6 s cold.
+_COPIES_OF = (
+    "(SELECT p.chunk_id AS id, p.source_id, p.key FROM cmap.chunk k "
+    "CROSS JOIN LATERAL (SELECT chunk_id, source_id, key FROM cmap.chunk_passage "
+    "WHERE chunk_id = k.id OFFSET 0) p "
+    "WHERE k.source_id = ANY(%s::uuid[])) c "
+    "JOIN cmap.source s ON s.id = c.source_id WHERE s.ingest_tier != 'rag_only'"
+)
+FEW_PASSAGES = 5000
+
+
 # The texts whose signatures are closest, with each one's exact distance.
 _RERANK_SQL = (
     "SELECT v.key, v.embedding <=> %s::halfvec(1024) AS distance "
@@ -258,6 +277,8 @@ def search(
     limit: int,
     held: list[str] | None = None,
     listing_where: str | None = None,
+    within: list[str] | None = None,
+    long_listing_where: str | None = None,
 ) -> tuple[list[Any], dict[str, list[dict[str, str]]]]:
     """The closest permitted passages, one per distinct text.
 
@@ -270,6 +291,12 @@ def search(
     ``listing_where`` is ``where`` without the tests too costly to run on every
     text a function holds (#1920). It takes no other parameters. What it lets
     through is tested against ``where`` before a passage is picked or returned.
+
+    ``within`` names the documents ``where`` already holds a scoped search to.
+    It only changes how they are reached, never what is found.
+
+    ``long_listing_where`` replaces ``listing_where`` when those documents hold
+    more than ``FEW_PASSAGES``: the same test, worded for a long list.
     """
     bits = "".join("1" if value > 0 else "0" for value in vector)
     if scoped:
@@ -277,12 +304,25 @@ def search(
         # IS TRUE keeps the test a hashed filter on one pass over the table;
         # as a join the planner looked up each held text by key (1 s of 2.2 s).
         listing = where if listing_where is None else listing_where
+        few = False
+        if within is not None:
+            counted = run(
+                "SELECT count(*) FROM (SELECT 1 FROM cmap.chunk "
+                "WHERE source_id = ANY(%s::uuid[]) LIMIT %s) n",
+                [within, FEW_PASSAGES + 1],
+            )
+            few = bool(counted) and counted[0][0] <= FEW_PASSAGES
+            if not few and long_listing_where is not None:
+                listing = long_listing_where
+        copies, held_text, of = _COPIES, "(g.key IN (SELECT key FROM held)) IS TRUE", []
+        if few:
+            copies, of = _COPIES_OF, [within]
+            held_text = "g.key = ANY(ARRAY(SELECT key FROM held))"
         candidates = run(
-            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}{listing}) "
-            "SELECT g.key FROM cmap.passage_signature g "
-            "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
+            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {copies}{listing}) "
+            f"SELECT g.key FROM cmap.passage_signature g WHERE {held_text} "
             "ORDER BY g.bits <~> %s::bit(1024), g.key LIMIT %s",
-            [*where_params, bits, CANDIDATES],
+            [*of, *where_params, bits, CANDIDATES],
         )
         if held is not None:
             held.extend(str(row[0]) for row in candidates)

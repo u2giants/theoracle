@@ -1009,6 +1009,13 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
         )
         return qid, source
 
+    # A later resend replaced asked_at. The original send was logged just after the quote.
+    correct, correct_source = answered("Who checks artwork?", "2026-11-08 14:00:00+00")
+    db.execute(
+        "INSERT INTO cmap.interview_send (employee_id, question_id, sent_at) "
+        "VALUES (%s, %s, '2026-11-08 14:00:00.5+00')",
+        (EMPLOYEE_ID, correct),
+    )
     wrong, source = answered("Who checks the mailbox?", "2026-11-10 23:48:41.2+00")
     # Two replies quote the same question. Only the first may fill it. On retry
     # the nearby earlier question must not inherit the other reply.
@@ -1063,11 +1070,16 @@ def test_misfiled_answer_moves_to_the_question_it_quotes(
         "SELECT answer, answer_source_id::text FROM cmap.open_question WHERE id = %s", (right,)
     ).fetchone()
     assert answer == "Yes, the item library."
+    assert db.execute(
+        "SELECT target_employee_id::text, asked_at = '2026-11-05 13:01:02.2+00' "
+        "FROM cmap.open_question WHERE id = %s",
+        (put_back,),
+    ).fetchone() == (EMPLOYEE_ID, True)
     withdrawn = dict(
         db.execute("SELECT id::text, retracted_at IS NOT NULL FROM cmap.source").fetchall()
     )
     old = (source, unknown_source, resent_source)
-    active = [*moved.values(), later_source]
+    active = [*moved.values(), later_source, correct_source]
     assert withdrawn == dict.fromkeys(old, True) | dict.fromkeys(active, False)
     assert moved[wrong] == new_source
     kept = b"".join(storage.objects.values()).decode()

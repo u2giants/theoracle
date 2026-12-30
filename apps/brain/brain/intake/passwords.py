@@ -12,16 +12,19 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import logging
 import re
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any, NamedTuple
 
-from psycopg.types.json import Json
-
-from brain.config import get_settings
+from brain.config import Settings, get_settings
+from brain.db import get_pool
 from brain.intake.clean import html_to_text
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
@@ -32,13 +35,15 @@ logger = logging.getLogger(__name__)
 PASSWORD_REMOVED = "[password removed]"
 CONTEXT_LINES = 6
 LINES_PER_QUESTION = 60
+PASSWORD_THREADS = 8
+ASK_CACHE_MAXSIZE = 512
 MIN_CHARS, MAX_CHARS = 4, 200
 COMMON_CHARS = 6  # a shorter value may be ordinary text elsewhere
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "passwords.md"
 
 _WORD = re.compile(
     r"pass\s?word|\bpass[ :=]+(?=\S*\d)|pass\s?code|passwd|\bpwd?\b"
-    r"|\blog[ -]?in\b|\bsign[ -]?in\b|credential|user\s?name"
+    r"|\blog[ -]?in\b|\bsign[ -]?in\b|\bauthentication\b|credential|user\s?name"
     r"|(?<![A-Za-z])(api|access|secret|security|license|product|activation|private|system)[ _-]?keys?\b"
     r"|(?<![A-Za-z])(token|secret)s?\b|verification|\b(2fa|mfa|otp|pin)\b|one[- ]time"
     r"|密码|口令|验证码|账号|contrase[nñ]a|\bclave\b",
@@ -225,77 +230,164 @@ def _placed(lines: tuple[str, ...], n: int, value: str) -> tuple[int, str]:
     return n, value
 
 
+@lru_cache(maxsize=1)
+def _prompt_template(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
 def _prompt(lines: tuple[str, ...]) -> str:
     data = "\n".join(f"[{n}] {line}" for n, line in enumerate(lines))
-    return PROMPT_PATH.read_text(encoding="utf-8").replace("{{lines}}", data)
+    return _prompt_template(PROMPT_PATH).replace("{{lines}}", data)
 
 
-def _kept(conn: Any, lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...], bool]:
-    """The answer for ``lines``, asked once per wording of the rule.
-
-    Kept as places in the text, never as the value itself.
-    """
+def _sha(prompt: str) -> str:
     # Earlier saved marks omitted tokens longer than MAX_CHARS.
-    sha = hashlib.sha256(b"password-v2:" + _prompt(lines).encode("utf-8")).hexdigest()
-    row = conn.execute(
-        "SELECT marks FROM cmap.private_check WHERE question_sha256 = %s", (sha,)
-    ).fetchone()
-    if row is not None:
-        return tuple((n, lines[n][at : at + size]) for n, at, size in row[0]), False
-    found, guessed = _ask(lines)
-    if not guessed:
-        marks = [[n, lines[n].index(value), len(value)] for n, value in found]
-        conn.execute(
-            "INSERT INTO cmap.private_check (question_sha256, rule, marks) "
-            "VALUES (%s, 'password', %s) ON CONFLICT DO NOTHING",
-            (sha, Json(marks)),
-        )
-    return found, guessed
+    return hashlib.sha256(b"password-v2:" + prompt.encode("utf-8")).hexdigest()
 
 
-@lru_cache(maxsize=4096)  # A chat is collected again on every run.
-def _ask(lines: tuple[str, ...]) -> tuple[tuple[tuple[int, str], ...], bool]:
-    """The line and exact text of each secret in ``lines``, and whether it was a guess."""
-    prompt = _prompt(lines)
-    marks: list[tuple[int, str]] | None = None
-    for max_tokens in (6000, 12000):
-        # No ``parse``: its error would quote the reply, and so the password.
-        body = stage_chat(
-            "flat",
-            [{"role": "user", "content": prompt}],
-            get_settings(),
-            max_tokens=max_tokens,
-            reasoning={"effort": "low"},
-            response_format={"type": "json_object"},
-            timeout=60.0,
-            error_cls=PasswordCheckError,
-            label="password check",
-        )
-        try:
-            marks = [
-                _placed(lines, int(mark["line"]), str(mark["value"]).strip())
-                for mark in parse_json_reply(message_content(body))["secrets"]
-            ]
-            break
-        except (ValueError, KeyError, TypeError, AttributeError):
-            continue
-    guessed = marks is None
-    if marks is None:
-        # One message the model cannot answer for must not stop the mailbox.
-        logger.warning("password check: no usable reply; removed every suspect value")
-        marks = _suspects(lines)
-    else:
-        logger.info("password check: answered, %d value(s) found", len(marks))
-    found = tuple(
-        (n, value)
-        for n, value in marks
-        if 0 <= n < len(lines)
-        and len(value) >= MIN_CHARS
-        # A long text is no value, but a long token in one piece is.
-        and (len(value) <= MAX_CHARS or not re.search(r"\s", value))
-        and value in lines[n]
+def _to_offsets(
+    lines: tuple[str, ...], found: tuple[tuple[int, str], ...]
+) -> tuple[tuple[int, int, int], ...]:
+    return tuple((n, lines[n].index(value), len(value)) for n, value in found)
+
+
+def _from_offsets(
+    lines: tuple[str, ...], offsets: Iterable[tuple[int, int, int] | list[int]]
+) -> tuple[tuple[int, str], ...]:
+    return tuple((int(item[0]), lines[int(item[0])][int(item[1]) : int(item[1]) + int(item[2])]) for item in offsets)
+
+
+class _ShaCache:
+    """Bounded SHA-256 -> offset-tuple cache so raw lines are never kept in RAM."""
+
+    def __init__(self, maxsize: int = ASK_CACHE_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._data: OrderedDict[str, tuple[tuple[tuple[int, int, int], ...], bool]] = OrderedDict()
+        self._lock = Lock()
+
+    def get(self, sha: str) -> tuple[tuple[tuple[int, int, int], ...], bool] | None:
+        with self._lock:
+            hit = self._data.get(sha)
+            if hit is not None:
+                self._data.move_to_end(sha)
+            return hit
+
+    def put(self, sha: str, offsets: tuple[tuple[int, int, int], ...], guessed: bool) -> None:
+        with self._lock:
+            self._data[sha] = (offsets, guessed)
+            self._data.move_to_end(sha)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def cache_info(self) -> tuple[int, int]:
+        with self._lock:
+            return len(self._data), self._maxsize
+
+
+_ask_cache = _ShaCache(ASK_CACHE_MAXSIZE)
+
+
+def _kept_many(conn: Any, shas: list[str]) -> dict[str, list[list[int]]]:
+    if not shas:
+        return {}
+    rows = conn.execute(
+        "SELECT question_sha256, marks FROM cmap.private_check WHERE question_sha256 = ANY(%s)",
+        (shas,),
+    ).fetchall()
+    return {str(sha): marks for sha, marks in rows}
+
+
+def _save_many(conn: Any, rows: list[tuple[str, tuple[tuple[int, int, int], ...]]]) -> None:
+    if not rows:
+        return
+    unique: dict[str, tuple[tuple[int, int, int], ...]] = {}
+    for sha, offsets in rows:
+        unique.setdefault(sha, offsets)
+    shas = list(unique)
+    marks_json = [json.dumps([[n, at, size] for n, at, size in unique[sha]]) for sha in shas]
+    conn.execute(
+        "INSERT INTO cmap.private_check (question_sha256, rule, marks) "
+        "SELECT sha, 'password', marks::jsonb "
+        "FROM unnest(%s::text[], %s::text[]) AS t(sha, marks) "
+        "ON CONFLICT DO NOTHING",
+        (shas, marks_json),
     )
-    return found, guessed
+
+
+class _AskCallable:
+    def __call__(
+        self,
+        lines: tuple[str, ...],
+        *,
+        use_ram_cache: bool = True,
+        prompt: str | None = None,
+        sha: str | None = None,
+        cfg: Settings | None = None,
+    ) -> tuple[tuple[tuple[int, str], ...], bool]:
+        """The line and exact text of each secret in ``lines``, and whether it was a guess."""
+        if prompt is None:
+            prompt = _prompt(lines)
+        if sha is None:
+            sha = _sha(prompt)
+        if use_ram_cache:
+            hit = _ask_cache.get(sha)
+            if hit is not None:
+                return _from_offsets(lines, hit[0]), hit[1]
+        settings = cfg if cfg is not None else get_settings()
+        marks: list[tuple[int, str]] | None = None
+        for max_tokens in (6000, 12000):
+            # No ``parse``: its error would quote the reply, and so the password.
+            body = stage_chat(
+                "flat",
+                [{"role": "user", "content": prompt}],
+                settings,
+                max_tokens=max_tokens,
+                reasoning={"effort": "low"},
+                response_format={"type": "json_object"},
+                timeout=60.0,
+                error_cls=PasswordCheckError,
+                label="password check",
+            )
+            try:
+                marks = [
+                    _placed(lines, int(mark["line"]), str(mark["value"]).strip())
+                    for mark in parse_json_reply(message_content(body))["secrets"]
+                ]
+                break
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+        guessed = marks is None
+        if marks is None:
+            # One message the model cannot answer for must not stop the mailbox.
+            logger.warning("password check: no usable reply; removed every suspect value")
+            marks = _suspects(lines)
+        else:
+            logger.info("password check: answered, %d value(s) found", len(marks))
+        found = tuple(
+            (n, value)
+            for n, value in marks
+            if 0 <= n < len(lines)
+            and len(value) >= MIN_CHARS
+            # A long text is no value, but a long token in one piece is.
+            and (len(value) <= MAX_CHARS or not re.search(r"\s", value))
+            and value in lines[n]
+        )
+        if use_ram_cache and not guessed:
+            _ask_cache.put(sha, _to_offsets(lines, found), False)
+        return found, guessed
+
+    def cache_clear(self) -> None:
+        _ask_cache.cache_clear()
+
+    def cache_info(self) -> tuple[int, int]:
+        return _ask_cache.cache_info()
+
+
+_ask = _AskCallable()
 
 
 def _without(value: Any, secrets: list[str]) -> Any:
@@ -337,11 +429,80 @@ def older_copy(removed: Removed) -> Callable[[Any], Any]:
     return clean
 
 
-def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Removed:
+def _resolve_password_blocks(
+    blocks: list[tuple[list[int], tuple[str, ...], str, str]],
+    conn: Any,
+    *,
+    use_pool: bool,
+    cfg: Settings,
+) -> dict[str, tuple[tuple[tuple[int, str], ...], bool]]:
+    use_db = conn is not None or use_pool
+    if use_db:
+        shas = list(dict.fromkeys(sha for _, _, _, sha in blocks))
+        if use_pool and conn is None:
+            with get_pool(cfg).connection() as read_conn:
+                cached_marks = _kept_many(read_conn, shas)
+        else:
+            cached_marks = _kept_many(conn, shas)
+    else:
+        cached_marks = {}
+    answers: dict[str, tuple[tuple[tuple[int, str], ...], bool]] = {}
+    missing_by_sha: dict[str, tuple[tuple[str, ...], str]] = {}
+    for _block, text, prompt, sha in blocks:
+        if sha in cached_marks:
+            answers[sha] = (_from_offsets(text, cached_marks[sha]), False)
+        elif sha not in missing_by_sha:
+            missing_by_sha[sha] = (text, prompt)
+    to_save: list[tuple[str, tuple[tuple[int, int, int], ...]]] = []
+    if missing_by_sha:
+        missing_items = list(missing_by_sha.items())
+
+        def one(
+            item: tuple[str, tuple[tuple[str, ...], str]],
+        ) -> tuple[tuple[tuple[int, str], ...], bool]:
+            sha_key, (text_block, prompt_text) = item
+            return _ask(
+                text_block,
+                use_ram_cache=not use_db,
+                prompt=prompt_text,
+                sha=sha_key,
+                cfg=cfg,
+            )
+
+        if len(missing_items) == 1:
+            fetched = [one(missing_items[0])]
+        else:
+            with ThreadPoolExecutor(min(PASSWORD_THREADS, len(missing_items))) as pool:
+                fetched = list(pool.map(one, missing_items))
+        for (sha_key, (text_block, _)), (found, guessed) in zip(
+            missing_items, fetched, strict=True
+        ):
+            answers[sha_key] = (found, guessed)
+            if use_db and not guessed:
+                to_save.append((sha_key, _to_offsets(text_block, found)))
+    if to_save:
+        if use_pool and conn is None:
+            with get_pool(cfg).connection() as write_conn:
+                _save_many(write_conn, to_save)
+                write_conn.commit()
+        else:
+            _save_many(conn, to_save)
+    return answers
+
+
+def strip_passwords(
+    records: Iterable[dict[str, Any]],
+    conn: Any = None,
+    *,
+    use_pool: bool = False,
+) -> Removed:
     """Delete secrets from one conversation's messages, in place.
 
     ``records`` are provider messages, or stored rows with ``body_text`` and ``raw``.
-    With ``conn`` the answers are kept, so the same text is never asked about twice.
+    With ``use_pool=True`` (and ``conn=None``), checks and stores answers in
+    ``cmap.private_check`` using short pool checkouts with zero DB connection held
+    during model calls. With ``conn`` provided, reuses the caller's transaction
+    without committing. With neither, uses the bounded SHA-256 offset RAM cache.
     """
     records = list(records)
     lines: list[str] = []
@@ -358,17 +519,23 @@ def strip_passwords(records: Iterable[dict[str, Any]], conn: Any = None) -> Remo
     )
     if not ask:
         return Removed(0, False)
-    if not stage_model(get_settings(), "flat"):
+    cfg = get_settings()
+    if not stage_model(cfg, "flat"):
         raise PasswordCheckError("the password check has no model")
+    blocks: list[tuple[list[int], tuple[str, ...], str, str]] = []
+    for start in range(0, len(ask), LINES_PER_QUESTION):
+        block = ask[start : start + LINES_PER_QUESTION]
+        text = tuple(lines[i] for i in block)
+        prompt = _prompt(text)
+        blocks.append((block, text, prompt, _sha(prompt)))
+    answers = _resolve_password_blocks(blocks, conn, use_pool=use_pool, cfg=cfg)
     guess = False
     conversation = "\n".join(texts)
     everywhere: set[str] = set()
     only_in: dict[int, set[str]] = {}
     plain_words: list[tuple[str, str]] = []
-    for start in range(0, len(ask), LINES_PER_QUESTION):
-        block = ask[start : start + LINES_PER_QUESTION]
-        text = tuple(lines[i] for i in block)
-        found, guessed = _ask(text) if conn is None else _kept(conn, text)
+    for block, text, _prompt_text, sha in blocks:
+        found, guessed = answers[sha]
         guess |= guessed and bool(found)
         for n, secret in found:
             at = block[n]
