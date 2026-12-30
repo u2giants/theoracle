@@ -2802,6 +2802,10 @@ ENTITY_STAGE_TIMEOUT_S = 30.0
 _ARM_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="answer-arm")
 
 
+# The records are the model's reading, right about 86 times in 100, so every count
+# says so. It ends in "about": the number check then refuses a count stated as exact.
+_ROLLUP_COUNT = "Read by Oracle as exceptions or overrides, not confirmed: about"
+
 _ROLLUP_QUESTION = re.compile(
     r"\b(exceptions?|overrides?|where should we (start|focus)|what should we fix first|"
     r"biggest (problem|bottleneck)s?|prioriti[sz]e)\b",
@@ -2922,8 +2926,10 @@ def _exception_rollup_lines(
     if not by_function and not undated:
         return []
     lines = [
-        f"Exception roll-up, {period}, records this reader may see "
-        "(counts show concentration, not cause):"
+        f"Exception roll-up, {period}, records this reader may see. These are counts of "
+        "what Oracle read as exceptions or overrides, not confirmed by a person. State "
+        "each count as 'about N' and say once that it is not confirmed. Counts show "
+        "concentration, not cause:"
     ]
     counts = {
         name: calc.Calculation(
@@ -2932,7 +2938,7 @@ def _exception_rollup_lines(
             f"recorded in {name} {period} among {len(inputs):,} decisions",
             inputs,
             numerator_ids=tuple(item.record_id for item in inputs if item.value),
-            label="Exceptions or overrides",
+            label=_ROLLUP_COUNT,
         )
         for name, inputs in by_function.items()
     }
@@ -2947,13 +2953,13 @@ def _exception_rollup_lines(
                 "records",
                 "with no decision date",
                 undated,
-                label="Exceptions or overrides",
+                label=_ROLLUP_COUNT,
             )
         )
     for count in ordered:
         marker = calc.register(count)
         lines.append(
-            f"VERIFIED CALCULATION {marker}: Exceptions or overrides: "
+            f"VERIFIED CALCULATION {marker}: {_ROLLUP_COUNT} "
             f"{int(count.result or 0):,} {count.population} {marker}."
         )
     actions = calc.rollup_actions(
@@ -2973,9 +2979,9 @@ def _exception_rollup_lines(
         )
         undated_ids = tuple(item.record_id for item in undated)
         first_label = (
-            "Recommended first next check"
+            "Recommended first next check, not confirmed"
             if actions[0].next_check
-            else "Recommended first action by evidenced count"
+            else "Recommended first action by evidenced count, not confirmed"
         )
         first_calc = calc.Calculation(
             "first_action",

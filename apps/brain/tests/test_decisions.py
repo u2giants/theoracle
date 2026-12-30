@@ -1322,4 +1322,4 @@ def test_answer_rollup_reads_written_dates_in_new_york(db) -> None:
     db.commit()
     calc.reset()
     lines = ans._exception_rollup_lines("Exceptions last month?")
-    assert "Exceptions or overrides: 2 recorded in unassigned last month" in lines[1]
+    assert "not confirmed: about 2 recorded in unassigned last month" in lines[1]
