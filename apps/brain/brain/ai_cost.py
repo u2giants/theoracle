@@ -34,8 +34,8 @@ FLUSH_SECONDS = 30.0
 _PRICE_CACHE_SECONDS = 3600.0
 _PRICE_RETRY_SECONDS = 300.0
 _NEW_YORK = ZoneInfo("America/New_York")
-# A flat subscription: one more call costs nothing.
-_SUBSCRIPTIONS = frozenset({"glm"})
+# A flat subscription or a free channel: one more call costs nothing.
+_NO_CHARGE = frozenset({"glm", "google-free"})
 # Vendor of a bare model id on a route that serves several vendors.
 _VENDOR_BY_FAMILY = {"claude": "anthropic", "gpt": "openai", "muse": "meta", "glm": "z-ai"}
 _VERSION_DASH = re.compile(r"(?<=\d)-(?=\d)")
@@ -163,7 +163,7 @@ def record(*, stage: str, model: str, provider: str, data: Any, batch: bool = Fa
             # Embeddings have no output tokens, so the total is all input.
             sent = _count(usage.get("total_tokens"))
         total = _Total(calls=1, input_tokens=sent, cached_tokens=cached, output_tokens=received)
-        figure = 0.0 if provider in _SUBSCRIPTIONS else _provider_figure(usage, provider)
+        figure = 0.0 if provider in _NO_CHARGE else _provider_figure(usage, provider)
         if figure is not None:
             total.usd = figure
         elif sent or received:

@@ -9,6 +9,20 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2026-12-30 ~2:41 PM EST — Gemini Decision 2 matches names (Q215)
+
+Albert's exact words, typed in chat:
+
+"if Fewer wrong joins matters more then we should be using gemini decision 2 and not deepseek, correct?"
+"i don't care about retention"
+
+What the answer means:
+
+- **Q215 is A:** Gemini Decision 2 decides whether two names mean the same thing. It replaces his choice of DeepSeek 1214 (Q208), made before the test of the decision models.
+- **Why:** a wrong join does more harm than a missed one. In [the test](../evals/bakeoffs/2026-12-30-decision-models-matching.md) Gemini, joining only at 70% sure or more, made 4 wrong joins and 24 misses in 476; DeepSeek made 23 and 3.
+- **Retention:** whether the host keeps the text does not decide the choice of this model.
+- **Not covered:** Google's free channel asks its users not to send confidential or personal information, and people there may read the text. It stays off until Albert accepts that ([#3071](https://github.com/u2giants/theoracle/issues/3071)).
+
 ## 2026-12-30 ~12:55 PM EST — daily limit for all AI together (Q202)
 
 Albert's exact words, typed in chat:

@@ -511,9 +511,11 @@ _STAGE_RUNNER_UPS["resolve"] = {
     "gpt-6-luna": "meta-direct/muse-ember-1.1",
     "muse-ember-1.1": "straitly-direct/openai/gpt-5-nano",
 }
-# Owner, 2026-12-30 (Q208): DeepSeek 1214 matches names, Ember stands in for it.
+# Owner, 2026-12-30 (Q208, Q215): Gemini Decision 2 matches names, DeepSeek 1214
+# stands in for it, and Ember for DeepSeek.
 _STAGE_RUNNER_UPS["resolve_match"] = {
     **_STAGE_RUNNER_UPS["resolve"],
+    "google/gemini-decision-2": "openrouter/deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4.1-flash-1214": "meta-direct/muse-ember-1.1",
 }
 for _stage in ("answer", "converse", "interview_clarify"):
