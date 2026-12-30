@@ -3036,6 +3036,16 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     return out
 
 
+def _stored_topics(conn: psycopg.Connection, topic_ids: list[str]) -> dict[str, dict[str, Any]]:
+    rows = conn.execute(
+        f"SELECT {_ROW_COLUMNS} FROM cmap.community "
+        "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
+        "AND source_ids IS NOT NULL",
+        (topic_ids,),
+    ).fetchall()
+    return {str(row[0]): _parse_row(row) for row in rows}
+
+
 def _stored_row(conn: psycopg.Connection, row_id: str) -> dict[str, Any] | None:
     """One community row by id, or None."""
     row = conn.execute(
@@ -4167,35 +4177,45 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # Level 1: one report per function; the row id IS the function's id,
         # so it is stable for ever and references survive regeneration.
         function_groups: dict[str, list[dict[str, Any]]] = {}
-        _wait_for_held(conn, [c["row_id"] for c in clusters if c["row_id"]])
+        topic_ids = [c["row_id"] for c in clusters if c["row_id"]]
+        _wait_for_held(conn, topic_ids)
         before_step()
-        shown = _with_text(conn, [c["row_id"] for c in clusters if c["row_id"]])
+        # A released topic can have fewer lines and cite a replacement copy
+        # created after the build took its source snapshot.
+        topics = _stored_topics(conn, topic_ids)
+        new_sources = {
+            sid for topic in topics.values() for sid in topic["source_ids"]
+        } - tracked_sources
+        if new_sources:
+            source_rows = conn.execute(
+                "SELECT s.id, s.map_eligible FROM cmap.source s "
+                f"WHERE s.id = ANY(%s::uuid[]) AND {TRACKED_SOURCE_SQL}",
+                (sorted(new_sources),),
+            ).fetchall()
+            tracked_sources.update(str(row[0]) for row in source_rows)
+            valid_sources.update(str(row[0]) for row in source_rows if row[1])
         for cluster in clusters:
             cluster["stale"] = False
-            if cluster["row_id"] not in shown:
-                # No text, or blanked since it was read: never a parent input.
+            topic = topics.get(cluster["row_id"])
+            if (
+                topic is None
+                or not topic["source_ids"] <= tracked_sources | topic["cleared"]
+            ):
                 cluster["summary"] = None
                 cluster["kept"] = False
-            elif (
-                cluster["summary"] is None
-                and cluster["selected"]
-                and cluster["stored"]
-                and cluster["previous"]["source_ids"]
-                <= tracked_sources | cluster["previous"]["cleared"]
-            ):
-                # Not rewritten this run: its stored text still rests only on
-                # live sources, so parents may use it until it is rewritten.
-                previous = cluster["previous"]
-                cluster["summary"] = _summary_of(previous)
-                cluster["stale"] = cluster["kept"] = True
-                cluster["cleared"] = previous["cleared"]
+            elif cluster["summary"] is not None or cluster["selected"]:
+                cluster["stale"] = cluster["summary"] is None or bool(topic["rewrite"])
+                cluster["summary"] = _summary_of(topic)
+                cluster["kept"] = True
+                cluster["cleared"] = topic["cleared"]
                 cluster["source_ids"] = sorted(
-                    set(cluster["source_ids"]) | previous["source_ids"]
+                    set(cluster["source_ids"]) | topic["source_ids"]
                 )
-                conn.execute(
-                    "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
-                    (graph_version, cluster["row_id"]),
-                )
+                if cluster["stale"]:
+                    conn.execute(
+                        "UPDATE cmap.community SET graph_version = %s WHERE id = %s",
+                        (graph_version, cluster["row_id"]),
+                    )
             if cluster["function_id"] is not None:
                 function_groups.setdefault(cluster["function_id"], []).append(cluster)
         conn.commit()  # no row lock is held across the next model calls
@@ -4474,13 +4494,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 # Topics too may have been blanked while departments were written.
                 topic_ids = [c["row_id"] for c in clusters if c["summary"] is not None]
-                rows = conn.execute(
-                    f"SELECT {_ROW_COLUMNS} FROM cmap.community "
-                    "WHERE id = ANY(%s::uuid[]) AND report_md IS NOT NULL "
-                    "AND source_ids IS NOT NULL",
-                    (topic_ids,),
-                ).fetchall()
-                topics = {str(row[0]): _parse_row(row) for row in rows}
+                topics = _stored_topics(conn, topic_ids)
                 company_inputs = []
                 for topic_id in topic_ids:
                     topic = topics.get(topic_id)

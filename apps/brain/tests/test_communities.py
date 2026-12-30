@@ -2891,6 +2891,27 @@ def _return_topic(db: Any, row_id: str, replaced: dict[str, str]) -> None:
     db.commit()
 
 
+def test_a_topic_returned_during_the_wait_reaches_its_department_as_it_is_now(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#2718: the department was written from the text the check had just changed."""
+    _two_topic_map(db)
+    _fake(monkeypatch)
+    copies: list[str] = []
+
+    def wait(*_: Any) -> None:
+        row_id, replaced = _hold_topic(db)
+        _return_topic(db, row_id, replaced)
+        copies.extend(replaced.values())
+
+    monkeypatch.setattr(communities_mod, "_wait_for_held", wait)
+    run_communities()
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level = 1 AND %s::uuid = ANY(source_ids)",
+        (copies[0],),
+    ).fetchone()[0]
+
+
 def _build_holding_a_topic(
     monkeypatch: pytest.MonkeyPatch,
     db: Any,
