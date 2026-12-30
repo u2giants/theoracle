@@ -106,7 +106,7 @@ _COUNTS = {
 _HIDDEN_WHEN_READ = ("open_question", "recommendation", "insight", "gap")
 
 
-# Word for word the WHERE of the index in sql/183, or it reads the whole table.
+# Word for word the WHERE of the index in sql/188, or it reads the whole table.
 _NO_RECORD = "description_sources IS NULL AND description <> ''"
 
 
@@ -221,6 +221,7 @@ def finish(conn: Any, source_id: str, *, names_only: bool = False) -> str:
 
 def _write_again(conn: Any, most: int, act: bool) -> dict[str, int]:
     """Mark the most mentioned names without a record to be written again."""
+    conn.execute("SET LOCAL statement_timeout = '30s'")  # it sorts every such name
     ids = [
         row[0]
         for row in conn.execute(
@@ -229,6 +230,7 @@ def _write_again(conn: Any, most: int, act: bool) -> dict[str, int]:
             (min(most, MAX_NAMES),),
         ).fetchall()
     ]
+    conn.commit()
     marked = 0
     for start in range(0, len(ids) if act else 0, PER_RUN):
         conn.execute("SET LOCAL lock_timeout = '5s'")
