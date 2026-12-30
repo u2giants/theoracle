@@ -43,6 +43,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -150,6 +151,10 @@ ENTITY_CANDIDATE_POOL = 1000
 # Smaller scopes keep the per-row test so Postgres can read the scope first.
 LARGE_ENTITY_SCOPE = 30_000
 GRAPH_NODE_CAP = 60
+# #1920: the graph step reaches up to about 12,000 entities, and each stored vector
+# is a disk page. Their cached signatures choose this many for the exact score. On
+# 18 real questions the lowest of the 60 kept sat at place 188 in that order.
+GRAPH_EXACT_POOL = 600
 GRAPH_EDGE_CAP = 150
 CHUNKS_RESTRICTED = 20
 CHUNKS_UNRESTRICTED = 25
@@ -3044,6 +3049,32 @@ def _optional(
     return result
 
 
+def _nearest_by_signature(
+    conn: Any,
+    vector: list[float],
+    entity_ids: list[str],
+    weights: dict[str, float],
+) -> list[str]:
+    """The ``GRAPH_EXACT_POOL`` ids whose signatures put them nearest, weighted."""
+    signature = "".join("1" if value > 0 else "0" for value in vector)
+    apart = {
+        str(entity_id): float(bits)
+        for entity_id, bits in conn.execute(
+            "SELECT entity_id::text, bits <~> %s::bit(1024) FROM cmap.entity_signature "
+            "WHERE entity_id = ANY(%s::uuid[])",
+            (signature, entity_ids),
+        ).fetchall()
+    }
+
+    def _estimate(entity_id: str) -> float:
+        if entity_id not in apart:
+            return 0.0  # no embedding, so the exact score is 0 too
+        angle = math.pi * apart[entity_id] / len(signature)
+        return math.cos(angle) * weights.get(entity_id, 1.0)
+
+    return sorted(entity_ids, key=lambda i: (-_estimate(i), i))[:GRAPH_EXACT_POOL]
+
+
 def _graph_context(
     entities: list[dict[str, Any]],
     settings: Settings,
@@ -3092,8 +3123,12 @@ def _graph_context(
             next_frontier.append(candidate)
         frontier = next_frontier
     sims: dict[str, float] = {}
+    scored = seen
     if seen:
         with get_pool().connection() as conn:
+            if len(seen) > GRAPH_EXACT_POOL and entity_vector.signatures_ready(conn):
+                pool = _nearest_by_signature(conn, vector, sorted(seen), kind_score)
+                scored = set(pool) | set(ids)  # the seeds are always scored exactly
             sim_rows = conn.execute(
                 # #1920: the narrow copy reads one page per entity.
                 "SELECT entity_id::text, 1 - (embedding <=> %s::halfvec(1024)) "
@@ -3101,7 +3136,7 @@ def _graph_context(
                 if entity_vector.ready(conn)
                 else "SELECT id::text, 1 - (embedding <=> %s::vector) FROM cmap.entity "
                 "WHERE id = ANY(%s::uuid[])",
-                (vector_literal(vector), sorted(seen)),
+                (vector_literal(vector), sorted(scored)),
             ).fetchall()
         for entity_id, sim in sim_rows:
             # An entity without an embedding (a person linked by name) scores 0.
@@ -3110,7 +3145,7 @@ def _graph_context(
     def _score(entity_id: str) -> float:
         return sims.get(entity_id, 0.0) * kind_score.get(entity_id, 1.0)
 
-    ranked = sorted(seen, key=lambda entity_id: (-_score(entity_id), entity_id))[
+    ranked = sorted(scored, key=lambda entity_id: (-_score(entity_id), entity_id))[
         :GRAPH_NODE_CAP
     ]
     ranked_ids = set(ranked)
