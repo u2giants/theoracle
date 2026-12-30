@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 from brain import late_samples
 from brain.answer import lexical
@@ -67,6 +67,8 @@ def _still(metric_id: str, claim: tuple[str, str, str, float]) -> bool:
 
 def _sentence(number: Calculation, marker: str) -> str:
     """The only wording in which a stored number may be stated."""
+    if number.said:
+        return f"{number.said} {marker}."
     value = plain(float(number.inputs[0].value or 0))
     return f"{number.label} was {value} {number.unit} in {number.population} {marker}."
 
@@ -106,7 +108,14 @@ def stored_number_items(question: str) -> tuple[list[str], list[None]]:
 
 # ----------------------------------------------------------- late samples
 
-LATE_PATTERNS = 8
+LATE_PATTERNS = 4
+# How a main cause is called in the sentence that lists them.
+_CAUSE_WORDS = {
+    "factory": "the factory",
+    "files_sent": "our design files",
+    "licensor_approval": "the Licensor's approval",
+    "our_revision": "our own changes",
+}
 _SAMPLE = r"\bsampl(?:es?|ing)\b"
 _LATE = (
     r"\b(?:late(?:ness|r)?|delay\w*|behind|overdue|slow\w*|on time|(?:too|so) long|"
@@ -129,6 +138,13 @@ _LATE_MEANS = (
 )
 
 
+class _LateClaim(NamedTuple):
+    label: str
+    batches: int
+    scope: str
+    said: str
+
+
 def _late_level(conn: Any, employee_id: str | None) -> str:
     """What this reader may be told: "names", "totals" or nothing."""
     if late_samples.CHAT_AUDIENCE == "everyone":
@@ -142,8 +158,27 @@ def _late_level(conn: Any, employee_id: str | None) -> str:
     return "totals" if late_samples.CHAT_AUDIENCE == "totals" else ""
 
 
-def _late_claims(question: str, employee_id: str | None) -> list[tuple[str, int, str]]:
-    """What may be said to this reader: label, number of batches, and of what."""
+def _batches(n: int) -> str:
+    return "batch" if n == 1 else "batches"
+
+
+def _causes_sentence(late: dict[str, int], total: int) -> str:
+    """Every main cause with its count, most frequent first and "not known" last."""
+    known = sorted(
+        ((step, n) for step, n in late.items() if step in _CAUSE_WORDS),
+        key=lambda item: (-item[1], item[0]),
+    )
+    named = [f"{_CAUSE_WORDS[step]} in {n}" for step, n in known]
+    parts = []
+    if named:
+        parts.append("was " + " and ".join(filter(None, (", ".join(named[:-1]), named[-1]))))
+    if unknown := total - sum(n for _, n in known):
+        parts.append(f"is not known in {unknown}")
+    return f"Of the {total} late sample {_batches(total)}, the main cause {', and '.join(parts)}"
+
+
+def _late_claims(question: str, employee_id: str | None) -> list[_LateClaim]:
+    """What may be said to this reader, each a whole sentence built from the store."""
     with get_pool().connection() as conn:
         level = _late_level(conn, employee_id)
         if not level:
@@ -153,32 +188,44 @@ def _late_claims(question: str, employee_id: str | None) -> list[tuple[str, int,
     late = {s: n for s, n in causes.items() if s not in ("on_time", "waiting_for_order")}
     if not late:
         return []
-    claims = [("Number of late sample batches", sum(late.values()),
-               f"the past year, out of {sum(causes.values())} judged")]
-    for step, n in sorted(late.items(), key=lambda item: (-item[1], item[0])):
-        words = late_samples.STEP_WORDS.get(step)
-        cause = f"mainly late because of {words}" if words else "late for a cause not known"
-        claims.append((f"Number of sample batches {cause}", n, "the past year"))
+    total, judged = sum(late.values()), sum(causes.values())
+    claims = [
+        _LateClaim(
+            "Late sample batches", total, f"the past year, out of {judged} judged",
+            f"{total} of {judged} sample {_batches(judged)} judged in the past year "
+            f"{'was' if total == 1 else 'were'} late",
+        ),
+        _LateClaim(
+            "Main causes of late sample batches", total, "the past year",
+            _causes_sentence(late, total),
+        ),
+    ]
     if level == "totals":
         patterns = [p for p in patterns if p["by"] == "all"]
     asked = question.casefold()
-    patterns.sort(key=lambda p: p["name"].casefold() not in asked)
+    # What the question names comes first, then the kind it asks about ("which factory").
+    patterns.sort(key=lambda p: (
+        p["name"].casefold() not in asked, p["by"].replace("_", " ") not in asked
+    ))
     for p in patterns[:LATE_PATTERNS]:
         # A full stop or semicolon ("Co.") would end the sentence that is checked.
         name = re.sub(r"[.;]", "", p["name"])
-        whose = "" if p["by"] == "all" else f" for {name}"
+        whose = "" if p["by"] == "all" else f"For {name}, "
         advice = p["suggestion"].replace(p["name"], name).removesuffix(".")
-        scope = f"the past year, out of {p['batches']}, by a median of {p['days_over']:g} days"
-        claims.append((
-            f"Number of sample batches{whose} over the planned time for {p['step_words']}",
+        claims.append(_LateClaim(
+            f"Sample batches over the planned time for {p['step_words']}: {name}",
             p["over"],
-            scope + (f" (suggestion: {advice[0].lower()}{advice[1:]})" if advice else ""),
+            f"the past year, out of {p['batches']}",
+            f"{whose}{p['over']} of {p['batches']} sample batches took longer than planned for "
+            f"{p['step_words']}, by a median of {p['days_over']:g} "
+            f"{'day' if p['days_over'] == 1 else 'days'}"
+            + (f" (suggestion: {advice[0].lower()}{advice[1:]})" if advice else ""),
         ))
     return claims
 
 
 def late_sample_items(question: str, employee_id: str | None) -> tuple[list[str], list[None]]:
-    """One checked line per count, for a question about late samples only.
+    """One checked sentence per line, for a question about late samples only.
 
     Counts and names of factories, Licensors and product types; never a person,
     an item or words from a message.
@@ -186,16 +233,15 @@ def late_sample_items(question: str, employee_id: str | None) -> tuple[list[str]
     if not _ASKS_LATE_SAMPLES.search(question):
         return [], []
 
-    def still(claim: tuple[str, int, str]) -> bool:
+    def still(claim: _LateClaim) -> bool:
         return claim in _late_claims(question, employee_id)
 
     lines: list[str] = []
     for claim in _late_claims(question, employee_id):
-        label, batches, scope = claim
         number = Calculation(
-            "metric", "batches" if batches != 1 else "batch", scope,
-            [Input(f"late_samples:{label}", batches, ())],
-            label=label, inputs_current=partial(still, claim),
+            "metric", _batches(claim.batches), claim.scope,
+            [Input(f"late_samples:{claim.label}", claim.batches, ())],
+            label=claim.label, said=claim.said, inputs_current=partial(still, claim),
         )
         marker = register(number)
         lines.append(f"VERIFIED CALCULATION {marker}: {_sentence(number, marker)}")
