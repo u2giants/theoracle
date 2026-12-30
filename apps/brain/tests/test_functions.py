@@ -631,6 +631,13 @@ def test_hint_is_prior_not_override(
     )
     db.commit()
     source = _seed_source(db, "Mixed notes", department_hint="Licensing")
+    others = _seed_chunk(
+        db,
+        source,
+        "Ada: See below.\nBo: The truck is late.",
+        2,
+        locator={"turn": 3, "speaker": "Ada"},
+    )
     chunk_a = _seed_chunk(db, source, "The sample room reviews the physical sample.", 0)
     chunk_b = _seed_chunk(
         db,
@@ -644,6 +651,7 @@ def test_hint_is_prior_not_override(
         {
             "sample room reviews": {"functions": [{"key": "sampling", "weight": 0.9}]},
             "hands the file back": {"functions": []},
+            "truck is late": {"functions": []},
         },
     )
     handle_function_assign({})
@@ -657,6 +665,8 @@ def test_hint_is_prior_not_override(
     # The model found nothing here; the two priors supply the functions.
     assert row_b["sampling"] == (pytest.approx(0.5), "auto")
     assert row_b["licensing"] == (pytest.approx(0.5), "auto")
+    # Not all of this passage is Ada's, so her department says nothing about it.
+    assert set(_function_rows(db, "chunk_function", "chunk_id", others)) == {"licensing"}
     source_rows = _function_rows(db, "source_function", "source_id", source)
     assert set(source_rows) == {"licensing", "sampling"}
 
