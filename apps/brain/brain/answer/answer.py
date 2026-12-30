@@ -47,7 +47,7 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from contextlib import nullcontext
@@ -1331,6 +1331,13 @@ def _sources_beside(
     return out
 
 
+def _log_refusals(refusals: Iterable[tuple[str | None, str | None]], attempt: str = "") -> None:
+    """A line for each rewrite a guard refused: the verdict and the guard, never text."""
+    for verdict, guard in refusals:
+        if guard:
+            logger.info("rewrite refused: verdict=%s guard=%s%s", verdict, guard, attempt)
+
+
 def _check_and_rewrite(
     planned: list[tuple[int, str, list[str]]],
     rewrite_from: dict[int, list[str]],
@@ -1444,11 +1451,10 @@ def _check_and_rewrite(
         )
         rewrites.update(more)
         tokens += more_tokens
-        for index in failed:
-            if guard := refusal(
-                index, verdicts.get(index), rewrites.get(index), quotes_by_index[index]
-            ):
-                logger.info("rewrite refused: verdict=%s guard=%s", verdicts.get(index), guard)
+        _log_refusals(
+            (verdicts.get(i), refusal(i, verdicts.get(i), rewrites.get(i), quotes_by_index[i]))
+            for i in failed
+        )
         rechecks = [
             (index, rewrites[index], quotes_by_index[index])
             for index in failed
@@ -1489,11 +1495,13 @@ def _check_and_rewrite(
             rewrite=True,
         )
         tokens += more_tokens
-        for i, text in again.items():
-            if guard := refusal(i, verdicts.get(i), text, looks[i][0]):
-                logger.info(
-                    "rewrite refused: verdict=%s guard=%s attempt=2", verdicts.get(i), guard
-                )
+        _log_refusals(
+            (
+                (verdicts.get(i), refusal(i, verdicts.get(i), text, looks[i][0]))
+                for i, text in again.items()
+            ),
+            " attempt=2",
+        )
         whole = [
             (i, text, looks[i][0])
             for i, text in again.items()
