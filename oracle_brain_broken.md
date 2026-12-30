@@ -103,6 +103,12 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
+**13. It recognizes people by spelling, though it holds their exact address. Proven.**
+Most mail says exactly who somebody is: one address, one person. Oracle keeps that list: 4,564 people and mailboxes by address, with whom they write to. Only 9 of them lead to a person in the map. The step that decides whether two names are the same ([resolve.py](apps/brain/brain/resolve/resolve.py)) never looks at the list. It compares spelling, then asks an AI. It even stores addresses as one more spelling, without the "@". Five people checked by hand on December 30 stand in the map twice, and each time both entries hold the same address. A better matching model does not cure this: the exact answer is already there and is not used. *(Task 7: double names and misplaced first names, December 30, 2026)*
+
+**14. It decides once, at first sight, for the whole company, and does not look again. Proven.**
+The first decision about a spelling becomes the rule for every later message ([resolve.py](apps/brain/brain/resolve/resolve.py), rules 1 and 2). A bare first name went to the first person found with it, and then followed that person everywhere, also in a message that names someone else with that first name in full. The count of December 26 found 183 such first names with 98,949 mentions in the wrong place, and 101 things that stand in the map twice. What Oracle learns later changes nothing by itself: the count ([repair.py](apps/brain/brain/resolve/repair.py)) and the repair are started by hand, a few names at a time. So the map does not get more right as it reads more; an early mistake grows with it. *(Task 7, December 30, 2026)*
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
@@ -116,7 +122,7 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | About two thirds of the private-talk checks on December 29 (8,400 of 12,562) read text already marked private, to see whether a report still tells it | 9 |
 | 57% of the text in the message checks that could be rebuilt had been read before | 3 |
 | The search for contradictions never ends | 6 |
-| Double names, wrong first names, wrong joins | 1, 3 |
+| Double names, wrong first names, wrong joins | 1, 3, 13, 14 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
 | Which AI model matches names (Q215) | 1, 2: many of these names should not exist |
