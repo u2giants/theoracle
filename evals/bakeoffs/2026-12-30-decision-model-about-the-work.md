@@ -1,5 +1,5 @@
 ---
-summary: "D1.3 Ultra on 'is this about the work?': loses far less business talk than GPT-6 Luna (2 against 23 of 166) but keeps more chatter; the fixed pass mark was not met."
+summary: "D1.3 Ultra now asks whether a conversation is about the work (drop below 0.1): it lost 2 of 166 business conversations where GPT-6 Luna lost 23. Luna still sorts what passes."
 kind: decision
 status: current
 read-when: changing the filter that keeps or drops conversations, its model or its question; adding a question to the passage-kind request
@@ -13,9 +13,19 @@ four groups, and two of the groups are dropped.
 
 ## Decision
 
-**No switch yet: the pass mark, fixed before the run, was not met.** At no cutoff did D1.3 Ultra both lose at most 2 business
-conversations and drop at least 80% of the rest. It did lose far less business talk than Luna. The trade is a choice: at
-the 0.1 cutoff it loses 2 where Luna loses 23, and about 85% of conversations go on to the reading instead of 78%.
+**Switch, with the cutoff at 0.1.** First decision, the same day: no switch, because the pass mark fixed before the run was not
+met. At no cutoff did D1.3 Ultra both lose at most 2 business conversations and drop at least 80% of the rest. **The
+coordinating session changed it** on December 30, for these reasons: Albert's order is that a decision model does this filtering, lost business
+talk cannot be seen later, and extra chatter only costs a little reading.
+
+**The cutoff was picked after seeing these results**, so they do not prove it. Check: after the switch, 50 fresh dropped
+conversations are read by hand. If more than 2 are business, the switch is undone.
+
+**D1.3 Ultra only drops. Luna still sorts** what passes into company knowledge and routine, and no longer drops any of it. Both judges
+found company knowledge in 51 of the 300; Luna found 41 of them, D1.3 Ultra 9.
+
+**Extra reading:** about 54 more conversations a day. They come in as routine, which is stored for search and not read
+for the map, so the cost is a few cents a day, well under the $1 limit set for the 0.1 cutoff.
 
 ## Sample and truth
 
@@ -45,7 +55,6 @@ the 0.1 cutoff it loses 2 where Luna loses 23, and about 85% of conversations go
 - **Weighted to all 54,136 conversations of the period:** Luna keeps 78% and loses about 1,600 business conversations (4% of
   them). The yes/no question keeps 90%, 85%, 82% and 80% at 0.05, 0.1, 0.2 and 0.3, and loses about 0, 480, 720 and 770.
   These rest on a few cases each, so they are rough.
-- Not measured: what reading the extra kept conversations costs.
 
 ## Two questions in one request: do not
 

@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from brain.decisions import (
     is_decision_model,
     post_decision,
 )
+from brain.intake import work_look
 from brain.intake.clean import (
     _is_internal_human,
     portal_template_domain,
@@ -379,13 +381,8 @@ def _gate_decision_one(
     *,
     before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    body = "\n\n---\n\n".join(s for s in sliced if s.strip())
-    state = (
-        f"ORIGIN: {header.get('origin')} | MIX: {header.get('sender_mix')} | "
-        f"TITLE: {header.get('title') or ''}\n\n{body}"
-    )
     raw = post_decision(
-        state,
+        work_look.thread_text(header, sliced),
         _gate_decision_questions(),
         settings=settings,
         timeout=30.0,
@@ -577,6 +574,49 @@ def _load_gate_candidates(
     return out
 
 
+_Prepared = tuple[str, dict[str, Any], dict[str, Any], list[str], str]
+
+
+def _look_at_work(
+    prepared: list[_Prepared],
+    model: str,
+    settings: Settings,
+    work: dict[str, float],
+    parsed_by_cid: dict[str, dict[str, Any]],
+    options: dict[str, Any],
+) -> tuple[list[_Prepared], int, int]:
+    """Ask of each thread whether it is about the work; a clear no gets its verdict.
+
+    Returns the threads left for the seat, and how many failed or met the cap.
+    Those two stay ``pending``.
+    """
+    failed = capped = 0
+    with ThreadPoolExecutor(
+        thread_name_prefix="brain-job", max_workers=min(SYNC_GATE_WORKERS, len(prepared))
+    ) as pool:
+        futs = {
+            pool.submit(
+                copy_context().run,
+                partial(work_look.about_work, header, sliced, model, settings, **options),
+            ): (cid, header)
+            for cid, _cand, header, sliced, _prompt in prepared
+        }
+        for fut in as_completed(futs):
+            cid, header = futs[fut]
+            try:
+                work[cid] = said = fut.result()
+            except _GateBudgetExhausted:
+                capped += 1
+            except Exception as exc:  # noqa: BLE001 - leave pending on failure
+                failed += 1
+                logger.warning("intake_gate work question %s failed: %s", cid, exc)
+            else:
+                if work_look.dropped(said, header):
+                    parsed_by_cid[cid] = work_look.no_answer(said)
+    left = [item for item in prepared if item[0] in work and item[0] not in parsed_by_cid]
+    return left, failed, capped
+
+
 def gate_pending_threads(  # noqa: C901 - over the limit before the check existed
     conn: Any,
     settings: Settings,
@@ -592,6 +632,8 @@ def gate_pending_threads(  # noqa: C901 - over the limit before the check existe
 
     Batch failures get a synchronous chat retry. A failed Decisions request
     or synchronous chat call leaves the thread ``pending`` for a later run.
+    Before a chat seat, a decision model asks whether a thread is about the work
+    (``work_look``): a clear no is dropped, the seat only sorts the rest.
     With ``budget``, each attempt reserves its cost before dispatch. Threads
     that cannot be judged within the cap stay ``pending`` (#768).
     """
@@ -608,6 +650,9 @@ def gate_pending_threads(  # noqa: C901 - over the limit before the check existe
         prompt_hash = hashlib.sha256(questions_json.encode("utf-8")).hexdigest()
     else:
         prompt_hash = gate_prompt_hash()
+    look_model = None if use_decisions else work_look.looker(settings)
+    if look_model:
+        prompt_hash = work_look.question_hash(prompt_hash)
     candidates = _load_gate_candidates(
         conn,
         origin=origin,
@@ -672,6 +717,7 @@ def gate_pending_threads(  # noqa: C901 - over the limit before the check existe
     flex_options = {"reserve_flex": reserve} if budget is not None else {}
 
     parsed_by_cid: dict[str, dict[str, Any]] = {}
+    work: dict[str, float] = {}  # how likely each thread is about the work
     saved: set[str] = set()
     by_cid = {cid: (cand, header) for cid, cand, header, _s, _p in prepared}
 
@@ -682,7 +728,22 @@ def gate_pending_threads(  # noqa: C901 - over the limit before the check existe
                 continue
             saved.add(cid)
             cand, header = by_cid[cid]
-            _save_one(conn, cand, header, parsed, prompt_hash, effective_model, stats)
+            model = effective_model
+            if cid in work:
+                parsed = {**parsed, "about_work": round(work[cid], 5)}
+                if work_look.dropped(work[cid], header):
+                    model = look_model or model
+                elif parsed["category"].startswith("drop_"):
+                    parsed["category"] = "transactional_routine"
+            _save_one(conn, cand, header, parsed, prompt_hash, model, stats)
+
+    if look_model:
+        prepared, failed, capped = _look_at_work(
+            prepared, look_model, settings, work, parsed_by_cid, sync_options
+        )
+        stats["errors"] += failed
+        left_at_cap += capped
+        save_parsed()
 
     if use_decisions:
         with ThreadPoolExecutor(
@@ -939,6 +1000,8 @@ def _save_one(
         "sender_mix": header["sender_mix"],
         "portal_template_domain": header["portal_template_domain"],
     }
+    if "about_work" in parsed:
+        scores_payload["about_work"] = parsed["about_work"]
     try:
         _save_verdict(
             conn,
