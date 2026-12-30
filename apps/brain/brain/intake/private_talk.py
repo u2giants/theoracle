@@ -386,6 +386,7 @@ def _read_drop_state(
     conn: Any | None, cfg: Settings, asked: list[Question]
 ) -> tuple[dict[str, Marks], list[Question]] | None:
     """Read cached answers and stop before any new paid question at the limit."""
+    reader: Any
     with get_pool(cfg).connection() if conn is None else nullcontext(conn) as reader:
         answers = kept_answers(reader, asked)
         missing = [q for q in asked if q.sha not in answers]

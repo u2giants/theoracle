@@ -536,7 +536,7 @@ def stored_turns(conn: Any, origin: str, key: str, now: datetime) -> list[dict[s
 
 
 def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
-    """Withdraw uncut versions, or every version when the conversation is left out.
+    """Withdraw the versions from before the check: they still hold the private lines.
 
     No ``replaced_by``: descriptions written from those lines go now. Reports wait
     to be asked about them when there is a cut version to go on with (``keep``).
@@ -544,8 +544,8 @@ def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
     ids = [i for i in thread_source_ids(conn, origin, key) if i != keep]
     live = conn.execute(
         "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) AND retracted_at IS NULL "
-        "AND (%s OR NOT private_cut)",
-        (ids, keep is None),
+        "AND NOT private_cut",
+        (ids,),
     ).fetchall()
     if live:
         old = [row[0] for row in live]

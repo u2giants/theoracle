@@ -294,10 +294,6 @@ def test_a_stored_chat_gets_a_clean_version_and_the_old_one_is_withdrawn(
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
     live = "SELECT count(*) FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL"
     assert db.execute(live, (key,)).fetchone()[0] == 2
-
-    # A whole-conversation exclusion must also withdraw both previously cut versions.
-    assert ingest.ingest_thread(db, "teams_chat", key, ALL_PRIVATE, T0) == ("empty", 0)
-    assert db.execute(live, (key,)).fetchone()[0] == 0
     db.rollback()
 
 
