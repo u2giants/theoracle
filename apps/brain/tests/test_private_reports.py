@@ -817,7 +817,7 @@ def repeats(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
     """``_judged`` with a silent first question; the confirming ones it was asked."""
     asked_about: list[tuple[str, str, str]] = []
 
-    def confirmed(_cfg: Any, removed: str, line: str, _stored: bool, path: Any) -> bool:
+    def confirmed(_cfg: Any, removed: str, line: str, _stored: bool, path: Any, *_: Any) -> bool:
         asked_about.append((removed, line, path.name))
         return "fired" in removed or "lymphoma" in removed
 
@@ -903,3 +903,15 @@ def test_money_running_out_at_the_second_question_blanks_rather_than_cuts(
     body = [f"- {RETOLD} {uuid4()}"]
     with pytest.raises(private_reports.PrivateTalkError):
         private_reports._judged(get_settings(), [], body, [f"Kim: {PRIVATE} {uuid4()}"], False)
+
+
+def test_a_long_line_is_not_asked_about_again(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked_again = _confirming(monkeypatch, lambda: _told(False))
+    line = f"- {RETOLD} " + "carton " * private_reports.PLACE_WORDS + str(uuid4())
+    md = f"## Employees facing termination\n{line}"
+    gone = private_reports._judged(
+        get_settings(), [], [line], [f"Kim: {PRIVATE} {uuid4()}"], False, report_md=md
+    )
+    assert gone == [] and len(asked_again) == 1
