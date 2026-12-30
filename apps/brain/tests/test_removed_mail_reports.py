@@ -52,7 +52,11 @@ def judge(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
         prompt = messages[0]["content"]
         prompts.append(prompt)
-        if "\nREMAINING LINES:\n<<<" in prompt:
+        if "\nREPORT LINE:\n<<<" in prompt and "\nREMAINING LINES:\n<<<" not in prompt:
+            removed = prompt.split("\nDELETED LINES:\n<<<\n")[1].split("\n>>>")[0]
+            line = prompt.split("\nREPORT LINE:\n<<<\n")[1].split("\n>>>")[0]
+            reply = {"tells": any(f in removed and f in line for f in (ONLY, TOLD_TWICE))}
+        elif "\nREMAINING LINES:\n<<<" in prompt:
             line = prompt.split("\nREPORT LINE:\n<<<\n")[1].split("\n>>>")[0]
             rest = prompt.split("\nREMAINING LINES:\n<<<\n")[1].split("\n>>>")[0]
             facts = [f for f in (ONLY, TOLD_TWICE) if f in line]
@@ -224,13 +228,71 @@ def test_a_fact_another_cited_source_says_stays(
     assert ONLY in str(_shown(db, report))
 
 
-def test_a_summary_that_rests_on_it_blanks(db: Any, store: None, judge: list[str]) -> None:
+def _naming(monkeypatch: pytest.MonkeyPatch, quote: str, repeats: str) -> list[str]:
+    """A first answer that names the line holding ``repeats``; every later one says no."""
+    prompts: list[str] = []
+
+    def chat(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        reply: dict[str, Any] = {"said": False} if "REMAINING LINES:\n<<<" in prompt else {}
+        if "\nREPORT LINES:\n<<<" in prompt:
+            removed = prompt.split("\nDELETED LINES:\n<<<\n")[1].split("\n>>>")[0].split("\n")
+            shown = prompt.split("\nREPORT LINES:\n<<<\n")[1].split("\n>>>")[0].split("\n")
+            at = [int(line[1:].split("]")[0]) for line in shown if repeats in line]
+            number = [n for n, line in enumerate(removed, 1) if quote in line]
+            reply = {
+                "found": [
+                    {"line": a, "removed": number[0], "deleted": quote, "repeats": repeats}
+                    for a in at
+                    if number
+                ]
+            }
+        elif "REPORT LINE:\n<<<" in prompt and not reply:
+            reply = {"tells": False}
+        return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+
+    monkeypatch.setattr(private_reports, "stage_chat", chat)
+    return prompts
+
+
+def test_a_line_named_only_for_shared_words_stays(
+    db: Any, store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    line = "Photos need measuring proof."
+    prompts = _naming(monkeypatch, "You need pics?", "Photos need")
+    key = _conversation(db, STAYS, "You need pics?")
+    report = _report(db, STAYS, line)
+    _junk(db, key, "1")
+    _rebuild(db, key)
+    assert _run(db) == {"kept": 1}
+    assert line in str(_shown(db, report))
+    assert not any("REMAINING LINES:\n<<<" in p for p in prompts)
+
+
+def test_a_long_deleted_sentence_word_for_word_needs_no_second_look(
+    db: Any, store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _naming(monkeypatch, ONLY, ONLY)
+    key = _conversation(db, STAYS, ONLY)
+    report = _report(db, STAYS, ONLY)
+    _junk(db, key, "1")
+    _rebuild(db, key)
+    assert _run(db) == {"cut": 1}
+    assert ONLY not in str(_shown(db, report))
+
+
+def test_a_summary_that_rests_on_it_blanks(
+    db: Any, store: None, judge: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
     key = _conversation(db, STAYS, ONLY)
     report = _report(db, STAYS, head=ONLY)
     _junk(db, key, "1")
     _rebuild(db, key)
     assert _run(db) == {"blank": 1}
     assert _shown(db, report) is None and _waiting(db) == 0
+    assert f"{report} stays blank: title" in caplog.text
 
 
 def test_an_unanswered_check_blanks(

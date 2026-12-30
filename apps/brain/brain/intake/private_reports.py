@@ -60,6 +60,7 @@ KIND = "check_held_reports"
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "private_report.md"
 DELETED_PATH = PROMPT_PATH.with_name("removed_report.md")
 ELSEWHERE_PATH = PROMPT_PATH.with_name("removed_elsewhere.md")
+TELLS_PATH = PROMPT_PATH.with_name("confirm_deleted.md")
 CONFIRM_PATH = PROMPT_PATH.with_name("confirm_line.md")
 REPEAT_PATH = PROMPT_PATH.with_name("confirm_repeat.md")
 # Removed lines shown in one question; more than this takes further questions.
@@ -428,6 +429,12 @@ def _rests_on_deleted(
             if found is None:
                 return None
             named |= {(numbers[n], deleted.index(stretch[i])) for n, i in found}
+    # A sentence this long, word for word, needs no second look.
+    sure = [
+        line
+        for line in deleted
+        if count_units(one := _sentence(line)) >= EXACT_WORDS and len(one) >= EXACT_CHARS
+    ]
     gone: set[int] = set()
     for n in sorted({n for n, _ in named}):
         stated = [words for words in remaining if words and words in texts[n]]
@@ -439,6 +446,12 @@ def _rests_on_deleted(
         # can carry two of their facts and be named for one.
         for part in _stretches(deleted):
             if not any(at == n and deleted[i] in part for at, i in named):
+                continue
+            # The first question often names a line for a signature, a greeting or a
+            # shared word, and the next one presumes it was right (#1921).
+            if not _repeated(texts[n], sure) and not _confirmed(
+                cfg, "\n".join(part), texts[n], stored, TELLS_PATH
+            ):
                 continue
             kept = False
             for stretch in _stretches(list(others)):
@@ -498,6 +511,7 @@ def _judged(
     deleted: Sequence[str] = (),
     remaining: Mapping[str, list[str]] | None = None,
     whole: frozenset[str] = frozenset(),
+    why: list[str] | None = None,
 ) -> list[str] | None:
     """The lines to leave out so the report may come back; None when it may not.
 
@@ -518,7 +532,7 @@ def _judged(
     # A removed sentence word for word needs no model to say so.
     bad = {n for n, text in enumerate(texts) if _repeated(text, sure)}
     if any(n < len(heads) for n in bad):
-        return None
+        return _blank(why, "title")
     named = [
         (n, line, text, REPEAT_PATH)
         for n, text in enumerate(texts)
@@ -535,7 +549,7 @@ def _judged(
             answers = list(pool.map(lambda a: _asked(cfg, a[1], a[2], stored), asks))
             for (numbers, shown, stretch), found in zip(asks, answers, strict=True):
                 if found is None:
-                    return None
+                    return _blank(why, "unreadable")
                 named += [(numbers[n], stretch[r], shown[n], CONFIRM_PATH) for n, r in found]
             # Asked again, one line and one removed line: the first question often
             # names a line that only shares its business (#1921).
@@ -544,11 +558,11 @@ def _judged(
             )
             bad |= {one[0] for one, goes in zip(named, told, strict=True) if goes}
     if any(n < len(heads) for n in bad):
-        return None
+        return _blank(why, "title")
     # A removed sentence that runs over two of the lines left.
     left = [t for n, t in enumerate(texts) if n not in bad and t.strip()]
     if _repeated("\n".join(left), sure):
-        return None
+        return _blank(why, "joined")
     for first, second in pairwise(left):
         both = f"{first}\n{second}"
         for line in _named(both, short):
@@ -556,15 +570,22 @@ def _judged(
             if _named(first, [line]) or _named(second, [line]):
                 continue
             if _confirmed(cfg, line, both, stored, REPEAT_PATH):
-                return None
+                return _blank(why, "joined")
     if deleted:
         more = _rests_on_deleted(cfg, texts, list(deleted), remaining or {}, stored)
         if more is None:
-            return None
+            return _blank(why, "unreadable")
         bad |= more
         if any(n < len(heads) for n in bad):
-            return None
+            return _blank(why, "title")
     return [texts[n] for n in sorted(bad)]
+
+
+def _blank(why: list[str] | None, word: str) -> list[str] | None:
+    """Note in ``why`` the one word for why the report may not come back."""
+    if why is not None:
+        why.append(word)
+    return None
 
 
 def _stretches(lines: list[str]) -> list[list[str]]:
@@ -885,6 +906,7 @@ def _check(cfg: Settings, community_id: str) -> str:
             ).fetchone()
         return "gone" if moot else "waiting"
     closed: set[str] = set()
+    why: list[str] = []
     try:
         lines: dict[str, None] = {}
         deleted: dict[str, None] = {}
@@ -921,7 +943,15 @@ def _check(cfg: Settings, community_id: str) -> str:
         # No connection is held while the model answers: the job pool is shared.
         gone = (
             _judged(
-                cfg, heads, body, list(lines), stored, list(deleted), remaining, frozenset(whole)
+                cfg,
+                heads,
+                body,
+                list(lines),
+                stored,
+                list(deleted),
+                remaining,
+                frozenset(whole),
+                why,
             )
             if targets
             else None
@@ -931,6 +961,7 @@ def _check(cfg: Settings, community_id: str) -> str:
             raise
         # The type only: the message could quote a line.
         logger.warning("%s: a check failed: %s", KIND, type(exc).__name__)
+        why.append("error")
         gone = None
     with get_pool().connection() as conn:
         held = conn.execute(_HELD_SQL + " FOR UPDATE", (community_id,)).fetchone()
@@ -942,6 +973,8 @@ def _check(cfg: Settings, community_id: str) -> str:
         put_back = gone is not None and _put_back(conn, community_id, replaced, closed, gone)
         conn.execute("DELETE FROM cmap.held_report WHERE community_id = %s", (community_id,))
     if not put_back:
+        reason = why[0] if why else "nothing" if not targets else "source"
+        logger.info("%s: %s stays blank: %s", KIND, community_id, reason)
         return "blank"
     if gone:
         logger.info("%s: %d lines left out", KIND, len(gone))
