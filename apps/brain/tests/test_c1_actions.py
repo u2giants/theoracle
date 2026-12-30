@@ -80,19 +80,25 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     assert ans._exception_rollup_lines("Who approves samples?") == []
     lines = ans._exception_rollup_lines("Where do most exceptions happen?")
     claim = re.match(r"VERIFIED CALCULATION (\[calc:\w+\]): (.*)", lines[1])
-    assert claim and "Exceptions or overrides: 2 recorded in Licensing" in claim[2]
+    assert claim and "not confirmed: about 2 recorded in Licensing" in claim[2]
+    assert "not confirmed by a person" in lines[0] and "'about N'" in lines[0]
     assert "among 3 decisions" in claim[2]
     cid = calc.CALC_MARKER.findall(claim[2])[0]
     known = calc.registered()[cid]
     assert calc.check_computed_claim(claim[2], known, lambda ids: set(ids)) is None
     assert calc.check_computed_claim(claim[2], known, lambda ids: set()) is not None
+    # The same count stated as exact does not pass.
+    exact = claim[2].replace("not confirmed: about ", "not confirmed: ")
+    assert calc.check_computed_claim(exact, known, lambda ids: set(ids)) is not None
     assert lines[-1].endswith(
         "1. review exceptions in Licensing; 2. review exceptions in Sampling"
     )
     first = next(c for c in calc.registered().values() if c.kind == "first_action")
     first_line = next(line for line in lines if "Recommended first action" in line)
+    assert "evidenced count, not confirmed:" in first_line
     assert first_line == (
-        f"VERIFIED CALCULATION [calc:{first.id}]: Recommended first action by evidenced count: "
+        f"VERIFIED CALCULATION [calc:{first.id}]: Recommended first action by evidenced count, "
+        "not confirmed: "
         f"review exceptions in Licensing [calc:{first.id}]."
     )
     first_claim = first_line.split(": ", 1)[1]
@@ -111,7 +117,7 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     assert "< date_trunc('month', now())" in sql
     assert len(lines) == 2  # No first action for zero exceptions.
     claim = lines[1].split(": ", 1)[1]
-    assert "0 recorded in Licensing last month" in claim
+    assert "about 0 recorded in Licensing last month" in claim
     known = calc.registered()[calc.CALC_MARKER.findall(claim)[0]]
     assert calc.check_computed_claim(claim, known, lambda ids: ids) is None
     assert calc.check_computed_claim(claim, known, lambda ids: set()) is not None
@@ -119,12 +125,12 @@ def test_rollup_lines_only_for_exception_questions(monkeypatch) -> None:
     rows[:] = [("d6", "s6", "Licensing", "exception", True)]
     lines = ans._exception_rollup_lines("Licensing exceptions last month?")
     claim = lines[1].split(": ", 1)[1]
-    assert "1 with no decision date" in claim and "last month" not in claim
+    assert "about 1 with no decision date" in claim and "last month" not in claim
     known = calc.registered()[calc.CALC_MARKER.findall(claim)[0]]
     assert calc.check_computed_claim(claim, known, lambda ids: ids) is None
     assert lines[-1].endswith("1. date the undated exceptions")
     assert any(
-        "Recommended first next check: date the undated exceptions" in line
+        "Recommended first next check, not confirmed: date the undated exceptions" in line
         for line in lines
     )
     rows.clear()
