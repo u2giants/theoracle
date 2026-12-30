@@ -179,6 +179,11 @@ class Settings(BaseSettings):
     # frontier judge/describe HTTP calls, and concurrent 64-text embed batches.
     brain_resolve_judge_workers: int = Field(default=64, ge=1, le=64)
     brain_resolve_embed_workers: int = Field(default=8, ge=1, le=16)
+    # Q215: a decision model joins two names only when it is this sure of it.
+    brain_match_min_confidence: float = Field(default=0.9, ge=0.5, le=1.0)
+    # #3071: matching calls a Pacific day through Google's free channel, whose text
+    # people at Google may read. 0 = off. Google allows 10,000 a day.
+    brain_google_free_daily_calls: int = Field(default=0, ge=0, le=10_000)
     brain_resolve_wave_size: int = Field(default=192, ge=1, le=256)
     brain_web_base_url: str | None = None
     brain_import_dir: str = "/data/import"
@@ -304,6 +309,11 @@ def meta_api_key(settings: Settings) -> str | None:
 def meta_backup_api_key(settings: Settings) -> str | None:
     """The second Meta key from POP Admin, tried when Meta refuses the first (Q135)."""
     return _screen_key(settings, "meta-backup")[1]
+
+
+def google_free_api_key(settings: Settings) -> str | None:
+    """Key of the Google project without billing, from POP Admin only (#3071)."""
+    return _screen_key(settings, "google-free")[1]
 
 
 def nace_api_key(settings: Settings) -> str | None:

@@ -103,9 +103,10 @@ def drop_private(text: str, ask: Ask) -> tuple[str, float]:
         )
         marked: set[int] = set()
         for first, last in _stretches(reply):
-            if first < start or last >= end:
-                raise PrivateTalkError("private stretch outside the requested lines")
-            marked.update(range(first, last + 1))
+            if first < shown.start or last >= shown.stop:
+                raise PrivateTalkError("private stretch outside the lines shown")
+            # A stretch can run on into the context: another call judges those lines.
+            marked.update(range(max(first, start), min(last + 1, end)))
         return marked
 
     private: set[int] = set()
