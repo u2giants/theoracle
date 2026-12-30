@@ -32,11 +32,9 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
-from itertools import islice
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -1384,13 +1382,14 @@ def run_process_pass(
     error: ProcessPassError | None = None
     targets, together = targets[:limit], cfg.brain_process_pass_parallel
 
-    def answers() -> Iterator[tuple[str, SourceContext, dict[str, Any] | ProcessPassError]]:
-        remaining = iter(targets)
-        # Even if every outstanding call fails, never send past the cutoff.
-        while batch := list(islice(remaining, min(together, MAX_FAILURES_IN_A_ROW - in_a_row))):
-            yield from _read_documents(batch, prompt_hash, cfg)
-
-    for target, context, payload in answers():
+    # Always ``together`` at once: an outage then costs a few calls past the cutoff,
+    # while a smaller batch would make every run longer (#3050).
+    answers = (
+        answer
+        for start in range(0, len(targets), together)
+        for answer in _read_documents(targets[start : start + together], prompt_hash, cfg)
+    )
+    for target, context, payload in answers:
         if isinstance(payload, ProcessPassError):
             in_a_row, error = in_a_row + 1, payload
             if _refused_over_billing(payload):

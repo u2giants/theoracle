@@ -452,6 +452,103 @@ def _one_sentence(quotes: list[str]) -> bool:
     return len(texts) > 1 and all(text in max(texts, key=len) for text in texts)
 
 
+# Marks what the scan closed itself, so that it can open it again.
+CLOSED_BY_RULES = "no loop under the current rules; closed by the contradictions scan"
+_LOOP_QUESTION = "In what order do these steps actually happen: "
+_LOOP_SUMMARY = "PRECEDES cycle: "
+
+
+def _still_a_loop(links: list[dict[str, Any] | None], quotes: list[str]) -> bool:
+    """Whether the stored links of a loop still make one under the current rules."""
+    kept = [link for link in links if link is not None]
+    return (
+        len(kept) == len(links)
+        and 0 < len(links) <= MAX_CYCLE_STEPS
+        and all(NOT_A_STEP.isdisjoint((k.get("from_type"), k.get("to_type"))) for k in kept)
+        and len({k["from_entity"] for k in kept}) == len(kept)
+        and {k["from_entity"] for k in kept} == {k["to_entity"] for k in kept}
+        and not _one_sentence(quotes)
+    )
+
+
+def _loop_names(summary: str) -> str:
+    """The names of a stored loop as its question lists them."""
+    names = summary.removeprefix(_LOOP_SUMMARY).split(" (relation ids:")[0]
+    return names.rsplit(" -> ", 1)[0].strip().lower()
+
+
+def _rejudge_loops(conn: Any, steps: list[dict[str, Any]]) -> dict[str, int]:
+    """Judge every stored loop again, so a changed rule or link reaches it (#2857).
+
+    A loop that is none any more is marked explained, never deleted, and opens
+    again if it becomes one. A question closes when no open loop has its names.
+    What a person resolved, was asked, answered or dismissed stays as it is. A
+    question that only has a person goes too: the machine picked that person.
+    """
+    by_id = {rel["id"]: rel for rel in steps}
+    loops = [
+        (loop_id, summary, status, re.findall(r"[0-9a-f]{8}-[0-9a-f-]{27}", summary))
+        for loop_id, summary, status in conn.execute(
+            "SELECT id::text, summary, status FROM cmap.contradiction "
+            "WHERE kind = %s AND (status IN ('open', 'resolved') OR resolution = %s)",
+            (KIND_CYCLE, CLOSED_BY_RULES),
+        ).fetchall()
+    ]
+    quotes = dict(
+        conn.execute(
+            "SELECT id::text, quote FROM cmap.relation WHERE id = ANY(%s::uuid[])",
+            (sorted({edge for *_, edges in loops for edge in edges}),),
+        ).fetchall()
+    )
+    questions = conn.execute(
+        "SELECT id::text, lower(btrim(substr(question, %s), ' ?')), state "
+        "FROM cmap.open_question WHERE starts_with(question, %s)",
+        (len(_LOOP_QUESTION) + 1, _LOOP_QUESTION),
+    ).fetchall()
+    by_a_person = {names for _, names, state in questions if state == "answered"} | {
+        _loop_names(summary) for _, summary, status, _ in loops if status == "resolved"
+    }
+    close, reopen, standing = [], [], set()
+    for loop_id, summary, status, edges in loops:
+        names = _loop_names(summary)
+        if status == "resolved" or names in by_a_person:
+            continue
+        if _still_a_loop([by_id.get(e) for e in edges], [str(quotes.get(e, "")) for e in edges]):
+            standing.add(names)
+            if status != "open":
+                reopen.append(loop_id)
+        elif status == "open":
+            close.append(loop_id)
+    conn.execute(
+        "UPDATE cmap.contradiction SET status = 'explained', resolution = %s "
+        "WHERE id = ANY(%s::uuid[]) AND status = 'open'",
+        (CLOSED_BY_RULES, close),
+    )
+    conn.execute(
+        "UPDATE cmap.contradiction SET status = 'open', resolution = NULL "
+        "WHERE id = ANY(%s::uuid[]) AND resolution = %s",
+        (reopen, CLOSED_BY_RULES),
+    )
+    mark = f" [{CLOSED_BY_RULES}]"
+    without_loop = [q for q, names, _ in questions if names not in standing | by_a_person]
+    closed = conn.execute(
+        "UPDATE cmap.open_question SET state = 'dismissed', why = why || %s "
+        "WHERE id = ANY(%s::uuid[]) AND state = 'open'",
+        (mark, without_loop),
+    ).rowcount
+    conn.execute(
+        "UPDATE cmap.open_question SET state = 'open', why = left(why, %s) "
+        "WHERE id = ANY(%s::uuid[]) AND state = 'dismissed' AND right(why, %s) = %s",
+        (-len(mark), [q for q, names, _ in questions if names in standing], len(mark), mark),
+    )
+    conn.commit()
+    return {
+        "loops_closed": len(close),
+        "loops_reopened": len(reopen),
+        "loop_questions_closed": int(closed),
+    }
+
+
 def _cycle_record(
     cycle: dict[str, Any], names: dict[str, str]
 ) -> tuple[str, str, str, str]:
@@ -462,7 +559,7 @@ def _cycle_record(
     label = " -> ".join(
         names.get(entity_id, entity_id[:8]) for entity_id in entities + [entities[0]]
     )
-    summary = f"PRECEDES cycle: {label} (relation ids: {', '.join(sorted(edge_ids))})"
+    summary = f"{_LOOP_SUMMARY}{label} (relation ids: {', '.join(sorted(edge_ids))})"
     names_label = " -> ".join(
         names.get(entity_id, entity_id[:8]) for entity_id in entities
     )
@@ -795,7 +892,7 @@ def run_contradictions(
             )
             if len(entity_ids) >= 2 and _write_gap(
                 conn,
-                f"In what order do these steps actually happen: {names_label}?",
+                f"{_LOOP_QUESTION}{names_label}?",
                 summary,
                 entity_ids,
                 source_ids,
@@ -803,6 +900,8 @@ def run_contradictions(
                 stats["gaps"] += 1
             conn.commit()
             stats["cycles"] += 1
+        if source_id is None:
+            stats |= _rejudge_loops(conn, steps)
     logger.info("contradictions %s", stats)
     return stats
 
