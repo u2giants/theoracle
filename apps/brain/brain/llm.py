@@ -1218,6 +1218,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
         return fb
 
     fallback_target: tuple[str, str, str] | None = None
+    meta_billing_blocked = False
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
         account = _account(base_url, api_key, settings)
@@ -1253,6 +1254,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
             break
         if credit_calls_blocked(account):
             if not is_last:
+                meta_billing_blocked |= base_url == META_BASE_URL
                 continue
             if (fb := _resolve_second_best()) is not None:
                 fallback_target = (fb, "billing refusal", provider_name(base_url))
@@ -1340,6 +1342,8 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 send, label=label, model=model, base_url=base_url
             )
         except (httpx.HTTPError, error_cls) as exc:
+            if base_url == META_BASE_URL and is_billing_refusal(exc):
+                meta_billing_blocked = True
             if same_provider_next and (is_billing_refusal(exc) or is_account_or_route_error(exc)):
                 # Only this key is refused: the provider's other key goes next.
                 trip_credit_breaker(account, model)
@@ -1376,6 +1380,12 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                             getattr(exc, "provider", None) or provider_name(base_url),
                         )
                         break
+                    if meta_billing_blocked and muse_stand_in and getattr(exc, "http_status", None) == 404:
+                        # No eligible host. Preserve the billing wait while Meta is unavailable.
+                        wait = error_cls(f"{label}: Meta refused billing and OpenRouter has no eligible host")
+                        wait.http_status = 402  # type: ignore[attr-defined]
+                        wait.non_retryable = False  # type: ignore[attr-defined]
+                        raise wait from exc
                 raise
             if getattr(exc, "empty_reply", False) and last_for_rate_limits:
                 # Both replies were empty: another model may read it (#2324).

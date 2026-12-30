@@ -252,8 +252,7 @@ MUSE_DAILY_STOP = "openrouter muse daily stop"
 def stopped_stages(provider: str, settings: Any) -> list[str]:
     """Stages with no model left to call while ``provider`` refuses over billing.
 
-    A stage that a safety block already moved to this provider has used its one
-    backup, so it stops even though its own seat is elsewhere (#1922).
+    A moved stage can still use its POP Admin backup if a route is unguarded.
     """
     from brain import llm, seats  # noqa: PLC0415
 
@@ -263,6 +262,11 @@ def stopped_stages(provider: str, settings: Any) -> list[str]:
             if key and (name := llm.provider_name(url)) != provider and url not in llm._credit_out_until
             and not (provider == MUSE_DAILY_STOP and name == "openrouter" and "muse-" in model.lower())
         ]
+
+    def usable_backup(stage: str, model: str | None) -> bool:
+        if not model:
+            return False
+        return any(active_guard(stage, route, model) is None for route in open_routes(model))
 
     stopped = []
     for stage in seats.STAGES:
@@ -279,10 +283,13 @@ def stopped_stages(provider: str, settings: Any) -> list[str]:
             guard["fallback_model"] if guard and guard["stage"] != "*"
             else seats.stage_fallback_model(settings, stage, primary_model=model)
         )
-        if backup and not open_routes(backup) and guard and guard["stage"] != "*":
+        if usable_backup(stage, backup):
+            continue
+        if backup and guard and guard["stage"] != "*":
             backup = seats.backup_for_moved_stage(settings, stage, model, backup)
-        if not backup or not open_routes(backup):
-            stopped.append(stage)
+            if usable_backup(stage, backup):
+                continue
+        stopped.append(stage)
     return stopped
 
 
