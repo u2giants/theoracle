@@ -197,6 +197,33 @@ def _under(text: str, number: str, draft: re.Match[str]) -> str:
     return draft[1] + lead + number + draft[0][draft.end(2) :] + bare[len(lead) :]
 
 
+def _mend_bold(
+    slices: list[tuple[str, str]], shown: dict[int, str], handed: dict[int, str]
+) -> None:
+    """Bold that lost one end with its sentence gets it back on what is left."""
+    worded = dict(shown)
+
+    def marked(index: int) -> bool:
+        """Whether the sentence still has its draft's end of the bold."""
+        stars = worded.get(index, "").count("**")
+        return stars > 0 and stars % 2 == slices[index][0].count("**") % 2
+
+    for first, last in _split_bold(slices):
+        left = [
+            i
+            for i in range(first, last + 1)
+            if i in shown and not _STRAY_STOP.fullmatch(slices[i][0])
+        ]
+        opens, closes = marked(first), marked(last)
+        if not left or opens == closes:
+            continue
+        if opens:
+            shown[left[-1]] = shown[left[-1]].rstrip() + "**"
+        elif "**" not in handed.get(left[0], ""):
+            lead = _BEFORE_BOLD.match(shown[left[0]])[0]  # type: ignore[index]
+            shown[left[0]] = lead + "**" + shown[left[0]][len(lead) :]
+
+
 def assemble(
     slices: list[tuple[str, str]],
     shown: dict[int, str],
@@ -233,28 +260,7 @@ def assemble(
         if shown[taker].count("**") % 2 == 0:
             opening = _DRESSING.sub("", opening)
         handed[taker] = opening
-    # Bold that lost one end with its sentence gets it back on what is left.
-    worded = dict(shown)
-
-    def marked(index: int) -> bool:
-        """Whether the sentence still has its draft's end of the bold."""
-        stars = worded.get(index, "").count("**")
-        return stars > 0 and stars % 2 == slices[index][0].count("**") % 2
-
-    for first, last in _split_bold(slices):
-        left = [
-            i
-            for i in range(first, last + 1)
-            if i in shown and not _STRAY_STOP.fullmatch(slices[i][0])
-        ]
-        opens, closes = marked(first), marked(last)
-        if not left or opens == closes:
-            continue
-        if opens:
-            shown[left[-1]] = shown[left[-1]].rstrip() + "**"
-        elif "**" not in handed.get(left[0], ""):
-            lead = _BEFORE_BOLD.match(shown[left[0]])[0]  # type: ignore[index]
-            shown[left[0]] = lead + "**" + shown[left[0]][len(lead) :]
+    _mend_bold(slices, shown, handed)
     pieces: list[str] = []
     cut = False  # the sentence before this one was left out
     pending_head = ""
