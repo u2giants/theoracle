@@ -296,20 +296,19 @@ def check_picture(image_bytes: bytes) -> None:
             pending.add(
                 pool.submit(_local_text, png, layout, stop=stop, active=active, lock=lock)
             )
+        # A later credential requires withholding the file even if a tile failed.
+        first_error: PictureScreenError | None = None
         while pending:
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
-            first_error: BaseException | None = None
             for fut in done:
                 try:
                     text = fut.result()
-                except BaseException as exc:
+                except PictureScreenError as exc:
                     if first_error is None:
                         first_error = exc
                     continue
                 if _shows_credential(text):
                     raise PictureSecretError("the picture shows a credential")
-            if first_error is not None:
-                raise first_error
             while len(pending) < _WORKERS and not exhausted:
                 job = _next_job(jobs)
                 if job is None:
@@ -321,6 +320,8 @@ def check_picture(image_bytes: bytes) -> None:
                         _local_text, png, layout, stop=stop, active=active, lock=lock
                     )
                 )
+        if first_error is not None:
+            raise first_error
     finally:
         stop.set()
         _close_iter(jobs)

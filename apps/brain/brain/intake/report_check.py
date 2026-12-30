@@ -116,7 +116,9 @@ STANDIN_RULE = "standin"  # in cmap.private_check: a recorded decision that pass
 def _passage_key(texts: list[str]) -> str:
     """One passage by the rules' wording and its own lines, whatever stands beside it."""
     asked = private_talk.questions(_turns(texts), ORIGIN)
-    words = "".join(q.sha for q in asked) + json.dumps(_PAY_OR_BILL, sort_keys=True)
+    screens = (private_papers.SSN, private_papers.PAY_CUE, _AMOUNT)
+    pay_rules = (private_papers.QUESTION, _PAY_OR_BILL, [(p.pattern, p.flags) for p in screens])
+    words = "".join(q.sha for q in asked) + json.dumps(pay_rules, sort_keys=True)
     return hashlib.sha256(words.encode("utf-8")).hexdigest()
 
 
@@ -205,17 +207,24 @@ def split_report(report_md: str) -> tuple[list[str], list[str]]:
 
 def without(report_md: str, findings: Any, gone: list[str]) -> tuple[str, list[Any]]:
     """A report with the ``gone`` lines taken out, and the findings they state."""
-    kept = [
-        f
-        for f in findings or []
-        if not (f.get("text") and any(str(f["text"]) in line for line in gone))
-    ]
-    return "\n".join(line for line in report_md.split("\n") if line not in gone), kept
+    lines = report_md.split("\n")
+    # Keep a boundary at each cut so adjacent lines cannot recreate a finding.
+    remaining = "\n".join("\0" if line in gone else line for line in lines)
+    kept = []
+    for finding in findings or []:
+        text = str(finding.get("text") or "")
+        if "\n" in text:
+            if text in report_md and text not in remaining:
+                continue
+        elif text and any(text in line for line in gone):
+            continue
+        kept.append(finding)
+    return "\n".join(line for line in lines if line not in gone), kept
 
 
 def asked_in(line: str) -> str:
     """The open question a report line shows."""
-    return line.removeprefix("- ")
+    return line.removeprefix("- ").strip()
 
 
 def dismiss_questions(conn: Any, gone: list[str]) -> None:
