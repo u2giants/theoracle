@@ -41,7 +41,7 @@ from brain import ai_cost
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings
 from brain.db import get_pool, insert_job
-from brain.intake import private_talk
+from brain.intake import first_look, private_talk
 from brain.intake.private_talk import (
     MONTHLY_USD,
     SEAT,
@@ -774,12 +774,16 @@ def names(
     return sorted(found), usd
 
 
+def _sha(parts: list[str]) -> str:
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
 def _cached(parts: list[str], stored: bool, ask: Callable[[], tuple[Any, float]]) -> Any:
     """``ask``'s answer, kept under a hash of the question, within the money limits.
 
     Raises when no money is left.
     """
-    sha = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+    sha = _sha(parts)
     with get_pool().connection() as conn:
         kept = conn.execute(
             "SELECT marks->'found' FROM cmap.private_check "
@@ -803,13 +807,25 @@ def _cached(parts: list[str], stored: bool, ask: Callable[[], tuple[Any, float]]
 def _asked(
     cfg: Settings, report: list[str], lines: list[str], stored: bool, path: Path = PROMPT_PATH
 ) -> list[tuple[int, int]] | None:
-    """``names``, within the money limits."""
+    """``names``, within the money limits; a decision model looks first at private lines."""
+    # "pairs" is the shape of the answer: one saved as line numbers alone is
+    # not read, and code from before this reads none saved since.
+    parts = ["pairs", path.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)]
+    if path != PROMPT_PATH:  # the look was not tested on the deleted-mail question
+        return _cached(parts, stored, lambda: names(cfg, report, lines, path))
+    none: list[tuple[int, int]] | None = []
     return _cached(
-        # "pairs" is the shape of the answer: one saved as line numbers alone is
-        # not read, and code from before this reads none saved since.
-        ["pairs", path.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)],
+        parts,
         stored,
-        lambda: names(cfg, report, lines, path),
+        lambda: first_look.read(
+            cfg,
+            first_look.REPORT,
+            first_look.report_text(lines, report),
+            first_look.ABOUT_REPORT,
+            _sha(parts),
+            none,
+            lambda: names(cfg, report, lines, path),
+        ),
     )
 
 

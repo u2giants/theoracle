@@ -7,7 +7,7 @@ nothing else left gives no source, and neither does one that as a whole is about
 somebody's private matter: one more question decides that, for each email or Teams
 conversation that had a private line. Every answer is kept by the hash of its
 question, so nothing is paid twice and an unchanged conversation keeps its
-version. The rule was tested on real mail: evals/bakeoffs/2026-12-25-private-messages.md.
+version. A decision model looks at a conversation's lines first (``first_look``). The rule was tested on real mail: evals/bakeoffs/2026-12-25-private-messages.md.
 
 Job ``check_private_messages`` asks about the stored conversations, newest first.
 It fills the kept answers and changes no source. Nothing queues it by itself, nor
@@ -35,6 +35,7 @@ from psycopg.types.json import Json
 from brain import ai_cost
 from brain.config import Settings, get_settings
 from brain.db import get_pool, insert_job
+from brain.intake import first_look
 from brain.llm import is_billing_refusal, message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -106,6 +107,7 @@ class Question(NamedTuple):
     prompt: str
     first: int
     last: int
+    shown: str = ""  # a conversation's lines, for the first look; empty: none was tested
 
 
 class Cut(NamedTuple):
@@ -160,7 +162,7 @@ def questions(
             .replace("{{lines}}", data)
         )
         sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        out.append(Question(sha, prompt, first, end - 1))
+        out.append(Question(sha, prompt, first, end - 1, data if origin in ORIGINS else ""))
     return out
 
 
@@ -263,6 +265,23 @@ def _marks(reply: str, question: Question) -> Marks:
 def _ask(
     cfg: Settings, question: Question, read: Callable[[str, Question], Marks] | None = None
 ) -> tuple[Marks, float]:
+    if not question.shown:
+        return _ask_seat(cfg, question, read or _marks)
+    nothing: Marks = {}
+    return first_look.read(
+        cfg,
+        first_look.MESSAGE,
+        question.shown,
+        first_look.about_lines(question.first, question.last),
+        question.sha,
+        nothing,
+        lambda: _ask_seat(cfg, question, read or _marks),
+    )
+
+
+def _ask_seat(
+    cfg: Settings, question: Question, read: Callable[[str, Question], Marks]
+) -> tuple[Marks, float]:
     usd = 0.0
     for max_tokens in (6000, 12000):
         # No ``parse``: its error would quote the reply.
@@ -281,7 +300,7 @@ def _ask(
         cost = ai_cost.reply_cost(body, str(body.get("model") or stage_model(cfg, SEAT) or ""))
         usd += EST_USD if cost is None else cost
         try:
-            return (read or _marks)(message_content(body), question), usd
+            return read(message_content(body), question), usd
         except UnusableReplyError:
             continue
     raise UnusableReplyError("the private-talk check gave no usable reply twice")
