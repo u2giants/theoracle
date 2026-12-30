@@ -885,13 +885,18 @@ def log_openrouter_call(
 CREDIT_BREAKER_SECONDS = 300.0
 _credit_out_until: dict[str, float] = {}
 _credit_probing: set[str] = set()
+_not_billing: set[str] = set()  # tripped by a refused key or route, not by money
 _credit_out_model: dict[str, str] = {}  # what the idle probe asks for
 _credit_lock = threading.Lock()
 
 
-def trip_credit_breaker(base_url: str, model: str | None = None) -> None:
-    """Mark ``base_url`` out of credit for ``CREDIT_BREAKER_SECONDS``."""
+def trip_credit_breaker(base_url: str, model: str | None = None, *, billing: bool = True) -> None:
+    """Mark ``base_url`` out of credit for ``CREDIT_BREAKER_SECONDS``.
+
+    ``billing`` is False when it refused the key or the route instead.
+    """
     with _credit_lock:
+        (_not_billing.discard if billing else _not_billing.add)(base_url)
         first = _credit_out_until.get(base_url, 0.0) <= time.monotonic()
         _credit_probing.discard(base_url)
         if model:
@@ -1254,7 +1259,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
             break
         if credit_calls_blocked(account):
             if not is_last:
-                meta_billing_blocked |= base_url == META_BASE_URL
+                meta_billing_blocked |= base_url == META_BASE_URL and account not in _not_billing
                 continue
             if (fb := _resolve_second_best()) is not None:
                 fallback_target = (fb, "billing refusal", provider_name(base_url))
@@ -1346,10 +1351,18 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 meta_billing_blocked = True
             if same_provider_next and (is_billing_refusal(exc) or is_account_or_route_error(exc)):
                 # Only this key is refused: the provider's other key goes next.
-                trip_credit_breaker(account, model)
+                trip_credit_breaker(account, model, billing=is_billing_refusal(exc))
                 logger.warning("%s: %s refuses the first key; trying its second", label, provider_name(base_url))
                 continue
             if not is_billing_refusal(exc):
+                # Q135: after both Meta keys fail, try the configured same-model route.
+                if (
+                    base_url == META_BASE_URL and account != base_url
+                    and not is_last and chain[index + 1][0] == OPENROUTER_BASE_URL
+                    and is_account_or_route_error(exc)
+                ):
+                    trip_credit_breaker(account, model, billing=False)
+                    continue
                 _credit_probe_answered(account)
             if last_for_rate_limits and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly

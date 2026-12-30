@@ -559,6 +559,15 @@ def test_moved_stage_waits_when_meta_refuses_and_no_private_host_exists(monkeypa
         assert not llm.is_non_retryable_exception(refused.value)
     assert sent == [llm.META_BASE_URL, llm.OPENROUTER_BASE_URL, llm.OPENROUTER_BASE_URL]
 
+    # A refused key is no money problem: the error shows instead of waiting for ever.
+    llm.trip_credit_breaker(llm.META_BASE_URL, billing=False)
+    with pytest.raises(RuntimeError) as shown:
+        llm.post_chat_with_rescue(
+            {"model": LUNA, "messages": []}, settings=_settings(openrouter_api_key="router-key"),
+            timeout=1, error_cls=RuntimeError, label="t", stage="resolve",
+        )
+    assert not llm.is_billing_refusal(shown.value)
+
 
 def test_billing_alert_excludes_guarded_backup_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     from brain import seats
