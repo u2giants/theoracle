@@ -66,7 +66,7 @@ from psycopg.errors import QueryCanceled
 from psycopg_pool import PoolTimeout
 
 from brain import entity_vector, passage_index
-from brain.answer import calc, lexical, tidy
+from brain.answer import calc, check_backup, lexical, tidy
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.answer.numbers import (
@@ -623,8 +623,13 @@ _EMPTY_REPLIES: contextvars.ContextVar[list[str] | None] = contextvars.ContextVa
 )
 
 
-def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, int]:
-    """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure."""
+def _flat_ask(
+    prompt: str, settings: Settings, field: str, *, stop_on_failure: bool = False
+) -> tuple[str | None, int]:
+    """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure.
+
+    ``stop_on_failure`` gives up at the first failed call, for a caller with a backup.
+    """
     total = 0
     empty = _EMPTY_REPLIES.get()
     for _attempt in range(SUPPORT_ATTEMPTS):
@@ -634,6 +639,8 @@ def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, 
             body = _post_flat([{"role": "user", "content": prompt}], settings)
         except (AnswerError, httpx.HTTPError) as exc:
             logger.warning("flat support call failed: %s", exc)
+            if stop_on_failure:
+                break
             continue
         tokens = (body.get("usage") or {}).get("total_tokens")
         if isinstance(tokens, int):
@@ -878,11 +885,24 @@ def _support_verdict(
     prompt = _render_support(
         SUPPORT_CHECK_PROMPT_PATH.read_text(encoding="utf-8"), sentence, quotes
     )
+    used = 0
+    if _ALLOW_MODEL_FALLBACK.get() and check_backup.available(settings):
+        # Q168: the flat model first, then the decision model, then the usual backup.
+        token = _ALLOW_MODEL_FALLBACK.set(False)
+        try:
+            raw, used = _flat_ask(prompt, settings, "support", stop_on_failure=True)
+        finally:
+            _ALLOW_MODEL_FALLBACK.reset(token)
+        verdict = (raw or "").strip().casefold()
+        if verdict in SUPPORT_VERDICTS:
+            return verdict, used
+        backup, tokens = check_backup.ask(sentence, quotes, settings, time_left=_time_left())
+        used += tokens
+        if backup:
+            return backup, used
     raw, tokens = _flat_ask(prompt, settings, "support")
     verdict = (raw or "").strip().casefold()
-    if verdict in SUPPORT_VERDICTS:
-        return verdict, tokens
-    return None, tokens
+    return (verdict if verdict in SUPPORT_VERDICTS else None), used + tokens
 
 
 def _rewrite_sentence(
@@ -905,7 +925,7 @@ _HEADING_NUMBER = (
 )
 _BLOCK_PREFIX = re.compile(rf"{_HEADING_NUMBER}|{_LIST_MARKER}", re.MULTILINE)
 # The break before a table row; _rejoined takes it back under a header's divider line.
-_ROW_BREAK = r"\r?\n(?=[ \t]*\|)(?![ \t]*\|[ \t]*:?-)"
+_ROW_BREAK = rf"\r?\n(?=[ \t]*\|)(?!{tidy.TABLE_DIVIDER}\r?$)"
 _MARKDOWN_BOUNDARY = re.compile(
     rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_HEADING_NUMBER}|{_LIST_MARKER})|{_ROW_BREAK})",
     re.MULTILINE,
@@ -913,7 +933,7 @@ _MARKDOWN_BOUNDARY = re.compile(
 # "| 10." at the start of a table cell is its number, not a sentence.
 _CELL_NUMBER = re.compile(r"\|[ \t]*(?:\*\*)?\d{1,3}\.$")
 # A table's divider line: the header above it stays with the first row under it.
-_DIVIDER_END = re.compile(r"(?:^|\n)(?=[^\n]*\|)[ \t]*\|?[ \t]*:?-+[-:| \t]*$")
+_DIVIDER_END = re.compile(rf"(?:^|\n){tidy.TABLE_DIVIDER}$")
 
 
 def _has_factual_content(text: str) -> bool:
