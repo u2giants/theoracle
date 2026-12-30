@@ -258,7 +258,7 @@ def test_the_report_names_the_cause(db: Any, day: dict[str, Any]) -> None:
     """A pile of old files, as on 2026-12-25: many more questions, each dearer."""
     now = datetime(2026, 12, 25, 6, 0, tzinfo=NEW_YORK)
     for days, stage, calls, usd in (
-        (0, "flat", 100_000, 100.0), (0, "resolve", 20_000, 8.0),
+        (0, "flat", 100_000, 100.0), (0, "resolve_match", 20_000, 8.0),
         *((back, "flat", 8_000, 5.0) for back in (1, 2, 3)),
         *((back, "resolve", 60_000, 25.0) for back in (1, 2, 3)),
     ):
@@ -291,6 +291,7 @@ def test_the_report_names_the_cause(db: Any, day: dict[str, Any]) -> None:
         "The main reason is reading files and messages. Your daily limit is $75."
     )
     assert "Reading files and messages: $100, usually $5.00; 12 times as many questions" in text
+    assert "Matching and describing names: $8.00" in text and "other work" not in text.lower()
     assert "each question cost 1.6 times as much" in text
     assert "One spreadsheet (it arrived December 22, number " in text
     assert "caused 100% of the reading and fact questions" in text

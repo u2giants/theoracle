@@ -45,7 +45,9 @@ _WORK = {
     "finding facts": ("relations", "relations_messages"),
     "finding decisions": ("decisions",),
     "checking for private content": ("private paper check", "long files check", "private_talk"),
-    "matching names": ("resolve",),
+    # Together: before 2026-12-31 both were counted as "resolve", so apart they would have
+    # no usual days to be compared with.
+    "matching and describing names": ("resolve_match", "resolve"),
     "writing topic reports": ("reports",),
     "looking for contradictions": ("contradictions",),
     "sorting by business area": ("function assign", "function_assign"),
@@ -386,8 +388,8 @@ def _waiting(conn: Any, day: date, today: Spent) -> tuple[list[str], float]:
         usd = count * today[work][0] / done[kind]
         total += usd
         lines.append(f"{work}: {count:,} files or conversations, about {_dollars(usd)}.")
-    if today.get("matching names", (0.0, 0.0))[0] > 1:
-        lines.append("matching names: what is left of it is not known in dollars.")
+    if today.get("matching and describing names", (0.0, 0.0))[0] > 1:
+        lines.append("matching and describing names: what is left of it is not known in dollars.")
     return lines, total
 
 
