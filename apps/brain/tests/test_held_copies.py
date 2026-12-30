@@ -164,6 +164,16 @@ def _copy(db: Any, name: str, box: str, text: str, history: str | None = None) -
         ("https://x.co/invoice/1?token=a", "https://x.co/invoice/1?token=b", False),
         ("https://x.co/unsubscribe/a", "https://x.co/unsubscribe/b", False),
         ("https://x.co/invoice/1", "https://x.co/invoice/2", True),
+        (
+            "https://x.co/invoice/1?return_url=https%3A%2F%2Fx.co%2Fhome",
+            "https://x.co/invoice/2?return_url=https%3A%2F%2Fx.co%2Fhome",
+            True,
+        ),
+        (
+            "https://x.co/view?invoice_id=1&return_url=https://x.co/docs/a",
+            "https://x.co/view?invoice_id=1&return_url=https://x.co/docs/b",
+            False,
+        ),
         ("https://x.co/pay/a1", "https://x.co/pay/b2", True),
     ],
 )
