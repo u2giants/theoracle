@@ -103,6 +103,18 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
+**13. A spreadsheet is read as if it were a letter. The counts are proven; the effect is my reading.**
+A sheet of orders is data: its meaning is in the columns, the totals and the change since last week. Oracle turns it into text, cuts it into passages and asks of each which names are in it, as it does with an email. It keeps no table it can add up: the reader that could turn rows into records exists, but no sheet has ever been set up for it.
+
+- 84 large workbooks hold 355,686 passages, about a quarter of all stored text, and roughly 2.6 million of the 11.3 million times a name was seen (estimate).
+- 241 saved answers rest on 962 facts. None comes from these files.
+- One weekly report gave 848 "decisions" with only 13 different titles: rows of a list, taken for choices somebody made.
+
+The repairs so far (read a sample of the rows, store equal rows once) make this cheaper. They do not make Oracle understand a sheet. (Chat "Task 4: files in emails and Teams", December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
+
+**14. What Oracle learns about reading does not reach what it has already read. Proven for one spreadsheet; that it holds for reading in general is my reading.**
+A better rule applies from the next file on. Each stored reading does note which instructions produced it, but the old names go only when the same file is read again, and somebody has to start that. Since December 24 a model reads only a sample of a long sheet. One order export was read the day before: today's rule skips 9,197 of its 9,217 passages, yet 120,777 old name sightings from those passages are still in the map. No relation, decision or finding rests on them. So the map is a mix of every rule Oracle ever had, and new reading instructions (#3070) would improve only what comes in later, unless the old reading is dealt with too. (Chat "Task 4: files in emails and Teams", counted December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
