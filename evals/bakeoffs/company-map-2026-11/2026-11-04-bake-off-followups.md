@@ -46,7 +46,7 @@ mention names in `cmap_s8_base` across 7 entity types (Customer 17, Department
 25, Licensor 22, Person 25, Role 23, System 29, Vendor 4). Each pair was
 labelled by reading the names and their quotes; the different-thing set is
 deliberately hard (sister retailers, sibling roles, two licensors in one
-sentence, look-alike servers). Two pairs were dropped as ambiguous (Mickey
+sentence, look-alike servers). Two pairs were dropped as ambiguous (DY/MM
 Mouse/Disney and an identical-name pair). Each name was embedded with the
 seated model `voyageai/voyage-4-lite` (1024 dims) twice: **as production does
 it** (`surface — quote`, the mention embedding that rules 4 and 5 compare) and

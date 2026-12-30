@@ -1622,7 +1622,7 @@
      "candidate": "Nickelodeon (Paramount)",
      "model_same": true,
      "judge_same": true,
-     "why": "The mention lists the licensor as \"Paramount/Nickelodeon\", and the candidate \"Nickelodeon (Paramount)\" is the same licensor in the same licensor list. Its other mentions also refer to Nickelodeon licensed products such as SpongeBob."
+     "why": "The mention lists the licensor as \"Paramount/Nickelodeon\", and the candidate \"Nickelodeon (Paramount)\" is the same licensor in the same licensor list. Its other mentions also refer to Nickelodeon licensed products such as VM/SB."
     },
     {
      "mention": "Warner Bros",
