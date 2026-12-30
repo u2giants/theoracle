@@ -17,8 +17,9 @@ not surely clean? Can it do the job alone?
 
 ## Decision
 
-**Recommendation: use D1.3 Ultra as the first look on both checks, Ember on the rest. Not alone.** Not adopted: adopting a
-model is Albert's choice.
+**Recommendation: use D1.3 Ultra as the first look on both checks, Ember on the rest. Not alone.** Albert, 2026-12-30,
+4:20 PM EST: "this filtering should be done by decision models". Adopted in `apps/brain/brain/intake/first_look.py`, which lets Ember
+reread one in ten of the skipped texts and counts what was missed.
 
 - **Missed private lines, message check:** 0 of 79 private stretches at a cutoff of 0.05, in both passes. With 79 cases, a
   true miss rate of up to about 4% cannot be ruled out.
@@ -40,8 +41,8 @@ Averages of December 27 to 29. The low figure for the report check uses the cost
 If reports are built once a night instead of about five times a day, as [#3070](https://github.com/u2giants/theoracle/issues/3070)
 plans, the report check shrinks by about 80%, and so does its saving. Both together would then save $0.65 to $0.90 a day.
 
-To adopt: a code change that asks D1.3 Ultra first, sends every failed call to Ember, and lets Ember read a share of the
-skipped stretches in the first days as a check.
+The saving is an estimate for all questions of the day. Some were not in this test and stay with Ember alone: new report text,
+whether a whole conversation is private, deleted mail, and text that speaks of a password. Measure a live day before relying on it.
 
 ## Real private lines
 

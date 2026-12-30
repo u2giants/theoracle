@@ -70,35 +70,40 @@ _EVIDENCE = (
     "UNION ALL SELECT m.id FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id "
     "WHERE c.source_id = ANY(%(ids)s::uuid[])"
 )
+# Match _clear_orphan_entities: a replacement may not mention the name itself.
 _NAMES = (
-    "SELECT DISTINCT m.entity_id AS id FROM cmap.chunk c "
+    "SELECT m.entity_id AS id FROM cmap.chunk c "
     "JOIN cmap.mention m ON m.chunk_id = c.id "
-    "WHERE c.source_id = ANY(%(closed)s::uuid[]) AND m.entity_id IS NOT NULL"
+    "WHERE c.source_id = ANY(%(closed)s::uuid[]) AND m.entity_id IS NOT NULL "
+    "UNION SELECT w.id FROM cmap.entity w WHERE w.rewrite_sources IS NOT NULL "
+    "AND w.rewrite_sources && %(closed)s::uuid[]"
 )
 # The closed documents only: a withdrawn one changes no description here.
 _OTHERS = WRITTEN_FROM_OTHERS_SQL.replace("%(ids)s", "%(closed)s")
 _DESCRIBED = (
     f"WITH n AS MATERIALIZED ({_NAMES}) "
-    "SELECT count(*) FROM n JOIN cmap.entity e ON e.id = n.id WHERE e.description <> '' AND "
+    "SELECT e.id FROM n JOIN cmap.entity e ON e.id = n.id WHERE e.description <> '' AND "
 )
+# Each gives the keys of its rows, so that a row met twice counts once.
 _COUNTS = {
-    "flow_step": f"WITH e AS MATERIALIZED ({_EVIDENCE}) SELECT count(*) FROM cmap.flow_step s "
-    "WHERE EXISTS (SELECT 1 FROM unnest(s.evidence_relation_ids) x(id) JOIN e ON e.id = x.id)",
-    "process_flow": "SELECT count(*) FROM cmap.process_flow WHERE sources && %(ids)s::uuid[]",
+    # A join: as a test of each step it read all of ``e`` again for every step.
+    "flow_step": f"WITH e AS MATERIALIZED ({_EVIDENCE}) SELECT s.id FROM cmap.flow_step s "
+    "CROSS JOIN LATERAL unnest(s.evidence_relation_ids) x(id) JOIN e ON e.id = x.id",
+    "process_flow": "SELECT id FROM cmap.process_flow WHERE sources && %(ids)s::uuid[]",
     # Descriptions that go, those among them without a record, and those that stay.
     "entity": _DESCRIBED + f"NOT {_OTHERS}",
     "entity_no_record": _DESCRIBED + "e.description_sources IS NULL",
     "entity_stays": _DESCRIBED + _OTHERS,
-    "translation": f"SELECT count(*) FROM ({_NAMES}) n JOIN cmap.entity e ON e.id = n.id "
+    "translation": f"SELECT (t.ref_id, t.field, t.lang)::text FROM ({_NAMES}) n JOIN cmap.entity e ON e.id = n.id "
     "JOIN cmap.translation t ON t.kind = 'entity' AND t.ref_id = n.id "
     f"WHERE NOT {_OTHERS}",
     # A report whose documents are not known goes with any closing, as in the app.
-    "community": "SELECT count(*) FROM cmap.community WHERE report_md IS NOT NULL "
+    "community": "SELECT id FROM cmap.community WHERE report_md IS NOT NULL "
     "AND cardinality(%(closed)s::uuid[]) > 0 AND (source_ids IS NULL "
     "OR source_ids && %(closed)s::uuid[] OR rewrite_sources && %(closed)s::uuid[])",
-    "proactive_run": "SELECT count(*) FROM cmap.proactive_run WHERE invalidated_at IS NULL "
+    "proactive_run": "SELECT id FROM cmap.proactive_run WHERE invalidated_at IS NULL "
     "AND source_ids && %(closed)s::uuid[]",
-    "business_term": "SELECT count(*) FROM cmap.business_term WHERE status = 'proposed' "
+    "business_term": "SELECT id FROM cmap.business_term WHERE status = 'proposed' "
     "AND updated_by IS NULL AND evidence_source_ids && %(closed)s::uuid[]",
 }
 # Closing changes no row here: the app hides these from a reader who may not open
@@ -165,21 +170,30 @@ def count(
     conn: Any, found: list[tuple[str, bool]], *, names_only: bool = False
 ) -> dict[str, Any]:
     """Rows per table that finishing these documents would change."""
-    params = {
-        "ids": [source_id for source_id, _ in found],
-        "closed": [source_id for source_id, withdrawn in found if names_only or not withdrawn],
+    wanted = {
+        t: sql for t, sql in _COUNTS.items()
+        if not names_only or t.startswith(("entity", "translation"))
     }
-
-    def number(sql: str) -> int:
-        return int(conn.execute(sql, params).fetchone()[0])
-
-    if names_only:
-        return {t: number(_COUNTS[t]) for t in _COUNTS if t.startswith(("entity", "translation"))}
-    hidden = "SELECT count(*) FROM cmap.{} WHERE source_ids && %(ids)s::uuid[]"
-    return {
-        **{table: number(sql) for table, sql in _COUNTS.items()},
-        "hidden_when_read": {t: number(hidden.format(t)) for t in _HIDDEN_WHEN_READ},
-    }
+    if not names_only:
+        hidden = "SELECT id FROM cmap.{} WHERE source_ids && %(ids)s::uuid[]"
+        wanted |= {t: hidden.format(t) for t in _HIDDEN_WHEN_READ}
+    keys: dict[str, set[str]] = {t: set() for t in wanted}
+    # In parts: one question about 1,500 documents ran past the 2-minute limit.
+    for start in range(0, len(found), PER_RUN):
+        part = found[start : start + PER_RUN]
+        params = {
+            "ids": [source_id for source_id, _ in part],
+            "closed": [i for i, withdrawn in part if names_only or not withdrawn],
+        }
+        for table, sql in wanted.items():
+            keys[table].update(str(row[0]) for row in conn.execute(sql, params).fetchall())
+        conn.commit()
+    # Written from a document of one part, and only mentioned by those of another.
+    keys["entity_stays"] -= keys["entity"]
+    rows: dict[str, Any] = {t: len(found_keys) for t, found_keys in keys.items()}
+    if not names_only:
+        rows["hidden_when_read"] = {t: rows.pop(t) for t in _HIDDEN_WHEN_READ}
+    return rows
 
 
 def finish(conn: Any, source_id: str, *, names_only: bool = False) -> str:
