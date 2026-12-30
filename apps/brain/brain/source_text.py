@@ -180,7 +180,7 @@ REGISTER: dict[str, Rule] = {
             "Links a passage or document to a label.": (
                 "chunk_function", "chunk_kind", "chunk_passage", "source_function",
                 "source_version", "colab_lease_item", "passage_backfill", "passage_signature",
-                "passage_vector", "entity_vector", "entity_vector_backfill",
+                "passage_vector", "entity_vector", "entity_vector_backfill", "rollup_change",
                 "entity_signature", "entity_signature_backfill",
             ),
             "Names and links in the shared map; readers check their evidence.": (
