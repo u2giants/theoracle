@@ -183,6 +183,8 @@ def test_page_uses_the_stored_result(
 ) -> None:
     """Opening the page counts nothing; an administrator's click queues one count."""
     _seed(db)
+    db.execute("INSERT INTO cmap.function (key, name) VALUES ('rq-page', 'RQ Page')")
+    db.commit()
     path = "/relations/quality"
     assert client.get(path, headers=admin_headers).json() == {
         "counted_at": None, "counting": False,
