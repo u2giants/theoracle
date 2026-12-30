@@ -20,7 +20,7 @@ Tier rules (choose the highest-signal tier justified by the thread):
 1. `knowledge` — Keep AND extract into the Company Map:
    - Process rules, workflows, policies, compliance requirements, or portal/system migration instructions (including licensor-wide compliance notices such as Disney OPA, Warner Bros. STARLABS, NBCU, Sega, Paramount rule changes).
    - Clear role or task ownership handoffs to a named person (e.g., assigning someone to review and upload product videos, confirming who notifies a colleague or factory/licensor follow-up, giving a designer specific art/product requirements).
-   - Multi-step approval handoffs, external retailer pre-production sample (PPS) approvals, and compliance-gating SKU approval records distributed to operations ("save for your records").
+   - Multi-step approval handoffs, external retailer pre-production sample (PPS) sign-offs, and compliance-gating SKU approval records distributed to operations ("save for your records").
    - Systemic, recurring, or cross-order operational problems, delays, factory failures, blockers, or policy exceptions (distinct from routine one-SKU artwork tweaks).
    - Forwarded external emails where an internal employee added substantive business process guidance.
    - Precedents: cross-SKU or policy exceptions, management overrides, and precedent-setting approvals (a manager knowingly allowing something the normal rule forbids, reversing a colleague's call, or signing off a case that will guide future ones). These always belong in `knowledge`, never `transactional_routine` — they are distinct from routine single-SKU licensor artwork tweaks.

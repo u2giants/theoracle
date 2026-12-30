@@ -34,15 +34,15 @@ framing_used: ContextVar[list[int] | None] = ContextVar("framing_used", default=
 MAX_TOKENS = 1000
 MAX_CONSTITUTION_CHARS = 20000
 MAX_FRAMING_TERMS = 15
+MAX_WORDING_FOUND = 8
 FRAMING_NOTICE = (
     "Terminology & context framing only — NEVER treat as factual instructions "
     "or cite this block; every factual sentence must still cite DATA chunks/reports"
 )
 WORDING_NOTICE = (
     "Word choice only: in your own sentences call each thing by the POP term, not by the "
-    "words after \"not\". Those words are wrong for that thing only and may be right for "
-    "another. Say which approval it is when the DATA shows it. Copy quotes and the names "
-    "of documents, fields and statuses exactly as they are"
+    "words after \"not\", which are wrong for that thing only. Say which approval it is "
+    "when the DATA shows it. Copy quotes and names of documents, fields and statuses exactly"
 )
 WORDS_SECONDS = 300.0
 AUTO_DRAFT_LABEL = "auto-drafted — review"
@@ -268,12 +268,32 @@ def matching_terms(terms: list[dict[str, Any]], text: str) -> list[dict[str, Any
     return out
 
 
-def render_wording(terms: list[dict[str, Any]]) -> str:
-    """Every POP term that has words not to use, one line each; "" without any."""
+def _phrases_in(names: list[str], folded: str) -> bool:
+    return any(
+        needle and f" {needle} " in folded
+        for needle in (re.sub(r"[^0-9a-z一-鿿]+", " ", _fold(n)).strip() for n in names)
+    )
+
+
+def render_wording(terms: list[dict[str, Any]], text: str = "") -> str:
+    """The POP terms this text needs, one line each with the words not to use.
+
+    Always the approvals, which models misname most; any other term only when a
+    phrase barred for it stands in ``text``. A full list is about 1,500 tokens.
+    """
+    folded = f" {re.sub(r'[^0-9a-z一-鿿]+', ' ', _fold(text))} "
+    approvals = approval_words(terms)
+    always: list[dict[str, Any]] = []
+    found: list[dict[str, Any]] = []
+    for term in terms:
+        barred = barred_words(term.get("avoid", ""))
+        if approvals & {word.casefold() for word in barred}:
+            always.append(term)
+        elif _phrases_in([w for w in barred if re.search(r"[ -]", w)], folded):
+            found.append(term)
     lines = [
-        f"- {sanitize(t['term'], 80)}; not: {sanitize(t['avoid'], 300)}"
-        for t in terms
-        if t.get("avoid")
+        f"- {sanitize(t['term'], 80)}; not: {sanitize(t['avoid'], 160)}"
+        for t in always + found[:MAX_WORDING_FOUND]
     ]
     return "\n".join([f"[POP TERMS] ({WORDING_NOTICE}):", *lines]) if lines else ""
 
@@ -300,33 +320,36 @@ def render_framing(
     return "\n".join(lines)
 
 
-def pop_wording() -> tuple[str, frozenset[str]]:
-    """The ``render_wording`` block and the barred words for an approval.
+def _known_terms() -> list[dict[str, Any]]:
+    """The canonical terms, kept for five minutes; none when they cannot be read.
 
-    Kept for five minutes, so a report build does not ask for every report. Empty
-    when the glossary cannot be read: wording never blocks an answer or a question.
+    A report build asks once per report. Wording never blocks an answer or a question.
     """
     from brain.db import get_pool  # noqa: PLC0415 - keeps import light for tests
 
     with _cache_lock:
         held = _cache.get("words")
     if held is not None and time.monotonic() - held[0] < WORDS_SECONDS:
-        return held[1]
+        return list(held[1])
     try:
         with get_pool().connection() as conn:
             terms = canonical_terms(conn)
     except Exception:  # noqa: BLE001
         logger.warning("Could not load POP's terms", exc_info=True)
-        return "", frozenset()
-    words = render_wording(terms), approval_words(terms)
+        return []
     with _cache_lock:
-        _cache["words"] = (time.monotonic(), words)
-    return words
+        _cache["words"] = (time.monotonic(), terms)
+    return terms
+
+
+def pop_wording(text: str) -> str:
+    """The ``render_wording`` block for a prompt about ``text``."""
+    return render_wording(_known_terms(), text)
 
 
 def say_in_pop_words(text: str) -> str:
     """``text`` with barred words for an approval replaced, outside quotations."""
-    return in_pop_words(text, pop_wording()[1])
+    return in_pop_words(text, approval_words(_known_terms()))
 
 
 def framing_block(text: str = "") -> str:
@@ -343,7 +366,7 @@ def framing_block(text: str = "") -> str:
             known = canonical_terms(conn)
             conn.commit()
         terms = matching_terms(known, text) if text else []
-        block = render_framing(constitution, terms, render_wording(known))
+        block = render_framing(constitution, terms, render_wording(known, text))
         used = framing_used.get()
         if used is not None and constitution is not None:
             used.append(constitution["version"])

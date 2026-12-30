@@ -206,12 +206,22 @@ _FORMS: dict[str, list[tuple[re.Pattern[str], Callable[[re.Match[str]], str]]]] 
         (re.compile(r"\bgreenlight(?P<end>s|ed|ing|)\b(?P<tail> that\b)?", re.I), _verb),
     ],
 }
-# Text that is somebody's own words, or names taken from the records: the steps
-# after the opening that contradictions.py writes. Left exactly as it stands.
+# Somebody's own words, or names taken from the records. Left exactly as they stand;
+# when in doubt a passage stays, because the prompt has already asked for POP's words.
 _KEPT = re.compile(
-    r"“[^”]*”|\"[^\"\n]*\"|‘[^’\n]*’(?!\w)|`[^`\n]*`|「[^」]*」|«[^»]*»"
-    r"|In what order do these steps actually happen:.*|PRECEDES cycle:.*",
-    re.S,
+    # Quotations. One that never closes runs to the end of its line.
+    r"“[^”]*”|“[^\n]*|\"[^\"\n]*\"|\"[^\n]*|‘[^’\n]*’(?!\w)|‘[^\n]*|`[^`\n]*`"
+    r"|「[^」]*」|「[^\n]*|«[^»]*»|«[^\n]*"
+    # A block quote, a table row, a link, a line with Chinese in it.
+    r"|^[ \t]*[>|][^\n]*|\[[^\]\n]*\]\([^)\n]*\)|^[^\n]*[\u4e00-\u9fff][^\n]*"
+    # A sentence that names a status, and what a person is reported to have said.
+    r"|[^.!?\n]*\bstatus(?:es)?\b[^.!?\n]*"
+    r"|\b(?:wrote|writes|said|says|told|tells|stated|states|replied|replies|reported"
+    r"|reports|asked|asks|confirmed|confirms|mentioned|mentions|noted|notes|added"
+    r"|according to)\b[^.!?\n]*"
+    # The steps after the opening that contradictions.py writes.
+    r"|(?:In what order do these steps actually happen|PRECEDES cycle):[\s\S]*",
+    re.M | re.I,
 )
 # The end of an e-mail, not an approval.
 _MAIL = re.compile(
@@ -253,8 +263,9 @@ def _reword(text: str, barred: frozenset[str]) -> str:
 def in_pop_words(text: str, barred: frozenset[str]) -> str:
     """``text`` with barred words for an approval replaced, outside quotations.
 
-    ``barred`` is ``approval_words``. Names of documents, fields and steps, the
-    sign-off of an e-mail and everything in quotation marks stay as they are.
+    ``barred`` is ``approval_words``. Quotations, reported speech, table rows, links,
+    Chinese lines, statuses, the names of documents and steps, and the sign-off of
+    an e-mail stay as they are.
     """
     if not barred or not text:
         return text

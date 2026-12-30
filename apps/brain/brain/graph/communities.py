@@ -1917,7 +1917,7 @@ def _ask_report(
     template = REPORT_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         template.replace("{{scope}}", scope)
-        .replace("{{wording}}", pop_wording()[0])
+        .replace("{{wording}}", pop_wording(context))
         .replace("{{extra_instructions}}", extra_instructions)
         .replace("{{context}}", context)
     )

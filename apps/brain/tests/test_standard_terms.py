@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -95,6 +96,16 @@ def test_barred_words_for_an_approval_are_replaced(wrote: str, said: str) -> Non
         "Customs clearance takes three days.",
         "The green light on the lamp stays on.",
         "Can the factory go ahead with production?",
+        "The log says “awaiting licensor sign-off, then the go-ahead",
+        'The note reads "QC sign-off first',
+        "> QC sign-off comes first.",
+        "| Step | Text |\n| 1 | licensor sign-off received |",
+        "See [Licensor sign-off guide](https://example.test/sign-off).",
+        "Move the task to the sample signed off status in ClickUp.",
+        "The DesignFlow status is signed off by QC.",
+        "大货生产前需要 QC sign-off。",
+        "The coordinator wrote that she signed off the sample.",
+        "According to the QC lead, the go-ahead came late.",
     ],
 )
 def test_quotes_names_and_other_meanings_stay(text: str) -> None:
@@ -112,11 +123,31 @@ def test_nothing_is_replaced_once_the_page_stops_barring_it() -> None:
     assert st.in_pop_words("QC sign-off", frozenset()) == "QC sign-off"
 
 
+def test_an_answer_keeps_its_numbers_sources_and_sentences() -> None:
+    from brain.answer.answer import _support_slices
+
+    answer = (
+        "The licensor go-ahead takes 12.5 days [1][2]. QC signs off on 3 of 4 samples. [3]\n\n"
+        "- Who gives the final sign-off is not recorded [4].\n"
+        "- A signed-off sample ships in 2 days [calc:1a2b3c4d]."
+    )
+    said = st.in_pop_words(answer, BARRED)
+    assert "go-ahead" not in said
+    assert "sign" not in said
+    assert re.findall(r"\[[^\]]+\]|\d+(?:\.\d+)?", said) == re.findall(
+        r"\[[^\]]+\]|\d+(?:\.\d+)?", answer
+    )
+    before, after = _support_slices(answer), _support_slices(said)
+    assert [separator for _, separator in after] == [separator for _, separator in before]
+
+
 def test_framing_lists_barred_words_and_a_barred_phrase_finds_its_term() -> None:
     terms = st.parse_page(PAGE)
     wording = con.render_wording(terms)
     assert '- Concept approval; not: "go-ahead", "sign-off"' in wording
-    assert "Die line" not in wording  # it has no barred word
+    assert "Sales sheet" not in wording  # nothing here calls it a "sell sheet"
+    assert '- Sales sheet; not: "sell sheet"' in con.render_wording(terms, "Send the sell sheet.")
+    assert con.count_tokens(wording) < 400
     assert wording in con.render_framing(None, [], wording)
     found = con.matching_terms(terms, "Did the licensor give the go-ahead?")
     assert [t["term"] for t in found] == ["Approval", "Concept approval"]
