@@ -9,22 +9,20 @@ rule (dates differ -> not a conflict) runs in code and never reaches a model.
 
 from __future__ import annotations
 
-import itertools
 import json
 import random
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from time import monotonic, sleep
 from typing import Any
 
 import psycopg
 import pytest
-
 from brain import contradictions as cx
 from brain import llm
 from brain.api.onboarding import _open_conflicts, _questions
 from brain.config import get_settings
-from brain.contradiction_pairs import MAX_PAIRS_PER_GROUP, ScanFile, pair_key
+from brain.contradiction_pairs import COMPARED_WITH, ScanFile, pair_key
 from brain.glossary import _load_disagreements
 from brain.graph import communities
 from brain.interview import tick
@@ -898,9 +896,13 @@ def _pairs(
     """What a scan finds in these relations, given oldest first."""
     start = datetime(2026, 1, 1, tzinfo=UTC)
     with ScanFile() as scan:
+        scan.add_people(["emma", "carol"])
         scan.add(
             {
                 "visibility_scope": "workspace",
+                "authority": 0,
+                "quote": rel["id"],
+                "description": rel["id"],
                 **rel,
                 "source_created_at": start + timedelta(microseconds=n),
             }
@@ -913,80 +915,103 @@ def _pairs(
     return found
 
 
-def test_candidate_pairs_skips_seen_before_group_cap() -> None:
-    """#570: already-seen pairs do not consume MAX_PAIRS_PER_GROUP budget."""
-    from uuid import uuid4
-
-    from_ent = str(uuid4())
-    to_ent = str(uuid4())
-    relations = [
-        {
-            "id": f"00000000-0000-4000-8000-{i:012d}",
-            "rel_type": "OWNS",
-            "stance": "practice",
-            "description": f"desc {i}",
-            "quote": f"quote {i}",
-            "chunk_id": str(uuid4()),
-            "from_entity": from_ent,
-            "to_entity": to_ent,
-            "from_type": "Process",
-            "to_type": "Process",
-            "source_id": f"10000000-0000-4000-8000-{i:012d}",
-            "source_title": f"Source {i}",
-            "effective_date": None,
-        }
-        for i in range(6)  # 6*5/2 = 15 pairs total (> MAX_PAIRS_PER_GROUP=12)
-    ]
-    first_batch = _pairs(relations)
-    assert len(first_batch) == MAX_PAIRS_PER_GROUP
-    seen = {pair_key(a, b) for a, b, _ in first_batch}
-    second_batch = _pairs(relations, seen=seen)
-    assert len(second_batch) == 3
-    assert {pair_key(a, b) for a, b, _ in second_batch}.isdisjoint(seen)
-    assert _pairs(
-        relations, source_id=relations[0]["source_id"], seen=seen
-    ) == []
-    scoped = _pairs(
-        relations, source_id=relations[5]["source_id"], seen=seen
-    )
-    assert {(a, b) for a, b, _ in scoped} == {
-        (relations[3]["id"], relations[5]["id"]),
-        (relations[4]["id"], relations[5]["id"]),
+def _said(n: int, quote: str = "", description: str = "", **more: Any) -> dict[str, Any]:
+    """Statement ``n``, from its own document, about one metric."""
+    return {
+        "id": f"r{n:03d}",
+        "rel_type": "APPLIES_TO",
+        "stance": "report",
+        "quote": quote or f"quote {n}",
+        "description": description or f"claim {n}",
+        "from_entity": "metric",
+        "to_entity": f"order {n}",
+        "from_type": "Metric",
+        "to_type": "Artifact",
+        "source_id": f"s{n}",
+        "effective_date": date(2026, 3, 1),
+        **more,
     }
 
 
-def test_run_contradictions_reaches_pairs_past_group_cap(
-    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#570: subsequent runs classify pairs past the first 12 seen verdicts."""
-    person = _seed_entity(db, "Jessica")
-    project = _seed_entity(db, "Licensing approval")
-    sources = []
-    for idx in range(7):  # 7*6/2 = 21 cross-source pairs in one group
-        src = _seed_source(db, f"Source {idx}", "2026-03-01")
-        sources.append(src)
-        _seed_relation(
-            db,
-            src,
-            person,
-            project,
-            f"Claim {idx}",
-            f"Quote {idx}",
-            rel_type="OWNS",
-            stance="practice",
-        )
-    fake = _fake_classifier(monkeypatch, "same")
-    first_stats = cx.run_contradictions()
-    assert first_stats["compared"] == MAX_PAIRS_PER_GROUP
-    assert len(fake.prompts) == MAX_PAIRS_PER_GROUP
+def _ids(found: list[tuple[str, str, str]]) -> set[tuple[int, int]]:
+    return {(int(a[1:]), int(b[1:])) for a, b, _ in found}
 
-    scoped_stats = cx.run_contradictions(source_id=sources[0])
-    assert scoped_stats["compared"] == 0
-    assert len(fake.prompts) == MAX_PAIRS_PER_GROUP
 
-    second_stats = cx.run_contradictions()
-    assert second_stats["compared"] == 21 - MAX_PAIRS_PER_GROUP
-    assert len(fake.prompts) == 21
+def test_every_statement_gets_its_turn_however_many_came_before() -> None:
+    """The questions grow with the statements, and the last is compared too (#570)."""
+    many = [_said(n) for n in range(300)]
+    found = _pairs(many)
+    assert len(found) == (300 - 2) * COMPARED_WITH + 1
+    seen = {pair_key(a, b) for a, b, _ in found}
+    assert _pairs(many, seen=seen) == []  # nothing is put in the place of a judged pair
+    late = _pairs([*many, _said(300)], seen=seen)
+    assert len(late) == COMPARED_WITH and {b for _, b, _ in late} == {"r300"}
+    assert _pairs(many, "s299") == [p for p in found if p[1] == "r299"]
+
+
+def test_a_statement_meets_the_ones_most_likely_to_clash() -> None:
+    new = "the test covers four of eight styles"
+    others = [
+        _said(1, description="the invoice was paid"),
+        _said(2, description="the test covers all eight styles"),
+        _said(3, description="the test covers four of eight styles today", to_entity="order 9"),
+        _said(4, description="a lab was chosen", authority=1),
+    ]
+    last = _said(9, description=new, to_entity="order 9")
+    asked = {a for a, b in _ids(_pairs([*others, last])) if b == 9}
+    # Authority first, then wording; the same two names mostly repeat themselves.
+    assert asked == {4, 2}
+    same_paper = [{**rel, "source_id": "s9"} for rel in others[1:]]
+    assert {a for a, b in _ids(_pairs([others[0], *same_paper, last])) if b == 9} == {1}
+
+
+def test_one_sentence_in_many_documents_is_one_statement() -> None:
+    """No question and no row, unless it is credited to two different people."""
+    copies = [_said(n, "All 8 styles need tests.", f"claim {n}") for n in range(5)]
+    assert _pairs(copies) == []
+    later = _said(7, "all 8 styles need tests", effective_date=date(2026, 4, 1))
+    assert _pairs([*copies, later]) == []
+    found = _pairs([*copies, _said(8, "Only four.")])
+    assert _ids(found) == {(0, 8)}
+    # A pair judged through any of its copies is not asked again.
+    assert _pairs([*copies, _said(8, "Only four.")], seen={("r003", "r008")}) == []
+    credited = [_said(1, "I'll ship it.", "Emma said she would ship it."),
+                _said(2, "I'll ship it.", "Carol will ship it."),
+                _said(3, "I'll ship it.", "Emma Li ships it."),
+                _said(4, "I'll ship it.", "Somebody ships it.")]
+    assert _ids(_pairs(credited)) == {(1, 2)}
+
+
+def test_each_date_is_compared_with_the_date_before_it() -> None:
+    dated = [_said(n, effective_date=date(2026, 3, 1 + n // 2)) for n in range(6)]
+    assert _ids(_pairs(dated)) == {(0, 1), (2, 3), (4, 5), (0, 2), (2, 4)}
+
+
+def test_a_policy_meets_a_practice_of_any_date_and_likely_clashes_come_first() -> None:
+    ends = {"from_type": "Step", "from_entity": "x", "to_entity": "y"}
+    relations = [
+        _said(1),
+        _said(2),
+        _said(3, effective_date=date(2026, 5, 1)),
+        _said(4, effective_date=date(2026, 5, 1)),
+        _said(5, from_type="Rule", from_entity="rule"),
+        _said(6, from_type="Rule", from_entity="rule"),
+        _said(10, stance="policy", **ends),
+        _said(11, stance="policy", **ends),
+        _said(12, stance="practice", effective_date=date(2026, 6, 1), **ends),
+        _said(20, rel_type="OWNS", from_type="Role", from_entity="z", to_entity="y"),
+        _said(21, rel_type="OWNS", from_type="Role", from_entity="z", to_entity="y"),
+    ]
+    found = [(int(a[1:]), int(b[1:]), kind) for a, b, kind in _pairs(relations)]
+    assert found == [
+        (20, 21, "pair"),
+        (10, 12, "stance"),
+        (11, 12, "stance"),
+        (5, 6, "statement"),
+        (1, 3, "statement"),
+        (3, 4, "statement"),
+        (1, 2, "statement"),
+    ]
 
 
 def test_store_verdict_is_idempotent_on_concurrent_insert(db: Any) -> None:
@@ -1533,13 +1558,14 @@ def _all_relations(db: Any) -> list[dict[str, Any]]:
     """Every current relation in one statement, as the scan read them before."""
     keys = (
         "id", "rel_type", "stance", "from_entity", "to_entity", "from_type", "to_type",
-        "source_id", "effective_date",
+        "source_id", "effective_date", "quote", "description",
     )
     return [
         dict(zip(keys, row, strict=True))
         for row in db.execute(
             "SELECT r.id::text, r.rel_type, r.stance, fm.entity_id::text, tm.entity_id::text, "
-            "fm.entity_type, tm.entity_type, c.source_id::text, s.effective_date "
+            "fm.entity_type, tm.entity_type, c.source_id::text, s.effective_date, "
+            "r.quote, r.description "
             "FROM cmap.relation r JOIN cmap.mention fm ON fm.id = r.from_mention_id "
             "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
             "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source s ON s.id = c.source_id "
@@ -1578,92 +1604,17 @@ def test_short_reads_find_the_same_pairs_as_the_whole_map(
     monkeypatch.setattr(cx, "CHUNKS_PER_READ", 7)
 
     whole = _all_relations(db)
-    assert len(_pairs_in_memory(whole)) > 50
+    assert len(_pairs(whole)) > 50
     for source in (None, *sources):
         with ScanFile() as scan:
             cx._load_relations(db, scan, source)
             scan.find_pairs(source)
             found = [(a["id"], b["id"], kind) for a, b, kind in scan.pairs()]
-            assert found == _pairs_in_memory(whole, source)
+            assert found == _pairs(whole, source)
             # Loops are looked for in every step order, also for one source.
             assert [r["id"] for r in scan.step_orders()] == [
                 r["id"] for r in whole if r["rel_type"] == "PRECEDES"
             ]
-
-
-def _pairs_in_memory(
-    relations: list[dict[str, Any]],
-    source_id: str | None = None,
-    seen: set[tuple[str, str]] | None = None,
-) -> list[tuple[str, str, str]]:
-    """The search as it was when it held the whole map (before #2771)."""
-    by_triple: dict[Any, list[dict[str, Any]]] = {}
-    by_entity: dict[Any, list[dict[str, Any]]] = {}
-    by_pair: dict[Any, dict[str, list[dict[str, Any]]]] = {}
-    for rel in relations:
-        ends = (rel["from_entity"], rel["to_entity"])
-        if rel["rel_type"] in {"OWNS", "RESPONSIBLE_FOR", "PRECEDES", "APPROVES"}:
-            by_triple.setdefault((*ends, rel["rel_type"]), []).append(rel)
-        for name, kind in zip(ends, (rel["from_type"], rel["to_type"]), strict=True):
-            if kind in {"Rule", "Metric"}:
-                by_entity.setdefault(name, []).append(rel)
-        stances = by_pair.setdefault(ends, {"policy": [], "practice": []})
-        if rel["stance"] in stances:
-            stances[rel["stance"]].append(rel)
-    groups = [("pair", members) for members in by_triple.values()]
-    groups += [("statement", members) for members in by_entity.values()]
-    groups += [
-        ("stance", s["policy"] + s["practice"])
-        for s in by_pair.values()
-        if s["policy"] and s["practice"]
-    ]
-    pairs: dict[tuple[str, str], tuple[str, str, str]] = {}
-    for kind, members in groups:
-        picked = 0
-        for rel_a, rel_b in itertools.combinations(members, 2):
-            sources = (rel_a["source_id"], rel_b["source_id"])
-            key = pair_key(rel_a["id"], rel_b["id"])
-            if (
-                sources[0] == sources[1]
-                or (source_id is not None and source_id not in sources)
-                or key in pairs
-                or key in (seen or ())
-            ):
-                continue
-            pairs[key] = (rel_a["id"], rel_b["id"], kind)
-            picked += 1
-            if picked >= 12:
-                break
-    return [
-        pairs[key] for key in sorted(pairs, key=lambda key: (pairs[key][2] == "statement", key))
-    ]
-
-
-@pytest.mark.parametrize("seed", range(20))
-def test_the_scan_file_finds_the_pairs_the_whole_map_gave(seed: int) -> None:
-    """Same pairs, same order, run after run, until nothing is left."""
-    pick = random.Random(seed)
-    types = ["Rule", "Metric", "Step", "Role"]
-    relations = []
-    for _ in range(150):
-        a, b = pick.choices(range(6), k=2)  # the same name on both sides happens too
-        relations.append({
-            "id": f"{pick.getrandbits(64):016x}",
-            "rel_type": pick.choice(["OWNS", "PRECEDES", "USES"]),
-            "stance": pick.choice(["policy", "practice", "report"]),
-            "from_entity": f"e{a}",
-            "to_entity": f"e{b}",
-            "from_type": types[a % 4],
-            "to_type": types[b % 4],
-            "source_id": f"s{pick.randrange(9)}",
-            "effective_date": None,
-        })
-    assert _pairs(relations, "s1") == _pairs_in_memory(relations, "s1")
-    seen: set[tuple[str, str]] = set()
-    while found := _pairs(relations, None, seen):
-        assert found == _pairs_in_memory(relations, None, seen)
-        seen |= {pair_key(a, b) for a, b, _ in found}
-    assert len(seen) > 100 and _pairs_in_memory(relations, None, seen) == []
 
 
 def test_a_department_or_role_is_no_step_of_a_loop() -> None:
@@ -1717,10 +1668,11 @@ def test_a_run_asks_the_model_only_so_often(
     fake = _fake_classifier(monkeypatch, "same")
     monkeypatch.setattr(cx, "MAX_MODEL_PAIRS_PER_RUN", 4)
     first, second, third = (cx.run_contradictions() for _ in range(3))
-    assert (first["left_for_next_run"], first["changed_over_time"]) == (2, 4)
+    # Four statements of one date: 0 + 1 + 2 + 2 questions; the fifth is a later date.
+    assert (first["left_for_next_run"], first["changed_over_time"]) == (1, 1)
     assert first["same_or_refinement"] == 4
-    assert (second["left_for_next_run"], second["compared"], third["compared"]) == (0, 2, 0)
-    assert len(fake.prompts) == 6
+    assert (second["left_for_next_run"], second["compared"], third["compared"]) == (0, 1, 0)
+    assert len(fake.prompts) == 5
 
 
 @pytest.mark.parametrize("length", [4, 9])
@@ -1747,38 +1699,23 @@ def test_long_loop_prefers_workspace_evidence(length: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("source_id", "before", "left", "goes_on"),
-    [
-        ("answer", None, 5, True),
-        ("answer", None, 0, False),
-        (None, None, 5, False),
-        (None, 9, 5, True),
-        (None, 5, 5, False),
-        (None, 5, 9, False),  # as in 22 runs of 22 on the live map (#3004)
-        (None, 5, 0, False),
-    ],
+    ("source_id", "left", "goes_on"),
+    [("answer", 5, True), ("answer", 0, False), (None, 5, False), (None, 0, False)],
 )
-def test_a_full_scan_goes_on_only_while_less_is_left(
+def test_a_full_scan_never_goes_on_by_itself(
     db: Any,
     monkeypatch: pytest.MonkeyPatch,
     source_id: str | None,
-    before: int | None,
     left: int,
     goes_on: bool,
 ) -> None:
-    def add(state: str, payload: dict[str, Any], ago: int) -> Any:
-        return db.execute(
-            "INSERT INTO cmap.job (kind, payload, state, finished_at) VALUES "
-            "('contradictions', %s::jsonb, %s, now() - make_interval(mins => %s)) RETURNING id",
-            (json.dumps(payload), state, ago),
-        ).fetchone()[0]
-
-    if before is not None:
-        add("done", {"stats": {"left_for_next_run": 1000}}, 90)
-        add("done", {"stats": {"left_for_next_run": before}}, 60)
-        add("done", {"source_id": "other", "stats": {"left_for_next_run": 1000}}, 30)
+    """An old rest is a number, not a reason for a run (#3004)."""
     payload = {"source_id": source_id} if source_id else {}
-    job_id = add("running", payload, 0)
+    job_id = db.execute(
+        "INSERT INTO cmap.job (kind, payload, state) VALUES "
+        "('contradictions', %s::jsonb, 'running') RETURNING id",
+        (json.dumps(payload),),
+    ).fetchone()[0]
     db.commit()
     monkeypatch.setattr(cx, "run_contradictions", lambda **kw: {"left_for_next_run": left})
     for _ in range(2):  # one waits at most
