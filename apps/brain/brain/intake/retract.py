@@ -385,11 +385,15 @@ def retract_or_delete_source_data(
         "set_config('cmap.orphan_ms', %s, true)",
         (prior, str(remaining)),
     )
+    # From the sources' relations to the two indexed columns. Asked the other way
+    # round (does this contradiction touch these sources) every row is probed (#1920).
     conn.execute(
-        "DELETE FROM cmap.contradiction c WHERE EXISTS ("
-        "SELECT 1 FROM cmap.relation r JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-        "WHERE r.id IN (c.relation_a, c.relation_b) "
-        "AND ch.source_id = ANY(%(ids)s::uuid[]))",
+        "WITH gone AS MATERIALIZED (SELECT r.id FROM cmap.chunk ch "
+        "JOIN cmap.relation r ON r.chunk_id = ch.id "
+        "WHERE ch.source_id = ANY(%(ids)s::uuid[])) "
+        "DELETE FROM cmap.contradiction "
+        "WHERE relation_a = ANY(ARRAY(SELECT id FROM gone)) "
+        "OR relation_b = ANY(ARRAY(SELECT id FROM gone))",
         p,
     )
     follow_flow_sources(conn, kept)
