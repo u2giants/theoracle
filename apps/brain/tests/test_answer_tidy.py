@@ -239,3 +239,13 @@ def test_a_table_header_is_never_cut_from_its_first_row(divider: str) -> None:
     text = f"| Stage | What happens |\n{divider}\n| Ship | The goods leave the port. [1] |"
     first = answer._support_slices(text)[0][0]
     assert first.startswith("| Stage") and "The goods leave" in first
+
+
+def test_a_heading_goes_when_every_bullet_under_it_went() -> None:
+    draft = "**1. Delays:**\n- Body lost. [1]\n- More lost. [1]\n\n**2. Costs:**\n- Body kept. [2]"
+    assert _without(draft, "lost") == "**1. Costs:**\n- Body kept. [2]"
+
+
+def test_bold_that_wraps_a_line_is_not_left_as_stars() -> None:
+    draft = "**Delays run long.\nSamples slip.** [1]"
+    assert _without(draft, "Samples slip").rstrip() == "**Delays run long.**"

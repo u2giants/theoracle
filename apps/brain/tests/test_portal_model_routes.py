@@ -362,7 +362,7 @@ def test_muse_through_openrouter_stops_at_the_daily_amount(
 
 
 @pytest.mark.parametrize("status", [401, 402])
-def test_second_meta_key_takes_over_when_only_the_first_is_refused(
+def test_meta_keys_are_tried_before_openrouter(
     routes: dict[str, str], monkeypatch: pytest.MonkeyPatch, status: int,
 ) -> None:
     """Q135: both Meta keys, then OpenRouter."""
@@ -371,6 +371,8 @@ def test_second_meta_key_takes_over_when_only_the_first_is_refused(
     routes["muse-ember-1.1"] = "meta-direct"
     monkeypatch.setattr(seats, "shared_model_fallbacks", lambda _s: {"muse-ember-1.1": "openrouter"})
     monkeypatch.setattr(llm, "meta_backup_api_key", lambda _s: "second")
+    monkeypatch.setattr(llm, "_credit_out_until", {})
+    monkeypatch.setattr(llm, "_credit_out_model", {})
     monkeypatch.setattr(provider_registry, "zero_retention_models", frozenset)
     monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
     monkeypatch.setattr(route_guard, "active_guard", lambda *_a: None)
@@ -404,9 +406,8 @@ def test_second_meta_key_takes_over_when_only_the_first_is_refused(
     call()
     assert sent == ["first", "second", "second"], "a refused key is not asked again at once"
     assert reported == [], "nothing stopped, so nobody is alerted"
-    if status == 402:
-        refused.add("second")
-        call()
-        call()
-        assert sent[3:] == ["second", "router", "router"]
-        assert reported == ["meta"]
+    refused.add("second")
+    call()
+    call()
+    assert sent[3:] == ["second", "router", "router"]
+    assert reported == (["meta"] if status == 402 else [])

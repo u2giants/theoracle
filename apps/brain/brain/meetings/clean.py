@@ -17,6 +17,7 @@ from typing import Any
 from brain.config import Settings
 from brain.db import get_pool
 from brain.decisions import decisions_available, post_decision
+from brain.meetings.pending import pending_order
 from brain.text_util import sentence_slices
 
 logger = logging.getLogger(__name__)
@@ -165,9 +166,8 @@ def clean_pending(cfg: Settings) -> dict[str, int]:
         rows = conn.execute(
             "SELECT id, raw_text FROM cmap.transcript_candidate WHERE cleaned_text IS NULL "
             "AND state <> 'failed' AND length(raw_text) > 0 "
-            # One that failed is tried again at the next sweep, after the untried ones.
-            "ORDER BY clean_tried_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
-            (MAX_CLEANED_PER_RUN,),
+            + pending_order("clean_tried_at"),
+            (MAX_CLEANED_PER_RUN // 2, MAX_CLEANED_PER_RUN),
         ).fetchall()
     for row_id, raw in rows:
         cleaned: str | None = None
