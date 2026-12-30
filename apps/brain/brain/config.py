@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     # The last dollars of that stop, kept for new messages and answers: queued jobs
     # of old work that ask Muse wait once only this much is left (#520).
     brain_muse_openrouter_reserve_usd: float = Field(default=6.0, ge=0)
+    # Dollars per New York day for all AI together, whichever account pays. From
+    # here on old work waits for midnight; new messages and people's questions
+    # never do. Empty: no limit (#520; the amount is the owner's, Q202).
+    brain_old_work_daily_limit_usd: float | None = Field(default=None, ge=0)
     # What the OpenRouter key itself may still spend today, by the provider's own
     # number: below the first, work on what is already read waits; below the
     # second, reading new messages does too, so that a question can always be

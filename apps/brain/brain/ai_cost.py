@@ -286,7 +286,8 @@ def flush() -> bool:
 
 _SPENT_CACHE_SECONDS = 60.0
 _spent_lock = threading.Lock()
-_spent: tuple[float, float] | None = None  # (read again after, dollars)
+# (read again after, (Muse through OpenRouter, all AI together)) in dollars
+_spent: tuple[float, tuple[float, float]] | None = None
 
 
 def muse_openrouter_today() -> float:
@@ -294,34 +295,52 @@ def muse_openrouter_today() -> float:
 
     When the table cannot be read, the last figure stands: this never fails a call.
     """
+    return _spent_today()[0]
+
+
+def all_ai_today() -> float:
+    """Dollars spent today on every AI model and route, read like the figure above."""
+    return _spent_today()[1]
+
+
+def _spent_today() -> tuple[float, float]:
     global _spent
     with _spent_lock:
         now = time.monotonic()
         if _spent is None or now >= _spent[0]:
-            dollars = _read_muse_spending(_spent[1] if _spent else 0.0)
+            dollars = _read_spending(_spent[1] if _spent else (0.0, 0.0))
             _spent = (now + _SPENT_CACHE_SECONDS, dollars)
         return _spent[1]
 
 
-def _read_muse_spending(last_known: float) -> float:
+def _read_spending(last_known: tuple[float, float]) -> tuple[float, float]:
     try:
         with get_pool().connection(timeout=2) as conn:
             row = conn.execute(
-                "SELECT COALESCE(sum(usd), 0) FROM cmap.ai_cost_daily "
-                "WHERE day = (now() AT TIME ZONE 'America/New_York')::date "
-                "AND provider = 'openrouter' AND model LIKE 'meta/muse-%%'",
-                (),
+                "SELECT COALESCE(sum(usd) FILTER (WHERE provider = 'openrouter' "
+                "AND model LIKE 'meta/muse-%'), 0), COALESCE(sum(usd), 0) "
+                "FROM cmap.ai_cost_daily "
+                "WHERE day = (now() AT TIME ZONE 'America/New_York')::date"
             ).fetchone()
-        return float(row[0]) if row else 0.0
+        return (float(row[0]), float(row[1])) if row else (0.0, 0.0)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("today's Muse spending not read: %s", type(exc).__name__)
+        logger.warning("today's AI spending not read: %s", type(exc).__name__)
         return last_known
 
 
 def day_total(conn: Any) -> dict[str, Any]:
-    """Today's estimated dollars (New York day) for the health panel."""
+    """Today's estimated dollars (New York day) for the health panel.
+
+    ``usd`` is all AI together; ``muse_usd`` is Muse over both routes, Meta and OpenRouter.
+    """
     row = conn.execute(
-        "SELECT COALESCE(sum(usd), 0), COALESCE(sum(calls), 0), COALESCE(sum(unpriced_calls), 0) "
+        "SELECT COALESCE(sum(usd), 0), COALESCE(sum(calls), 0), COALESCE(sum(unpriced_calls), 0), "
+        "COALESCE(sum(usd) FILTER (WHERE model LIKE 'meta/muse-%'), 0) "
         "FROM cmap.ai_cost_daily WHERE day = (now() AT TIME ZONE 'America/New_York')::date"
     ).fetchone()
-    return {"usd": float(row[0]), "ai_calls": int(row[1]), "not_priced_calls": int(row[2])}
+    return {
+        "usd": float(row[0]),
+        "ai_calls": int(row[1]),
+        "not_priced_calls": int(row[2]),
+        "muse_usd": float(row[3]),
+    }
