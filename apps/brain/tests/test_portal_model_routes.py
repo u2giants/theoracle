@@ -259,6 +259,24 @@ def test_old_work_that_asks_muse_waits_near_the_daily_stop(monkeypatch: pytest.M
     assert llm.kinds_waiting_for_money(Settings()) == ((), None)
 
 
+def test_old_work_waits_at_the_daily_limit_for_all_ai(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#520: whichever account pays; an empty setting changes nothing."""
+    monkeypatch.setattr(llm, "openrouter_key_left", lambda _s: 90.0)
+    monkeypatch.setattr(llm, "decisions_wait_for_midnight", lambda _s: False)
+    spent = {"usd": 1000.0}
+    monkeypatch.setattr(llm.ai_cost, "all_ai_today", lambda: spent["usd"])
+    monkeypatch.setenv("BRAIN_OLD_WORK_DAILY_LIMIT_USD", "")
+    assert Settings().brain_old_work_daily_limit_usd is None
+    assert llm.kinds_waiting_for_money(Settings()) == ((), None)
+    limited = Settings(brain_old_work_daily_limit_usd=75)
+    kinds, until = llm.kinds_waiting_for_money(limited)
+    assert {"decisions", "resolve", "contradictions"} <= set(kinds) <= set(llm.OLD_WORK_KINDS)
+    assert not set(kinds) & {*llm.NEW_MESSAGE_KINDS, "function_assign", "communities", "interview_reply"}
+    assert until is not None and until.hour == 0
+    spent["usd"] = 74.99
+    assert llm.kinds_waiting_for_money(limited) == ((), None)
+
+
 def test_bulk_work_leaves_the_keys_last_dollars_to_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     """#1922: the provider's own number decides, whoever spent the rest."""
     settings = Settings(openrouter_api_key="k")

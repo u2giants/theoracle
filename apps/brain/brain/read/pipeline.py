@@ -329,6 +329,8 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 # B2/B3: a credential seen only after reading removes the file;
                 # nothing reaches chunks or models.
                 raise PictureSecretError("the file shows a credential")
+            if is_checked_file and kind == KIND_XLSX:
+                chunks = held_files.only_chosen_sheets(source_id, chunks)
             if origin == "clickup":
                 # Pages, tasks and files: only the value goes, the rest is read.
                 texts = clean_passages([c.text for c in chunks])

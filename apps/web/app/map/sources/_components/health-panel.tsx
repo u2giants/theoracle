@@ -58,6 +58,7 @@ type Health = {
     usd?: number;
     ai_calls?: number;
     not_priced_calls?: number;
+    muse_usd?: number;
   };
 };
 
@@ -417,7 +418,7 @@ export function HealthPanel() {
                         {b.stage}: {b.queued.toLocaleString()} queued · {b.running} running
                         {b.oldest_queued_minutes != null && ` · oldest ${b.oldest_queued_minutes} min`}
                         {b.waits_until &&
-                          ` · waiting on purpose until ${new Date(b.waits_until).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}: the AI spending limit for the day is near, and what is left is kept for answers and new messages`}
+                          ` · waiting on purpose until ${new Date(b.waits_until).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}: an AI spending limit for the day is near or reached, and the rest is kept for answers and new messages`}
                       </li>
                     ))}
                   </ul>
@@ -484,10 +485,12 @@ export function HealthPanel() {
               </p>
               {health.spend_today.usd !== undefined && (
                 <p className="mt-1 text-sm" data-testid="health-cost-today">
-                  About ${health.spend_today.usd.toFixed(2)} for{' '}
+                  All AI together today: about ${health.spend_today.usd.toFixed(2)} for{' '}
                   {(health.spend_today.ai_calls ?? 0).toLocaleString()} AI calls (estimate)
                   {(health.spend_today.not_priced_calls ?? 0) > 0 &&
                     `, including ${health.spend_today.not_priced_calls?.toLocaleString()} unpriced`}
+                  {health.spend_today.muse_usd !== undefined &&
+                    `. Of that, the Muse model: $${health.spend_today.muse_usd.toFixed(2)}`}
                 </p>
               )}
             </div>

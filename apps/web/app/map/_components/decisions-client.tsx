@@ -217,8 +217,8 @@ export function DecisionsClient({ isAdmin }: { isAdmin: boolean }) {
                   </Link>
                   {row.function_name && <span>{row.function_name}</span>}
                   {row.decider_name && (
-                    <span>
-                      decided by {row.decider_name}
+                    <span data-testid="decision-decider">
+                      named by Oracle, not confirmed: {row.decider_name}
                       {row.decider_role_name ? ` (${row.decider_role_name})` : ''}
                     </span>
                   )}
