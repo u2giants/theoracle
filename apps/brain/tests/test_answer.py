@@ -2118,6 +2118,8 @@ class _RollupPool:
         return Mock(fetchall=lambda: found)
 
 
+# Hidden before the check, or between the check and the references.
+@pytest.mark.parametrize("unchecked", [0, 1])
 @pytest.mark.parametrize(
     "gone, product, action",
     [
@@ -2134,7 +2136,11 @@ class _RollupPool:
     ],
 )
 def test_a_calculation_that_loses_a_source_during_the_check_is_worked_out_again(
-    monkeypatch: pytest.MonkeyPatch, gone: set[str], product: str | None, action: str
+    monkeypatch: pytest.MonkeyPatch,
+    gone: set[str],
+    product: str | None,
+    action: str,
+    unchecked: int,
 ) -> None:
     """#1921: the number comes from what the reader may still see."""
     rows = [
@@ -2155,8 +2161,8 @@ def test_a_calculation_that_loses_a_source_during_the_check_is_worked_out_again(
     seen: list[int] = []
 
     def visible_for(_emp: str | None = None) -> Any:
-        if seen:
-            hidden.update(gone)  # after the check, before the references
+        if len(seen) >= unchecked:
+            hidden.update(gone)
         seen.append(1)
         return lambda ids: ids - hidden
 

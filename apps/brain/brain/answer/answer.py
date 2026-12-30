@@ -1726,7 +1726,7 @@ def _verify_support_inner(
     references, reworked, kept_calc_ids = _shown_calculations(
         slices, calc_ok, calc_failed, verified_at
     )
-    adopted.update(reworked)
+    adopted = {index: text for index, text in adopted.items() if index not in reworked}
     unknowns = list(result.get("unknowns") or [])
     if calc_failed:
         unknowns = ["Could not verify a calculation."]
@@ -1743,6 +1743,8 @@ def _verify_support_inner(
         quotes_of,
         set(adopted),
     )
+    # A sentence worked out again takes its place, and is no one's repeat.
+    adopted.update(reworked)
     before_cut = False  # the sentence before this one, in its paragraph, was left out
     for index, (sentence, separator) in enumerate(slices):
         if re.fullmatch(r"[\s.,;:!?]+", sentence):
