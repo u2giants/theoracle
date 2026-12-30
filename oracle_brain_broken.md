@@ -63,6 +63,8 @@ No list says "to run licensing, Oracle must know these things". So no step can s
 **3. It reads passages, not situations. Proven in the code; the effect is my reading.**
 Work at POP happens in situations: a sample is late, a buyer wants a change, an approval is waiting. A situation runs across emails, chats, tasks and system records for weeks. Oracle reads about 400 words at a time and stores separate statements. A conversation is stored as one whole version, so one new reply makes Oracle read the whole thread again. The map has no single place for "this sample, what was asked, by whom, what it waits for, how it ended". Oracle can trace an item through the systems, but that runs beside the map and does not shape it.
 
+Processes show the same. Each document adds its steps to whatever process carries the same name, so the story of one job and the way the work is always done end up in one pile. One such process had grown to 122 steps, and a later step then judged it to be a single case. That later step ([flow_understanding.py](apps/brain/brain/flow_understanding.py)) has to work out from the pile what it was about; its own notes speak of one sample request that became a 500-step "process". (Chat "Task 9: process steps from documents (#520, #2263)", December 30.)
+
 Reading by passage also misses what matters. In a blind test on 99 passages, Oracle found 125 of 224 real decisions (56%), and 100 of the 153 it stored were fully right (65%). (Chat "Late samples and decisions, task 10", December 30, [results](https://github.com/u2giants/theoracle/pull/3003).)
 
 **4. "Who is asking, and why" was built, run once and forgotten. Proven.**
@@ -227,6 +229,15 @@ The same holds for what Oracle concludes. A stored disagreement or loop does not
 **31. It decides once, at first sight, for the whole company, and does not look again. Proven.**
 The first decision about a spelling becomes the rule for every later message ([resolve.py](apps/brain/brain/resolve/resolve.py), rules 1 and 2). A bare first name went to the first person found with it, and then followed that person everywhere, also in a message that names someone else with that first name in full. The count of December 26 found 183 such first names with 98,949 mentions in the wrong place, and 101 things that stand in the map twice. What Oracle learns later changes nothing by itself: the count ([repair.py](apps/brain/brain/resolve/repair.py)) and the repair are started by hand, a few names at a time. So the map does not get more right as it reads more; an early mistake grows with it. *(Task 7, December 30, 2026)*
 
+**33. Oracle mixes many documents into one text and cannot say which words came from which. Proven in the code; the size is an estimate.**
+A fact keeps its quote and source. The texts people read are mixed from many documents, and that link gets lost. Most descriptions of names list no documents at all. Process steps and reports list theirs, but not which words came from which (for reports, see problem 9). Three consequences:
+
+- About 330,000 of the descriptions (estimated from a 2% sample) have no record of the documents behind them. The record exists only since December 26. So nobody can say whether such a text is still true, or what must go when a document is withdrawn.
+- Forgetting one document takes a separate rule for each of dozens of tables ([source_text.py](apps/brain/brain/source_text.py)). A document that skips those steps leaves its words behind, and 2,556 process steps take theirs from documents that have been withdrawn.
+- Each page and answer has to check for itself whether a text may be shown. Five places that give out descriptions did not check what the text was written from; that was repaired in the code on December 30 ([#2263](https://github.com/u2giants/theoracle/issues/2263)).
+
+(Chat "Task 9: process steps from documents (#520, #2263)", December 30.)
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
@@ -244,6 +255,7 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | Double names, wrong first names, wrong joins | 1, 3, S1, 31 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
+| The same step stored twice in one process, and the repairs that join them | 3 |
 | Which AI model matches names (Q215) | 1, 2: many of these names should not exist |
 
 **One symptom has a date.** The checks for private talk share a limit of $30 a month. At today's pace January needs $80 to $100, so the money runs out about January 10. New conversations then wait unread and reports held for a check stay hidden. This needs a decision before then, whatever happens to the causes.
