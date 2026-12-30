@@ -295,6 +295,10 @@ def test_a_stored_chat_gets_a_clean_version_and_the_old_one_is_withdrawn(
     assert ingest.ingest_thread(db, "teams_chat", key, "t", T0)[0] == "versioned"
     live = "SELECT count(*) FROM cmap.source WHERE external_ref = %s AND retracted_at IS NULL"
     assert db.execute(live, (key,)).fetchone()[0] == 2
+
+    # A whole-conversation exclusion must also withdraw both previously cut versions.
+    assert ingest.ingest_thread(db, "teams_chat", key, ALL_PRIVATE, T0) == ("empty", 0)
+    assert db.execute(live, (key,)).fetchone()[0] == 0
     db.rollback()
 
 
@@ -482,7 +486,7 @@ def test_a_closed_chat_with_nothing_marked_stays_closed(
 
 def test_only_a_cut_from_the_closed_version_can_reopen_it(monkeypatch: pytest.MonkeyPatch) -> None:
     conn = MagicMock()
-    conn.execute.return_value.fetchone.side_effect = [(1,), ("t", "old")] * 2
+    conn.execute.return_value.fetchone.side_effect = [(False,), ("t", "old")] * 2
     store = MagicMock()
     store.download.return_value = json.dumps(_turns(PRIVATE, "Ship it"))
     monkeypatch.setattr(ingest.storage_mod, "get_storage", lambda: store)

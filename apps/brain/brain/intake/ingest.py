@@ -557,7 +557,9 @@ def _stored_sentences(conn: Any, source_id: str) -> set[Sentence]:
 def _withdraw_uncut(
     conn: Any, origin: str, key: str, keep: str | None, removed: set[Sentence] | None = None
 ) -> None:
-    """Withdraw the versions from before the check: they still hold the private lines.
+    """Withdraw the versions that still hold private lines: uncut, or cut too little.
+
+    Every version goes when the whole conversation is left out (no ``keep``).
 
     No ``replaced_by``: descriptions written from those lines go now. Reports wait
     to be asked about them when there is a cut version to go on with (``keep``).
@@ -642,13 +644,14 @@ def _stays_closed(conn: Any, source_id: Any, removed: set[Sentence]) -> bool:
     It opens only when the check cut something the closed version still held.
     """
     row = conn.execute(
-        "SELECT 1 FROM cmap.source WHERE id = %s "
+        "SELECT private_cut FROM cmap.source WHERE id = %s "
         "AND quarantine_reason = %s AND retracted_at IS NULL",
         (source_id, PRIVATE_PAPER),
     ).fetchone()
     if row is None:
         return False
-    return not removed or removed.isdisjoint(_stored_sentences(conn, source_id))
+    # One that was cut already is closed by hand for what is left of it.
+    return row[0] or not removed or removed.isdisjoint(_stored_sentences(conn, source_id))
 
 
 def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
