@@ -76,11 +76,13 @@ def test_untested_questions_and_models_and_passwords_skip_the_look(
     looks: dict[str, Any], asked: list[str], monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
     cfg = get_settings()
-    private_talk._ask(cfg, _question("The password is in the safe."))
+    for word in ("password", "pass word", "contraseña", "口令", "PIN", "登录"):
+        private_talk._ask(cfg, _question(f"The {word} is in the safe."))
+    assert len(asked) == 6
     private_talk._ask(cfg, _question(BUSINESS, origin="report"))
     monkeypatch.setattr(first_look, "decision_model", lambda _cfg: "liquid/d2")
     private_talk._ask(cfg, _question(BUSINESS))
-    assert not looks["sent"] and len(asked) == 3
+    assert not looks["sent"] and len(asked) == 8
 
 
 def test_a_share_of_the_clear_answers_is_read_again_and_a_miss_counts(

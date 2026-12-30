@@ -26,6 +26,7 @@ from brain import ai_cost
 from brain.config import Settings
 from brain.db import get_pool
 from brain.decisions import decision_model, decisions_available, post_decision
+from brain.intake.passwords import CREDENTIAL_WORD
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ RULE = "first_look"  # in cmap.private_check
 TESTED_MODELS = frozenset({"liquid/d1.3-ultra"})
 REREAD = 10  # one in this many clear answers is read by the seat too
 EST_USD = 0.00005  # one look, when the provider names no price
-_PASSWORD = re.compile(r"passw|passcode|\bpwd\b|\bpw\b|\bpin\b|密码|登录", re.IGNORECASE)
+_ALSO_PASSWORD = re.compile(r"passw|登录", re.IGNORECASE)  # besides CREDENTIAL_WORD
 
 MESSAGE = "message"
 REPORT = "report"
@@ -93,10 +94,15 @@ def _only_without_storage(payload: dict[str, Any]) -> None:
         raise RuntimeError("no host that keeps no text")
 
 
+def _password(text: str) -> bool:
+    """True when a password may stand in ``text``: the look was not tested on those."""
+    return bool(CREDENTIAL_WORD.search(text) or _ALSO_PASSWORD.search(text))
+
+
 def _look(cfg: Settings, kind: str, text: str, ask: str) -> tuple[float | None, float]:
     """The probability that ``text`` holds something private, and the cost."""
     model = decision_model(cfg)
-    if model not in TESTED_MODELS or not decisions_available(cfg) or _PASSWORD.search(text):
+    if model not in TESTED_MODELS or not decisions_available(cfg) or _password(text):
         return None, 0.0
     try:
         body = post_decision(
