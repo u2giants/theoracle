@@ -421,3 +421,41 @@ def test_lost_access_and_erasure_still_blank_a_shared_file(
     report = _file_report(db, _attach(db, gone, kept))
     _junk(db, gone, "0", reason=reason)
     assert _shown(db, report) is None
+
+
+def test_a_report_citing_an_earlier_version_returns_after_rebuild(
+    db: Any, store: None, judge: list[str]
+) -> None:
+    key = _conversation(db, STAYS, ONLY)
+    first = _current(db, key)
+    report = _report(db, STAYS, ONLY)
+    _mail(db, key, "2", TOLD_TWICE)
+    _rebuild(db, key)
+    assert _current(db, key) != first
+    _junk(db, key, "1")
+    assert _waiting(db) == 1
+    _rebuild(db, key)
+    assert _run(db) == {"cut": 1}
+    text = _shown(db, report)
+    assert text is not None and STAYS in text and ONLY not in text
+
+
+def test_a_held_report_also_citing_a_withdrawn_attachment_is_discarded(
+    db: Any, store: None
+) -> None:
+    key = _conversation(db, ONLY, STAYS)
+    attachment = _attach(db, key)
+    report = _report(db, STAYS, ONLY, others={ONLY: attachment})
+    _junk(db, key, "0")
+    assert _shown(db, report) is None and _waiting(db) == 0
+
+
+def test_mailbox_denial_discards_a_report_waiting_on_an_earlier_deletion(
+    db: Any, store: None
+) -> None:
+    key = _conversation(db, ONLY, STAYS)
+    report = _report(db, STAYS)
+    _junk(db, key, "0")
+    assert _waiting(db) == 1
+    mail_copies.record_failure(db, TENANT, BOX_A, kind="grant_lost", at=T0)
+    assert _shown(db, report) is None and _waiting(db) == 0
