@@ -70,7 +70,7 @@ The same happened to Albert's own example: 3D sampling is budgeted at 15 days an
 **6. It has no sense of how things move on. Partly proven.**
 An order that was "waiting" on Monday and "shipped" on Friday is normal life. Oracle stores two loose statements and compares them. Of 339,000 stored comparisons, 97% say "changed over time" and about 0.05% are true contradictions. The search compares each statement about a name with every other one and never ends ([#3004](https://github.com/u2giants/theoracle/issues/3004)).
 
-Nobody read those 97%. A rule in the code ([contradictions.py](apps/brain/brain/contradictions.py), `_changed_over_time`) decides them: two statements about the same name with different dates are stored as "the claim changed over time". Only a rule against a practice is still read by a model. So two unrelated remarks become a "change", and a real disagreement between two dates is never noticed. Of 338,698 stored comparisons, 330,230 are of this kind and 73 are open disagreements between statements. Proven in the code and by count. (Chat "Task 8: name linking after the release (#768)", December 30.)
+The exact count: of 338,698 stored comparisons, 330,230 are "changed over time" and 73 are open disagreements between statements. The first kind is set by date alone, without reading (see "It does not keep who said a thing, and when"), so a real disagreement between two dates is never noticed. (Chat "Task 8: name linking after the release (#768)", December 30.)
 
 **7. It cannot tell the rule from the noise. Partly proven.**
 99.9% of the sources are marked "what people do" and 0.07% "how it should be done". Without the wanted way, Oracle can rarely say that something is going wrong. Answers are told to put rules first, but the map itself is mostly volume.
@@ -82,6 +82,16 @@ Nobody read those 97%. A rule in the code ([contradictions.py](apps/brain/brain/
 Reports are written about groups of things that a formula puts together, and the groups shift at every build, so nearly every report is rewritten even where nothing new was learned. In a check on December 25, 83 of 357 findings cited no document that mentions what they are about ([#2448](https://github.com/u2giants/theoracle/issues/2448)). Oracle has made 301 recommendations; all are still marked "proposed".
 
 A report also cannot say what it rests on. Its source list holds everything its writer was shown, including summaries that rest on thousands of emails: a median of 8,364 sources for a topic report and about 47,000 for a department. So when one private line is cut from one email, 119 to 201 reports are taken off view and read again. One cut that removed no old line still held 119 reports. (Chat "Fix Oracle blank reports (#1921)", measured December 29 and 30, [#3085](https://github.com/u2giants/theoracle/issues/3085).)
+
+**13. It does not keep who said a thing, and when. The design and the counts are proven; how many comparisons came out wrong is not measured.**
+The original messages are stored with their sender and time. The reading step does not use them as its unit: it cuts a conversation into passages, and a passage records only the sender and time of its first message. The conversation as a whole gets one date, the day it began ([ingest.py](apps/brain/brain/intake/ingest.py), `day=started`). Every statement found in it inherits that day.
+
+- In a sample of 467 email and ClickUp conversations, 34% ran longer than a week, and those held 71% of the messages. An answer given in week six counts as said in week one.
+- The step that compares statements calls a pair "changed over time" as soon as these two days differ, without weighing the words (only a rule against a practice is excepted; `_changed_over_time` in [contradictions.py](apps/brain/brain/contradictions.py)). So the 97% in problem 6 is mostly this rule at work, not something Oracle noticed. The order of the two statements can also be wrong.
+- Answers prefer recent sources by the same day, so a long conversation that is still active counts as old.
+- Emails repeat older emails, and some carry a log of dated notes for months. Before the repair, 54% of 237 traced decisions were dated more than a day too late, and 35% of 365 quotes had the wrong name stored with their passage ([#2764](https://github.com/u2giants/theoracle/issues/2764)).
+
+The repairs so far work out the sender and time afterwards, for decisions only, or hide a name that may be wrong. Without a true order of who said what, Oracle cannot see how long something waited or on whom. (Chat "Task 1: right speaker on decisions (#2764, #2042)", December 30.)
 
 ### C. How it learns, and how we build it
 
@@ -105,11 +115,30 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
 
-**13. It does not take back its own conclusions. Proven for its findings about disagreements and loops; that it holds elsewhere is my reading.**
-A stored finding does not record which version of the rules made it, and almost no step judges it again when the rules improve (the exception is links that allow only one target, [bitemporal.py](apps/brain/brain/resolve/bitemporal.py)). Otherwise it goes only when its source is withdrawn, when a person corrects it, or when somebody writes a one-time clean-up by hand (such as [139](apps/brain/brain/sql/139_false_disagreements.sql) and [152](apps/brain/brain/sql/152_gaps_about_different_things.sql)). Each repair therefore stops new mistakes and leaves the old ones standing. Example: under today's rules about 109 of 348 stored loops would not be written ([#2857](https://github.com/u2giants/theoracle/issues/2857)), yet they stay open, as do 281 questions for staff that came from loops. (Chat "Task 8: name linking after the release (#768)", December 30.)
+### D. How it runs
 
-**14. Each new piece makes it go through the whole pile again. The times are proven; the cause is partly proven.**
-The steps after reading (map, departments, reports, contradictions, recommendations) mostly work on the whole map instead of on what is new. In the two days to December 30, 1:15 PM EST, they kept their one worker busy for about 2,370 of 2,880 minutes. Ten report builds took two hours each on average. Fifteen contradiction scans took 717 minutes, and the last four found 3 to 5 conflicts each ([#3004](https://github.com/u2giants/theoracle/issues/3004)). A step waits up to six hours for their turn, and the disk reading competes with staff questions. So the cost grows with everything ever collected, not with what POP learned today. (Chat "Task 8: name linking after the release (#768)", December 30.)
+**13. The heavy upkeep and the live answers share one machine, and upkeep starts from the whole pile. The set-up is proven; that it is why searches are lost is my reading.**
+Questions and all background work run in one program on one server, against one database with 2 GB of memory of its own for about 121 GB of data (December 26). The background work does not start from what changed: each report build reads all links and mentions again to see which reports to keep (about 17 GB a build, 9.5 GB after the change of December 30), and name matching loads 535,000 name fingerprints. On December 30, with both running, the program went from 1 GB of memory after a restart to 12 GB within 20 minutes ([#2901](https://github.com/u2giants/theoracle/issues/2901)).
+
+Search then does its work at question time: who may see a passage, whether it was withdrawn and whether a newer version replaced it are checked match by match. Its cost therefore depends on how much matches and on what is still in memory. One exact word lookup took 0.1 to 0.4 seconds with the data in memory, on words with up to about 20,000 matching passages. Read for the first time it took 0.3 seconds at 1,244 matches, 9.6 at 20,292 and over 30 at 96,548, against a limit of 8. The four searches lost in one run on December 30 were all this lookup running out of time ([#1920](https://github.com/u2giants/theoracle/issues/1920)).
+
+So the slow answers in section 3 have a second cause besides the size of the pile. Making background work pause or take smaller steps, as #1920 did, can move the collision but not remove it (my reading; the last of those changes is not measured yet). (Chat for #1920, December 30.)
+
+More proof that upkeep starts from the whole pile: in the two days to December 30, 1:15 PM EST, the steps after reading (map, departments, reports, contradictions, recommendations) kept their one worker busy for about 2,370 of 2,880 minutes. Ten report builds took two hours each on average. Fifteen contradiction scans took 717 minutes, and the last four found 3 to 5 conflicts each ([#3004](https://github.com/u2giants/theoracle/issues/3004)). A step waited up to six hours for its turn. (Chat "Task 8: name linking after the release (#768)", December 30.)
+
+**14. A spreadsheet is read as if it were a letter. The counts are proven; the effect is my reading.**
+A sheet of orders is data: its meaning is in the columns, the totals and the change since last week. Oracle turns it into text, cuts it into passages and asks of each which names are in it, as it does with an email. It keeps no table it can add up: the reader that could turn rows into records exists, but no sheet has ever been set up for it.
+
+- 84 large workbooks hold 355,686 passages, about a quarter of all stored text, and roughly 2.6 million of the 11.3 million times a name was seen (estimate).
+- 241 saved answers rest on 962 facts. None comes from these files.
+- One weekly report gave 848 "decisions" with only 13 different titles: rows of a list, taken for choices somebody made.
+
+The repairs so far (read a sample of the rows, store equal rows once) make this cheaper. They do not make Oracle understand a sheet. (Chat "Task 4: files in emails and Teams", December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
+
+**15. What Oracle learns about reading does not reach what it has already read. Proven for one spreadsheet; that it holds for reading in general is my reading.**
+A better rule applies from the next file on. Each stored reading does note which instructions produced it, but the old names go only when the same file is read again, and somebody has to start that. Since December 24 a model reads only a sample of a long sheet. One order export was read the day before: today's rule skips 9,197 of its 9,217 passages, yet 120,777 old name sightings from those passages are still in the map. No relation, decision or finding rests on them. So the map is a mix of every rule Oracle ever had, and new reading instructions (#3070) would improve only what comes in later, unless the old reading is dealt with too. (Chat "Task 4: files in emails and Teams", counted December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
+
+The same holds for what Oracle concludes. A stored disagreement or loop does not record which version of the rules made it, and almost no step judges it again (the exception is links that allow only one target, [bitemporal.py](apps/brain/brain/resolve/bitemporal.py)). It goes only when its source is withdrawn, a person corrects it, or somebody writes a one-time clean-up by hand (such as [139](apps/brain/brain/sql/139_false_disagreements.sql)). Under today's rules about 109 of 348 stored loops would not be written ([#2857](https://github.com/u2giants/theoracle/issues/2857)), yet they stay open, as do 281 questions for staff that came from loops. Proven in the code and by count for these findings. (Chat "Task 8: name linking after the release (#768)", December 30.)
 
 ## 3. Known faults that are only symptoms
 
@@ -124,6 +153,7 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | About two thirds of the private-talk checks on December 29 (8,400 of 12,562) read text already marked private, to see whether a report still tells it | 9 |
 | 57% of the text in the message checks that could be rebuilt had been read before | 3 |
 | The search for contradictions never ends | 6 |
+| Decisions dated weeks late, or stored under the name of another person ([#2764](https://github.com/u2giants/theoracle/issues/2764)) | 13 |
 | Double names, wrong first names, wrong joins | 1, 3 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
