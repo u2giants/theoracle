@@ -1289,8 +1289,9 @@ def resolve_mention(
     return "new", _create_entity(conn, mention)
 
 
-# Names recounted per transaction, so a stopped run loses little work (#1920).
-REFRESH_COUNTS_BATCH = 50
+# Names recounted per transaction. Small, so a stopped run loses little work and
+# a waiting question gets in between: fifty busy names took up to 46 s (#1920).
+REFRESH_COUNTS_BATCH = 10
 # One recount at a time: two could write an older count over a newer one.
 RECOUNT_LOCK = 1920_0001
 

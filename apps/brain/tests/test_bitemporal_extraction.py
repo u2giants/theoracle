@@ -387,3 +387,26 @@ def test_whole_table_retraction_sync_changes_only_differing_rows(
 
     db.execute("UPDATE cmap.source SET retracted_at = NULL WHERE id = %s", (gone,))
     assert bitemporal.sync_relation_retraction(db) == 3
+
+
+def test_retraction_deletes_exactly_the_conflicts_that_touch_its_sources(
+    db: Any,
+) -> None:
+    budget = _entity(db, "Artifact", "Sample budget")
+    lead = _entity(db, "Role", "Alpha Lead")
+    gone = [_owns(db, tag, "Alpha Lead", lead, budget, None) for tag in ("x", "y")]
+    for tag in ("p", "q"):
+        _owns(db, tag, "Alpha Lead", lead, budget, None)
+    # Either side, both sides, and neither side in the retracted sources.
+    for a, b in ("xp", "py", "xy", "pq"):
+        db.execute(
+            "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary) "
+            "SELECT a.id, b.id, 'true_contradiction', %s FROM cmap.relation a, "
+            "cmap.relation b WHERE a.description = %s AND b.description = %s",
+            (a + b, f"{a} owner", f"{b} owner"),
+        )
+    db.commit()
+    retract_or_delete_source_data(db, gone)
+    db.commit()
+    left = db.execute("SELECT summary FROM cmap.contradiction").fetchall()
+    assert [r[0] for r in left] == ["pq"]
