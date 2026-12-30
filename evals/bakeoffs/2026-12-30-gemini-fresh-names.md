@@ -34,7 +34,7 @@ Gemini's misses ([#3071](https://github.com/u2giants/theoracle/issues/3071)).
 ## Models and routes
 
 `google/gemini-decision-2` through OpenRouter `/api/alpha/decisions`; DeepSeek 1214 on the production fp8 route.
-No call failed in the 2,700 calls of the five ways of asking. Total cost, with the proof, about $0.74.
+No call failed in the 2,700 calls of the five ways of asking. Total cost, with the proof, about $0.90.
 
 ## Results
 
@@ -70,6 +70,24 @@ a match.
 Neither failed a call. Of the 7 disputed names Gemini joined 3 and DeepSeek 6. These times include a new connection for each
 call.
 
+## A second decision model for the unsure names
+
+Albert's idea: send what Gemini is less than 90% sure of to a model with another view. Wrong joins / misses, on the two
+fresh samples together (591 names):
+
+| Rule | Wrong / missed |
+| --- | --- |
+| Gemini with the first wording, 0.7 | 18 / 29 |
+| First wording; under 0.9 Gemini and Snap 1.3 agree | 20 / 21 |
+| First wording; under 0.9 Gemini and Drex Max v2.5 agree | 15 / 25 |
+| **The chosen way** | 4 / 27 |
+| The chosen way, unsure guesses join when Snap agrees | 22 / 13 |
+| The chosen way, unsure guesses join when Drex agrees | 15 / 16 |
+| The same, when Drex agrees and is itself 0.9 sure | 5 / 25 |
+
+It helps the first way of asking and hurts the chosen one, so it is not built. Two joins here were not judged and count
+as wrong; Drex left 2 names unanswered.
+
 ## Limits
 
 - The counts are small; 2 against 3 wrong joins is no difference.
@@ -79,5 +97,5 @@ call.
 
 ## Evidence archive
 
-`Dropbox/ai/bake-offs/theoracle/2026-12-30-gemini-fresh-names.zip`: 47 files, SHA-256 starts `75c757ede51dab4c`.
+`Dropbox/ai/bake-offs/theoracle/2026-12-30-gemini-fresh-names.zip`: 52 files, SHA-256 starts `bea44e6f46cbdccc`.
 Holds company text; kept out of this repository.
