@@ -22,6 +22,7 @@ from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.flow_understanding import closed_steps, flow_named_by_open
 from brain.questions import answering
 from brain.relation_lookup import relation_ids_touching
+from brain.visibility import shown_descriptions
 
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
@@ -438,6 +439,7 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
         # As on the name's page: nothing of a name no open document mentions.
         if not _entity_refs(conn, eid, 1):
             raise CapabilityError("no such entity")
+        about = row[3] if shown_descriptions(conn, [eid]) else ""
         rel_sql, rel_params = relation_ids_touching(eid)
         relations = conn.execute(
             f"WITH touched AS ({rel_sql}) "
@@ -457,7 +459,7 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
         refs = _entity_refs(conn, eid, 5) + [(r[4], r[3], str(r[5])) for r in relations]
         sources = provenance(conn, refs, cv, cap=limit)
     return {
-        "entity": {"id": eid, "type": row[1], "name": row[2], "description": untrusted(row[3])},
+        "entity": {"id": eid, "type": row[1], "name": row[2], "description": untrusted(about)},
         "relations": [
             {"type": r[0], "from": r[1], "to": r[2], "quote": untrusted(r[3]), "source_id": r[4]}
             for r in relations

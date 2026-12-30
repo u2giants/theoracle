@@ -133,7 +133,7 @@ from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import count_units, fold_key, sentence_slices
 from brain.versions import superseded_source_ids
-from brain.visibility import source_visible_sql
+from brain.visibility import shown_descriptions, source_visible_sql
 
 _EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
 _ASK_FAILURES: ContextVar[list[str] | None] = ContextVar("_ASK_FAILURES", default=None)
@@ -3205,6 +3205,11 @@ def _graph_context(
                 "description": str(description or ""),
             }
         )
+    with get_pool().connection() as conn:
+        shown = shown_descriptions(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
+    for node in nodes:
+        if node["id"] not in shown:
+            node["description"] = ""
     node_ids = [node["id"] for node in nodes]
     edge_rows = graph.query(
         "MATCH (a:Entity)-[r]->(b:Entity) "

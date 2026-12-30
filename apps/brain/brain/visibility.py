@@ -7,6 +7,7 @@ shared/public map layers.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 from uuid import UUID
 
@@ -87,6 +88,42 @@ def written_from_visible_sql(
         f"AND NOT {newer_sql})",
         vis_params + newer_params,
     )
+
+
+# A name without a record of its description's sources is checked mention by mention.
+# With more mentions than this that reads too much, and a closed one is likely.
+MAX_MENTIONS_CHECKED = 500
+
+
+def shown_descriptions(
+    conn: Any, entity_ids: Iterable[str], employee_id: str | None = None
+) -> set[str]:
+    """The names among these whose description this employee may read (#2263).
+
+    A description mixes the documents it was written from, so all of them must be
+    open. Where they were not recorded, no closed document may mention the name.
+    Every reader that shows or passes on ``cmap.entity.description`` asks this.
+    """
+    ids = sorted({str(i) for i in entity_ids})
+    if not ids:
+        return set()
+    vis_sql, vis_params = source_visible_sql("seen", employee_id, unchecked_files=True)
+    newer_sql, newer_params = replaced_visible_sql("used.id", employee_id)
+    # Withdrawn documents are left out of the second check: the app cleared the
+    # descriptions they touched, and every rebuilt conversation withdraws one.
+    rows = conn.execute(
+        "SELECT e.id::text FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) AND CASE "
+        "WHEN e.description_sources IS NOT NULL THEN NOT EXISTS ("
+        "  SELECT 1 FROM unnest(e.description_sources || COALESCE(e.rewrite_sources, '{}')) "
+        "  used(id) WHERE NOT EXISTS (SELECT 1 FROM cmap.source seen "
+        f"  WHERE seen.id = used.id AND {vis_sql}) AND NOT {newer_sql}) "
+        "ELSE COALESCE(e.mention_count, 0) <= %s AND NOT EXISTS ("
+        "  SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "  JOIN cmap.source seen ON seen.id = c.source_id WHERE m.entity_id = e.id "
+        f"  AND seen.visibility_scope <> 'workspace' AND NOT ({vis_sql})) END",
+        [ids, *vis_params, *newer_params, MAX_MENTIONS_CHECKED, *vis_params],
+    ).fetchall()
+    return {str(row[0]) for row in rows}
 
 
 def replaced_visible_sql(
