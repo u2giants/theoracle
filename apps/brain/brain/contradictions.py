@@ -45,6 +45,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
+from brain.relation_lookup import relation_ids_touching
 from brain.resolve.waiting import SOURCE_OPEN, names_are_due
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -1134,15 +1135,23 @@ def list_rows(
     return items
 
 
-def entity_contradictions(
-    conn: Any, entity_id: str, *, employee_id: str | None = None
-) -> list[dict[str, Any]]:
-    """Contradiction rows touching one entity that ``employee_id`` may read."""
+def _entity_contradictions_query(
+    entity_id: str, employee_id: str | None = None
+) -> tuple[str, list[Any]]:
+    """Index-friendly contradiction lookup for one entity (#2289)."""
+    rel_sql, rel_params = relation_ids_touching(entity_id)
     visible, visible_params = _both_sides_visible(employee_id)
-    rows = conn.execute(
+    sql = (
+        f"WITH touched AS MATERIALIZED ({rel_sql}), "
+        "ct_ids AS ("
+        "  SELECT ct.id FROM cmap.contradiction ct JOIN touched t ON t.id = ct.relation_a "
+        "  UNION "
+        "  SELECT ct.id FROM cmap.contradiction ct JOIN touched t ON t.id = ct.relation_b"
+        ") "
         "SELECT DISTINCT ct.id::text, ct.kind, ct.status, ct.summary, ct.resolution, "
         "sa.title, sb.title, sa.id::text, sb.id::text "
-        "FROM cmap.contradiction ct "
+        "FROM ct_ids "
+        "JOIN cmap.contradiction ct ON ct.id = ct_ids.id "
         "JOIN cmap.relation ra ON ra.id = ct.relation_a "
         "JOIN cmap.relation rb ON rb.id = ct.relation_b "
         "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
@@ -1152,14 +1161,17 @@ def entity_contradictions(
         "WHERE ct.status <> 'resolved' "
         "AND ct.kind NOT IN ('same', 'refinement') "
         f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) AND {visible} "
-        "AND EXISTS ("
-        "  SELECT 1 FROM cmap.relation r "
-        "  JOIN cmap.mention m ON m.id IN (r.from_mention_id, r.to_mention_id) "
-        "  WHERE r.id IN (ct.relation_a, ct.relation_b) "
-        "  AND m.entity_id = %s::uuid) "
-        "ORDER BY ct.kind, sa.title",
-        [*visible_params, entity_id],
-    ).fetchall()
+        "ORDER BY ct.kind, sa.title"
+    )
+    return sql, [*rel_params, *visible_params]
+
+
+def entity_contradictions(
+    conn: Any, entity_id: str, *, employee_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Contradiction rows touching one entity that ``employee_id`` may read."""
+    sql, params = _entity_contradictions_query(entity_id, employee_id)
+    rows = conn.execute(sql, params).fetchall()
     return [
         {
             "id": row[0],

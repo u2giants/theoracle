@@ -431,6 +431,23 @@ def test_early_secret_hit_cancels_slow_workers_immediately(
     assert any(p.killed for p in slow_procs)
 
 
+def test_later_credential_outweighs_tile_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Force separate completion batches so the timeout is observed first.
+    monkeypatch.setattr(picture_secrets, "_WORKERS", 1)
+    monkeypatch.setattr(
+        picture_secrets, "_jobs", lambda _: iter([(b"first", "3"), (b"second", "3")])
+    )
+
+    def read_tile(png: bytes, layout: str, **_: Any) -> str:
+        if png == b"first":
+            raise picture_secrets.PictureScreenError("local picture check failed (TimeoutExpired)")
+        return SECRET_LINES[-1]
+
+    monkeypatch.setattr(picture_secrets, "_local_text", read_tile)
+    with picture_secrets.screen_pictures(), pytest.raises(picture_secrets.PictureSecretError):
+        picture_secrets.check_picture(b"picture")
+
+
 @pytest.mark.parametrize("mode", ["timeout", "nonzero"])
 def test_single_tile_failure_still_fails_closed(
     monkeypatch: pytest.MonkeyPatch, mode: str

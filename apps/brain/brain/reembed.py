@@ -82,7 +82,9 @@ MISSING_ONLY = (
         "chunk",
         "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
         "WHERE c.embedding IS NULL AND c.text <> '' AND s.retracted_at IS NULL "
-        "AND s.origin IS DISTINCT FROM 'clickup_activity' AND c.id > %s::uuid ORDER BY c.id LIMIT %s",
+        "AND s.origin IS DISTINCT FROM 'clickup_activity' "
+        "AND (%s::uuid IS NULL OR c.source_id = %s::uuid) "
+        "AND c.id > %s::uuid ORDER BY c.id LIMIT %s",
     ),
 )
 
@@ -92,6 +94,7 @@ def run_reembed(
     cursor: Cursor | None = None,
     save_cursor: Any = None,
     missing_only: bool = False,
+    source_id: str | None = None,
 ) -> dict[str, int]:
     """Rewrite every embedding with the seated model; return counts and usage.
 
@@ -102,6 +105,7 @@ def run_reembed(
     usage: dict[str, int] = {}
     counts: dict[str, int] = {}
     pool = get_pool()
+    scope = (source_id, source_id) if missing_only else ()
     tables = MISSING_ONLY if missing_only else TABLES
     names = [table for table, _ in tables]
     start_index = (
@@ -114,7 +118,7 @@ def run_reembed(
         done = 0
         while True:
             with pool.connection() as conn:
-                rows = conn.execute(select, (after, EMBED_BATCH)).fetchall()
+                rows = conn.execute(select, (*scope, after, EMBED_BATCH)).fetchall()
             if not rows:
                 break
             vectors = embed_texts([str(row[1]) for row in rows], cfg, usage)
@@ -170,7 +174,8 @@ def handle_reembed(job: dict[str, Any]) -> None:
 
     try:
         stats = run_reembed(
-            settings, cursor, save, missing_only=bool(payload.get("missing_only"))
+            settings, cursor, save, missing_only=bool(payload.get("missing_only")),
+            source_id=payload.get("source_id"),
         )
     except Exception:
         attempt = int(payload.get("attempt") or 1)

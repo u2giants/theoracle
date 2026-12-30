@@ -2624,6 +2624,7 @@ def run_resolve(
     if not _known_after:
         _load_known_after()
     written = 0
+    model_errors = (ResolveError, embed_mod.EmbedError, httpx.HTTPError)
     if _known_after:
         try:
             written = _describe(
@@ -2633,7 +2634,7 @@ def run_resolve(
                 only_marked=True,
                 awaited_limit=DESCRIBE_BEFORE_WALK,
             )
-        except (ResolveError, httpx.HTTPError) as exc:
+        except model_errors as exc:
             # The walk needs no model, so it goes on (#768).
             logger.warning("resolve: descriptions before the walk stopped: %s", exc)
     walk_open = walk_first and bool(_known_after)
@@ -2648,7 +2649,7 @@ def run_resolve(
         _walk_after.clear()
         _walk_after.update(walked)
         # Known names need no model: a refused call must not stop them (#768).
-        if isinstance(exc, (ResolveError, httpx.HTTPError)) and not walk_open:
+        if isinstance(exc, model_errors) and not walk_open:
             _link_known_names(corrections, vec_cache, stats)
             logger.info("resolve: the model failed; stats=%s", stats)
         raise
@@ -2751,7 +2752,7 @@ def handle_resolve(job: dict[str, Any]) -> None:
             conn.execute(
                 "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "
                 "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'resolve' "
-                "AND state = 'queued')"
+                "AND state = 'queued' AND payload->>'mode' IS DISTINCT FROM 'count_repairs')"
             )
             conn.commit()
     _enqueue_project()

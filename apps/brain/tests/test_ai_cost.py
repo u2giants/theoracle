@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -38,6 +41,32 @@ def _record(data: Any, provider: str = "openai", **kwargs: Any) -> None:
 
 def _rows() -> list[tuple[Any, ...]]:
     return [ai_cost._settle(key, total) for key, total in ai_cost._totals.items()]
+
+
+def test_concurrent_muse_calls_share_the_first_spending_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    reading, release = Event(), Event()
+    pool = MagicMock()
+    fetch = pool.connection.return_value.__enter__.return_value.execute.return_value.fetchone
+
+    def read() -> tuple[float]:
+        reading.set()
+        assert release.wait(5)
+        return (36.0,)
+
+    fetch.side_effect = read
+    monkeypatch.setattr(ai_cost, "get_pool", lambda: pool)
+    monkeypatch.setattr(ai_cost, "_spent", None)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(ai_cost.muse_openrouter_today)
+        try:
+            assert reading.wait(5)
+            second = workers.submit(ai_cost.muse_openrouter_today)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.1)
+        finally:
+            release.set()
+        assert first.result() == second.result() == 36.0
+    fetch.assert_called_once()
 
 
 def test_provider_figure_wins_over_the_list_price() -> None:

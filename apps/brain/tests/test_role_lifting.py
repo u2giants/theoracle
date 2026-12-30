@@ -14,6 +14,7 @@ from test_flows import _grounded_step, _pick, _seed_flow_source, fake_process_pa
 from brain import contradictions as cx
 from brain.config import get_settings
 from brain.extract.normalize import normalize_name
+from brain.migrate import build_concurrent_indexes
 from brain.process_pass import handle_process_pass
 from brain.resolve import roles
 from brain.resolve.roles import lift_done, lift_due, lift_person_roles
@@ -343,6 +344,71 @@ def test_extracted_role_only_when_consistent(db: Any) -> None:
         is None
     )
     db.commit()
+
+
+def test_role_edges_read_by_their_index_give_the_same_lift(db: Any) -> None:
+    """#1920 (sql/177): the edge types are written into the query; nothing else changes."""
+    seeded = _seed_flow_source(db, "edge-index", PROCESS, [STEP])
+    chunk_id = db.execute(
+        "SELECT id FROM cmap.chunk WHERE source_id = %s", (seeded["source_id"],)
+    ).fetchone()[0]
+
+    def entity(entity_type: str) -> str:
+        return str(
+            db.execute(
+                "INSERT INTO cmap.entity (entity_type, canonical_name) "
+                "VALUES (%s, %s) RETURNING id::text",
+                (entity_type, uuid4().hex),
+            ).fetchone()[0]
+        )
+
+    def mention(entity_id: str, entity_type: str) -> str:
+        return str(
+            db.execute(
+                "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+                "normalized_name, quote, entity_id) VALUES (%s, %s, 'x', 'x', 'x', %s) "
+                "RETURNING id",
+                (chunk_id, entity_type, entity_id),
+            ).fetchone()[0]
+        )
+
+    person, wanted, other = entity("Person"), entity("Role"), entity("Role")
+
+    def edge(role: str, rel_type: str, status: str = "current", gone: bool = False) -> None:
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, "
+            "rel_type, description, stance, confidence, quote, status, retracted_at) "
+            "VALUES (%s, %s, %s, %s, '', 'report', 0.9, 'x', %s, "
+            "CASE WHEN %s THEN now() END)",
+            (chunk_id, mention(person, "Person"), mention(role, "Role"), rel_type, status, gone),
+        )
+
+    edge(wanted, "PERFORMS")
+    edge(wanted, "OWNS")
+    edge(wanted, "PERFORMS", gone=True)  # still 'current': counted, as before
+    edge(other, "DEPENDS_ON")
+    edge(other, "PERFORMS", status="superseded")
+    before = db.execute(
+        "SELECT fm.entity_id::text, array_agg(DISTINCT tm.entity_id::text) "
+        "FROM cmap.relation r "
+        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+        "WHERE r.rel_type = ANY(%s) AND r.status = 'current' AND fm.entity_id = %s "
+        "GROUP BY fm.entity_id",
+        (list(roles.ROLE_EDGE_TYPES), person),
+    ).fetchall()
+    assert before == [(person, [wanted])]
+    assert roles._extracted_candidates(db)[person] == wanted
+
+    db.rollback()
+    build_concurrent_indexes()  # tests apply the schema without them
+    db.execute("SET LOCAL enable_seqscan = off")
+    plan = db.execute(
+        "EXPLAIN SELECT r.to_mention_id, r.from_mention_id FROM cmap.relation r "
+        f"WHERE {roles._ROLE_EDGES}"
+    ).fetchall()
+    assert any("relation_role_edge_idx" in line for (line,) in plan), plan
+    db.rollback()
 
 
 def test_gap_target_uses_evidence_contributor_not_mention_count(db: Any) -> None:

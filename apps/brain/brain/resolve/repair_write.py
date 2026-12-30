@@ -460,16 +460,15 @@ def _wanted_holder(holder: str, payload: dict[str, Any]) -> bool:
 
 def _check_complete(step: str, report: Any) -> None:
     """Stop when the report lists fewer pairs than it counted: its lists are cut."""
-    if step == "join":
-        same = report["same_name"]
-        listed = sum(len(group["entries"]) - 1 for group in same["sample"])
-        counted = same["entries_to_fold_in"]
-    else:
+    same = report["same_name"]
+    listed = sum(len(group["entries"]) - 1 for group in same["sample"])
+    counted = same["entries_to_fold_in"]
+    if listed == counted and step == "move":
         first = report["first_name"]
         listed = sum(p["mentions"] for name in first["sample"] for p in name["to"])
         counted = first["moves"]
     if listed != counted:
-        raise ValueError(f"the count report lists {listed} of {counted}; count again in parts")
+        raise ValueError(f"the count report lists {listed} of {counted}; count again")
 
 
 def forget_old_repairs() -> int:

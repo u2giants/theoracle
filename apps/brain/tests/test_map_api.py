@@ -19,7 +19,14 @@ from map_seed import (
     seed_map,
 )
 
-from brain.api.map import LINKS_TIMED_OUT
+from brain.api.map import (
+    LINKS_TIMED_OUT,
+    MAX_NEIGHBOURS_PER_REL_TYPE,
+    MAX_QUOTES_PER_NEIGHBOUR,
+    _entity_relations_query,
+)
+from brain.relation_lookup import relation_ids_touching
+from brain.visibility import source_visible_sql
 
 
 @pytest.fixture()
@@ -699,3 +706,397 @@ def test_function_entities_caps_sources_in_sql(
     ]
     assert spy.source_row_count is not None
     assert spy.source_row_count <= len(items) * FUNCTION_SOURCES_PER_ENTITY
+
+
+def _seed_rel_fixture(
+    db: Any,
+    *,
+    tag: str,
+    title: str,
+    scope: str = "workspace",
+    allowed: list[str] | None = None,
+    retracted: bool = False,
+) -> tuple[str, str]:
+    source_id = str(
+        db.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, "
+            "visibility_scope, allowed_employee_ids, retracted_at) "
+            "VALUES ('text', %s, 'x', %s, 1, %s, %s::uuid[], "
+            "CASE WHEN %s THEN now() ELSE NULL END) RETURNING id::text",
+            (title, f"sha-2289-{tag}", scope, allowed or [], retracted),
+        ).fetchone()[0]
+    )
+    chunk_id = str(
+        db.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 1, '{}', 'synthetic chunk', 2) RETURNING id::text",
+            (source_id,),
+        ).fetchone()[0]
+    )
+    return source_id, chunk_id
+
+
+def _seed_entity(db: Any, name: str, entity_type: str = "System") -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, source_count) "
+            "VALUES (%s, %s, 1) RETURNING id::text",
+            (entity_type, name),
+        ).fetchone()[0]
+    )
+
+
+def _seed_mention(db: Any, chunk_id: str, entity_id: str, label: str = "m") -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+            "normalized_name, quote, entity_id) VALUES (%s, 'System', %s, lower(%s), %s, %s) "
+            "RETURNING id::text",
+            (chunk_id, label, label, f"quote {label}", entity_id),
+        ).fetchone()[0]
+    )
+
+
+def _seed_relation(
+    db: Any,
+    chunk_id: str,
+    from_mention_id: str,
+    to_mention_id: str,
+    rel_type: str,
+    quote: str,
+    *,
+    retracted: bool = False,
+) -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, "
+            "rel_type, description, stance, confidence, quote, retracted_at) "
+            "VALUES (%s, %s, %s, %s, 'desc', 'policy', 0.9, %s, "
+            "CASE WHEN %s THEN now() ELSE NULL END) RETURNING id::text",
+            (chunk_id, from_mention_id, to_mention_id, rel_type, quote, retracted),
+        ).fetchone()[0]
+    )
+
+
+def _plan_walk_scans_and_indexes(node: dict[str, Any]) -> tuple[list[str], set[str]]:
+    seq_tables: list[str] = []
+    indexes: set[str] = set()
+    if node.get("Node Type") == "Seq Scan" and node.get("Relation Name"):
+        seq_tables.append(str(node["Relation Name"]))
+    if "Index Name" in node:
+        indexes.add(str(node["Index Name"]))
+    for child in node.get("Plans") or ():
+        child_scans, child_indexes = _plan_walk_scans_and_indexes(child)
+        seq_tables.extend(child_scans)
+        indexes |= child_indexes
+    return seq_tables, indexes
+
+
+def test_hidden_connection_is_neither_shown_nor_counted(
+    db: Any,
+    client: TestClient,
+    user_headers: dict[str, str],
+    admin_headers: dict[str, str],
+) -> None:
+    """#2289: visibility runs before counting and capping, so hidden links never leak."""
+    admin_id = "00000000-0000-4000-8000-0000000000a1"
+    _, ws_chunk = _seed_rel_fixture(db, tag="hid-ws", title="Open guide")
+    _, restricted_chunk = _seed_rel_fixture(
+        db,
+        tag="hid-restricted",
+        title="Restricted note",
+        scope="restricted",
+        allowed=[admin_id],
+    )
+    _, quarantined_chunk = _seed_rel_fixture(
+        db, tag="hid-quar", title="Quarantined note", scope="quarantined"
+    )
+    _, retracted_chunk = _seed_rel_fixture(
+        db, tag="hid-retr", title="Retracted note", retracted=True
+    )
+
+    subject = _seed_entity(db, "Subject Role", "Role")
+    m_ws = _seed_mention(db, ws_chunk, subject, "subject")
+    m_res = _seed_mention(db, restricted_chunk, subject, "subject-res")
+    m_quar = _seed_mention(db, quarantined_chunk, subject, "subject-quar")
+    m_retr = _seed_mention(db, retracted_chunk, subject, "subject-retr")
+
+    visible_count = MAX_NEIGHBOURS_PER_REL_TYPE + 1
+    for i in range(visible_count):
+        nb = _seed_entity(db, f"Visible Item {i:03d}")
+        m_nb = _seed_mention(db, ws_chunk, nb, f"vis-{i}")
+        _seed_relation(db, ws_chunk, m_ws, m_nb, "OWNS", f"open quote {i}")
+
+    hidden_specs = (
+        ("Hidden Restricted", restricted_chunk, m_res, "restricted-secret-quote"),
+        ("Hidden Quarantined", quarantined_chunk, m_quar, "quarantined-secret-quote"),
+        ("Hidden Retracted", retracted_chunk, m_retr, "retracted-secret-quote"),
+    )
+    hidden_ids: list[str] = []
+    for name, chunk_id, subj_mention, quote in hidden_specs:
+        hid = _seed_entity(db, name)
+        hidden_ids.append(hid)
+        m_hid = _seed_mention(db, chunk_id, hid, name)
+        _seed_relation(db, chunk_id, subj_mention, m_hid, "OWNS", quote)
+
+    only_hidden = _seed_entity(db, "Hidden Only Blocker")
+    m_only_hidden = _seed_mention(db, restricted_chunk, only_hidden, "only-hidden")
+    _seed_relation(
+        db, restricted_chunk, m_res, m_only_hidden, "BLOCKS", "hidden-blocks-quote"
+    )
+    db.commit()
+
+    emp_resp = client.get(f"/entities/{subject}", headers=user_headers)
+    assert emp_resp.status_code == 200
+    emp_body = emp_resp.json()
+    for secret in (
+        "Hidden Restricted",
+        "Hidden Quarantined",
+        "Hidden Retracted",
+        "Hidden Only Blocker",
+        "restricted-secret-quote",
+        "quarantined-secret-quote",
+        "retracted-secret-quote",
+        "hidden-blocks-quote",
+        only_hidden,
+        *hidden_ids,
+    ):
+        assert secret not in emp_resp.text
+    assert len(emp_body["neighbours"]["OWNS"]) == MAX_NEIGHBOURS_PER_REL_TYPE
+    assert emp_body["neighbour_totals"]["OWNS"] == visible_count
+    assert "BLOCKS" not in emp_body["neighbours"]
+    assert "BLOCKS" not in emp_body["neighbour_totals"]
+
+    admin_resp = client.get(f"/entities/{subject}", headers=admin_headers)
+    assert admin_resp.status_code == 200
+    admin_body = admin_resp.json()
+    assert admin_body["neighbour_totals"]["OWNS"] == visible_count + 1
+    assert admin_body["neighbour_totals"]["BLOCKS"] == 1
+    assert "quarantined-secret-quote" not in admin_resp.text
+    assert "retracted-secret-quote" not in admin_resp.text
+
+
+def test_self_relation_appears_once(
+    db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    """#2289: UNION (never UNION ALL) keeps self-relations appearing once."""
+    _, chunk_id = _seed_rel_fixture(db, tag="self", title="Self doc")
+    target = _seed_entity(db, "Loop Process", "Process")
+    m_first = _seed_mention(db, chunk_id, target, "loop-a")
+    m_second = _seed_mention(db, chunk_id, target, "loop-b")
+    rel_same = _seed_relation(db, chunk_id, m_first, m_first, "DEPENDS_ON", "same mention loop")
+    rel_pair = _seed_relation(db, chunk_id, m_first, m_second, "DEPENDS_ON", "two mention loop")
+    db.commit()
+
+    rel_sql, rel_params = relation_ids_touching(target)
+    ids = [str(row[0]) for row in db.execute(rel_sql, rel_params).fetchall()]
+    assert len(ids) == 2
+    assert set(ids) == {rel_same, rel_pair}
+
+    body = client.get(f"/entities/{target}", headers=user_headers).json()
+    assert body["neighbour_totals"] == {"DEPENDS_ON": 1}
+    assert len(body["neighbours"]["DEPENDS_ON"]) == 1
+    entry = body["neighbours"]["DEPENDS_ON"][0]
+    assert entry["entity_id"] == target
+    assert entry["direction"] == "out"
+    assert sorted(q["quote"] for q in entry["quotes"]) == [
+        "same mention loop",
+        "two mention loop",
+    ]
+
+
+def test_entity_relations_same_as_before(
+    db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    """#2289: compare old OR query vs rewritten endpoint across all relation shapes."""
+    _, ws_a = _seed_rel_fixture(db, tag="eq-ws-a", title="Doc A")
+    _, ws_b = _seed_rel_fixture(db, tag="eq-ws-b", title="Doc B")
+    _, hidden_chunk = _seed_rel_fixture(
+        db, tag="eq-hid", title="Hidden Doc", scope="restricted"
+    )
+
+    center = _seed_entity(db, "Center Hub")
+    left_peer = _seed_entity(db, "Left Peer")
+    right_peer = _seed_entity(db, "Right Peer")
+    isolated = _seed_entity(db, "Isolated Node")
+    hidden_peer = _seed_entity(db, "Hidden Peer")
+
+    mc_a = _seed_mention(db, ws_a, center, "c-a")
+    mc_b = _seed_mention(db, ws_b, center, "c-b")
+    mc_h = _seed_mention(db, hidden_chunk, center, "c-h")
+    ml = _seed_mention(db, ws_a, left_peer, "left")
+    mr = _seed_mention(db, ws_b, right_peer, "right")
+    mi = _seed_mention(db, ws_a, isolated, "iso")
+    del mi
+    mh = _seed_mention(db, hidden_chunk, hidden_peer, "hid")
+
+    # Left (center -> right_peer), right (left_peer -> center), both sides (center -> center),
+    # hidden source, and retracted relation.
+    _seed_relation(db, ws_b, mc_b, mr, "USES", "center uses right")
+    _seed_relation(db, ws_a, ml, mc_a, "USES", "left uses center")
+    _seed_relation(db, ws_a, mc_a, mc_a, "DEPENDS_ON", "center self")
+    _seed_relation(db, hidden_chunk, mc_h, mh, "USES", "hidden link")
+    _seed_relation(db, ws_a, mc_a, ml, "OWNS", "retracted link", retracted=True)
+    db.commit()
+
+    employee_id = "00000000-0000-4000-8000-0000000000b1"
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
+
+    def old_grouped(entity_id: str) -> dict[str, dict[tuple[str, str], list[tuple[str, str, str]]]]:
+        rows = db.execute(
+            "SELECT r.rel_type, fm.entity_id, tm.entity_id, r.quote, r.chunk_id, "
+            "ch.source_id, s.title "
+            "FROM cmap.relation r "
+            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+            "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+            "JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE (fm.entity_id = %s OR tm.entity_id = %s) "
+            "AND fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+            f"AND r.retracted_at IS NULL AND {vis_sql} "
+            "ORDER BY r.rel_type, s.title, r.id",
+            [entity_id, entity_id, *vis_params],
+        ).fetchall()
+        out: dict[str, dict[tuple[str, str], list[tuple[str, str, str]]]] = {}
+        for rel_type, from_id, to_id, quote, chunk_id, source_id, _title in rows:
+            outgoing = str(from_id) == entity_id
+            other = str(to_id) if outgoing else str(from_id)
+            direction = "out" if outgoing else "in"
+            bucket = out.setdefault(str(rel_type), {})
+            quotes = bucket.setdefault((other, direction), [])
+            if len(quotes) < MAX_QUOTES_PER_NEIGHBOUR:
+                quotes.append((str(quote), str(chunk_id), str(source_id)))
+        return out
+
+    def new_grouped(
+        entity_id: str,
+    ) -> tuple[dict[str, dict[tuple[str, str], list[tuple[str, str, str]]]], dict[str, int]]:
+        body = client.get(f"/entities/{entity_id}", headers=user_headers).json()
+        out: dict[str, dict[tuple[str, str], list[tuple[str, str, str]]]] = {}
+        for rel_type, group in body["neighbours"].items():
+            out[rel_type] = {
+                (item["entity_id"], item["direction"]): [
+                    (q["quote"], q["chunk_id"], q["source_id"]) for q in item["quotes"]
+                ]
+                for item in group
+            }
+        return out, body["neighbour_totals"]
+
+    for target in (center, left_peer, right_peer, isolated):
+        expected = old_grouped(target)
+        actual, totals = new_grouped(target)
+        assert actual == expected
+        assert totals == {rel_type: len(bucket) for rel_type, bucket in expected.items()}
+    assert new_grouped(isolated) == ({}, {})
+
+
+def test_entity_lookup_uses_indexes(db: Any) -> None:
+    """#2289: EXPLAIN finds no Seq Scan on mention or relation and uses the right indexes."""
+    from brain.db import run_sql
+    from brain.migrate import SQL_DIR
+
+    # Start-up skips CONCURRENTLY index files; apply them here as production has.
+    db.rollback()
+    run_sql(SQL_DIR / "093_mention_entity_chunk_index.sql")
+    run_sql(SQL_DIR / "167_retire_redundant_indexes.sql")
+
+    entity_id = "00000000-0000-4000-8000-000000002289"
+    rel_sql, rel_params = relation_ids_touching(entity_id)
+    full_sql, full_params = _entity_relations_query(
+        entity_id, "00000000-0000-4000-8000-0000000000b1"
+    )
+
+    try:
+        db.execute("SET LOCAL enable_seqscan = off")
+        for label, sql, params in (
+            ("helper", rel_sql, rel_params),
+            ("get_entity", full_sql, full_params),
+        ):
+            plan = db.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchone()[0][0]["Plan"]
+            seq_tables, indexes = _plan_walk_scans_and_indexes(plan)
+            assert "mention" not in seq_tables, (label, seq_tables, plan)
+            assert "relation" not in seq_tables, (label, seq_tables, plan)
+            assert "mention_entity_chunk_idx" in indexes, (label, indexes)
+            assert "relation_from_mention_idx" in indexes, (label, indexes)
+            assert "relation_to_mention_idx" in indexes, (label, indexes)
+    finally:
+        db.rollback()
+
+
+def test_busy_name_is_limited_with_totals(
+    db: Any, client: TestClient, user_headers: dict[str, str]
+) -> None:
+    """#2289: a synthetic name with 5,000 connections returns bounded payload under 1 MB."""
+    import time
+
+    _, ch_1 = _seed_rel_fixture(db, tag="busy-1", title="Busy Doc 1")
+    _, ch_2 = _seed_rel_fixture(db, tag="busy-2", title="Busy Doc 2")
+    _, ch_3 = _seed_rel_fixture(db, tag="busy-3", title="Busy Doc 3")
+    busy_id = _seed_entity(db, "Busy Hub", "Role")
+    m_busy_1 = _seed_mention(db, ch_1, busy_id, "busy-1")
+    m_busy_2 = _seed_mention(db, ch_2, busy_id, "busy-2")
+    m_busy_3 = _seed_mention(db, ch_3, busy_id, "busy-3")
+
+    db.execute(
+        "INSERT INTO cmap.entity (id, entity_type, canonical_name, source_count) "
+        "SELECT ('00000000-0000-4000-9000-' || lpad(i::text, 12, '0'))::uuid, "
+        "'System', 'Busy Neighbour ' || lpad(i::text, 4, '0'), 1 "
+        "FROM generate_series(1, 5000) AS g(i)"
+    )
+    db.execute(
+        "INSERT INTO cmap.mention (id, chunk_id, entity_type, surface_name, "
+        "normalized_name, quote, entity_id) "
+        "SELECT ('00000000-0000-4000-9100-' || lpad(i::text, 12, '0'))::uuid, "
+        "%s::uuid, 'System', 'nb-' || i::text, 'nb-' || i::text, "
+        "'synthetic mention quote ' || i::text, "
+        "('00000000-0000-4000-9000-' || lpad(i::text, 12, '0'))::uuid "
+        "FROM generate_series(1, 5000) AS g(i)",
+        (ch_1,),
+    )
+    db.execute(
+        "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, "
+        "rel_type, description, stance, confidence, quote) "
+        "SELECT %s::uuid, %s::uuid, "
+        "('00000000-0000-4000-9100-' || lpad(i::text, 12, '0'))::uuid, "
+        "'OWNS', 'synthetic relation', 'policy', 0.9, "
+        "repeat('synthetic quote ', 6) || i::text "
+        "FROM generate_series(1, 5000) AS g(i)",
+        (ch_1, m_busy_1),
+    )
+
+    top_id = "00000000-0000-4000-9000-000000000001"
+    second_id = "00000000-0000-4000-9000-000000000002"
+    third_id = "00000000-0000-4000-9000-000000000003"
+    m_top_2 = _seed_mention(db, ch_2, top_id, "top-2")
+    m_top_3 = _seed_mention(db, ch_3, top_id, "top-3")
+    m_second_2 = _seed_mention(db, ch_2, second_id, "second-2")
+    m_third_1 = "00000000-0000-4000-9100-000000000003"
+    for idx in range(9):
+        chunk_id, busy_m, target_m = (
+            (ch_2, m_busy_2, m_top_2) if idx < 5 else (ch_3, m_busy_3, m_top_3)
+        )
+        _seed_relation(db, chunk_id, busy_m, target_m, "OWNS", f"top extra quote {idx}")
+    # second_id has 2 quotes across 2 docs; third_id has 4 quotes in 1 doc,
+    # proving ranking uses distinct supporting documents rather than quote count.
+    _seed_relation(db, ch_2, m_busy_2, m_second_2, "OWNS", "second doc quote")
+    for idx in range(3):
+        _seed_relation(db, ch_1, m_busy_1, m_third_1, "OWNS", f"third same-doc quote {idx}")
+    db.commit()
+
+    started = time.monotonic()
+    resp = client.get(f"/entities/{busy_id}", headers=user_headers)
+    elapsed = time.monotonic() - started
+    assert resp.status_code == 200
+    assert len(resp.content) < 1_000_000
+    assert elapsed < 2.0, f"GET /entities/{{id}} took {elapsed:.3f}s"
+
+    body = resp.json()
+    owns = body["neighbours"]["OWNS"]
+    assert len(owns) == MAX_NEIGHBOURS_PER_REL_TYPE
+    assert body["neighbour_totals"]["OWNS"] == 5000
+    assert owns[0]["entity_id"] == top_id
+    assert len(owns[0]["quotes"]) == MAX_QUOTES_PER_NEIGHBOUR
+    assert owns[1]["entity_id"] == second_id
+    assert len(owns[1]["quotes"]) == 2
+    assert third_id not in {owns[0]["entity_id"], owns[1]["entity_id"]}
+    assert all(1 <= len(item["quotes"]) <= MAX_QUOTES_PER_NEIGHBOUR for item in owns)
