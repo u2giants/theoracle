@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -39,8 +41,37 @@ def _shared_client() -> httpx.Client:
         return _SHARED_CLIENT
 
 
-def _request_timeout(timeout: float, deadline: float, clock_fn: Callable[[], float]) -> float:
-    return min(timeout, max(0.1, deadline - clock_fn()))
+_READ_BUDGET: ContextVar[Callable[[], float]] = ContextVar("batch_read_budget")
+
+
+@contextmanager
+def _read_budget(timeout: float, deadline: float, clock_fn: Callable[[], float]) -> Iterator[float]:
+    def remaining() -> float:
+        left = deadline - clock_fn()
+        if left <= 0:
+            raise TimeoutError
+        return min(timeout, left)
+
+    token = _READ_BUDGET.set(remaining)
+    try:
+        yield remaining()
+    finally:
+        _READ_BUDGET.reset(token)
+
+
+def _bound_stream_reads(event: str, info: dict[str, Any]) -> None:
+    # HTTP core caches one timeout for the whole body. Wrap each new TCP/TLS
+    # stream once, looking up the current request's budget even on pooled reuse.
+    if not event.endswith((".connect_tcp.complete", ".start_tls.complete")):
+        return
+    stream = info["return_value"]
+    read = stream.read
+
+    def bounded_read(max_bytes: int, timeout: float | None = None) -> bytes:
+        left = _READ_BUDGET.get()()
+        return read(max_bytes, timeout=left if timeout is None else min(timeout, left))
+
+    stream.read = bounded_read
 
 
 class _ResponseData:
@@ -65,14 +96,13 @@ def _request(
     clock_fn: Callable[[], float],
     json_body: dict[str, Any] | None = None,
 ) -> _ResponseData:
-    if clock_fn() >= deadline:
-        raise TimeoutError
-    with client.stream(
+    with _read_budget(timeout, deadline, clock_fn) as budget, client.stream(
         method,
         url,
         headers=headers,
         json=json_body,
-        timeout=_request_timeout(timeout, deadline, clock_fn),
+        timeout=budget,
+        extensions={"trace": _bound_stream_reads},
     ) as response:
         chunks: list[bytes] = []
         for chunk in response.iter_bytes():
