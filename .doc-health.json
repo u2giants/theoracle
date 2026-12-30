@@ -8,5 +8,5 @@
   "handoff_max_age_days": 30,
   "index": "docs/INDEX.md",
   "header_exempt": ["AGENTS.md", "CLAUDE.md", "README.md", "HANDOFF.md", "HANDOFF.d/**"],
-  "root_markdown_allow": ["AGENTS.md", "CLAUDE.md", "README.md", "HANDOFF.md", "plan_*.md", "DECISIONS.md", "AGENT_ERROR_LOG.md", "oracle_master_spec.md", "china_imp.md", "THIRD_PARTY_NOTICES.md"]
+  "root_markdown_allow": ["AGENTS.md", "CLAUDE.md", "README.md", "HANDOFF.md", "plan_*.md", "DECISIONS.md", "AGENT_ERROR_LOG.md", "oracle_master_spec.md", "china_imp.md", "oracle_brain_broken.md", "THIRD_PARTY_NOTICES.md"]
 }

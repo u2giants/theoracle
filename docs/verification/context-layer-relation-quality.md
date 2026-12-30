@@ -11,7 +11,11 @@ Measured 2026-12-02 3:05 AM EST on production, read-only, through the session
 pooler. Counts only; the audit sample, labels and the Splink report are kept
 in a private notes folder off GitHub.
 
-## Relation mix (`relation_mix()`, the same numbers `/relations/quality` serves)
+## Relation mix (`count_relations()`, the same numbers `/relations/quality` serves)
+
+Since #2293 the job `relation_quality` counts this once a week (night to Sunday), or when an
+administrator asks, in reads of at most 30 seconds. The page and each eval run
+only show the stored result and its time; neither counts.
 
 Active relations only: `status='current'`, not expired (`valid_to`) and not
 retracted (`retracted_at`, Step 3.3).
@@ -100,10 +104,11 @@ pair list stays private.
 ## Tests
 
 `tests/test_relation_quality.py::test_relation_mix_counts_catch_all_and_who_does_what`,
-`::test_relation_mix_is_per_function`,
+`::test_relation_mix_is_per_function`, `::test_page_uses_the_stored_result`,
 `tests/test_splink_offline.py::test_splink_candidate_isolation_and_expiry`,
 `tests/test_api_auth.py` (`GET /relations/quality` is admin-only).
 
-Each eval run stores the mix as `relation_quality` inside `cmap.eval_run.models`
+Each eval run stores the newest count, marked `older_than_map` when the map
+was rebuilt since, as `relation_quality` inside `cmap.eval_run.models`
 (`results` is the per-question list, so a key there would break its shape).
 Reported only, never a gate.

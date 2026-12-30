@@ -93,7 +93,6 @@ def test_run_stops_at_spend_cap(
         return {"question": item["question"], "score": 1.0, "score_legacy": 1.0, "error": None}
 
     monkeypatch.setattr(eval_mod, "evaluate_question", fake_evaluate)
-    monkeypatch.setattr(eval_mod, "relation_mix", lambda conn: {})
     with pytest.raises(EvalError, match="spend cap"):
         run_eval()
     assert 0 < len(answered) < 5

@@ -41,6 +41,12 @@ _PROVIDER_NAME_CACHE: dict[str, dict[str, str]] = {}
 _ZDR_CACHE_SECONDS = 3600.0
 _ZDR_LOCK = threading.Lock()
 _ZDR_CACHE: tuple[float, frozenset[str]] | None = None
+# Hosts running a 4-bit copy of this model did worse in our test than the 8-bit
+# ones, so every call asks for 8-bit hosts that keep no text (owner, 2026-12-30;
+# evals/bakeoffs/2026-12-30-ember-deepseek-1214.md).
+_MODEL_HOST_DEFAULTS: dict[str, dict[str, Any]] = {
+    "deepseek/deepseek-v4.1-flash-1214": {"quantizations": ["fp8"], "zdr": True},
+}
 
 
 def _valid_slug(slug: Any) -> bool:
@@ -349,12 +355,16 @@ def _keep_no_text(payload: dict[str, Any]) -> dict[str, Any]:
 
     A model without such a host, or a call pinned to one host, stays as it was.
     Muse models carry emails and chats here when Meta refuses us, so they go to
-    such a host or not at all (owner, 2026-12-25, Q135).
+    such a host or not at all (owner, 2026-12-25, Q135). So does a model in
+    ``_MODEL_HOST_DEFAULTS``, which may also name the copies we accept.
     """
     provider = payload.get("provider")
     provider = dict(provider) if isinstance(provider, dict) else {}
     if str(payload.get("model") or "").lower().startswith("meta/muse-"):
         return {**payload, "provider": {**provider, "zdr": True}}
+    if host_defaults := _MODEL_HOST_DEFAULTS.get(_model_key(payload.get("model"))):
+        # A caller's own setting still wins.
+        return {**payload, "provider": {**host_defaults, **provider}}
     if "zdr" in provider or provider.get("allow_fallbacks") is False:
         return payload
     if _model_key(payload.get("model")) not in zero_retention_models():
