@@ -252,14 +252,17 @@ def shown_titles(conn: Any, titles: dict[str, str]) -> dict[str, str]:
     }
 
 
-def hidden_title_texts(conn: Any, titles: set[str]) -> set[str]:
+def hidden_title_texts(conn: Any, titles: set[str], employee_id: str) -> set[str]:
     """Those of ``titles`` that only withheld sources carry (no ids at hand)."""
     if not titles:
         return set()
+    from brain.visibility import source_visible_sql
+
+    visible, params = source_visible_sql("s", employee_id)
     rows = conn.execute(
         f"SELECT s.title FROM cmap.source s WHERE s.title = ANY(%s::text[]) "
-        f"GROUP BY s.title HAVING NOT bool_or({TITLE_SHOWN_SQL})",
-        (sorted(titles),),
+        f"GROUP BY s.title HAVING bool_or(({visible}) AND {TITLE_SHOWN_SQL}) IS NOT TRUE",
+        (sorted(titles), *params),
     ).fetchall()
     return {str(r[0]) for r in rows}
 
