@@ -64,6 +64,7 @@ TELLS_PATH = PROMPT_PATH.with_name("confirm_deleted.md")
 CONFIRM_PATH = PROMPT_PATH.with_name("confirm_line.md")
 REPEAT_PATH = PROMPT_PATH.with_name("confirm_repeat.md")
 PLACE_PATH = PROMPT_PATH.with_name("confirm_place.md")
+PLACE_WORDS = 30  # a longer line says for itself what it is about
 # Removed lines shown in one question; more than this takes further questions.
 LINE_CHARS = 40_000
 # Asked about a whole report at once, the model missed lines it repeated word for
@@ -520,8 +521,8 @@ def _confirmed(
 ) -> bool:
     """Whether a named line goes: everything but a clear no, within the money limits.
 
-    ``around`` is what stands around the line in its report. A line cleared on its
-    own is asked once more with it; that second answer can only cut, never keep.
+    ``around`` is what stands around the line in its report. A short line cleared
+    on its own is asked once more with it; that second answer can only cut.
     """
     try:
         said = _cached(
@@ -529,7 +530,7 @@ def _confirmed(
             stored,
             lambda: confirms(cfg, removed, line, path),
         )
-        if said is False and around:
+        if said is False and around and count_units(_sentence(line)) <= PLACE_WORDS:
             said = _cached(
                 ["confirm", PLACE_PATH.read_text(encoding="utf-8"), removed, line, around],
                 stored,
