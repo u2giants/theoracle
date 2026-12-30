@@ -136,6 +136,12 @@ def test_names_numbers_and_codes_are_not_a_copy() -> None:
     assert not own_words.copies(line + " [1]", withheld, ())
 
 
+def test_a_number_beside_chinese_words_is_only_the_number() -> None:
+    """#2373: a right rewrite was refused because its number had other words beside it."""
+    assert own_words.codes("订单QX-4417共4,800件") == own_words.codes("QX-4417: 4,800 pcs")
+    assert own_words.codes("共4,800件") != own_words.codes("共4,900件")
+
+
 def test_folding_matches_fold_key() -> None:
     text = "".join(map(chr, range(128))) + " Don't  hold QX-4417, please. Café’s 請保留蓝色QX样品，谢谢。\n"
     slow = " ".join(own_words._words(fold_key(text)))

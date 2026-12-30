@@ -122,10 +122,10 @@ def _copying(texts: Sequence[tuple[str, Texts, Texts]]) -> list[int]:
 
 
 def codes(text: str) -> set[str]:
-    """The numbers, dates and codes a text states."""
+    """The numbers, dates and codes a text states, without Chinese words around them."""
     return {
         word.casefold()
-        for word in re.findall(r"\w+(?:[-./,:]\w+)*", text)
+        for word in re.findall(r"\w+(?:[-./,:]\w+)*", _CJK_CHAR.sub(" ", text))
         if any(ch.isdigit() for ch in word)
     }
 
