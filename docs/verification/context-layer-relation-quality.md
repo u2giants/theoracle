@@ -13,7 +13,7 @@ in a private notes folder off GitHub.
 
 ## Relation mix (`count_relations()`, the same numbers `/relations/quality` serves)
 
-Since #2293 the job `relation_quality` counts this once a day, or when an
+Since #2293 the job `relation_quality` counts this once a night, or when an
 administrator asks, in reads of at most 30 seconds. The page and each eval run
 only show the stored result and its time; neither counts.
 
@@ -108,6 +108,7 @@ pair list stays private.
 `tests/test_splink_offline.py::test_splink_candidate_isolation_and_expiry`,
 `tests/test_api_auth.py` (`GET /relations/quality` is admin-only).
 
-Each eval run stores the newest count as `relation_quality` inside `cmap.eval_run.models`
+Each eval run stores the newest count, marked `older_than_map` when the map
+was rebuilt since, as `relation_quality` inside `cmap.eval_run.models`
 (`results` is the per-question list, so a key there would break its shape).
 Reported only, never a gate.

@@ -214,22 +214,39 @@ def test_the_count_does_not_wait_behind_reads_or_hold_up_the_syncs() -> None:
     assert rq.JOB not in worker.scheduled_worker_kinds(5)
 
 
-def test_one_count_a_day(db: Any) -> None:
-    def waiting() -> int:
+def test_one_count_a_night(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    def counts() -> int:
         return int(
             db.execute("SELECT count(*) FROM cmap.job WHERE kind = 'relation_quality'").fetchone()[0]
         )
 
+    monkeypatch.setattr(rq, "_new_york_hour", lambda: 14)
+    chain.handle_ensure_chain({})
+    assert counts() == 0, "never by day"
+    monkeypatch.setattr(rq, "_new_york_hour", lambda: 2)
     chain.handle_ensure_chain({})
     chain.handle_ensure_chain({})
-    assert waiting() == 1
+    assert counts() == 1
     _run_waiting_count(db)
     chain.handle_ensure_chain({})
-    assert waiting() == 1
+    assert counts() == 1
     db.execute(
-        "UPDATE cmap.job SET created_at = now() - interval '25 hours' "
+        "UPDATE cmap.job SET created_at = now() - interval '20 hours' "
         "WHERE kind = 'relation_quality'"
     )
     db.commit()
     chain.handle_ensure_chain({})
-    assert waiting() == 2
+    assert counts() == 2
+
+
+def test_a_failed_count_leaves_the_last_result(db: Any) -> None:
+    _seed(db)
+    assert rq.queue_count(db)
+    _run_waiting_count(db)
+    before = rq.stored_quality(db)
+    assert before is not None and before["overall"]["total"] == 5
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, finished_at) "
+        "VALUES ('relation_quality', '{}', 'failed', now())"
+    )
+    assert rq.stored_quality(db) == before

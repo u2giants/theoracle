@@ -11,7 +11,7 @@ links are not relations; they are reported separately as
 ``person_role_links``.
 
 Counting the whole map in one statement ran past four minutes and the page
-failed (#2293). So job ``relation_quality`` counts it once a day, or when an
+failed (#2293). So job ``relation_quality`` counts it once a night, or when an
 administrator asks, in short statements, and keeps the result in its own job
 record. The page only reads that.
 
@@ -29,6 +29,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Json
 
@@ -48,6 +49,8 @@ ENTITIES_PER_READ = 5000
 READ_TIMEOUT = "30s"
 # The scope of the whole map, beside the function ids.
 ALL = ""
+# New York hours in which the daily count starts, when few people ask.
+NIGHT_HOURS = range(1, 6)
 _FIRST = "00000000-0000-0000-0000-000000000000"
 
 _CHUNKS = (
@@ -183,6 +186,7 @@ def _count_coverage(tallies: dict[str, _Tally], linked: sqlite3.Connection) -> N
 
 def count_relations() -> dict[str, Any]:
     """Count the whole map: overall and for every active function."""
+    version = _read("SELECT COALESCE(max(version), 0) FROM cmap.graph_version")[0][0]
     functions = _read(
         "SELECT id::text, key, name FROM cmap.function WHERE active ORDER BY sort, name"
     )
@@ -205,6 +209,7 @@ def count_relations() -> dict[str, Any]:
             tallies[function_id].person_role_links = links
     return {
         "counted_at": datetime.now(UTC).isoformat(),
+        "graph_version": version,
         "overall": tallies[ALL].summary(),
         "person_role_links": tallies[ALL].person_role_links,
         "functions": [
@@ -259,16 +264,24 @@ def being_counted(conn: Any) -> bool:
     )
 
 
-def queue_count(conn: Any, *, daily: bool = False) -> bool:
-    """Queue one count, unless one is waiting or running; with ``daily`` also not
-    within a day of the last."""
+def _new_york_hour() -> int:
+    return datetime.now(ZoneInfo("America/New_York")).hour
+
+
+def queue_nightly_count(conn: Any) -> bool:
+    """Queue the count of this night, once."""
+    return _new_york_hour() in NIGHT_HOURS and queue_count(conn, not_within_hours=12)
+
+
+def queue_count(conn: Any, *, not_within_hours: int = 0) -> bool:
+    """Queue one count, unless one is waiting, running or was queued lately."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (JOB,))
     row = conn.execute(
         "INSERT INTO cmap.job (kind, payload) SELECT %s, '{}'::jsonb "
         "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = %s "
         "AND (state IN ('queued', 'running') "
-        "OR %s AND created_at > now() - interval '1 day')) RETURNING id",
-        (JOB, JOB, daily),
+        "OR created_at > now() - make_interval(hours => %s))) RETURNING id",
+        (JOB, JOB, not_within_hours),
     ).fetchone()
     conn.commit()
     return row is not None
