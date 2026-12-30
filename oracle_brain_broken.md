@@ -130,6 +130,7 @@ Albert asked how three very smart models could miss something so simple. The one
 **S1. It guesses who and what things are, although POP's records already say so. Proven.**
 A "thing" has a kind, a name and a description, but no field for the item number, customer code or employee record it stands for. So a match can never be checked, only guessed better. Oracle holds 21,457 "customers", 16,838 "licensors" and 105,413 "products"; the orders it reads name 29 customer codes. One of POP's largest customers is two things with the same name, seen 87,812 and 45,716 times. The records of orders, tasks and licensing are read, but none of their roughly 200,000 event entries points to a thing in the map. The table meant to load master lists is empty. Kinds are off as well: a licensed character is a "Licensor", beside the company that owns it.
 *Against:* emails also name people and companies on no list, and most mentions belong to a few well-known names.
+*More proof, for people:* most mail says exactly who somebody is, because one address belongs to one person. Oracle keeps that list: 4,564 people and mailboxes by address. Only 9 of them lead to a person in the map, and the step that matches names ([resolve.py](apps/brain/brain/resolve/resolve.py)) never looks at it. Five people checked by hand on December 30 stand in the map twice, and each time both entries hold the same address. *(Task 7: double names and misplaced first names, December 30, 2026)*
 
 **S2. Daily work has no proper place in it. Proven; this explains problem 5.**
 The kinds of links have nothing for a request, a promise, an event or a state. So the [message instruction](apps/brain/brain/prompts/relations_messages.md) orders requests, questions, proposals and status updates to be filed under "applies to". The [list of links](apps/brain/brain/prompts/relations_types.txt) says that the same link is "never for general relevance". The empty links are made on purpose.
@@ -189,6 +190,9 @@ The repairs so far (read a sample of the rows, store equal rows once) make this 
 **15. What Oracle learns about reading does not reach what it has already read. Proven for one spreadsheet; that it holds for reading in general is my reading.**
 A better rule applies from the next file on. Each stored reading does note which instructions produced it, but the old names go only when the same file is read again, and somebody has to start that. Since December 24 a model reads only a sample of a long sheet. One order export was read the day before: today's rule skips 9,197 of its 9,217 passages, yet 120,777 old name sightings from those passages are still in the map. No relation, decision or finding rests on them. So the map is a mix of every rule Oracle ever had, and new reading instructions (#3070) would improve only what comes in later, unless the old reading is dealt with too. (Chat "Task 4: files in emails and Teams", counted December 30, [#2586](https://github.com/u2giants/theoracle/issues/2586).)
 
+**31. It decides once, at first sight, for the whole company, and does not look again. Proven.**
+The first decision about a spelling becomes the rule for every later message ([resolve.py](apps/brain/brain/resolve/resolve.py), rules 1 and 2). A bare first name went to the first person found with it, and then followed that person everywhere, also in a message that names someone else with that first name in full. The count of December 26 found 183 such first names with 98,949 mentions in the wrong place, and 101 things that stand in the map twice. What Oracle learns later changes nothing by itself: the count ([repair.py](apps/brain/brain/resolve/repair.py)) and the repair are started by hand, a few names at a time. So the map does not get more right as it reads more; an early mistake grows with it. *(Task 7, December 30, 2026)*
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
@@ -203,7 +207,7 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | 57% of the text in the message checks that could be rebuilt had been read before | 3, S9 |
 | The search for contradictions never ends | 6 |
 | Decisions dated weeks late, or stored under the name of another person ([#2764](https://github.com/u2giants/theoracle/issues/2764)) | 13 |
-| Double names, wrong first names, wrong joins | 1, 3, S1 |
+| Double names, wrong first names, wrong joins | 1, 3, S1, 31 |
 | Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5 |
 | Which AI model matches names (Q215) | 1, 2: many of these names should not exist |
