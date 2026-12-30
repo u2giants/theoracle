@@ -140,3 +140,14 @@ def test_a_report_that_could_not_be_asked_is_not_counted_as_refused(
         "reports_refused_private": 0,
         "reports_not_asked": 1,
     }
+
+
+@pytest.mark.parametrize("name", ["QUESTION", "SSN", "PAY_CUE", "_AMOUNT"])
+def test_a_tightened_pay_rule_expires_a_saved_approval(name: str, monkeypatch: Any) -> None:
+    passage = ["Decision: Ship by rail", "Freight goes by rail."]
+    before = report_check._passage_key(passage)
+    where = report_check if name == "_AMOUNT" else private_papers
+    old = getattr(where, name)
+    new = old + " Also no pay." if isinstance(old, str) else re.compile(old.pattern + "|wage", old.flags)
+    monkeypatch.setattr(where, name, new)
+    assert report_check._passage_key(passage) != before
