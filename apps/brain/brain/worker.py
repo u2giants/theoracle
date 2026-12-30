@@ -64,6 +64,7 @@ from brain.intake.business_rules import (
     maybe_queue_business_rules_sync,
 )
 from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
+from brain.intake.finish_closing import handle_finish_closing
 from brain.intake.ingest import (
     handle_cut_private_messages,
     handle_intake_ingest,
@@ -153,6 +154,7 @@ HANDLERS: dict[str, Handler] = {
     "check_private_messages": handle_check_private_messages,
     "cut_private_messages": handle_cut_private_messages,
     "check_held_reports": handle_check_held_reports,
+    "finish_closing": handle_finish_closing,
 }
 
 # Kinds whose permanent failure must still get the employee a reply (#604).
@@ -312,6 +314,8 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "count_private_descriptions",
     "check_private_messages",
     "cut_private_messages",
+    # Text of closed documents stays readable until it has run (#2263).
+    "finish_closing",
     # Reports wait off view for it. It shares the cut's worker, so it runs after
     # a cut run has finished and asks each report once about all of its lines.
     "check_held_reports",

@@ -13,10 +13,13 @@ Job ``finish_closing``. Payload, one of:
 
 It only counts unless ``act`` is true. A run takes at most ``PER_RUN`` documents,
 each in its own transaction, and marks the finished ones, so the next run goes on
-with the rest. A document that is open again is never touched.
+with the rest; with ``until_done`` a run queues that next one itself. A document
+that is open again is never touched.
 
 A document that is closed but not withdrawn gets ``visibility.forget_closed``, the
-same steps as when the app closes it. A withdrawn one had all of those but the
+same steps as when the app closes it, with one difference: a name's description
+that records what it was written from, and none of it is this document, stays. One
+without a record goes, because nobody can tell. A withdrawn one had all of those but the
 process steps, so it gets ``forget_flow_words`` only: the other steps would clear
 text that has been written again from open documents since.
 """
@@ -29,9 +32,13 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Json
 
-from brain.db import get_pool
+from brain.db import get_pool, insert_job
 from brain.flow_words import follow_rebuilt_conversations, forget_flow_words
-from brain.intake.retract import lock_intake_source_changes, preclear_descriptions
+from brain.intake.retract import (
+    WRITTEN_FROM_OTHERS_SQL,
+    lock_intake_source_changes,
+    preclear_descriptions,
+)
 from brain.visibility import PRIVATE_PAPER, forget_closed
 
 KIND = "finish_closing"
@@ -55,14 +62,23 @@ _NAMES = (
     "JOIN cmap.mention m ON m.chunk_id = c.id "
     "WHERE c.source_id = ANY(%(closed)s::uuid[]) AND m.entity_id IS NOT NULL"
 )
+# The closed documents only: a withdrawn one changes no description here.
+_OTHERS = WRITTEN_FROM_OTHERS_SQL.replace("%(ids)s", "%(closed)s")
+_DESCRIBED = (
+    f"WITH n AS MATERIALIZED ({_NAMES}) "
+    "SELECT count(*) FROM n JOIN cmap.entity e ON e.id = n.id WHERE e.description <> '' AND "
+)
 _COUNTS = {
     "flow_step": f"WITH e AS MATERIALIZED ({_EVIDENCE}) SELECT count(*) FROM cmap.flow_step s "
     "WHERE EXISTS (SELECT 1 FROM unnest(s.evidence_relation_ids) x(id) JOIN e ON e.id = x.id)",
     "process_flow": "SELECT count(*) FROM cmap.process_flow WHERE sources && %(ids)s::uuid[]",
-    "entity": f"SELECT count(*) FROM ({_NAMES}) n JOIN cmap.entity e ON e.id = n.id "
-    "WHERE e.description IS NOT NULL OR e.described_at_count > 0",
-    "translation": f"SELECT count(*) FROM ({_NAMES}) n JOIN cmap.translation t "
-    "ON t.kind = 'entity' AND t.ref_id = n.id",
+    # Descriptions that go, those among them without a record, and those that stay.
+    "entity": _DESCRIBED + f"NOT {_OTHERS}",
+    "entity_no_record": _DESCRIBED + "e.description_sources IS NULL",
+    "entity_stays": _DESCRIBED + _OTHERS,
+    "translation": f"SELECT count(*) FROM ({_NAMES}) n JOIN cmap.entity e ON e.id = n.id "
+    "JOIN cmap.translation t ON t.kind = 'entity' AND t.ref_id = n.id "
+    f"WHERE NOT {_OTHERS}",
     # A report whose documents are not known goes with any closing, as in the app.
     "community": "SELECT count(*) FROM cmap.community WHERE report_md IS NOT NULL "
     "AND cardinality(%(closed)s::uuid[]) > 0 AND (source_ids IS NULL "
@@ -137,7 +153,7 @@ def finish(conn: Any, source_id: str) -> str:
     )
     row = conn.execute(look, (source_id,)).fetchone()
     if row is not None and not row[0]:
-        preclear_descriptions(conn, [source_id])  # before the source row is locked
+        preclear_descriptions(conn, [source_id], keep_known=True)  # before the source row is locked
     conn.execute("SET LOCAL lock_timeout = '5s'")
     lock_intake_source_changes(conn)
     row = conn.execute(look + " FOR UPDATE OF s", (source_id,)).fetchone()
@@ -155,7 +171,7 @@ def finish(conn: Any, source_id: str) -> str:
         ).fetchall()
         forget_flow_words(conn, [source_id], threads)
     else:
-        forget_closed(conn, source_id)
+        forget_closed(conn, source_id, keep_known=True)
     conn.execute(
         "UPDATE cmap.source SET read_notes = COALESCE(read_notes, '{}'::jsonb) "
         "|| jsonb_build_object(%s::text, now()) WHERE id = %s",
@@ -180,16 +196,24 @@ def handle_finish_closing(job: dict[str, Any]) -> None:
         conn.commit()
         if act:
             outcomes = {"finished": 0, "open": 0, "busy": 0}
+            done: set[str] = set()
             for source_id, _ in taken:
                 try:
                     outcome = finish(conn, source_id)
                     conn.commit()
+                    done.add(source_id)
                 except psycopg.errors.LockNotAvailable:
                     conn.rollback()
                     outcome = "busy"  # not marked, so a later run takes it
                 outcomes[outcome] += 1
             left = len(found) - outcomes["finished"] - outcomes["open"]
             report |= {"outcomes": outcomes, "left": left}
+            # A run that finished nothing met only locks; it does not repeat itself.
+            if payload.get("until_done") is True and left and outcomes["finished"]:
+                rest = dict(payload)
+                if payload.get("source_ids"):
+                    rest["source_ids"] = [i for i, _ in found if i not in done]
+                insert_job(conn, KIND, rest)
         conn.execute(
             "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
             (Json({"report": report}), job["id"]),

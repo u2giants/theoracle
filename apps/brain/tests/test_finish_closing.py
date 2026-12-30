@@ -181,6 +181,45 @@ def test_an_old_withdrawal_loses_its_steps_only(db: Any) -> None:
     assert after["names"] == before["names"] and after["reports"] == before["reports"]
 
 
+def test_only_a_description_that_may_hold_the_words_goes(db: Any) -> None:
+    closing, other = _seed(db, "Known")
+    for name, used in (("Known send", [other]), ("Known check", [closing, other])):
+        db.execute(
+            "UPDATE cmap.entity SET description_sources = %s::uuid[] WHERE canonical_name = %s",
+            (used, name),
+        )
+    db.commit()
+    _close_by_sql(db, closing)
+    rows = _run(db, {"source_ids": [closing]})["rows"]
+    assert (rows["entity"], rows["entity_no_record"], rows["entity_stays"]) == (1, 0, 1)
+    _run(db, {"source_ids": [closing], "act": True})
+    left = {row[0]: row[1] for row in _state(db, "Known")["names"]}
+    assert left["T send"] == "words" and left["T check"] == "None"
+
+
+def test_a_run_goes_on_by_itself_until_done(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(finish_closing, "PER_RUN", 1)
+    ids = [_seed(db, tag)[0] for tag in ("Uno", "Duo")]
+    for one in ids:
+        _close_by_sql(db, one)
+
+    def waiting() -> list[Any]:
+        return [
+            row[0]
+            for row in db.execute(
+                "SELECT payload FROM cmap.job WHERE kind = %s AND state = 'queued'",
+                (finish_closing.KIND,),
+            ).fetchall()
+        ]
+
+    _run(db, {"source_ids": ids, "act": True, "until_done": True})
+    (rest,) = waiting()
+    assert len(rest["source_ids"]) == 1 and rest["act"] and rest["until_done"]
+    _run(db, rest)
+    assert waiting() == [rest]  # nothing new
+    assert "private words" not in str((_state(db, "Uno"), _state(db, "Duo")))
+
+
 def test_a_newer_open_copy_keeps_the_words(db: Any) -> None:
     old, _ = _seed(db, "Replaced")
     new = source(db, "Newer copy")
