@@ -107,6 +107,9 @@ def set_rare_aside(mentions: list[tuple[str, str, str]]) -> set[str]:
     """Let the rare ones among (id, type, name) wait; return their ids.
 
     Email includes the files attached to it (``origin = 'email'``).
+    A file its email did not allow does not count, on purpose: a name in one open
+    message and in such a file is rare until the file is allowed. The file's own
+    names are matched then, and the waiting one is linked with them.
     """
     asked = [m for m in mentions if m[2] and m[1] not in NEVER_WAIT_TYPES]
     if not asked or not rare_names_may_wait():
