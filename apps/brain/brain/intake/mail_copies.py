@@ -216,14 +216,18 @@ def _document(url: str) -> tuple[Any, ...] | None:
         fields = parse_qsl(parts.query)
     except ValueError:
         return None
-    for _, value in fields:  # a mail filter's wrapper carries the real address
-        if re.match(r"https?://", value, re.I):
-            return _document(value)
     path = [unquote(part) for part in parts.path.split("/") if part]
     named = sorted((k.lower(), v) for k, v in fields if _DOCUMENT.fullmatch(k.replace("-", "_")))
     if any(_DOCUMENT.fullmatch(part.replace("-", "_")) for part in path):
         return tuple(path), named
-    return ((), named) if named else None
+    if named:
+        return (), named
+    # Only unwrap when the link itself names no document. A return_url
+    # on an invoice says where to go afterwards.
+    for _, value in fields:
+        if re.match(r"https?://", value, re.I):
+            return _document(value)
+    return None
 
 
 def other_document(a: str | None, b: str | None) -> bool:
