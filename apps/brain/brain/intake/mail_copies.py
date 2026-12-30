@@ -229,6 +229,11 @@ def _document(url: str) -> tuple[Any, ...] | None:
 def other_document(a: str | None, b: str | None) -> bool:
     """True when a link of one copy names another invoice, payment or document (#2395).
 
+    DO NOT call this from ``same_text`` or ``record_occurrence``, and do not widen
+    ``_DOCUMENT``, before the count of ordinary emails it would hide is written on
+    #2395. Comparing addresses there hid ordinary emails and had to be taken out twice
+    (#2809, #2972). It only counts, and keeps a hidden email from being restored.
+
     A tracking address names none, so it never counts. Texts with another number
     of links are for ``same_text`` to tell apart.
     """

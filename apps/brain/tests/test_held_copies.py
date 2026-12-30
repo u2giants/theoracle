@@ -33,6 +33,7 @@ PRIVATE = ("Priya", "zebra", "example.test", "box-", "secret-host", "Subjectline
         ("a b", "a b\r\n", "same"),
         ("a  b", "a b", "spacing"),
         ("see https://x.co/1 ok", "see <https://y.co/2?z> ok", "links"),
+        ("see HTTPS://x.co/1 ok", "see <https://y.co/2?z> ok", "links"),
         ("Hi, Bo", "hi Bo.", "punctuation"),
         ("ok thanks", "ok thanks From: x", "more_after"),
         ("ok thanks", "Caution: ok thanks", "more_before"),
@@ -98,6 +99,24 @@ def test_a_link_to_another_document_is_told_from_a_tracking_link(
     a: str, b: str, other: bool
 ) -> None:
     assert mail_copies.other_document(a, b) is mail_copies.other_document(b, a) is other
+
+
+@pytest.mark.parametrize(
+    "stored", ["zebra <HTTPS://t1.co/a>", f"{REMOVED} <https://t1.co/a>"]
+)
+def test_neither_capitals_nor_a_removed_password_hide_another_site(
+    db: Any, boxes: dict[str, Any], stored: str
+) -> None:
+    same, other = _held(db, "same", ["a", "b"]), _held(db, "other", ["a", "othersite"])
+    db.execute(
+        "UPDATE cmap.intake_item SET raw = jsonb_set(raw, '{uniqueBody,content}', %s::jsonb)",
+        (json.dumps(stored),),
+    )
+    db.commit()
+    _run(act=True, ids=[same, other])
+    saved = _saved(db)
+    assert saved["released"] == [same]
+    assert saved["held"] == {other: ["links_other_site"]}
 
 
 def test_an_email_whose_copies_open_different_invoices_stays_held(
