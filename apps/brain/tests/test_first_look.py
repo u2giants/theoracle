@@ -94,6 +94,24 @@ def test_a_share_of_the_clear_answers_is_read_again_and_a_miss_counts(
     assert looks["noted"] == [(question.sha, "message", 0.01, 1)]
 
 
+@pytest.mark.parametrize("error", [private_talk.PrivateTalkError, private_talk.UnusableReplyError])
+def test_a_reread_that_fails_is_the_same_error_as_without_the_look(
+    looks: dict[str, Any], monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    def down(*_a: Any, **_k: Any) -> Any:
+        raise error("down")
+
+    monkeypatch.setattr(first_look, "REREAD", 1)
+    monkeypatch.setattr(private_talk, "_ask_seat", down)
+    monkeypatch.setattr(private_reports, "names", down)
+    monkeypatch.setattr(private_reports, "_cached", lambda _parts, _stored, ask: ask()[0])
+    with pytest.raises(error):
+        private_talk._ask(get_settings(), _question(BUSINESS))
+    with pytest.raises(error):
+        private_reports._asked(get_settings(), [BUSINESS], [PRIVATE], False)
+    assert len(looks["sent"]) == 2 and not looks["noted"]
+
+
 def test_an_answer_that_cannot_be_put_on_record_is_read_by_ember(
     looks: dict[str, Any], asked: list[str], monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
