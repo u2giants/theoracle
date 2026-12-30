@@ -90,7 +90,13 @@ from brain.db import get_pool, page_connections
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.feedback import disputed_statements, same_statement
-from brain.flow_understanding import STALE_DAYS, load_main_flows, main_flow_lines
+from brain.flow_understanding import (
+    STALE_DAYS,
+    closed_steps,
+    flow_named_by_open,
+    load_main_flows,
+    main_flow_lines,
+)
 from brain.function_assign import (
     _call_decision_classify,
     load_functions,
@@ -127,7 +133,7 @@ from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import count_units, fold_key, sentence_slices
 from brain.versions import superseded_source_ids
-from brain.visibility import source_visible_sql
+from brain.visibility import shown_descriptions, source_visible_sql
 
 _EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
 _ASK_FAILURES: ContextVar[list[str] | None] = ContextVar("_ASK_FAILURES", default=None)
@@ -3199,6 +3205,11 @@ def _graph_context(
                 "description": str(description or ""),
             }
         )
+    with get_pool().connection() as conn:
+        shown = shown_descriptions(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
+    for node in nodes:
+        if node["id"] not in shown:
+            node["description"] = ""
     node_ids = [node["id"] for node in nodes]
     edge_rows = graph.query(
         "MATCH (a:Entity)-[r]->(b:Entity) "
@@ -5051,6 +5062,9 @@ def _flow_items(
 
     #768 Step 3.2: deprecated and superseded flows are left out of current
     answers; a history question keeps them, labelled.
+
+    #2263: a step, and the title, trigger and outcome, are given only when this
+    reader may open the document the words come from.
     """
     lifecycle = (
         ""
@@ -5094,15 +5108,20 @@ def _flow_items(
             if flow_id in main or (flow_id in single_jobs and not include_history):
                 continue
             label = _FLOW_LIFECYCLE_LABELS.get(str(state or ""), "")
+            if not flow_named_by_open(conn, flow_id, _EMPLOYEE_ID.get()):
+                title, trigger, outcome = "(name not shown)", None, None
             items.append(
                 f"{label}FLOW {title} (trigger: {trigger or '?'} → outcome: {outcome or '?'})"
             )
             steps = conn.execute(
-                "SELECT ordinal, input, output, decision FROM cmap.flow_step "
-                "WHERE flow_id = %s ORDER BY ordinal",
+                "SELECT ordinal, input, output, decision, evidence_relation_ids::text[] "
+                "FROM cmap.flow_step WHERE flow_id = %s ORDER BY ordinal",
                 (flow_id,),
             ).fetchall()
-            for ordinal, step_input, step_output, decision in steps:
+            closed = closed_steps(conn, {s[0]: s[4] for s in steps}, _EMPLOYEE_ID.get())
+            for ordinal, step_input, step_output, decision, _ in steps:
+                if ordinal in closed:
+                    continue
                 line = f"  {ordinal}. in: {step_input or '?'} out: {step_output or '?'}"
                 if decision:
                     line += f" decision: {decision}"
