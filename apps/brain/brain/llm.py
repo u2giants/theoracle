@@ -94,6 +94,7 @@ ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 _GLM_PREFIX = "z-ai/"
 SUBQ_BASE_URL = "https://api.subq.ai/v1"
+NACE_BASE_URL = "https://console.nace.ai/v1"  # decision models only (Q168)
 _SUBQ_PREFIX = "subq/"
 # SubQ allows 10 concurrent Savant calls per organization (docs.subq.ai rate
 # limits; measured 2026-12-07). The brain keeps 8 so AI sessions can still use
@@ -175,6 +176,7 @@ _PROVIDER_NAMES: dict[str, str] = {
     ANTHROPIC_BASE_URL: "anthropic",
     GLM_BASE_URL: "glm",
     SUBQ_BASE_URL: "subq",
+    NACE_BASE_URL: "nace",
 }
 
 # Body keys Meta's and OpenAI's direct APIs understand. OpenRouter accepts the
