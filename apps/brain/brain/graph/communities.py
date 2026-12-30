@@ -1596,7 +1596,7 @@ def _context_l0_lines(
         lines.append(f"FUNCTION: {function_name}")
     lines.append("ENTITIES:")
     for member in members:
-        source_id = _member_source((quotes_by_entity or {}).get(member["id"], ()))
+        source_id = _member_source(member, (quotes_by_entity or {}).get(member["id"], ()))
         cited = f" (source_ids: {source_id})" if source_id else ""
         lines.append(
             f"- [{member['type']}] {member['name']}: "
@@ -2795,17 +2795,31 @@ def _shown_quote_sources(
 ) -> set[str]:
     """The documents a topic's prompt shows, picked as ``_context_l0_lines`` does."""
     rows = [q for eid in cluster["member_ids"] for q in quotes_by_entity.get(eid, ())]
-    beside = {_member_source(quotes_by_entity.get(eid, ())) for eid in cluster["member_ids"]}
+    beside = {
+        _member_source(member, quotes_by_entity.get(member["id"], ()))
+        for member in cluster["members"]
+    }
     return {item["source_id"] for item in _pick_quotes_from_rows(rows)} | (beside - {None})
 
 
-def _member_source(rows: Sequence[tuple[Any, ...]]) -> str | None:
+def _member_source(
+    member: dict[str, Any], rows: Sequence[tuple[Any, ...]]
+) -> str | None:
     """One document that mentions this entity, for its line in the prompt (#2448).
 
     A topic's few quotes rarely reach the documents a description was written
-    from, so the writer cited whatever it was shown.
+    from, so the writer cited whatever it was shown. A document that states the
+    description comes first (#2465); most have none, and an entity without any
+    document would make the writer borrow another one's again.
     """
-    picked = _pick_quotes_from_rows(rows)
+    def plain(text: Any) -> str:
+        return " ".join(str(text or "").casefold().split()).removesuffix(".")
+
+    said = plain(member["description"])
+    name = plain(member["name"])
+    stated = {said, f"{name}: {said}", f"{name} {said}"}
+    own = [row for row in rows if said and plain(row[0]) in stated]
+    picked = _pick_quotes_from_rows(own or rows)
     return picked[0]["source_id"] if picked else None
 
 
