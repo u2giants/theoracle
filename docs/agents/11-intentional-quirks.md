@@ -582,4 +582,5 @@ Code: `_same_rows_once`, `apps/brain/brain/read/office.py`; `SAME_ROW_NOTE`, `ap
 - Actually: a decision model first asks Albert's question, "does this have to do with the operations of a wholesale importing company?" (`brain/intake/work_look.py`). Only a clear no (below 0.1) is dropped. The `intake_gate` model then sorts the rest into company knowledge and routine, and its "drop" means routine.
 - Why: Albert decided on December 30, 2026 that a decision model does this filtering. On 300 real conversations it lost 2 with business talk where GPT-6 Luna lost 23. But of 51 with company knowledge it found 9 where Luna found 41, so Luna keeps the sorting ([record](../../evals/bakeoffs/2026-12-30-decision-model-about-the-work.md)).
 - Do not change: another decision model needs its own test and cutoff; until then `TESTED_MODELS` leaves the seat to decide alone. A failed question leaves the conversation waiting.
-- Code: `apps/brain/brain/intake/work_look.py` (`TESTED_MODELS`, `about_work`, `DROP_BELOW`), `apps/brain/brain/intake/gate.py` (`_look_at_work`)
+
+Code: `TESTED_MODELS`, `about_work`, `DROP_BELOW`, `apps/brain/brain/intake/work_look.py`; `_look_at_work`, `apps/brain/brain/intake/gate.py`
