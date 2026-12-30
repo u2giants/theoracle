@@ -1119,6 +1119,15 @@ def test_money_stop_leaves_zero_open_connections(monkeypatch: pytest.MonkeyPatch
     assert pool.open == 0
     assert ingest.ingest_thread(None, "teams_chat", "k1", "t", T0) == ("waiting", 0)
     assert pool.open == 0
+
+    # The line answer is cached, but the whole-conversation question still costs money.
+    turns = _turns(PRIVATE, "PO 4471 ships.")
+    cached = {questions(turns, "email")[0].sha: {0: "health"}}
+    monkeypatch.setattr(private_talk, "kept_answers", lambda *_: cached)
+    monkeypatch.setattr(private_talk, "_stopped_at", None)
+    assert drop_private(None, turns, "email") is None
+    assert drop_private(_Conn(), turns, "email") is None
+    assert pool.open == 0
     assert chat_calls == []
     assert private_talk.money_stop()
 
