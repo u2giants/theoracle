@@ -33,7 +33,6 @@ from typing import Any
 from PIL import Image
 
 from brain.read.chunk import (
-    SAME_ROW_NOTE,
     WINDOW_TOKENS,
     Chunk,
     count_tokens,
@@ -45,6 +44,7 @@ from brain.read.detect import (
     MAX_OFFICE_UNCOMPRESSED_BYTES,
     is_xlsx_media_part,
 )
+from brain.read.table_rows import MAX_TABLE_CELLS, MIN_SAME_ROWS, SAME_ROW_NOTE
 from brain.read.together import PICTURES_TOGETHER, read_together
 from brain.read.vision import VisionError, build_visual_text, visual_read
 from brain.read.xlsx_compaction import WorksheetCompactionError, compact_worksheet
@@ -61,8 +61,6 @@ MAX_PARTS = 2000
 # Parts held as a whole tree (document, slide, relationships, styles).
 MAX_TREE_XML_BYTES = 8 * 1024 * 1024
 MAX_XML_DEPTH = 128
-# Rendered cells one sheet or delimited file may produce (sparse-sheet guard).
-MAX_TABLE_CELLS = 5_000_000
 PICTURE_GAP = "[picture could not be read]"
 
 _XML_DECLARATION = re.compile(rb"<!\s*(DOCTYPE|ENTITY)", re.I)
@@ -476,10 +474,6 @@ def _pack_with_headers(
     return chunks
 
 
-# The same row this many times in a row is stored once, with its count (#2586).
-MIN_SAME_ROWS = 3
-
-
 def _same_rows_once(
     units: Sequence[str], numbers: Sequence[int]
 ) -> tuple[list[str], list[int], list[int]]:
@@ -492,8 +486,13 @@ def _same_rows_once(
     kept: list[str] = []
     firsts: list[int] = []
     lasts: list[int] = []
-    for unit, run in groupby(zip(units, numbers, strict=True), key=lambda pair: pair[0]):
-        rows = [number for _unit, number in run]
+
+    # A skipped blank row changes the offset between file and packed positions.
+    def run_key(index: int) -> tuple[str, int]:
+        return units[index], numbers[index] - index
+
+    for (unit, _offset), run in groupby(range(len(units)), key=run_key):
+        rows = [numbers[index] for index in run]
         if len(rows) < MIN_SAME_ROWS:
             kept += [unit] * len(rows)
             firsts += rows

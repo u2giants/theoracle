@@ -26,6 +26,7 @@ from psycopg.types.json import Json
 from brain.db import lock_entity_writes
 from brain.extract.normalize import normalize_name
 from brain.read.cleanup import drop_orphaned
+from brain.read.table_rows import MAX_TABLE_CELLS, row_count
 
 logger = logging.getLogger(__name__)
 
@@ -654,7 +655,11 @@ def parse_markdown_table(
             continue  # prose around the table is not a row
         if cells and set("".join(cells)) <= {"-", ":"}:
             continue
-        rows.append((line, cells))
+        count = row_count(lines[index + 1]) if index + 1 < len(lines) else 1
+        # Source text can imitate a note. Respect the reader's sheet limit.
+        if (len(rows) + count) * len(header) > MAX_TABLE_CELLS:
+            count = 1
+        rows.extend([(line, cells)] * count)
     return header, rows
 
 
