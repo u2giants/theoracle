@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-30 | Name matching on fresh names, and other ways to ask Gemini | Gemini Decision 2 (five ways of asking, several cutoffs) against DeepSeek 1214 | On 298 fresh names Gemini at 0.7 made 8 wrong joins, DeepSeek 15. Clearer wording with duplicates added together at 0.9 made 2; proposed, not decided. | [Record](2026-12-30-gemini-fresh-names.md) |
 | 2026-12-30 | Decision models on name matching and the answer check | Drex Max v2.5, Gemini Decision 2, D1.3 Ultra, SubQ Snap 1.3 against Ember and DeepSeek 1214 | Gemini Decision 2 matches as well as DeepSeek with 4 wrong joins against 23, not adopted yet. No filter in front of DeepSeek. Keep Ember for the answer check. | [Record](2026-12-30-decision-models-matching.md) |
 | 2026-12-30 | Name matching, descriptions and the answer check | Muse Ember 1.1 against DeepSeek V4.1 Flash 1214 on half-price and fp8 hosts | DeepSeek fp8 wins matching (60 against 47 of 80 hard calls, 39% cheaper); adopted by Albert (Q208). Keep Ember for descriptions and the answer check. | [Record](2026-12-30-ember-deepseek-1214.md) |
 | 2026-12-30 | Headings for the first question of a held report (#2992) | Muse Ember 1.1; short lines shown with and without their heading | Ship: missed names and bare items under headings 9 of 9 and 4 of 20 to none, no rise in wrong cuts | [Record](2026-12-30-first-question-headings.md) |

@@ -21,7 +21,7 @@ What the answer means:
 - **Q215 is A:** Gemini Decision 2 decides whether two names mean the same thing. It replaces his choice of DeepSeek 1214 (Q208), made before the test of the decision models.
 - **Why:** a wrong join does more harm than a missed one. In [the test](../evals/bakeoffs/2026-12-30-decision-models-matching.md) Gemini, joining only at 70% sure or more, made 4 wrong joins and 24 misses in 476; DeepSeek made 23 and 3.
 - **Retention:** whether the host keeps the text does not decide the choice of this model.
-- **Not covered:** Google's free channel asks its users not to send confidential or personal information, and people there may read the text. It stays off until Albert accepts that ([#3071](https://github.com/u2giants/theoracle/issues/3071)).
+- **Free channel accepted (~3:22 PM EST, relayed by the coordinating session):** "still use the free channel". He was first told that Google asks users of its free channel not to send confidential or personal information, and that people there may read the text. The first 10,000 matching calls of a Pacific day may use it ([#3071](https://github.com/u2giants/theoracle/issues/3071)).
 
 ## 2026-12-30 ~12:55 PM EST — daily limit for all AI together (Q202)
 

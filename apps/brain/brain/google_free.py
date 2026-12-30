@@ -3,8 +3,8 @@
 Google allows 200 requests and 50,000 input tokens a minute and 10,000 requests a
 day per project, and the day starts at midnight Pacific. The project must have no
 billing account, so the channel has its own key (``google-free`` in POP Admin).
-People at Google may read what is sent here, so it stays off until the owner has
-accepted that: ``BRAIN_GOOGLE_FREE_DAILY_CALLS`` is 0.
+People at Google may read what is sent here; the owner accepted that on 2026-12-30.
+``BRAIN_GOOGLE_FREE_DAILY_CALLS`` turns it on (0 is off).
 
 ``post`` returns None whenever the free channel cannot take or answer a call.
 The caller then uses the paid route, so nothing is lost and nothing waits.
