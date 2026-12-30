@@ -70,10 +70,13 @@ _EVIDENCE = (
     "UNION ALL SELECT m.id FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id "
     "WHERE c.source_id = ANY(%(ids)s::uuid[])"
 )
+# Match _clear_orphan_entities: a replacement may not mention the name itself.
 _NAMES = (
-    "SELECT DISTINCT m.entity_id AS id FROM cmap.chunk c "
+    "SELECT m.entity_id AS id FROM cmap.chunk c "
     "JOIN cmap.mention m ON m.chunk_id = c.id "
-    "WHERE c.source_id = ANY(%(closed)s::uuid[]) AND m.entity_id IS NOT NULL"
+    "WHERE c.source_id = ANY(%(closed)s::uuid[]) AND m.entity_id IS NOT NULL "
+    "UNION SELECT w.id FROM cmap.entity w WHERE w.rewrite_sources IS NOT NULL "
+    "AND w.rewrite_sources && %(closed)s::uuid[]"
 )
 # The closed documents only: a withdrawn one changes no description here.
 _OTHERS = WRITTEN_FROM_OTHERS_SQL.replace("%(ids)s", "%(closed)s")
