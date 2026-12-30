@@ -45,6 +45,16 @@ Evidence: docs/business-rules-in-oracle.md
 
 <!-- kb-decision {"id":"oracle.oracle-policy-implementation-oracle-policy-library-loading","kind":"incident","scope":"oracle-policy-implementation","authority":"application","date":"2026-12-19","status":"settled","source":"docs/business-rules-in-oracle.md#implementation-2026-12-13","terms":["oracle policy loading","shared-db library"],"bindings":["docs/business-rules-in-oracle.md"],"includes":["Oracle loads company policy records from the canonical shared-db library as implemented in docs/business-rules-in-oracle.md."],"excludes":["Do not bypass canonical sources or modify unrelated scopes."],"exception_to":[],"supersedes":[]} -->
 
+### POP's glossary page gives Oracle its words (2026-12-30)
+
+`standard-terms.md` in the library is the only kept copy of POP's terms. Every library sync mirrors its tables into `cmap.business_term` as `canonical` rows marked `from_page` (`apps/brain/brain/standard_terms.py`). The page wins over a drafted or edited row of the same name; a term taken off the page is deprecated; a drafted row that is only another name for a page term is deprecated. To change a term, change the page: the map screen and its API refuse to.
+
+- **Prompts:** `framing_block` (answers, recommendations, interviews) and the report prompt that writes questions list every term with its "Do not use" words.
+- **After the model:** `say_in_pop_words` replaces the words the page bars for an approval in answers, new questions and disagreement summaries. Text in quotation marks, names of documents, fields and steps, and the sign-off of an e-mail stay. "Clearance" is left to the prompt, because customs clearance is correct.
+- **Not rewritten:** a report question's `why` is its report's title and is matched by text, so it changes only when the report is written again.
+
+Tests: `apps/brain/tests/test_standard_terms.py`.
+
 ### Policy and transaction evidence in answers
 <!-- kb-decision {"id":"oracle.policy-and-transaction-evidence","kind":"contract","scope":"answer-source-evidence","authority":"application","date":"2026-12-13","status":"settled","source":"docs/business-rules-in-oracle.md#policy-and-transaction-evidence-in-answers","terms":["Delivery evidence and invoice limits","delivery","invoice","proof of delivery","receipt","partial shipment","citation","uncertainty"],"bindings":["apps/brain/brain/intake/business_rules.py","apps/brain/brain/item_trace.py","apps/brain/tests/test_item_trace.py"],"includes":["Oracle evaluates invoice, receipt and complete order-chain evidence separately","Policy passages state the expected process","An aligned invoice can support proof-of-delivery arrival on the billed order line"],"excludes":["A policy passage as proof of a transaction","An invoice alone as evidence of complete delivery or verified received quantity","A reversed or zero net shipment as proof of delivery"],"exception_to":[],"supersedes":[]} -->
 

@@ -62,6 +62,7 @@ import tiktoken
 
 from brain import passage_index
 from brain.config import Settings, get_settings
+from brain.constitution import pop_wording, say_in_pop_words
 from brain.contradictions import (
     CONFLICT_KINDS,
     GAP_WHY_PREFIX,
@@ -1916,6 +1917,7 @@ def _ask_report(
     template = REPORT_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         template.replace("{{scope}}", scope)
+        .replace("{{wording}}", pop_wording()[0])
         .replace("{{extra_instructions}}", extra_instructions)
         .replace("{{context}}", context)
     )
@@ -1932,7 +1934,9 @@ def _ask_report(
         "summary": str(result.get("summary") or "").strip(),
         "summary_en": str(result.get("summary_en") or "").strip(),
         "findings": [item for item in findings if isinstance(item, dict)],
-        "open_questions": [str(item) for item in open_questions if str(item).strip()],
+        "open_questions": [
+            say_in_pop_words(str(item)) for item in open_questions if str(item).strip()
+        ],
     }
 
 
@@ -2760,7 +2764,7 @@ def _prepare_open_questions(
                         raise
 
     english_per_entry: list[list[str]] = [
-        [q for q in qs if q] for qs in fresh_per_entry
+        [say_in_pop_words(q) for q in qs if q] for qs in fresh_per_entry
     ]
     all_eids = sorted(
         {
