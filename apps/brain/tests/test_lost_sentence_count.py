@@ -76,7 +76,7 @@ def test_a_few_remarks_and_one_real_no_leave_the_answer_standing(
 @pytest.mark.parametrize(
     "rest",
     [
-        "Orders ship on Monday. Samples ship on Tuesday.",  # claims without a source
+        "\n\nOrders ship on Monday. Samples ship on Tuesday.",  # claims without a source
         "The robot signs it. [1] The robot stamps it. [1]",  # real noes
     ],
 )
@@ -252,6 +252,21 @@ def test_only_a_true_repeat_is_dropped(
     assert answer_mod._repeats(texts, quotes, set()) == set()
 
 
+def test_a_refused_second_rewrite_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    monkeypatch.setattr(answer_mod, "_support_verdict", lambda *_: ("not", 1))
+    monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_: ("The terms are set. [1]", 1))
+    answer_mod._check_and_rewrite(
+        [(0, "The robot sets the terms unless the buyer objects. [1]", [QUOTE])],
+        {0: [QUOTE]}, set(), set(), (), (),
+        SimpleNamespace(),  # type: ignore[arg-type]
+        passages={0: ([QUOTE], [QUOTE])},
+    )
+    assert "guard=condition attempt=2" in caplog.text
+
+
 def test_a_rewrite_about_its_evidence_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         answer_mod,
@@ -264,7 +279,7 @@ def test_a_rewrite_about_its_evidence_is_not_used(monkeypatch: pytest.MonkeyPatc
     ):
         monkeypatch.setattr(answer_mod, "_rewrite_sentence", lambda *_, r=rewrite: (r, 1))
         _verdicts, adopted, *_rest = answer_mod._check_and_rewrite(
-            [(0, "The robot sets the terms. [1]", [QUOTE])], set(), set(), (), (),
+            [(0, "The robot sets the terms. [1]", [QUOTE])], {0: [QUOTE]}, set(), set(), (), (),
             SimpleNamespace(),  # type: ignore[arg-type]
         )
         assert bool(adopted) is used
@@ -308,6 +323,7 @@ def test_no_stop_is_left_alone(monkeypatch: pytest.MonkeyPatch, draft: str) -> N
     ("original", "rewritten", "fitted"),
     [
         ("- Billing is per line. [1]", "Lines are billed apart. [1]", "- Lines are billed apart. [1]"),
+        ("- Shipping deadline. [1]", "Ship by May 15. [1]", "- Ship by May 15. [1]"),
         ("3. Billing. [1]", "3. Lines are billed. [1]", "3. Lines are billed. [1]"),
         ("3. Billing. [1]", "1. Lines are billed. [1]", "3. Lines are billed. [1]"),
         ("Billing. [1]", "Lines are billed. [1]", "Lines are billed. [1]"),

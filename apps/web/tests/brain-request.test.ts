@@ -65,3 +65,24 @@ test('sends JSON with its content type', async () => {
   assert.deepEqual(calls[0].init.headers, { 'content-type': 'application/json' });
   assert.equal(calls[0].init.body, '{"sort":2}');
 });
+
+test('forwards AbortSignal to fetch and preserves AbortError', async () => {
+  const controller = new AbortController();
+  const calls: Call[] = [];
+  mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    if (init.signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+    return new Response('{"entities":[]}', { status: 200 });
+  });
+
+  await brainRequest('search?q=abc&scope=entities', { signal: controller.signal });
+  assert.equal(calls[0].init.signal, controller.signal);
+
+  controller.abort();
+  await assert.rejects(
+    brainRequest('search?q=abcd&scope=entities', { signal: controller.signal }),
+    (err: unknown) => err instanceof Error && err.name === 'AbortError',
+  );
+});

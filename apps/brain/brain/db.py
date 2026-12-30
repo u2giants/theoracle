@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -25,6 +26,7 @@ _question_pool: ConnectionPool | None = None
 # Every other API request waited the same way behind the jobs. They get a pool of
 # their own too, so a slow page cannot use up the questions' connections.
 _page_pool: ConnectionPool | None = None
+_pool_lock = threading.Lock()
 _USED_BY: ContextVar[str] = ContextVar("connections_used_by", default="jobs")
 logger = logging.getLogger(__name__)
 
@@ -86,14 +88,10 @@ def uuid_ranges(buckets: int = 32) -> list[tuple[str, str]]:
         for start in range(0, 256, step)
     ]
 
-# The entity embedding index is IVFFlat (sql/063): the server has too little
-# memory to build HNSW over ~67k 1024-dim vectors (2026-12-08). Probing 10 of
-# its 100 lists keeps recall high; the iterative scan keeps reading lists
-# until filtered queries (one entity type, a similarity floor) fill LIMIT.
-VECTOR_SESSION_SETTINGS = (
-    "SET ivfflat.probes = 10",
-    "SET ivfflat.iterative_scan = relaxed_order",
-)
+# The entity embedding IVFFlat index (sql/063) was retired in sql/167 once
+# answer search and resolve._shortlist moved to entity_embedding_bq_hnsw_idx
+# (sql/089) + cmap.entity_vector (sql/158); no IVFFlat indexes remain.
+VECTOR_SESSION_SETTINGS: tuple[str, ...] = ()
 
 
 def _configure_connection(conn: psycopg.Connection) -> None:
@@ -121,6 +119,66 @@ def _restore_session(conn: psycopg.Connection) -> None:
 
 _held = threading.local()
 
+# A stopping process ends its jobs' statements. The database finishes a statement
+# whose client has gone: two 60 s reads a stopped app left behind took the disk
+# from the first question after a release (#1920).
+STOP_CANCEL_S = 3.0
+_stopping = threading.Event()
+# Each held connection with the mark of the job that took it.
+_job_conns: dict[psycopg.Connection, threading.Event | None] = {}
+_job_conns_lock = threading.Lock()
+_job_mark: ContextVar[threading.Event | None] = ContextVar("job_cut_mark", default=None)
+_unmarked_cut = threading.Event()  # cut on a thread that carries no job's mark
+
+
+class Stopping(Exception):
+    """This process is stopping: its jobs start nothing more."""
+
+
+def stopping() -> bool:
+    return _stopping.is_set()
+
+
+def _mark_cut(mark: threading.Event | None) -> None:
+    (mark or _unmarked_cut).set()
+
+
+@contextmanager
+def job_run() -> Iterator[Callable[[], bool]]:
+    """Around one job: yields whether the stop has cut anything the job did.
+
+    A job can catch a cut and return as if done, so its return does not tell.
+    """
+    mark = threading.Event()
+    token = _job_mark.set(mark)
+    try:
+        yield lambda: mark.is_set() or _unmarked_cut.is_set()
+    finally:
+        _job_mark.reset(token)
+
+
+def end_job_reads(wait_s: float = STOP_CANCEL_S) -> None:
+    """Cancel what this process's jobs are running, and let them start no more.
+
+    Only connections this process's job pool handed out are touched.
+    """
+    _stopping.set()
+    until = time.monotonic() + wait_s
+    while True:
+        with _job_conns_lock:
+            held = list(_job_conns.items())
+        if not held or time.monotonic() >= until:
+            return
+        for conn, mark in held:
+            if conn.closed or conn.info.transaction_status != psycopg.pq.TransactionStatus.ACTIVE:
+                continue
+            _mark_cut(mark)
+            try:
+                conn.cancel_safe(timeout=1.0)
+            except Exception as exc:  # noqa: BLE001 - the stop goes on
+                logger.warning("could not cancel a job's statement: %s", type(exc).__name__)
+        time.sleep(0.1)
+
 
 class _SharedPool(ConnectionPool):
     """The pool jobs share: a job waits here while a question runs (#1920).
@@ -135,20 +193,40 @@ class _SharedPool(ConnectionPool):
         depth = getattr(_held, "depth", 0)
         if not depth:
             pause_job_thread()
+        if stopping():
+            _mark_cut(_job_mark.get())
+            raise Stopping("the brain is stopping")
         with super().connection(timeout) as conn:
             _held.depth = depth + 1
+            with _job_conns_lock:
+                _job_conns[conn] = _job_mark.get()
             try:
                 yield conn
             finally:
                 _held.depth = depth
+                with _job_conns_lock:
+                    _job_conns.pop(conn, None)
+
+
+def _slot_pool(used_by: str) -> ConnectionPool | None:
+    if used_by == "questions":
+        return _question_pool
+    if used_by == "pages":
+        return _page_pool
+    return _pool
 
 
 def get_pool(settings: Settings | None = None) -> ConnectionPool:
     """Return the caller's process-wide connection pool, creating it on first use."""
     global _pool, _question_pool, _page_pool
     used_by = _USED_BY.get()
-    pool = {"questions": _question_pool, "pages": _page_pool, "jobs": _pool}[used_by]
-    if pool is None:
+    pool = _slot_pool(used_by)
+    if pool is not None:
+        return pool
+    with _pool_lock:
+        pool = _slot_pool(used_by)
+        if pool is not None:
+            return pool
         cfg = settings if settings is not None else get_settings()
         if cfg.database_url is None:
             raise RuntimeError("DATABASE_URL is not set")
@@ -171,7 +249,20 @@ def get_pool(settings: Settings | None = None) -> ConnectionPool:
             _page_pool = pool
         else:
             _pool = pool
-    return pool
+        return pool
+
+
+def close_pools() -> None:
+    """Close and clear all process-wide connection pools."""
+    global _pool, _question_pool, _page_pool
+    with _pool_lock:
+        pools = (_pool, _question_pool, _page_pool)
+        _pool = None
+        _question_pool = None
+        _page_pool = None
+        for pool in pools:
+            if pool is not None:
+                pool.close()
 
 
 def check_database(settings: Settings | None = None) -> bool:
@@ -196,9 +287,11 @@ def check_database(settings: Settings | None = None) -> bool:
 
 
 _CONCURRENT_INDEX = re.compile(
-    r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)",
+    r"^\s*(CREATE\s+(?:UNIQUE\s+)?|DROP\s+)INDEX\s+CONCURRENTLY\s+"
+    r"(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:(\w+)\.)?(\w+)",
     re.I | re.M,
 )
+_SQL_COMMENT = re.compile(r"--[^\n]*")
 
 
 # #1920: labels written since sql/105 live in cmap.chunk_kind; older ones stay
@@ -258,28 +351,40 @@ def run_sql(
     pool = get_pool(cfg)
     concurrent = _CONCURRENT_INDEX.search(sql)
     if concurrent:
-        # A concurrent index build cannot run in a transaction, and must be
-        # the file's only statement. It takes no write lock while workers run.
-        # An interrupted build leaves an INVALID index that IF NOT EXISTS would
-        # skip forever, so drop it (concurrently) and build again.
-        name = concurrent.group(1)
+        # Concurrent index builds/drops cannot run in a transaction and take no
+        # write lock while workers run. Multi-statement SQL sent in one call
+        # runs in an implicit transaction block even with autocommit=True, so
+        # DROP INDEX CONCURRENTLY files execute one statement at a time. For
+        # CREATE, an interrupted build leaves an INVALID index that IF NOT
+        # EXISTS would skip forever, so drop it (concurrently) first.
+        is_drop = concurrent.group(1).strip().upper().startswith("DROP")
+        name = concurrent.group(3)
         with pool.connection() as conn:
             conn.autocommit = True
             try:
                 conn.execute("SET statement_timeout = '15min'")
-                invalid = conn.execute(
-                    "SELECT format('%%I.%%I', n.nspname, c.relname) FROM pg_index i "
-                    "JOIN pg_class c ON c.oid = i.indexrelid "
-                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE c.relname = %s AND NOT i.indisvalid",
-                    (name,),
-                ).fetchall()
-                for (qualified,) in invalid:
-                    logging.getLogger(__name__).warning(
-                        "dropping invalid index %s before rebuilding it", qualified
-                    )
-                    conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
-                conn.execute(sql)
+                if is_drop:
+                    statements = [
+                        stmt.strip()
+                        for stmt in _SQL_COMMENT.sub("", sql).split(";")
+                        if stmt.strip()
+                    ]
+                    for statement in statements:
+                        conn.execute(statement)
+                else:
+                    invalid = conn.execute(
+                        "SELECT format('%%I.%%I', n.nspname, c.relname) FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE c.relname = %s AND NOT i.indisvalid",
+                        (name,),
+                    ).fetchall()
+                    for (qualified,) in invalid:
+                        logging.getLogger(__name__).warning(
+                            "dropping invalid index %s before rebuilding it", qualified
+                        )
+                        conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
+                    conn.execute(sql)
                 if on_applied is not None:
                     on_applied(conn)
             finally:

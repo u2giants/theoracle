@@ -41,7 +41,7 @@ from brain.extract.structured import (
     parse_clickup_header,
 )
 from brain.extract.tables import save_plan, source_plan, without_blank_columns
-from brain.intake import email_files
+from brain.intake import email_files, held_files
 from brain.intake.private_papers import closed_as_private
 from brain.job_usage import record_job_usage
 from brain.llm import (
@@ -461,7 +461,9 @@ def _call_decision_classify(
 def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
     """Run the frontier fallback prompt over one chunk."""
     counters.frontier_allowed()
-    prompt = load_flat_prompt().replace("{{chunk_text}}", without_blank_columns(text))
+    positions: list[int] = []
+    model_text = without_blank_columns(text, positions)
+    prompt = load_flat_prompt().replace("{{chunk_text}}", model_text)
     messages = [{"role": "user", "content": prompt}]
     try:
         body = _post_chat(messages, counters.settings)
@@ -479,7 +481,15 @@ def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
     tokens = reported.get("total_tokens")
     if isinstance(tokens, int):
         counters.bump("frontier_tokens", tokens)
-    return parse_model_json(content)
+    payload = parse_model_json(content)
+    if positions:
+        for item in _extract_half(payload):
+            span = _locate_span(model_text, item)
+            if span is not None:
+                start, end = span
+                if end <= len(positions):
+                    item["start"], item["end"] = positions[start], positions[end - 1] + 1
+    return payload
 
 
 def _process_chunk(
@@ -728,7 +738,11 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         raise ValueError("classify_extract job has no source_id")
     settings = get_settings()
     sliced = should_pause is not None
-    if email_files.skip_unless_allowed(source_id) or closed_as_private(source_id):
+    if (
+        email_files.skip_unless_allowed(source_id)
+        or closed_as_private(source_id)
+        or held_files.hold(source_id)
+    ):
         return FlatProgress({}) if sliced else None
     checkpoint = (payload.get("flat_checkpoint") or {}) if sliced else {}
     generation = _source_generation(source_id) if sliced else None

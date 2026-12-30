@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -543,6 +544,7 @@ def test_invalid_citation_dropped(
     run_project()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"pretends evidence": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The sign-off stalls at the licensor review step [1]. "
@@ -884,6 +886,7 @@ def test_uncited_sentence_omitted(
     run_project()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"A bare claim": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The sign-off stalls at the licensor review step [1]. "
@@ -927,6 +930,7 @@ def test_global_cannot_cite_unseen_source(
     db.commit()
     fake = fake_answer(monkeypatch)
     fake_compress(monkeypatch)
+    fake.support.verdicts = {"A side process": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": (
             "The release stalls at sign-off [1]. A side process hides the truth [2]."
@@ -1458,6 +1462,70 @@ def test_entity_signatures_find_what_the_index_walk_finds(
     finally:
         db.execute(state + "NULL")
         db.commit()
+
+
+def test_graph_step_scores_the_signature_pool_exactly(
+    answer_env: None, db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1920: choosing by signature first keeps the same nodes and links, and
+    reads the stored vectors of the chosen ones only."""
+    noise = random.Random(1920)
+    question = [noise.gauss(0, 1) for _ in range(_dims())]
+
+    def near(spread: float) -> str:
+        return vector_literal([v + spread * noise.gauss(0, 1) for v in question])
+
+    ids = [
+        db.execute(
+            "INSERT INTO cmap.entity (entity_type, canonical_name, embedding) "
+            "VALUES ('Step', %s, %s::vector) RETURNING id::text",
+            (f"pool {n}", near(0.3 + n * 0.2)),
+        ).fetchone()[0]
+        for n in range(40)
+    ]
+    bare = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) "
+        "VALUES ('Step', 'pool bare') RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    seed, others = ids[-1], [*ids[:-1], bare]
+    graph = answer_mod.connect_graph(get_settings())
+    graph.query("CREATE (:Entity {id: $id, type: 'Step', name: 'seed'})", {"id": seed})
+    for other in others:
+        graph.query(
+            "MATCH (a:Entity {id: $a}) "
+            "CREATE (a)-[:PRECEDES]->(:Entity {id: $b, type: 'Step', name: $b})",
+            {"a": seed, "b": other},
+        )
+    seeds = [{"id": seed, "type": "Step", "name": "seed", "description": ""}]
+    monkeypatch.setattr(answer_mod, "GRAPH_NODE_CAP", 5)
+    chosen: list[list[str]] = []
+    pick = answer_mod._nearest_by_signature
+
+    def spy(*args: Any) -> list[str]:
+        chosen.append(pick(*args))
+        return chosen[-1]
+
+    monkeypatch.setattr(answer_mod, "_nearest_by_signature", spy)
+    state = "UPDATE cmap.entity_signature_backfill SET done_at = "
+    try:
+        db.execute(state + "NULL")
+        db.commit()
+        exact = answer_mod._graph_context(seeds, get_settings(), question)
+        assert not chosen
+        db.execute(state + "now()")
+        db.commit()
+        monkeypatch.setattr(answer_mod, "GRAPH_EXACT_POOL", 15)
+        assert answer_mod._graph_context(seeds, get_settings(), question) == exact
+        assert len(chosen[0]) == 15
+        assert len(exact[0]) == 5
+    finally:
+        db.execute(state + "NULL")
+        db.commit()
+        graph.query(
+            "MATCH (a:Entity) WHERE a.id IN $ids DETACH DELETE a",
+            {"ids": [seed, *others]},
+        )
 
 
 def test_followup_inherits_function(
@@ -2503,6 +2571,22 @@ def test_number_only_from_metric_store(db: Any, monkeypatch: pytest.MonkeyPatch)
     assert "1,014" not in check(claim)["answer_md"]
 
 
+def test_month_comparisons_only_name_recorded_months() -> None:
+    from brain.answer.numbers import _claims
+
+    metric = {
+        "name": "Licensor approval time",
+        "unit": "days",
+        "values": [
+            {"period": "2026-09", "value": 12, "dims": {}},
+            {"period": "2026-11", "value": 9, "dims": {}},
+        ],
+    }
+    longest, shortest = _claims(metric)[2:]
+    assert longest[1] == "Sep 2026, of the recorded months Sep 2026 and Nov 2026,"
+    assert shortest[1] == "Nov 2026, of the recorded months Sep 2026 and Nov 2026,"
+
+
 def test_the_slowest_month_has_a_sentence_of_its_own(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2615,6 +2699,12 @@ def test_a_number_in_other_words_is_given_as_stored(
     assert not kept["answered"] and kept["answer_md"].startswith(answer_mod.PARTLY_VERIFIED)
     for picked in ("none", "99", None):
         assert ask("It was Oct 2026.", picked)["answer_md"] == answer_mod.NOT_VERIFIED
+    # The offered figures are company-wide. The picker needs the earlier customer limit.
+    history = [{"role": "user", "content": "Only consider orders for Acme."}]
+    draft, pick = "It was Oct 2026.", "none"
+    asked.clear()
+    assert not answer_mod.answer_question(question, history=history)["answered"]
+    assert len(asked) == 1 and answer_mod._render_history(history) in asked[0]
     # The store changed after the numbers were offered: still nothing is stated.
     assert not ask("{exact} ", "4")["answered"] and len(asked) == 1
 

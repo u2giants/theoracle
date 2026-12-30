@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
+from types import FrameType
 
 import uvicorn
 
 from brain import kept_log
 from brain.config import get_settings
-from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, INTERVIEW_LANE, MAIN_LANE
+from brain.db import (
+    INTAKE_BACKFILL_LANE,
+    INTAKE_LANE,
+    INTERVIEW_LANE,
+    MAIN_LANE,
+    end_job_reads,
+)
 from brain.entity_vector import run_backfill as run_entity_vector_backfill
 from brain.main import app
 from brain.migrate import after_start_up, migrate
-from brain.passage_index import run_backfill
+from brain.passage_index import keep_signatures_cached, run_backfill
 from brain.worker import (
     CLASSIFY_READER_KINDS,
     FRESH_READER_KINDS,
@@ -38,6 +46,37 @@ def _reader_kinds(n: int) -> tuple[str, ...]:
     return READER_KINDS if n % 2 else CLASSIFY_READER_KINDS
 
 
+def _warm_searches() -> None:
+    """Load what the first question reads; a failure never stops the start (#1920)."""
+    try:
+        keep_signatures_cached()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("start-up warm-up failed: %s", exc)
+
+
+class _Server(uvicorn.Server):
+    """uvicorn, ending the jobs' statements the moment the stop signal arrives."""
+
+    def __init__(self, config: uvicorn.Config, stop: threading.Event) -> None:
+        super().__init__(config)
+        self.stop = stop
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        # Here, not after serving: uvicorn first waits for the open requests (#1920).
+        self.stop.set()
+        # Not a daemon: the process does not end before the cancel is sent.
+        threading.Thread(target=end_job_reads, name="stop-reads").start()
+        super().handle_exit(sig, frame)
+
+
+def _serve(stop: threading.Event) -> None:
+    # No log setup of its own, so a failed request reaches the kept log too (#2601).
+    server = _Server(uvicorn.Config(app, host=HOST, port=PORT, log_config=None), stop)
+    server.run()
+    if not server.started:
+        sys.exit(3)  # as ``uvicorn.run`` does
+
+
 def main() -> None:
     """Apply the schema, start the worker thread, then serve HTTP.
 
@@ -55,6 +94,9 @@ def main() -> None:
     threading.Thread(
         target=after_start_up, name="after-start-up", daemon=True
     ).start()
+    # Also while background work is off, as at every release: the scheduled
+    # warm-up is skipped then. Beside the API, on a thread that never waits.
+    threading.Thread(target=_warm_searches, name="start-warm-up", daemon=True).start()
     stop = threading.Event()
     # Read before any worker can claim a job (#1226).
     booted_at = wait_for_boot_time(stop)
@@ -152,8 +194,7 @@ def main() -> None:
     for worker in workers:
         worker.start()
     try:
-        # No log setup of its own, so a failed request reaches the kept log too (#2601).
-        uvicorn.run(app, host=HOST, port=PORT, log_config=None)
+        _serve(stop)
     finally:
         stop.set()
         for worker in workers:

@@ -344,6 +344,8 @@ def test_one_run_moves_no_more_than_its_limit(db: Any) -> None:
 def test_copying_a_quote_looks_its_mention_up_by_key(db: Any) -> None:
     """#520: it read all mentions each time, so one run would have taken ten hours."""
     db.execute("SET LOCAL enable_seqscan = off")
+    # In an almost empty table reading this whole small index can look cheaper; rolled back.
+    db.execute("DROP INDEX IF EXISTS cmap.mention_resolved_chunk_entity_idx")
     plan = "\n".join(
         row[0]
         for row in db.execute(

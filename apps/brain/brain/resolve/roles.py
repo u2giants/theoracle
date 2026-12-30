@@ -21,6 +21,7 @@ Afterwards flow steps are re-derived: ``performer_role_entity_id`` and
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from brain.extract.normalize import normalize_name
@@ -30,6 +31,41 @@ logger = logging.getLogger(__name__)
 
 EXTRACTED_CONFIDENCE = 0.6
 ROLE_EDGE_TYPES = ("PERFORMS", "OWNS")
+# Written into the query, not passed as a parameter: the planner uses the small
+# index of these edges (sql/177) only when it can see no other edge is asked for.
+_ROLE_EDGES = (
+    f"r.rel_type IN ({', '.join(repr(t) for t in ROLE_EDGE_TYPES)}) "
+    "AND r.status = 'current'"
+)
+# A full lift reads about 1 GB (#1920), so the directory sync runs it only when
+# an input changed, and this often anyway for what the stamp below cannot see (an
+# entity renamed or retyped in place).
+SAFETY_LIFT_SECONDS = 3 * 3600
+
+# The staff rows are few, so their content is compared. The other inputs have too
+# many writers to flag one by one, so PostgreSQL's write counters stand for them:
+# every insert, update and delete counts, cascades included, and reading them
+# reads no table. Entity updates and mention inserts are left out: they happen all
+# the time and alone cannot change a role.
+_INPUT_STAMP = """
+SELECT md5(
+  COALESCE((SELECT string_agg(ROW(e.id, e.name, e.email, e.role, e.disabled_at IS NULL,
+                                  f.job_title)::text, ',' ORDER BY e.id)
+            FROM public.employees e
+            LEFT JOIN cmap.employee_flags f ON f.employee_id = e.id), '')
+  || (SELECT string_agg(concat_ws(':', t.name,
+          CASE WHEN t.ins THEN pg_stat_get_tuples_inserted(t.name::regclass)
+                             + pg_stat_get_xact_tuples_inserted(t.name::regclass) END,
+          CASE WHEN t.upd THEN pg_stat_get_tuples_updated(t.name::regclass)
+                             + pg_stat_get_xact_tuples_updated(t.name::regclass) END,
+          pg_stat_get_tuples_deleted(t.name::regclass)
+            + pg_stat_get_xact_tuples_deleted(t.name::regclass)), ',' ORDER BY t.name)
+      FROM (VALUES ('cmap.relation', true, true), ('cmap.mention', false, true),
+                   ('cmap.entity', true, false), ('cmap.entity_alias', true, true),
+                   ('cmap.person_role_map', true, true), ('cmap.flow_step', true, true)
+           ) AS t(name, ins, upd)))
+"""
+_lifted: tuple[str, float] | None = None  # (input stamp, when) of the last committed lift
 
 
 def _role_entity(conn: Any, role_name: str) -> str:
@@ -137,9 +173,8 @@ def _extracted_candidates(conn: Any) -> dict[str, str]:
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
         "JOIN cmap.entity fe ON fe.id = fm.entity_id AND fe.entity_type = 'Person' "
         "JOIN cmap.entity te ON te.id = tm.entity_id AND te.entity_type = 'Role' "
-        "WHERE r.rel_type = ANY(%s) AND r.status = 'current' "
-        "GROUP BY fm.entity_id",
-        (list(ROLE_EDGE_TYPES),),
+        f"WHERE {_ROLE_EDGES} "
+        "GROUP BY fm.entity_id"
     ).fetchall()
     return {str(p): str(roles[0]) for p, roles in rows if roles and len(roles) == 1}
 
@@ -216,6 +251,20 @@ def relift_flow_steps(conn: Any) -> int:
         """
     ).rowcount
     return int(updated)
+
+
+def lift_due(conn: Any) -> str | None:
+    """The inputs' stamp when a lift could change something, else None."""
+    stamp = str(conn.execute(_INPUT_STAMP).fetchone()[0])
+    if _lifted and _lifted[0] == stamp and time.monotonic() - _lifted[1] < SAFETY_LIFT_SECONDS:
+        return None
+    return stamp
+
+
+def lift_done(stamp: str) -> None:
+    """Remember the stamp of a lift that committed; a restart lifts once again."""
+    global _lifted
+    _lifted = (stamp, time.monotonic())
 
 
 def lift_person_roles(conn: Any) -> dict[str, int]:

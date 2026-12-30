@@ -173,6 +173,7 @@ def test_constitution_never_creates_fake_citations(
     )
     db.commit()
     fake = fake_answer(monkeypatch)
+    fake.support.verdicts = {"Acme makes decor": "not"}  # nor does the source beside it
     fake.override = {
         "answer_md": "Acme makes decor [1]. The release stalls at sign-off [2].",
         "citations": [

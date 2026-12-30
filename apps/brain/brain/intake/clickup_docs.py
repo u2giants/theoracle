@@ -740,6 +740,15 @@ def _quarantine_doc(
             (workspace_id, f"{doc_id}:"),
         ).fetchall()
     ]
+    if pages:
+        reconcile_file_links(
+            conn,
+            workspace_id,
+            seen=set(),
+            doc_id=doc_id,
+            denied_reason=reason,
+            preclear_only=True,
+        )
     _quarantine_doc_sources(conn, workspace_id, [doc_id, *pages], reason)
     reconcile_file_links(
         conn, workspace_id, seen=set(), doc_id=doc_id, denied_reason=reason
@@ -849,6 +858,18 @@ def sync_workspace_docs(
             status_reason=qreason,
         )
 
+        # A page withdrawal can take the intake lock and prevent a large
+        # attachment from clearing its descriptions on a separate connection.
+        page_files = {
+            (c.surface, c.parent_id, c.provider_id)
+            for page in tree.pages
+            for c in candidates_from_doc_media(workspace_id, page.referenced_media)
+        }
+        if tree.listing_error is None and tree.pages_error is None:
+            reconcile_file_links(
+                conn, workspace_id, seen=page_files, doc_id=doc_id, preclear_only=True
+            )
+
         # Quarantine any denied individual child pages without touching siblings.
         denied_pids = {str(d["page_id"]) for d in tree.denied_pages}
         for denied in tree.denied_pages:
@@ -876,7 +897,6 @@ def sync_workspace_docs(
                 conn, workspace_id, "doc_page", pkey, ("quarantined", [], reason)
             )
 
-        page_files: set[tuple[str, str, str]] = set()
         for page in tree.pages:
             pkey = f"{doc_id}:{page.page_id}"
             page_vis, page_allowed, page_reason = (
@@ -901,10 +921,6 @@ def sync_workspace_docs(
                 m_copy["doc_title"] = doc_name
                 m_copy["page_title"] = page.name
                 discovered_media.append(m_copy)
-            page_files |= {
-                (c.surface, c.parent_id, c.provider_id)
-                for c in candidates_from_doc_media(workspace_id, page.referenced_media)
-            }
 
             if not page.content.strip():
                 stats["pages_skipped_blank"] += 1

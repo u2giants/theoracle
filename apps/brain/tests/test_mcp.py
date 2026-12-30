@@ -606,3 +606,83 @@ def test_invoke_tool_bad_arguments_and_bounds(client: Any, synthetic: dict[str, 
     assert safe["result"]["structuredContent"]["decisions"] == []
     big = invoke(client, headers, "list_business_functions", {"limit": 10_000})
     assert len(big["result"]["structuredContent"]["functions"]) <= 50
+
+
+def test_get_entity_context_deduplicates_self_relation_and_keeps_live_only(
+    client: Any, mcp_env: dict[str, str], db: Any
+) -> None:
+    """#2289: get_entity_context uses relation_ids_touching (UNION, r.id last)."""
+    live_src = _one(
+        db,
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+        "VALUES ('text', 'MCP Self Doc', 'test/mcp-self.txt', 'mcp-self-sha', 10) RETURNING id",
+    )
+    live_chunk = _one(
+        db,
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'self text', 2) RETURNING id",
+        (live_src,),
+    )
+    dead_src = _one(
+        db,
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, retracted_at) "
+        "VALUES ('text', 'MCP Dead Doc', 'test/mcp-dead.txt', 'mcp-dead-sha', 10, now()) RETURNING id",
+    )
+    dead_chunk = _one(
+        db,
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "VALUES (%s, 0, '{}'::jsonb, 'dead text', 2) RETURNING id",
+        (dead_src,),
+    )
+    center = _one(
+        db,
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description, source_count) "
+        "VALUES ('Process', 'MCP Loop', 'desc', 1) RETURNING id",
+    )
+    peer = _one(
+        db,
+        "INSERT INTO cmap.entity (entity_type, canonical_name, description, source_count) "
+        "VALUES ('Role', 'MCP Peer', 'desc', 1) RETURNING id",
+    )
+    mc = _one(
+        db,
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, entity_id) "
+        "VALUES (%s, 'Process', 'MCP Loop', 'mcp loop', 'q', %s) RETURNING id",
+        (live_chunk, center),
+    )
+    mp = _one(
+        db,
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, entity_id) "
+        "VALUES (%s, 'Role', 'MCP Peer', 'mcp peer', 'q', %s) RETURNING id",
+        (live_chunk, peer),
+    )
+    mc_dead = _one(
+        db,
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, entity_id) "
+        "VALUES (%s, 'Process', 'MCP Loop', 'mcp loop', 'q', %s) RETURNING id",
+        (dead_chunk, center),
+    )
+    mp_dead = _one(
+        db,
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, entity_id) "
+        "VALUES (%s, 'Role', 'MCP Peer', 'mcp peer', 'q', %s) RETURNING id",
+        (dead_chunk, peer),
+    )
+    db.execute(
+        "INSERT INTO cmap.relation (id, chunk_id, from_mention_id, to_mention_id, rel_type, "
+        "description, stance, confidence, quote) VALUES "
+        "('00000000-0000-4000-8000-000000000002', %s, %s, %s, 'DEPENDS_ON', 'd', 'policy', 0.9, 'self-2'), "
+        "('00000000-0000-4000-8000-000000000001', %s, %s, %s, 'DEPENDS_ON', 'd', 'policy', 0.9, 'self-1'), "
+        "('00000000-0000-4000-8000-000000000003', %s, %s, %s, 'USES', 'd', 'policy', 0.9, 'incoming'), "
+        "('00000000-0000-4000-8000-000000000004', %s, %s, %s, 'USES', 'd', 'policy', 0.9, 'dead')",
+        (live_chunk, mc, mc, live_chunk, mc, mc, live_chunk, mp, mc, dead_chunk, mp_dead, mc_dead),
+    )
+    db.commit()
+
+    reply = invoke(client, mcp_env, "get_entity_context", {"entity_id": center, "limit": 20})
+    rels = reply["result"]["structuredContent"]["relations"]
+    assert [(r["type"], r["from"], r["to"], r["quote"]["untrusted_source_text"]) for r in rels] == [
+        ("DEPENDS_ON", "MCP Loop", "MCP Loop", "self-1"),
+        ("DEPENDS_ON", "MCP Loop", "MCP Loop", "self-2"),
+        ("USES", "MCP Peer", "MCP Loop", "incoming"),
+    ]

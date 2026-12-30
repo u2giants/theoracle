@@ -54,18 +54,30 @@ function EntityPicker({
   useEffect(() => {
     const text = trimmed;
     if (text.length < 2) return;
-    let cancelled = false;
-    brainGet<{ entities: PickResult[] }>(`search?q=${encodeURIComponent(text)}`)
-      .then((body) => {
-        if (!cancelled) {
-          setResults(body.entities.filter((item) => item.id !== excludeId));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setResults([]);
-      });
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      brainGet<{ entities: PickResult[] }>(
+        `search?q=${encodeURIComponent(text)}&scope=entities`,
+        { signal: controller.signal },
+      )
+        .then((body) => {
+          if (!controller.signal.aborted) {
+            setResults(body.entities.filter((item) => item.id !== excludeId));
+          }
+        })
+        .catch((err: unknown) => {
+          if (
+            controller.signal.aborted ||
+            (err instanceof Error && err.name === 'AbortError')
+          ) {
+            return;
+          }
+          setResults([]);
+        });
+    }, 250);
     return () => {
-      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
     };
   }, [trimmed, excludeId]);
 

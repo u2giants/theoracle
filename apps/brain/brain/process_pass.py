@@ -20,10 +20,10 @@ evidence and arrive in the outline.
 
 The model is resolved through ``brain.seats`` on the ``process`` seat (the
 heavy/frontier seat of plan §8); model ids never appear here. Cross-source
-merge is deterministic: steps are matched by their Step entity, ordering and
-performer/system disagreements are recorded in ``cmap.contradiction`` (D3
-shape; see sql/033), and the merged order anchors new steps between the shared
-steps they sit among.
+merge is deterministic: steps are matched by their Step entity, else by the
+sentence they quote; ordering and performer/system disagreements are recorded in
+``cmap.contradiction`` (D3 shape; see sql/033), and the merged order anchors new
+steps between the shared steps they sit among.
 """
 
 from __future__ import annotations
@@ -32,10 +32,13 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from psycopg.types.json import Json
@@ -44,6 +47,7 @@ from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, bulk_read, get_pool, insert_job
 from brain.extract.normalize import normalize_name
 from brain.flow_words import (
+    MIN_QUOTE,
     follow_rebuilt_conversations,
     forget_flow_words,
     still_shared,
@@ -94,6 +98,7 @@ PROCESS_TYPE = "Process"
 FLOW_KIND_LABEL = "true_contradiction"
 # Each side of a disagreement must cite a statement that says it: a document that only
 # mentions two steps says nothing about their order.
+RelationEvidence = dict[str, tuple[str, str, str]]
 ORDER_RELATIONS = ("PRECEDES", "HANDS_OFF_TO")
 PERFORMER_RELATIONS = ("PERFORMS",)
 SYSTEM_RELATIONS = ("USES",)
@@ -570,19 +575,26 @@ def _attribute_process(
     title = normalize_name(_text(payload.get("title")) or context.title, PROCESS_TYPE)
     if not title:
         return None
-    # Every resolved mention's name is an alias. Reading the mentions of all 8,700
-    # processes took minutes for one document (#520).
-    row = conn.execute(
-        "SELECT entity_id::text FROM cmap.entity_alias "
-        "WHERE entity_type = %(type)s AND (normalized_name = %(title)s::text "
-        "OR (strpos(normalized_name, ' ') > 0 AND "
-        "  strpos(' ' || %(title)s::text || ' ', ' ' || normalized_name || ' ') > 0) "
-        "OR (strpos(%(title)s::text, ' ') > 0 AND "
-        "  strpos(' ' || normalized_name || ' ', ' ' || %(title)s::text || ' ') > 0)) "
-        "ORDER BY abs(length(normalized_name) - length(%(title)s::text)), entity_id LIMIT 1",
-        {"type": PROCESS_TYPE, "title": title},
-    ).fetchone()
-    return row[0] if row else None
+    # Corrections can leave only the old name or type on an alias. Read current
+    # processes and their names together, without per-process mention reads (#520).
+    rows = conn.execute(
+        "SELECT e.id::text, e.canonical_name, a.normalized_name "
+        "FROM cmap.entity e LEFT JOIN cmap.entity_alias a ON a.entity_id = e.id "
+        "WHERE e.entity_type = %s",
+        (PROCESS_TYPE,),
+    )
+    best: tuple[int, str] | None = None
+    for entity_id, canonical, alias in rows:
+        for name in (normalize_name(canonical, PROCESS_TYPE), alias):
+            if name and (
+                name == title
+                or (" " in name and f" {name} " in f" {title} ")
+                or (" " in title and f" {title} " in f" {name} ")
+            ):
+                rank = (abs(len(name) - len(title)), entity_id)
+                if best is None or rank < best:
+                    best = rank
+    return best[1] if best else None
 
 
 @dataclass
@@ -595,19 +607,24 @@ class MergeConflict:
 
 
 def _first_evidence(
-    step: Any, rel_types: dict[str, str], says: tuple[str, ...]
+    step: Any, relations: RelationEvidence, says: tuple[str, ...],
+    source: str | None, target: str | None,
 ) -> str | None:
-    """First cited relation of a type in ``says``; mention ids are not in ``rel_types``."""
+    """First citation supporting this exact directed claim, skipping mentions."""
     ids = getattr(step, "evidence_ids", None)
     if ids is None:
         ids = step.get("evidence_relation_ids") or []
-    return next((str(v) for v in ids if rel_types.get(str(v)) in says), None)
+    for value in ids:
+        claim = relations.get(str(value))
+        if claim and claim[0] in says and claim[1:] == (source, target):
+            return str(value)
+    return None
 
 
-def _relation_types(
+def _relation_evidence(
     conn: Any, existing: list[dict[str, Any]], new: list[FlowStepDraft]
-) -> dict[str, str]:
-    """Type of each step evidence id that exists in ``cmap.relation``."""
+) -> RelationEvidence:
+    """Resolve cited relations to their type and directed entity pair."""
     ids = {
         str(value)
         for row in existing
@@ -618,10 +635,83 @@ def _relation_types(
     if not ids:
         return {}
     rows = conn.execute(
-        "SELECT id::text, rel_type FROM cmap.relation WHERE id = ANY(%s::uuid[])",
+        "SELECT r.id::text, r.rel_type, fm.entity_id::text, tm.entity_id::text "
+        "FROM cmap.relation r "
+        "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+        "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+        "WHERE r.id = ANY(%s::uuid[])",
         (sorted(ids),),
     ).fetchall()
-    return {str(relation_id): str(rel_type) for relation_id, rel_type in rows}
+    return {
+        relation_id: (rel_type, source, target)
+        for relation_id, rel_type, source, target in rows
+        if source and target
+    }
+
+
+def _plain_quotes(
+    conn: Any, existing: list[dict[str, Any]], new: list[FlowStepDraft]
+) -> dict[str, str]:
+    """The words of each cited quote, without case and punctuation; short ones left out."""
+    ids = {str(v) for row in existing for v in row.get("evidence_relation_ids") or []}
+    ids |= {value for draft in new for value in draft.evidence_ids}
+    rows = conn.execute(
+        "SELECT id::text, quote FROM cmap.relation WHERE id = ANY(%(ids)s::uuid[]) "
+        "UNION ALL SELECT id::text, quote FROM cmap.mention WHERE id = ANY(%(ids)s::uuid[])",
+        {"ids": sorted(ids)},
+    ).fetchall()
+    plain = {str(key): re.sub(r"\W+", " ", str(quote).casefold()).strip() for key, quote in rows}
+    return {key: quote for key, quote in plain.items() if len(quote) >= MIN_QUOTE}
+
+
+def _add_repeats(
+    existing: list[dict[str, Any]], new: list[FlowStepDraft], quotes: dict[str, str]
+) -> list[FlowStepDraft]:
+    """Give a step that is there already its new proof; return the steps left to place.
+
+    A standing rule is printed under many emails. Its steps often have no Step entity
+    to match by, and each email added them again (#520). A stored step that quotes
+    the same sentence is the same step; a sentence that says more may hold a new one.
+    Several steps may rest on one sentence, so one that took nothing yet from this
+    source goes first.
+    """
+    named = {draft.step_entity_id for draft in new if draft.step_entity_id}
+    said = [
+        {quotes[v] for v in map(str, row.get("evidence_relation_ids") or []) if v in quotes}
+        for row in existing
+    ]
+    stored = {str(row["step_entity_id"]) for row in existing if row.get("step_entity_id")}
+    taken = {n for n, row in enumerate(existing) if str(row.get("step_entity_id")) in named}
+    rest: list[FlowStepDraft] = []
+    for draft in new:
+        mine = {quotes[v] for v in draft.evidence_ids if v in quotes}
+        best = max(
+            (
+                (sum(any(q in s for s in said[n]) for q in mine), n not in taken, -n)
+                for n in range(len(existing))
+            ),
+            default=(0, False, 0),
+        )
+        if not best[0] or draft.step_entity_id in stored:
+            rest.append(draft)
+            continue
+        row = existing[-best[2]]
+        taken.add(-best[2])
+        held = [str(value) for value in row.get("evidence_relation_ids") or []]
+        evidence = [*held, *draft.evidence_ids]
+        if not any(row.get(name) for name in STEP_WORDS):
+            # The first evidence is always from the source of the step's words.
+            row.update({name: getattr(draft, name) for name in STEP_WORDS})
+            evidence = [*draft.evidence_ids, *held]
+        row["evidence_relation_ids"] = list(dict.fromkeys(evidence))
+        row["observed_person_entity_ids"] = list(
+            dict.fromkeys(
+                [*(row.get("observed_person_entity_ids") or []), *draft.observed_person_entity_ids]
+            )
+        )
+        if not row.get("performer_role_entity_id"):
+            row["performer_role_entity_id"] = draft.performer_role_entity_id
+    return rest
 
 
 def _entity_names(
@@ -644,7 +734,7 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
     existing: list[dict[str, Any]],
     new: list[FlowStepDraft],
     names: dict[str, str] | None = None,
-    rel_types: dict[str, str] | None = None,
+    relations: RelationEvidence | None = None,
 ) -> tuple[list[FlowStepDraft], list[MergeConflict]]:
     """Merge one source's steps into the flow already on disk.
 
@@ -657,7 +747,7 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
     successor, else at the end), so the merged order honours both sources.
     """
     labels = names or {}
-    types = rel_types or {}
+    claims = relations or {}
 
     def _label(entity_id: str | None) -> str:
         return labels.get(entity_id or "", entity_id or "")
@@ -683,8 +773,9 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
                 continue
             first = (row_a, draft_a) if existing_order else (row_b, draft_b)
             second = (row_b, draft_b) if existing_order else (row_a, draft_a)
-            relation_a = _first_evidence(first[0], types, ORDER_RELATIONS)
-            relation_b = _first_evidence(second[1], types, ORDER_RELATIONS)
+            before, after = first[1].step_entity_id, second[1].step_entity_id
+            relation_a = _first_evidence(first[0], claims, ORDER_RELATIONS, before, after)
+            relation_b = _first_evidence(second[1], claims, ORDER_RELATIONS, after, before)
             if relation_a and relation_b:
                 conflicts.append(
                     MergeConflict(
@@ -717,11 +808,17 @@ def _merge_steps(  # noqa: C901 - over the limit before the check existed
                 # Two people in the same lifted Role agree (#768 Step 3.1).
                 stored_role = str(row.get("performer_role_entity_id") or "")
                 incoming_role = draft.performer_role_entity_id or ""
-                if stored_role and incoming_role:
-                    stored, incoming = stored_role, incoming_role
+                if stored_role and stored_role == incoming_role:
+                    continue
             if stored and incoming and stored != incoming:
-                relation_a = _first_evidence(row, types, says)
-                relation_b = _first_evidence(draft, types, says)
+                step_id = draft.step_entity_id
+                # PERFORMS goes from the original doer to the step, USES from the step.
+                if field_name == "performer_entity_id":
+                    relation_a = _first_evidence(row, claims, says, stored, step_id)
+                    relation_b = _first_evidence(draft, claims, says, incoming, step_id)
+                else:
+                    relation_a = _first_evidence(row, claims, says, step_id, stored)
+                    relation_b = _first_evidence(draft, claims, says, step_id, incoming)
                 if relation_a and relation_b:
                     conflicts.append(
                         MergeConflict(
@@ -1000,11 +1097,12 @@ def _write_flow(
             (flow_id,),
         ).fetchall()
     ]
+    steps = _add_repeats(existing, steps, _plain_quotes(conn, existing, steps))
     merged, conflicts = _merge_steps(
         existing,
         steps,
         _entity_names(conn, existing, steps),
-        rel_types=_relation_types(conn, existing, steps),
+        relations=_relation_evidence(conn, existing, steps),
     )
     written_conflicts = _record_conflicts(conn, conflicts)
     conn.execute("DELETE FROM cmap.flow_step WHERE flow_id = %s", (flow_id,))
@@ -1105,12 +1203,7 @@ def _record_process_notes(conn: Any, source_id: str, marker: dict[str, Any]) -> 
 
 def _leave_former_flow(conn: Any, source_id: str, process_entity_id: str | None) -> None:
     """Take a source read before out of the flow it no longer belongs to."""
-    if conn.execute(
-        "SELECT 1 FROM cmap.process_flow WHERE %s::uuid = ANY(sources) "
-        "AND process_entity_id IS DISTINCT FROM %s::uuid LIMIT 1",
-        (source_id, process_entity_id),
-    ).fetchone():
-        forget_flow_words(conn, [source_id])
+    forget_flow_words(conn, [source_id], keep_process_id=process_entity_id)
 
 
 # --------------------------------------------------------------------- runs
@@ -1191,7 +1284,14 @@ def _read_documents(
     if not contexts:
         return []
 
-    def _ask(context: SourceContext) -> dict[str, Any] | ProcessPassError:
+    access_lock = Lock()
+
+    def _ask(target: str, context: SourceContext) -> dict[str, Any] | ProcessPassError | None:
+        # Earlier documents may have closed while the rest were loading.
+        with access_lock, get_pool().connection() as conn:
+            if not _pending_source_ids(conn, prompt_hash, target):
+                return None
+            conn.commit()
         try:
             return _call_model(context, cfg)
         except ProcessPassError as exc:
@@ -1199,10 +1299,14 @@ def _read_documents(
 
     with ThreadPoolExecutor(thread_name_prefix="brain-job", max_workers=len(contexts)) as pool:
         # Helper threads keep the job's pricing tier (#891).
-        waiting = [pool.submit(copy_context().run, _ask, context) for _, context in contexts]
+        waiting = [
+            pool.submit(copy_context().run, _ask, target, context)
+            for target, context in contexts
+        ]
         answers = [
-            (target, context, future.result())
+            (target, context, answer)
             for (target, context), future in zip(contexts, waiting, strict=True)
+            if (answer := future.result()) is not None
         ]
     return sorted(answers, key=lambda answer: _refused_over_billing(answer[2]))
 
@@ -1238,12 +1342,14 @@ def run_process_pass(
     in_a_row = 0
     error: ProcessPassError | None = None
     targets, together = targets[:limit], cfg.brain_process_pass_parallel
-    answers = (
-        answer
-        for start in range(0, len(targets), together)
-        for answer in _read_documents(targets[start : start + together], prompt_hash, cfg)
-    )
-    for target, context, payload in answers:
+
+    def answers() -> Iterator[tuple[str, SourceContext, dict[str, Any] | ProcessPassError]]:
+        remaining = iter(targets)
+        # Even if every outstanding call fails, never send past the cutoff.
+        while batch := list(islice(remaining, min(together, MAX_FAILURES_IN_A_ROW - in_a_row))):
+            yield from _read_documents(batch, prompt_hash, cfg)
+
+    for target, context, payload in answers():
         if isinstance(payload, ProcessPassError):
             in_a_row, error = in_a_row + 1, payload
             if _refused_over_billing(payload):
@@ -1331,6 +1437,25 @@ def run_process_pass(
     return stats
 
 
+def queue_next_sweep(conn: Any, payload: dict[str, Any], stats: dict[str, int]) -> bool:
+    """Continue a clean sweep immediately or when the daily budget opens again."""
+    if payload.get("source_id") or payload.get("limit"):
+        return False
+    if not stats.get("left") or stats.get("failed"):
+        return False
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.process_pass.next'))")
+    runs, waiting = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE state = 'queued') FROM cmap.job "
+        "WHERE kind = 'process_pass' AND NOT payload ? 'source_id' "
+        "AND created_at > now() - interval '1 day'"
+    ).fetchone()
+    per_day = payload.get("runs_per_day")
+    if runs < int(per_day or MAX_RUNS_PER_DAY) and not waiting:
+        insert_job(conn, "process_pass", {"runs_per_day": per_day} if per_day else {})
+        return True
+    return False
+
+
 def handle_process_pass(job: dict[str, Any]) -> None:
     """Job ``process_pass``: one source (``source_id``) or the whole sweep.
 
@@ -1352,20 +1477,6 @@ def handle_process_pass(job: dict[str, Any]) -> None:
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
                 (Json(stats), job_id),
             )
-            one_off = source_id or payload.get("limit")
-            if stats["left"] and not stats["failed"] and not one_off:
-                conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('cmap.process_pass.next'))"
-                )
-                runs, waiting = conn.execute(
-                    "SELECT count(*), count(*) FILTER (WHERE state = 'queued') FROM cmap.job "
-                    "WHERE kind = 'process_pass' AND NOT payload ? 'source_id' "
-                    "AND created_at > now() - interval '1 day'"
-                ).fetchone()
-                per_day = payload.get("runs_per_day")
-                if runs < int(per_day or MAX_RUNS_PER_DAY) and not waiting:
-                    insert_job(
-                        conn, "process_pass", {"runs_per_day": per_day} if per_day else {}
-                    )
+            queue_next_sweep(conn, payload, stats)
             conn.commit()
     logger.info("process_pass job=%s stats=%s", job_id, stats)

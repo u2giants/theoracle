@@ -20,6 +20,7 @@ from uuid import UUID
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.questions import answering
+from brain.relation_lookup import relation_ids_touching
 
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
@@ -428,18 +429,21 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
         if row is None:
             raise CapabilityError("no such entity")
         eid = row[0]
+        rel_sql, rel_params = relation_ids_touching(eid)
         relations = conn.execute(
+            f"WITH touched AS ({rel_sql}) "
             "SELECT r.rel_type, fe.canonical_name, te.canonical_name, r.quote, "
-            "ch.source_id::text, r.status FROM cmap.relation r "
+            "ch.source_id::text, r.status FROM touched "
+            "JOIN cmap.relation r ON r.id = touched.id "
             "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
             "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
             "JOIN cmap.entity fe ON fe.id = fm.entity_id "
             "JOIN cmap.entity te ON te.id = tm.entity_id "
             "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
             "JOIN cmap.source s ON s.id = ch.source_id "
-            f"WHERE (fm.entity_id = %s OR tm.entity_id = %s) AND r.retracted_at IS NULL "
-            f"AND {LIVE_SOURCE_SQL} ORDER BY r.rel_type, fe.canonical_name LIMIT %s",
-            (eid, eid, limit),
+            f"WHERE r.retracted_at IS NULL AND {LIVE_SOURCE_SQL} "
+            "ORDER BY r.rel_type, fe.canonical_name, r.id LIMIT %s",
+            [*rel_params, limit],
         ).fetchall()
         refs = _entity_refs(conn, eid, 5) + [(r[4], r[3], str(r[5])) for r in relations]
         sources = provenance(conn, refs, cv, cap=limit)

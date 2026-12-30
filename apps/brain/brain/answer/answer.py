@@ -43,6 +43,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -65,7 +66,7 @@ from psycopg.errors import QueryCanceled
 from psycopg_pool import PoolTimeout
 
 from brain import entity_vector, passage_index
-from brain.answer import calc, lexical
+from brain.answer import calc, lexical, tidy
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.answer.numbers import (
@@ -85,7 +86,7 @@ from brain.corrections import (
     entity_key_sets,
     load_corrections,
 )
-from brain.db import get_pool
+from brain.db import get_pool, page_connections
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.feedback import disputed_statements, same_statement
@@ -115,6 +116,7 @@ from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
 from brain.own_words import Texts, codes, copies, folded, withheld_texts
 from brain.questions import answering
+from brain.read.writer import MAX_BEFORE, certain_locator
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
@@ -149,6 +151,10 @@ ENTITY_CANDIDATE_POOL = 1000
 # Smaller scopes keep the per-row test so Postgres can read the scope first.
 LARGE_ENTITY_SCOPE = 30_000
 GRAPH_NODE_CAP = 60
+# #1920: the graph step reaches up to about 12,000 entities, and each stored vector
+# is a disk page. Their cached signatures choose this many for the exact score. On
+# 18 real questions the lowest of the 60 kept sat at place 188 in that order.
+GRAPH_EXACT_POOL = 600
 GRAPH_EDGE_CAP = 150
 CHUNKS_RESTRICTED = 20
 CHUNKS_UNRESTRICTED = 25
@@ -255,6 +261,8 @@ SUPPORT_MAX_TOKENS = 800
 SUPPORT_PARALLEL = 8
 SUPPORT_PARALLEL_MAX = 24
 SUPPORT_BUDGET_S = 12.0
+# At most this many extra checks per answer, for sentences without a source number.
+SUPPORT_BESIDE_MAX = 6
 SUPPORT_VERDICTS = ("supported", "partly", "not")
 UNCITED_TAG = "(uncited)"
 UNSUPPORTED_TAG = "(unsupported — my inference)"
@@ -647,6 +655,28 @@ def _render_support(template: str, sentence: str, quotes: list[str]) -> str:
     )
 
 
+def _with_source(
+    cite: dict[str, Any], *, titled: bool = True, authority: bool = True
+) -> str:
+    """A cited quote under its source's title and rule status.
+
+    Without them the check cannot see whose rule it is or whether it is approved.
+    A rule's authority can be a whole story, which the rewrite step would retell:
+    it gets the status alone. The rule's section heading names what a short quote
+    such as "me or sales decides" is about.
+    """
+    locator = cite.get("locator")
+    if not authority and isinstance(locator, dict):
+        locator = {**locator, "authority": None, "effective_date": None}
+    title = " ".join(str(cite.get("title") or "").split()) if titled else ""
+    if title and isinstance(locator, dict) and rule_tag(locator):
+        title = " › ".join([title, *map(str, (locator.get("heading_path") or [])[1:])])
+    label = " ".join(
+        part for part in (title and f"[Source: {title}]", rule_tag(locator)) if part
+    )
+    return f"{label}\n{cite['quote']}" if label else str(cite["quote"])
+
+
 # A rewrite that talks about its evidence tells the reader nothing about the work.
 _ABOUT_EVIDENCE = re.compile(
     r"\b(?:cited|quoted|quotation|evidence|excerpt|passage|fragment|sentence|question"
@@ -661,6 +691,111 @@ _GAP = re.compile(
     r"\s+(?:determine|tell|say|verify|confirm|answer)\b)",
     re.I,
 )
+# Speaks about the material itself, such as what it lacks: a remark, not a fact about the work.
+_ABOUT_MATERIAL = re.compile(
+    r"\bDATA\b|\b(?:the|this|these|those|no)\s+(?:\w+\s+)?(?:data|records?|sources?|passages?|excerpts?)\b"
+    r"|\bI\s+(?:can(?:not|['’]t)|could(?:\s+not|n['’]t))\b",
+    re.I,
+)
+# What narrows a sentence, and the words a rewrite may say it with instead.
+_LIMITS = tuple(
+    (re.compile(rf"\b(?:{said})\b", re.I), re.compile(rf"\b(?:{kept})\b", re.I))
+    for said, kept in (
+        (r"if|when(?:ever)?|provided that|as long as",
+         r"if|unless|provided|when(?:ever)?|once|as long as"),
+        (r"once",
+         r"if|unless|provided|when\w*|once|as long as|after|following|upon"),
+        (r"unless|except(?:ions?)?|excluding|(?:aside|apart) from|other than",
+         r"unless|except\w*|exclud\w*|(?:aside|apart) from|other than|only|solely|alone|without|until|if"),
+        (r"only|solely|alone|exclusively",
+         r"only|solely|alone|exclusively|just|sole|nobody|no one|other than|(?:aside|apart) from"
+         r"|unless|itself|(?:not|cannot) .*\b(?:until|before)"),
+        (r"until|before|prior to",
+         r"until|till|before\w*|prior|ahead|advance|earlier|pending|wait\w* (?:on|for)|unless|without|first"),
+        (r"after", r"after\w*|once|following|upon|when|later|since|then"),
+        (_NEGATION.pattern,
+         _NEGATION.pattern + r"|unable|barred?|bars|prohibit\w*|forbid\w*|absent|lacks?|ended"
+         r"|expired|instead|rather|un[a-z]{5,}"),
+    )
+)
+_PROPOSED = re.compile(r"\b(?:propos\w*|(?:not|un)(?: yet)?[ -]?approved)\b", re.I)
+_SAYS = r"(?:said|says|wrote|writes|asked|answered|replied|told|describe[sd]|confirmed)"
+_SPEAKER = re.compile(
+    rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
+)
+_NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
+_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?")
+
+
+def _lost_limit(
+    original: str, rewritten: str, quotes: list[str], supported: bool = False
+) -> str | None:
+    """What a rewrite left out so that it says more than the sentence did, in one word.
+
+    A condition, exception, name, number, date or speaker counts as lost when the
+    rewrite has no word for it. When the quote itself has it, the check has seen
+    it and judges the rewrite; what only the sentence says, nobody else misses.
+    A lost "proposed" always counts, as does a name that only the title gives.
+    Codes of up to three capitals (PO, FOB) are not taken for names.
+    A ``supported`` sentence is rewritten only for its wording: its quotes hold all
+    it says, so the second check misses nothing, and only a lost "proposed" counts.
+    """
+    before = _LEAD_IN.sub("", _MARKER.sub("", original), count=1).replace("**", "")
+    after = _MARKER.sub("", rewritten)
+    if _PROPOSED.search(original) and not _PROPOSED.search(after):
+        return "proposed"
+    if supported:
+        return None
+    titles = " ".join(q.partition("\n")[0] for q in quotes if q.startswith("["))
+    seen = "\n".join(q.partition("\n")[2] if q.startswith("[") else q for q in quotes)
+    speaker = _SPEAKER.search(before)
+    if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
+        return "speaker"
+    # Per-unit wording already rules out doing the whole lot at once.
+    before = re.sub(
+        r"(\bper \w+), not the whole \w+ at once[.!]?\s*$", r"\1", before, flags=re.I
+    )
+    # Check a closing exclusion separately so "except" can stand for "not" here.
+    contrast = re.search(r",(?: and)? (?:not|rather than)\b(?=[^,;]*$)", before, re.I)
+    if contrast:
+        if not re.search(
+            r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
+            f"{after}\n{seen}", re.I,
+        ):
+            return "contrast"
+        before = before[:contrast.start()] + "," + before[contrast.end():]
+    if any(
+        said.search(before) and not kept.search(after) and not kept.search(seen)
+        for said, kept in _LIMITS
+    ):
+        return "condition"
+    numbers = [set(re.findall(r"\d+(?:[.,]\d+)*", text)) for text in (before, after, seen)]
+    if numbers[0] - numbers[1] - numbers[2]:
+        return "number"
+    # A capital that opens a sentence or a quotation need not be a name.
+    names = [
+        name[0].removeprefix("A ")
+        for name in _NAMES.finditer(before)
+        if name[0].startswith("A ") or not re.search(r"(?:^|[.!?:\"“])\s*$", before[: name.start()])
+    ]
+    first = re.match(r"[A-Z]\w+", before)
+    if first and re.search(rf"[\w:]\s{first[0]}\b", f"{titles}\n{seen}"):
+        names.append(first[0])
+    known = set(re.findall(r"\w+", f"{after}\n{seen}".casefold()))
+    lost = any(
+        words and not any(word in known for word in words)
+        for name in names
+        if (words := re.findall(r"\w{2,}", re.sub(r"\b(?:[A-Z]{1,3}|DATA)\b", "", name).casefold()))
+    )
+    return "name" if lost else None
+
+
+def _loses_a_limit(
+    original: str, rewritten: str, quotes: list[str], supported: bool = False
+) -> bool:
+    return _lost_limit(original, rewritten, quotes, supported) is not None
+
+
 # Opens by pointing at the sentence before it.
 _POINTS_BACK = re.compile(r"\s*(?:That|This|These|Those|They|It|The same)\b")
 _FILLER = frozenset(
@@ -975,10 +1110,50 @@ def _read_texts(result: dict[str, Any], citations: list[dict[str, Any]]) -> tupl
         return (), ()
     with get_pool().connection() as conn:
         withheld, hidden = withheld_texts(conn, ids, passages)
+    # The rewrite step may only name a source whose title readers may see.
+    result["_open_sources"] = ids - hidden
     shown = [
         str(c.get("quote") or "") for c in citations if str(c.get("source_id")) not in hidden
     ]
     return tuple(withheld), tuple(map(folded, shown))
+
+
+def _in_full(cites: list[dict[str, Any]], passage_of: dict[str, str]) -> list[dict[str, Any]]:
+    """The citations with their whole passage in place of the quote."""
+    return [
+        {**cite, "quote": passage_of.get(str(cite.get("chunk_id")), cite["quote"])}
+        for cite in cites
+    ]
+
+
+def _supported_in_full(
+    items: dict[int, tuple[str, list[dict[str, Any]]]],
+    passage_of: dict[str, str],
+    settings: Settings,
+) -> tuple[dict[int, str | None], int]:
+    """The sentences that their whole passages support, and the tokens used."""
+    wave = [
+        (key, text, [_with_source(cite) for cite in full])
+        for key, (text, cites) in items.items()
+        if (full := _in_full(cites, passage_of)) != cites
+    ]
+    verdicts, tokens = _check_wave(wave, settings)
+    return {key: verdict for key, verdict in verdicts.items() if verdict == "supported"}, tokens
+
+
+def _passage_texts(citations: list[dict[str, Any]]) -> dict[str, str]:
+    """The whole passage behind each citation that quotes one."""
+    ids = {str(cite["chunk_id"]) for cite in citations if cite.get("chunk_id")}
+    if not ids:
+        return {}
+    predicate, params = source_visible_sql("s", _EMPLOYEE_ID.get())
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT c.id::text, c.text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            f"WHERE c.id = ANY(%s::uuid[]) AND {predicate}",
+            [sorted(ids), *params],
+        ).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
 
 
 NOT_VERIFIED = "I couldn't verify an answer. Ask your manager who can confirm it."
@@ -987,6 +1162,10 @@ PARTLY_VERIFIED = (
     "the remaining details.\n\n"
 )
 NOT_FULLY_ANSWERED = "The records do not fully answer this question.\n\n"
+SEARCH_CUT = (
+    "Part of the search did not finish, so this answer may be missing something. "
+    "Please ask again.\n\n"
+)
 GAP_PREFIX = "Not answered: "
 
 
@@ -1006,7 +1185,11 @@ def _opens_with_gap(slices: list[tuple[str, str]]) -> bool:
 
 
 def _state_offered_numbers(
-    question: str, result: dict[str, Any], settings: Settings, usage: dict[str, int]
+    question: str,
+    history: list[dict[str, str]],
+    result: dict[str, Any],
+    settings: Settings,
+    usage: dict[str, int],
 ) -> dict[str, Any]:
     """Give an answer that failed its check the stored numbers that answer it.
 
@@ -1019,6 +1202,7 @@ def _state_offered_numbers(
         return result
     prompt = (
         NUMBER_PICK_PROMPT_PATH.read_text(encoding="utf-8")
+        .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{sentences}}", "\n".join(f"{i}. {s}" for i, s in enumerate(offered, 1)))
     )
@@ -1112,17 +1296,51 @@ def _fit_rewrite(original: str, rewritten: str) -> str:
     rewritten = re.sub(r"\s*[;,:]((?:\s*\[\d+\])+)\.?\s*$", r".\1", rewritten)
     marker = _LIST_PREFIX.match(original)
     if marker:
-        rewritten = marker[0] + _LIST_PREFIX.sub("", rewritten, count=1).lstrip()
+        if prefix := _LIST_PREFIX.match(rewritten):
+            rewritten = rewritten[prefix.end() :]
+        rewritten = marker[0] + rewritten.lstrip()
     return rewritten
+
+
+def _sources_beside(
+    slices: list[tuple[str, str]], numbers: dict[int, list[int]], skip: set[int]
+) -> list[tuple[int, str, list[int]]]:
+    """(slice, its text with the neighbour's markers, those numbers) for uncited sentences.
+
+    The writer often puts one source number behind the last of two sentences that
+    both rest on it. Such a sentence is checked against the cited one next to it in
+    its paragraph or list item, the following one first. Remarks about what the
+    material lacks, and headings, state nothing that could be checked; one that
+    opens with "This" or "They" does not say what it is about.
+    """
+    out: list[tuple[int, str, list[int]]] = []
+    for index, (sentence, separator) in enumerate(slices):
+        if index in skip or not sentence.endswith(UNCITED_TAG) or _is_heading(sentence):
+            continue
+        text = sentence.removesuffix(UNCITED_TAG).rstrip()
+        if _ABOUT_MATERIAL.search(text) or _POINTS_BACK.match(text):
+            continue
+        beside = []
+        if "\n" not in separator:
+            beside.append(index + 1)
+        if index and "\n" not in slices[index - 1][1]:
+            beside.append(index - 1)
+        for other in beside:
+            if found := numbers.get(other):
+                out.append((index, text + "".join(f" [{n}]" for n in found), found))
+    return out
 
 
 def _check_and_rewrite(
     planned: list[tuple[int, str, list[str]]],
+    rewrite_from: dict[int, list[str]],
     copied: set[int],
     calc_ok: set[int],
     withheld: Texts,
     shown: Texts,
     settings: Settings,
+    passages: dict[int, tuple[list[str], list[str]]] | None = None,
+    supported_by_passage: set[int] | None = None,
 ) -> tuple[
     dict[int, str | None], dict[int, str], int, list[int], list[tuple[int, str, list[str]]]
 ]:
@@ -1130,6 +1348,12 @@ def _check_and_rewrite(
 
     Returns the first verdicts, the adopted rewrites, the tokens used, the
     sentences sent to rewrite and the rewrites sent to a second check.
+    ``rewrite_from`` is the evidence as the rewrite step may see it.
+
+    ``passages`` holds, for the check and for the rewrite, the whole passages
+    behind a sentence's quotes. A rewrite often loses a limit only because the
+    quote is too short: then the passage decides whether the sentence itself is
+    right, else a rewrite from the passage gets one more chance (#520).
     """
     quotes_by_index = {index: quotes for index, _sentence, quotes in planned}
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
@@ -1137,18 +1361,30 @@ def _check_and_rewrite(
     def needs_rewrite(index: int, verdict: str | None) -> bool:
         return (verdict in ("partly", "not") or index in copied) and index not in calc_ok
 
-    def worth_rechecking(index: int, verdict: str | None, rewritten: str | None) -> bool:
+    def refusal(
+        index: int, verdict: str | None, rewritten: str | None, quotes: list[str]
+    ) -> str | None:
+        """The guard that refuses a rewrite, as one word; None when none does."""
         original = sentence_by_index[index]
         if rewritten is None:
-            return False
+            return "empty"
         if sorted(_MARKER.findall(rewritten)) != sorted(_MARKER.findall(original)):
-            return False
+            return "markers"
         if _copied(rewritten, withheld, shown):
-            return False
+            return "wording"
+        if lost := _lost_limit(original, rewritten, quotes, verdict == "supported"):
+            return lost
         if _ABOUT_EVIDENCE.search(rewritten) and not _ABOUT_EVIDENCE.search(original):
-            return False
+            return "evidence"
         # Only its wording was wrong, so every number and code must survive.
-        return not (verdict == "supported" and not _codes(original) <= _codes(rewritten))
+        if verdict == "supported" and not _codes(original) <= _codes(rewritten):
+            return "code"
+        return None
+
+    def worth_rechecking(
+        index: int, verdict: str | None, rewritten: str | None, quotes: list[str]
+    ) -> bool:
+        return refusal(index, verdict, rewritten, quotes) is None
 
     # #1920: each sentence goes check, rewrite, re-check on its own, so the step
     # lasts as long as its slowest sentence and not as long as three waves. What
@@ -1162,12 +1398,12 @@ def _check_and_rewrite(
         if not needs_rewrite(index, verdict):
             return
         quotes = quotes_by_index[index]
-        answer = _rewrite_sentence(sentence_by_index[index], quotes, settings)
+        answer = _rewrite_sentence(sentence_by_index[index], rewrite_from[index], settings)
         # A call the deadline stopped is left to its wave below, which records that.
         if answer[0] is None and _time_left() <= 0:
             return
         early_rewrites[index] = answer
-        if worth_rechecking(index, verdict, answer[0]):
+        if worth_rechecking(index, verdict, answer[0], quotes):
             again = _support_verdict(answer[0], quotes, settings)
             if again[0] is not None or _time_left() > 0:
                 early_rechecks[index] = again
@@ -1199,7 +1435,7 @@ def _check_and_rewrite(
         tokens += sum(early_rewrites[i][1] for i in rewrites)
         more, more_tokens = _check_wave(
             [
-                (i, sentence_by_index[i], quotes_by_index[i])
+                (i, sentence_by_index[i], rewrite_from[i])
                 for i in failed
                 if i not in rewrites
             ],
@@ -1208,10 +1444,25 @@ def _check_and_rewrite(
         )
         rewrites.update(more)
         tokens += more_tokens
+        for index in failed:
+            if guard := refusal(
+                index, verdicts.get(index), rewrites.get(index), quotes_by_index[index]
+            ):
+                logger.info("rewrite refused: verdict=%s guard=%s", verdicts.get(index), guard)
         rechecks = [
             (index, rewrites[index], quotes_by_index[index])
             for index in failed
-            if worth_rechecking(index, verdicts.get(index), rewrites.get(index))
+            if worth_rechecking(
+                index, verdicts.get(index), rewrites.get(index), quotes_by_index[index]
+            )
+        ]
+        wider = [
+            i
+            for i, text in rewrites.items()
+            if text is not None
+            and _loses_a_limit(
+                sentence_by_index[i], text, quotes_by_index[i], verdicts.get(i) == "supported"
+            )
         ]
         if rechecks:
             recheck_verdicts = {
@@ -1226,6 +1477,42 @@ def _check_and_rewrite(
             for index, rewritten, _quotes in rechecks:
                 if recheck_verdicts.get(index) == "supported":
                     adopted[index] = _fit_rewrite(sentence_by_index[index], rewritten)
+        looks = {i: passages[i] for i in wider if passages and i in passages}
+        whole = [(i, sentence_by_index[i], looks[i][0]) for i in looks if i not in copied]
+        more, more_tokens = _check_wave(whole, settings)
+        tokens += more_tokens
+        right = {i: sentence_by_index[i] for i, verdict in more.items() if verdict == "supported"}
+        adopted.update(right)
+        again, more_tokens = _check_wave(
+            [(i, sentence_by_index[i], look[1]) for i, look in looks.items() if i not in right],
+            settings,
+            rewrite=True,
+        )
+        tokens += more_tokens
+        for i, text in again.items():
+            if guard := refusal(i, verdicts.get(i), text, looks[i][0]):
+                logger.info(
+                    "rewrite refused: verdict=%s guard=%s attempt=2", verdicts.get(i), guard
+                )
+        whole = [
+            (i, text, looks[i][0])
+            for i, text in again.items()
+            if text is not None and worth_rechecking(i, verdicts.get(i), text, looks[i][0])
+        ]
+        more, more_tokens = _check_wave(whole, settings)
+        tokens += more_tokens
+        reworded = {
+            i: _fit_rewrite(sentence_by_index[i], text)
+            for i, text, _quotes in whole
+            if more.get(i) == "supported"
+        }
+        adopted.update(reworded)
+        if supported_by_passage is not None:
+            supported_by_passage.update(right, reworded)
+        logger.info(
+            "rewrites: made=%d lost_a_limit=%d right_by_passage=%d reworded_from_passage=%d",
+            len(rewrites), len(wider), len(right), len(reworded),
+        )
     return verdicts, adopted, tokens, failed, rechecks
 
 
@@ -1239,6 +1526,7 @@ def _verify_support_inner(
     ]
     slices = _support_slices(answer_md)
     withheld, shown = _read_texts(result, citations)
+    open_sources = result.pop("_open_sources", set())
     copied = {
         index
         for index, (sentence, _separator) in enumerate(slices)
@@ -1247,23 +1535,78 @@ def _verify_support_inner(
     calc_ok, calc_failed = _check_calculations(slices, usage)
     verified_at = datetime.now(UTC).isoformat()
     planned: list[tuple[int, str, list[str]]] = []
+    quotes_of: dict[int, list[str]] = {}
+    numbers: dict[int, list[int]] = {}
+    rewrite_from: dict[int, list[str]] = {}
+    # A longer quote must survive the same prompt budget as the original (#768).
+    prompt = result.pop("_prompt_evidence", None)
+    passage_of = {
+        key: text for key, text in _passage_texts(citations).items()
+        if prompt is None or text in prompt
+    }
+    supported_by_passage: set[int] = set()
+    passages: dict[int, tuple[list[str], list[str]]] = {}
+
+    def for_rewrite(cites: list[dict[str, Any]]) -> list[str]:
+        return [
+            _with_source(
+                cite, titled=str(cite.get("source_id")) in open_sources, authority=False
+            )
+            for cite in cites
+        ]
+
     for index, (sentence, _separator) in enumerate(slices):
         if not _has_factual_content(sentence) or index in calc_failed:
             continue
-        found = [int(value) for value in _MARKER.findall(sentence)]
-        quotes = [
-            str(citations[value - 1]["quote"])
-            for value in found
+        found = [
+            value
+            for value in map(int, _MARKER.findall(sentence))
             if 1 <= value <= len(citations) and citations[value - 1].get("quote")
         ]
-        if not quotes:
+        cited = [citations[value - 1] for value in found]
+        if not cited:
             continue
-        planned.append((index, sentence, quotes))
+        planned.append((index, sentence, [_with_source(cite) for cite in cited]))
+        quotes_of[index] = [str(cite["quote"]) for cite in cited]
+        numbers[index] = list(dict.fromkeys(found))
+        rewrite_from[index] = for_rewrite(cited)
+        full = _in_full(cited, passage_of)
+        if full != cited:
+            passages[index] = ([_with_source(cite) for cite in full], for_rewrite(full))
     sentence_by_index = {index: sentence for index, sentence, _quotes in planned}
+    # They share the wave of the other checks, and never push it over its cap.
+    room = max(0, min(SUPPORT_BESIDE_MAX, SUPPORT_PARALLEL_MAX - len(planned)))
+    beside = {
+        len(slices) + key: item
+        for key, item in enumerate(_sources_beside(slices, numbers, copied | calc_failed)[:room])
+    }
+    extra = [
+        (key, text, [_with_source(citations[n - 1]) for n in found])
+        for key, (_index, text, found) in beside.items()
+    ]
+    # Like a verified calculation, one of these is never reworded.
     verdicts, adopted, tokens, failed, rechecks = _check_and_rewrite(
-        planned, copied, calc_ok, withheld, shown, settings
+        planned + extra, rewrite_from, copied, calc_ok | set(beside), withheld, shown, settings,
+        passages, supported_by_passage,
     )
-    pieces: list[str] = []
+    # A quote that holds only part of such a sentence: the whole passage decides.
+    half = {
+        key: (text, [citations[n - 1] for n in found])
+        for key, (_index, text, found) in beside.items()
+        if verdicts.get(key) == "partly"
+    }
+    more, more_tokens = _supported_in_full(half, passage_of, settings)
+    verdicts.update(more)
+    tokens += more_tokens
+    found_beside: dict[int, str] = {}
+    for key, (index, text, found) in beside.items():
+        if verdicts.get(key) == "supported" and index not in found_beside:
+            found_beside[index] = text
+            if key in more:
+                supported_by_passage.add(index)
+                numbers[index] = found
+            quotes_of[index] = [str(citations[n - 1]["quote"]) for n in found]
+    out: dict[int, str] = {}  # what is shown of each sentence, by its place
     lost = uncited = 0
     kept_calc_ids: list[str] = []
     # A calculation whose sources cannot be shown takes its sentence with it.
@@ -1294,16 +1637,15 @@ def _verify_support_inner(
             for index, sentence, _quotes in planned
             if index in adopted
             or (verdicts.get(index) == "supported" and index not in copied | calc_ok)
-        },
-        {index: quotes for index, _sentence, quotes in planned},
+        }
+        | found_beside,
+        quotes_of,
         set(adopted),
     )
     before_cut = False  # the sentence before this one, in its paragraph, was left out
     for index, (sentence, separator) in enumerate(slices):
         if re.fullmatch(r"[\s.,;:!?]+", sentence):
             # The stop after a citation that closed its sentence already: no sentence.
-            if pieces and (not before_cut or "\n" in separator):
-                pieces[-1] = pieces[-1].rstrip() + separator
             before_cut = before_cut and "\n" not in separator
             continue
         # One that fails its own check is left out below, and counted there.
@@ -1313,12 +1655,12 @@ def _verify_support_inner(
             and (index in adopted or verdicts.get(index) == "supported")
             and _POINTS_BACK.match(sentence)
         )
-        count = len(pieces)
         if index in repeats or orphan:
-            if pieces and "\n" in separator:
-                pieces[-1] = pieces[-1].rstrip() + separator
+            pass
         elif index in adopted:
-            pieces.append(adopted[index] + separator)
+            out[index] = adopted[index]
+        elif index in found_beside:
+            out[index] = found_beside[index]
         elif index in calc_failed or index in copied or (
             verdicts.get(index) != "supported"
             and (
@@ -1337,31 +1679,44 @@ def _verify_support_inner(
                 sentence.removesuffix(UNCITED_TAG).strip().strip("*_# ")
             ):
                 topic = _MARKER.sub("", sentence.removesuffix(UNCITED_TAG)).strip()
-                unknowns.append(_unknown_line(topic))
-            if pieces and "\n" in separator:
-                pieces[-1] = pieces[-1].rstrip() + separator
+                unknowns.append(_unknown_line(tidy.unmarked(topic)))
         elif index in calc_ok:
             kept_calc_ids.extend(calc.CALC_MARKER.findall(sentence))
-            pieces.append(calc.CALC_MARKER.sub(calc.CALC_TAG, sentence) + separator)
+            out[index] = calc.CALC_MARKER.sub(calc.CALC_TAG, sentence)
         else:
-            pieces.append(calc.CALC_MARKER.sub("", sentence) + separator)
-        before_cut = (
-            len(pieces) == count and index not in repeats and "\n" not in separator
-        )
+            out[index] = calc.CALC_MARKER.sub("", sentence)
+        before_cut = index not in out and index not in repeats and "\n" not in separator
     # A sentence cut without a space gets one back.
-    verified_md = re.sub(r"(\[\d+\])(?=[A-Za-z0-9])", r"\1 ", "".join(pieces)).strip()
+    joined = tidy.assemble(slices, out, quotes_of, _is_heading)
+    verified_md = re.sub(r"(\[\d+\])(?=[A-Za-z0-9])", r"\1 ", joined).strip()
+    # Return the evidence that passed the check, including for a shared marker.
+    for number in {n for i in supported_by_passage for n in numbers[i]}:
+        cite = citations[number - 1]
+        passage = passage_of.get(str(cite.get("chunk_id")))
+        if passage and passage != cite["quote"]:
+            citations[number - 1] = {
+                **cite, "quote": passage, "locator": certain_locator(cite.get("locator"), passage)
+            }
     verified_md, result["citations"] = _keep_referenced_citations(
         verified_md, citations
     )
     # #520 H2: a draft that lost most of its statements did not answer the question,
     # nor did one made mostly of statements without a source. The two are counted
     # apart: a few remarks must not tip an answer that lost little.
-    kept = sum(1 for p in pieces if _has_factual_content(p))
-    _log_checks(planned, verdicts, copied, adopted, {i: text for i, text, _ in rechecks})
+    kept = sum(1 for p in out.values() if _has_factual_content(p))
+    _log_checks(
+        [(i, text, quotes_of[i]) for i, text, _ in planned],
+        verdicts,
+        copied,
+        adopted,
+        {i: text for i, text, _ in rechecks},
+    )
     logger.info(
         "sentence checks: kept=%d lost=%d uncited=%d calculations_failed=%d writer_abstained=%s",
         kept, lost, uncited, len(calc_failed), abstained,
     )
+    if beside:
+        logger.info("sentences beside a source: checked=%d kept=%d", len(beside), len(found_beside))
     abstained = abstained or max(lost, uncited) > kept
     result["answered"] = (
         result.get("answered", True) and not abstained and _has_factual_content(verified_md)
@@ -1381,7 +1736,7 @@ def _verify_support_inner(
         )
     )
     usage["support_calls"] = (
-        usage.get("support_calls", 0) + len(planned) + len(rechecks)
+        usage.get("support_calls", 0) + len(planned) + len(extra) + len(rechecks)
     )
     usage["rewrite_calls"] = usage.get("rewrite_calls", 0) + len(failed)
     usage["support_tokens"] = usage.get("support_tokens", 0) + tokens
@@ -1541,6 +1896,22 @@ def _route_functions(
 # ---------------------------------------------------------------- citations
 
 
+# The shared splitter cuts after these. It also cuts stored chunks and the private
+# filter's lines, so an answer's sentences are rejoined here.
+_ABBREVIATION = re.compile(r"\b(?:e\.g|i\.e|vs|approx)\.$", re.I)
+
+
+def _rejoined(sentences: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``sentences`` with one cut after an abbreviation made whole again."""
+    out: list[tuple[str, str]] = []
+    for sentence, separator in sentences:
+        if out and _ABBREVIATION.search(out[-1][0]) and "\n" not in out[-1][1]:
+            out[-1] = out[-1][0] + out[-1][1] + sentence, separator
+        else:
+            out.append((sentence, separator))
+    return out
+
+
 def _sentence_slices(text: str) -> list[tuple[str, str]]:
     """Split paragraphs and list items into sentences, keeping soft wraps intact."""
     out: list[tuple[str, str]] = []
@@ -1550,7 +1921,7 @@ def _sentence_slices(text: str) -> list[tuple[str, str]]:
         boundary = blocks[index + 1] if index + 1 < len(blocks) else ""
         marker = _BLOCK_PREFIX.match(body)
         prefix = marker[0] if marker else body[: len(body) - len(body.lstrip())]
-        sentences = sentence_slices(body[len(prefix) :]) or [("", "")]
+        sentences = _rejoined(sentence_slices(body[len(prefix) :])) or [("", "")]
         first, first_separator = sentences[0]
         sentences[0] = prefix + first, first_separator
         last, last_separator = sentences[-1]
@@ -1684,6 +2055,33 @@ def _shown_finding(finding: str, shown: list[str]) -> str:
     return whole.pop() if len(whole) == 1 else ""
 
 
+def _name_only_sure_writers(
+    conn: Any, citations: list[dict[str, Any]], chunks: dict[str, dict[str, Any]]
+) -> None:
+    """Leave out of each citation a speaker or time that may not be the quote's (#2764)."""
+    named = [
+        cite
+        for cite in citations
+        if isinstance(cite["locator"], dict) and cite["locator"].get("speaker")
+    ]
+    if not named:
+        return
+    # A long message is cut into several passages; a mail quoted in an earlier one goes on.
+    rows = conn.execute(
+        "SELECT c.id::text, array_agg(p.text ORDER BY p.ordinal) FROM cmap.chunk c "
+        "JOIN cmap.chunk p ON p.source_id = c.source_id AND p.ordinal < c.ordinal "
+        "AND p.ordinal >= c.ordinal - %s AND p.locator->>'turn' = c.locator->>'turn' "
+        "WHERE c.id = ANY(%s::uuid[]) GROUP BY c.id",
+        (MAX_BEFORE + 1, [cite["chunk_id"] for cite in named]),
+    ).fetchall()
+    before = {str(row[0]): row[1] for row in rows}
+    for cite in named:
+        key = cite["chunk_id"]
+        cite["locator"] = certain_locator(
+            cite["locator"], chunks[key]["text"], cite["quote"], before.get(key, ())
+        )
+
+
 def _finalize_citations(
     answer_md: str,
     raw_citations: list[dict[str, Any]],
@@ -1716,81 +2114,120 @@ def _finalize_citations(
                 continue
             allowed.add(source_id)
             texts_by_source.setdefault(source_id, []).append(text)
+    # Pre-scan source-level citations so visibility/title lookup happens in one
+    # batched query and chunk-only answers skip checking out a DB connection.
+    source_candidates: dict[int, tuple[str, str, str]] = {}
+    lookup_ids: list[str] = []
+    seen_lookup_ids: set[str] = set()
+    for index, cite in enumerate(raw_citations, start=1):
+        if str(cite.get("chunk_id") or ""):
+            continue
+        source_id = str(cite.get("source_id") or "")
+        if source_id not in allowed:
+            continue
+        finding = str(cite.get("finding") or "")
+        if bind_findings:
+            finding = _shown_finding(finding, texts_by_source[source_id])
+            if not finding:
+                continue
+        try:
+            normalized_id = str(uuid.UUID(source_id))
+        except ValueError:
+            # Models sometimes cite a word ("REPORTS") instead of a real id;
+            # those citations are dropped like any other invalid one.
+            continue
+        source_candidates[index] = (source_id, normalized_id, finding)
+        if normalized_id not in seen_lookup_ids:
+            seen_lookup_ids.add(normalized_id)
+            lookup_ids.append(normalized_id)
+
+    visible_titles: dict[str, str] = {}
+    if lookup_ids:
+        vis_sql, vis_params = source_visible_sql(
+            "s", employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+        )
+        with get_pool().connection() as conn:
+            rows = conn.execute(
+                f"SELECT s.id::text, s.title FROM cmap.source s "
+                f"WHERE s.id = ANY(%s::uuid[]) AND {vis_sql}",
+                [lookup_ids, *vis_params],
+            ).fetchall()
+        visible_titles = {str(r[0]): str(r[1]) for r in rows}
+
     kept: list[dict[str, Any]] = []
     old_to_new: dict[int, int] = {}
-    with get_pool().connection() as conn:
-        for index, cite in enumerate(raw_citations, start=1):
-            chunk_id = str(cite.get("chunk_id") or "")
-            quote = str(cite.get("quote") or "")
-            if chunk_id:
-                chunk = by_id.get(chunk_id)
-                if (
-                    chunk is None
-                    or count_units(" ".join(re.findall(r"[^\W_]+", quote)))
-                    < MIN_CITATION_UNITS
-                    or quote not in chunk["text"]
-                ):
-                    continue
-                # #768 5.4: the quote must also be in the final prompt text. A
-                # bad chunk citation never falls back to a source-level one.
-                if prompt_text is not None and quote not in prompt_text:
-                    continue
-                kept.append(
-                    {
-                        "source_id": chunk["source_id"],
-                        "title": chunk["title"],
-                        "chunk_id": chunk_id,
-                        "quote": quote,
-                        "locator": chunk["locator"],
-                    }
-                )
-                old_to_new[index] = len(kept)
+    for index, cite in enumerate(raw_citations, start=1):
+        chunk_id = str(cite.get("chunk_id") or "")
+        quote = str(cite.get("quote") or "")
+        if chunk_id:
+            chunk = by_id.get(chunk_id)
+            if (
+                chunk is None
+                or count_units(" ".join(re.findall(r"[^\W_]+", quote)))
+                < MIN_CITATION_UNITS
+                or quote not in chunk["text"]
+            ):
                 continue
-            source_id = str(cite.get("source_id") or "")
-            if source_id not in allowed:
+            # #768 5.4: the quote must also be in the final prompt text. A
+            # bad chunk citation never falls back to a source-level one.
+            if prompt_text is not None and quote not in prompt_text:
                 continue
-            finding = str(cite.get("finding") or "")
-            if bind_findings:
-                finding = _shown_finding(finding, texts_by_source[source_id])
-                if not finding:
-                    continue
-            try:
-                uuid.UUID(source_id)
-            except ValueError:
-                # Models sometimes cite a word ("REPORTS") instead of a real id;
-                # those citations are dropped like any other invalid one.
-                continue
-            vis_sql, vis_params = source_visible_sql(
-                "s", employee_id if employee_id is not None else _EMPLOYEE_ID.get()
-            )
-            row = conn.execute(
-                f"SELECT s.title FROM cmap.source s WHERE s.id = %s AND {vis_sql}",
-                [source_id, *vis_params],
-            ).fetchone()
-            if row is None:
-                continue
-            marker = f"[{index}]"
-            paragraph = answer_md
-            for sentence, _separator in _support_slices(_space_citations(answer_md)):
-                if marker in sentence:
-                    paragraph = sentence
-                    break
             kept.append(
                 {
-                    "source_id": source_id,
-                    "title": str(row[0]),
-                    "chunk_id": None,
-                    "quote": finding
-                    if bind_findings
-                    else _supporting_text(paragraph, texts_by_source[source_id]),
-                    "locator": None,
+                    "source_id": chunk["source_id"],
+                    "title": chunk["title"],
+                    "chunk_id": chunk_id,
+                    "quote": quote,
+                    "locator": chunk["locator"],
                 }
             )
             old_to_new[index] = len(kept)
-        marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
-        answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
-        if bind_findings:
-            answer_md, kept = _keep_referenced_citations(answer_md, kept)
+            continue
+        candidate = source_candidates.get(index)
+        if candidate is None:
+            continue
+        source_id, normalized_id, finding = candidate
+        title = visible_titles.get(normalized_id)
+        if title is None:
+            continue
+        marker = f"[{index}]"
+        paragraph = answer_md
+        for sentence, _separator in _support_slices(_space_citations(answer_md)):
+            if marker in sentence:
+                paragraph = sentence
+                break
+        kept.append(
+            {
+                "source_id": source_id,
+                "title": title,
+                "chunk_id": None,
+                "quote": finding
+                if bind_findings
+                else _supporting_text(paragraph, texts_by_source[source_id]),
+                "locator": None,
+            }
+        )
+        old_to_new[index] = len(kept)
+    if any(
+        isinstance(cite["locator"], dict) and cite["locator"].get("speaker")
+        for cite in kept
+    ):
+        with get_pool().connection() as conn:
+            _name_only_sure_writers(conn, kept, by_id)
+    marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
+    answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
+    if bind_findings:
+        answer_md, kept = _keep_referenced_citations(answer_md, kept)
+    cited = {str(c.get("source_id")) for c in kept}
+    needs_dflow = any(
+        item.get("designflow_source_id")
+        and item.get("stage_name")
+        and item.get("designflow_source_id") not in cited
+        for item in (evidence or [])
+    )
+    with (
+        get_pool().connection() if needs_dflow else contextlib.nullcontext()
+    ) as conn:
         return add_designflow_citations(
             conn,
             answer_md,
@@ -1969,6 +2406,7 @@ def _name_lookup_ready(conn: Any) -> bool:
     return row is not None and int(row[0]) == len(lexical.NAME_LOOKUP_INDEXES)
 
 
+# Half precision here is intended: do not score from cmap.entity again (11-intentional-quirks.md).
 def _pool_distances_sql(conn: Any) -> str:
     """Each candidate's distance to the question; from the narrow copy once full.
 
@@ -2611,6 +3049,32 @@ def _optional(
     return result
 
 
+def _nearest_by_signature(
+    conn: Any,
+    vector: list[float],
+    entity_ids: list[str],
+    weights: dict[str, float],
+) -> list[str]:
+    """The ``GRAPH_EXACT_POOL`` ids whose signatures put them nearest, weighted."""
+    signature = "".join("1" if value > 0 else "0" for value in vector)
+    apart = {
+        str(entity_id): float(bits)
+        for entity_id, bits in conn.execute(
+            "SELECT entity_id::text, bits <~> %s::bit(1024) FROM cmap.entity_signature "
+            "WHERE entity_id = ANY(%s::uuid[])",
+            (signature, entity_ids),
+        ).fetchall()
+    }
+
+    def _estimate(entity_id: str) -> float:
+        if entity_id not in apart:
+            return 0.0  # no embedding, so the exact score is 0 too
+        angle = math.pi * apart[entity_id] / len(signature)
+        return math.cos(angle) * weights.get(entity_id, 1.0)
+
+    return sorted(entity_ids, key=lambda i: (-_estimate(i), i))[:GRAPH_EXACT_POOL]
+
+
 def _graph_context(
     entities: list[dict[str, Any]],
     settings: Settings,
@@ -2659,8 +3123,12 @@ def _graph_context(
             next_frontier.append(candidate)
         frontier = next_frontier
     sims: dict[str, float] = {}
+    scored = seen
     if seen:
         with get_pool().connection() as conn:
+            if len(seen) > GRAPH_EXACT_POOL and entity_vector.signatures_ready(conn):
+                pool = _nearest_by_signature(conn, vector, sorted(seen), kind_score)
+                scored = set(pool) | set(ids)  # the seeds are always scored exactly
             sim_rows = conn.execute(
                 # #1920: the narrow copy reads one page per entity.
                 "SELECT entity_id::text, 1 - (embedding <=> %s::halfvec(1024)) "
@@ -2668,7 +3136,7 @@ def _graph_context(
                 if entity_vector.ready(conn)
                 else "SELECT id::text, 1 - (embedding <=> %s::vector) FROM cmap.entity "
                 "WHERE id = ANY(%s::uuid[])",
-                (vector_literal(vector), sorted(seen)),
+                (vector_literal(vector), sorted(scored)),
             ).fetchall()
         for entity_id, sim in sim_rows:
             # An entity without an embedding (a person linked by name) scores 0.
@@ -2677,7 +3145,7 @@ def _graph_context(
     def _score(entity_id: str) -> float:
         return sims.get(entity_id, 0.0) * kind_score.get(entity_id, 1.0)
 
-    ranked = sorted(seen, key=lambda entity_id: (-_score(entity_id), entity_id))[
+    ranked = sorted(scored, key=lambda entity_id: (-_score(entity_id), entity_id))[
         :GRAPH_NODE_CAP
     ]
     ranked_ids = set(ranked)
@@ -2840,6 +3308,8 @@ NEIGHBOR_SHARE_OF_RESERVE = 0.25
 NAMED_DOC_SOURCES = 10
 # #768 C1-BR: business-rule passages always offered to the answer.
 POLICY_CHUNKS = 4
+# #1920: rules taken from their small index before the filters are applied.
+RULE_CANDIDATES = 16
 NAMED_DOC_CHUNKS_PER_SOURCE = 3
 _TITLE_TSV = "to_tsvector('english', regexp_replace(s.title, '[_.-]+', ' ', 'g'))"
 
@@ -2895,6 +3365,23 @@ def _chunk_row(row: Any) -> dict[str, Any]:
     }
 
 
+# The department test, tried passage by passage as the planner sees fit, and the
+# same test against the department's whole tagged set, read once. The second is
+# for linked documents holding more passages than FEW_PASSAGES: the planner
+# expected a few dozen from 14 documents, and looked 7,000 up one at a time
+# (6 s of 7, #1920). ``IS TRUE`` keeps the set a hashed test, which needs
+# work_mem: 128 MB of hash holds about 3 million tagged rows (1.8M in 2026).
+_FUNCTION_EXISTS = (
+    "EXISTS (SELECT 1 FROM cmap.chunk_function cf "
+    "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
+    "AND cf.weight >= %s)"
+)
+_FUNCTION_SET = (
+    "(c.id IN (SELECT cf.chunk_id FROM cmap.chunk_function cf "
+    "WHERE cf.function_id = ANY(%s::uuid[]) AND cf.weight >= %s)) IS TRUE"
+)
+
+
 def _retrieval_filters(
     include_history: bool,
     function_ids: list[str] | None,
@@ -2918,11 +3405,7 @@ def _retrieval_filters(
     if function_ids is not None:
         # #768 C1-BR: POP business rules are company-wide policy, so the
         # routed-function scope never hides them.
-        where += (
-            " AND (s.origin = 'business_rules' OR EXISTS (SELECT 1 FROM cmap.chunk_function cf "
-            "WHERE cf.chunk_id = c.id AND cf.function_id = ANY(%s::uuid[]) "
-            "AND cf.weight >= %s))"
-        )
+        where += f" AND (s.origin = 'business_rules' OR {_FUNCTION_EXISTS})"
         params.extend([function_ids, FUNCTION_WEIGHT_FLOOR])
     return superseded_sql, where, params
 
@@ -3412,6 +3895,7 @@ def _ranked_linked_rows(
     started = time.monotonic()
     stop = min(deadline, started + SEARCH_QUERY_TIMEOUT_MS / 1000)
     linked_where = where + " AND c.source_id = ANY(%s::uuid[])"
+    listing_where = linked_where.replace(_CURRENT_CHUNK, "")
     rows, others = passage_index.search(
         _open_statements(conn, lambda: stop, strategies, "passages_linked"),
         vector,
@@ -3422,7 +3906,9 @@ def _ranked_linked_rows(
         scoped=True,
         floor=SIMILARITY_FLOOR,
         limit=CHUNKS_RESTRICTED,
-        listing_where=linked_where.replace(_CURRENT_CHUNK, ""),
+        listing_where=listing_where,
+        within=sources,
+        long_listing_where=listing_where.replace(_FUNCTION_EXISTS, _FUNCTION_SET),
     )
     logger.info(
         "linked search ranked %d documents in %.1fs",
@@ -3618,6 +4104,45 @@ def _run_searches(
     return part[1]
 
 
+def _rules_indexed(conn: Any) -> bool:
+    """True once the rules' index is built; it is built beside the running app."""
+    row = conn.execute(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = "
+        "to_regclass('cmap.chunk_rule_embedding_idx')"
+    ).fetchone()
+    return row == (True,)
+
+
+def _indexed_rules(
+    conn: Any,
+    queries: list[tuple[str, str, list[Any]]],
+    columns: str,
+    where: str,
+    vec: str,
+    function_params: list[Any],
+) -> list[tuple[str, str, list[Any]]]:
+    """The rules search from their own index, once it is built.
+
+    The index names the closest rules; status, visibility and withdrawal are
+    read from the rows themselves, as before.
+    """
+    if not _rules_indexed(conn):
+        return queries
+    rules = (
+        "passages_rules",
+        "WITH near AS MATERIALIZED (SELECT c.id FROM cmap.chunk c "
+        "WHERE c.locator->>'origin' = 'business_rules' AND c.embedding IS NOT NULL "
+        "ORDER BY c.embedding::halfvec(1024) <=> %s::halfvec(1024) LIMIT %s), "
+        "mine AS MATERIALIZED ("
+        + columns
+        + "WHERE c.id = ANY(ARRAY(SELECT id FROM near)) AND s.origin = 'business_rules'"
+        + where
+        + ") SELECT * FROM mine WHERE 1 - distance >= %s ORDER BY distance LIMIT %s",
+        [vec, RULE_CANDIDATES, vec] + function_params + [SIMILARITY_FLOOR, POLICY_CHUNKS],
+    )
+    return [rules if query[0] == "passages_rules" else query for query in queries]
+
+
 def _select_chunks(
     vector: list[float],
     source_ids: list[str],
@@ -3724,6 +4249,7 @@ def _select_chunks(
     )
     with get_pool().connection() if conn is None else nullcontext(conn) as conn:
         _configure_hnsw_scan(conn)
+        queries = _indexed_rules(conn, queries, columns, where, vec, function_params)
         by_text = (
             get_settings().brain_passage_signature_search_enabled
             and bool(question)
@@ -4790,6 +5316,40 @@ def _render_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> s
     return "\n".join(lines)
 
 
+def _search_was_cut(strategies: list[str]) -> bool:
+    return any(n.startswith("skipped_") and n.endswith("_timeout") for n in strategies)
+
+
+def _cut_note(strategies: list[str]) -> str:
+    """What the writer is told when part of the search did not finish (#1920)."""
+    if not _search_was_cut(strategies):
+        return ""
+    return (
+        "\n\nPART OF THE SEARCH DID NOT FINISH: the DATA may lack what answers the "
+        "question. Never write that the records or the DATA do not address, hold or "
+        "state something. Add no sentence about the search: that is said for you."
+    )
+
+
+def _say_search_cut(result: dict[str, Any]) -> dict[str, Any]:
+    """A gap after a cut search is not a gap in the records: say which it is."""
+    trace = result.get("_trace") or {}
+    if not _search_was_cut(trace.get("strategies_fired") or []):
+        return result
+    text = str(result.get("answer_md") or "")
+    if not result.get("context_tokens"):
+        text = ""  # nothing was read, so nothing can be said about the records
+        result["unknowns"] = []
+    elif (
+        result.get("answered", True)
+        and not text.startswith(NOT_FULLY_ANSWERED)
+        and not result.get("unknowns")
+    ):
+        return result
+    result["answer_md"] = (SEARCH_CUT + text.removeprefix(NOT_FULLY_ANSWERED)).strip()
+    return result
+
+
 def _dont_know(
     question: str,
     functions_consulted: list[dict[str, Any]],
@@ -5104,7 +5664,7 @@ def _local_answer(
     template = LOCAL_PROMPT_PATH.read_text(encoding="utf-8")
     prompt = (
         (lens_block(_LENS.get()) + template)
-        .replace("{{framing}}", framing_block(question))
+        .replace("{{framing}}", framing_block(question) + _cut_note(strategies))
         .replace("{{history}}", _render_history(history))
         .replace("{{question}}", question)
         .replace("{{function_reports}}", rendered["function_reports"] or "(none)")
@@ -5177,6 +5737,7 @@ def _local_answer(
                 item for item in candidates if item["id"] not in kept_chunk_ids
             ],
         },
+        "_prompt_evidence": prompt_evidence,
         "answer_md": final_md,
         "_abstained": bool(raw.get("abstained")),
         "_abstention": str(raw.get("abstention") or "").strip(),
@@ -5855,6 +6416,7 @@ def _global_answer(
             ]
             + [item for item in chunk_trace if item["id"] not in kept_chunk_ids],
         },
+        "_prompt_evidence": prompt_evidence,
         "answer_md": final_md,
         "_abstained": bool(raw.get("abstained")),
         "_abstention": str(raw.get("abstention") or "").strip(),
@@ -5909,7 +6471,8 @@ def _trace_item(chunk: dict[str, Any]) -> dict[str, Any]:
 def _write_trace(row: dict[str, Any]) -> None:
     """Insert one ``cmap.answer_trace`` row; failures are logged, never raised."""
     try:
-        with get_pool().connection() as conn:
+        # Not the jobs' connections: a stopping process gives them no new work.
+        with page_connections(), get_pool().connection() as conn:
             ids = row["source_ids"]
             # Withdrawn ones are locked too: an erasure may be under way (#2437).
             live = {
@@ -6124,7 +6687,7 @@ def _answer_question_inner(
         result = _answer_core(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
-        result = _state_offered_numbers(text, result, cfg, counters)
+        result = _say_search_cut(_state_offered_numbers(text, turns, result, cfg, counters))
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)
