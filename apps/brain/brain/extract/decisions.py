@@ -35,6 +35,7 @@ from typing import Any
 import httpx
 from psycopg.types.json import Json
 
+from brain import ai_cost
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
@@ -136,18 +137,19 @@ def _post_chat(
     model = stage_model(settings, stage)
     if model is None:
         raise DecisionsError(f"no model configured for seat {stage}")
-    return stage_chat(
-        stage,
-        messages,
-        settings,
-        model=model,
-        temperature=0,
-        max_tokens=MAX_TOKENS,
-        response_format={"type": "json_object"},
-        timeout=180.0,
-        error_cls=DecisionsError,
-        label="decisions",
-    )
+    with ai_cost.counted_as("decisions"):
+        return stage_chat(
+            stage,
+            messages,
+            settings,
+            model=model,
+            temperature=0,
+            max_tokens=MAX_TOKENS,
+            response_format={"type": "json_object"},
+            timeout=180.0,
+            error_cls=DecisionsError,
+            label="decisions",
+        )
 
 
 def call_model(
