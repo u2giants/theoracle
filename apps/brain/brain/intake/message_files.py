@@ -1637,12 +1637,19 @@ def count_file_access(
     return counts
 
 
+# Older mail is a paid catch-up released in batches (owner ruling Q151, #2047): the recovery
+# sets it aside in the same statement that marks it, so no ordinary run can open it first.
+PARKED_AT = "2000-01-01T00:00:00Z"  # cmap.intake_item.files_scanned_at: never opened
+PARK_BEFORE = "2026-11-25T05:56:00Z"  # mail from here on was marked on December 25, 2026
+
+
 def mark_mail_with_files(
     conn: Any, client: httpx.Client, mailbox: str, since: str
 ) -> int:
     """Recovery: flag collected messages Graph says carry files (rows stored before B3).
 
-    Pages ids only; the sweep then captures them. The caller commits.
+    Pages ids only; the sweep then captures them. Mail sent before ``PARK_BEFORE`` is
+    parked instead and waits for a release. The caller commits.
     """
     url: str | None = (
         f"{GRAPH}/users/{quote(mailbox)}/messages?$select=id"
@@ -1656,11 +1663,13 @@ def mark_mail_with_files(
             return 0
         n = conn.execute(
             "UPDATE cmap.intake_item i SET raw = jsonb_set(COALESCE(i.raw, '{}'::jsonb), "
-            "'{hasAttachments}', 'true'::jsonb) FROM cmap.mail_occurrence o "
+            "'{hasAttachments}', 'true'::jsonb), files_scanned_at = CASE "
+            "WHEN i.sent_at < %s::timestamptz THEN %s::timestamptz END "
+            "FROM cmap.mail_occurrence o "
             "WHERE o.intake_item_id = i.id AND o.mailbox = %s AND o.provider_id = ANY(%s) "
             "AND i.files_scanned_at IS NULL "
             "AND COALESCE(i.raw->>'hasAttachments', 'false') <> 'true'",
-            (mailbox, list(batch)),
+            (PARK_BEFORE, PARKED_AT, mailbox, list(batch)),
         ).rowcount
         batch.clear()
         return n

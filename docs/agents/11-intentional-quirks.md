@@ -379,6 +379,9 @@ refused files again and keeps only a yes. With `--by-hand` it allows a file a pe
   figure is shown to the check with its headings, whoever is named (Q126, Q157). If any may be pay, the file is held
   without passages instead of refused; `--pass ID` reads it after a person has looked. Do not limit this to staff names:
   freelancers and first names count too.
+- The recovery (`recover_days`) parks mail sent before `PARK_BEFORE` in the statement that marks it: `files_scanned_at`
+  is 2000-01-01, which means "has files, never opened". Do not mark first and park later: the next ordinary run would
+  open up to 100 of them. A batch is released by setting the field back to `NULL`.
 - `python -m brain.intake.held_files --sheets ID NAME ...` reads only the sheets of a workbook that a person chose
   (#2586); the rest never becomes passages. The choice is kept as `read_sheets` on the file's links and a later look at
   the email keeps it (`upsert_parent_link`). The chosen sheets still pass the private-paper check, a missing sheet name
