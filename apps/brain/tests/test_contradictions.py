@@ -1693,25 +1693,27 @@ def test_a_changed_rule_reaches_the_stored_loops(
         )
         db.commit()
 
-    names = ("Kept", "Changed", "Answered", "Given", "Resolved")
+    names = ("Kept", "Changed", "Answered", "Asked", "Picked", "Resolved")
     for name in names:
         loop(name)
     first = cx.run_contradictions()
-    assert (first["cycles"], first["loops_closed"], first["loop_questions_closed"]) == (5, 0, 0)
+    assert (first["cycles"], first["loops_closed"], first["loop_questions_closed"]) == (6, 0, 0)
     for change, name in (
         ("cmap.open_question SET state = 'answered', answer = 'one first' WHERE question", "Answered"),
-        ("cmap.open_question SET target_employee_id = gen_random_uuid() WHERE question", "Given"),
+        ("cmap.open_question SET state = 'asked', asked_at = now() WHERE question", "Asked"),
+        ("cmap.open_question SET target_employee_id = gen_random_uuid() WHERE question", "Picked"),
         ("cmap.contradiction SET status = 'resolved', resolution = 'a person' WHERE summary", "Resolved"),
     ):
         db.execute(f"UPDATE {change} LIKE %s", (f"%{name} one%",))
     for name in names[1:]:
         become(name, "Role")
     again = cx.run_contradictions()
-    assert (again["loops_closed"], again["loop_questions_closed"]) == (2, 1)
+    assert (again["loops_closed"], again["loop_questions_closed"]) == (3, 2)
     assert state("Kept") == ("open", "open")
     assert state("Changed") == ("explained", "dismissed")
     assert state("Answered") == ("open", "answered")
-    assert state("Given") == ("explained", "open")
+    assert state("Asked") == ("explained", "asked")
+    assert state("Picked") == ("explained", "dismissed")
     assert state("Resolved") == ("resolved", "open")
 
     become("Changed", "Step")

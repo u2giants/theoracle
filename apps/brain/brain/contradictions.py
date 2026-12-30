@@ -482,7 +482,8 @@ def _rejudge_loops(conn: Any, steps: list[dict[str, Any]]) -> dict[str, int]:
 
     A loop that is none any more is marked explained, never deleted, and opens
     again if it becomes one. A question closes when no open loop has its names.
-    What a person resolved, answered, dismissed or was given stays as it is.
+    What a person resolved, was asked, answered or dismissed stays as it is. A
+    question that only has a person goes too: the machine picked that person.
     """
     by_id = {rel["id"]: rel for rel in steps}
     loops = [
@@ -532,7 +533,7 @@ def _rejudge_loops(conn: Any, steps: list[dict[str, Any]]) -> dict[str, int]:
     without_loop = [q for q, names, _ in questions if names not in standing | by_a_person]
     closed = conn.execute(
         "UPDATE cmap.open_question SET state = 'dismissed', why = why || %s "
-        "WHERE id = ANY(%s::uuid[]) AND state = 'open' AND target_employee_id IS NULL",
+        "WHERE id = ANY(%s::uuid[]) AND state = 'open'",
         (mark, without_loop),
     ).rowcount
     conn.execute(
