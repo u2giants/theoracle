@@ -133,7 +133,12 @@ def test_a_word_staff_use_is_never_swapped_for_another() -> None:
     both = st.parse_page(
         "| Term | Meaning | Also fine | Do not use |\n|---|---|---|---|\n"
         "| **Factory** | Makes the goods. | vendor, supplier | none |\n"
+        "| **PPS** | The pre-production sample. | none | "
+        '"prototype", which staff use for an early 3D model |\n'
     )
+    assert [t["avoid"] for t in both][0] == ""
+    early = "The prototype is an early 3D model."
+    assert st.in_pop_words(early, BARRED | st.approval_words(both)) == early
     assert both[0]["aliases"] == ["vendor", "supplier"]
     assert con.render_wording(both, "Ask the vendor or the supplier.") == ""
 
