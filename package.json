@@ -24,5 +24,12 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "pnpm": {
+    "overrides": {
+      "@esbuild-kit/core-utils>esbuild": "^0.25.12",
+      "botbuilder>htmlparser2": "^12.0.0",
+      "uuid@<11.1.1": "^11.1.1"
+    }
   }
 }
