@@ -560,3 +560,17 @@ def test_waiting_short_numbers_have_their_own_index() -> None:
         ).fetchone()[0][0]["Plan"]
         conn.rollback()
     assert "mention_waiting_short_number_idx" in _plan_walk(plan)[1]
+
+
+def test_every_reference_to_a_passage_has_an_index() -> None:
+    """#2586: deleting a passage searches each table that points at it, once per passage."""
+    run_migrate()
+    with psycopg.connect(get_settings().database_url, connect_timeout=5) as conn:
+        missing = conn.execute(
+            "SELECT c.conrelid::regclass::text, a.attname FROM pg_constraint c "
+            "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1] "
+            "WHERE c.contype = 'f' AND c.confrelid = 'cmap.chunk'::regclass "
+            "AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.conrelid "
+            "AND i.indisvalid AND i.indkey[0] = a.attnum)"
+        ).fetchall()
+    assert missing == []
