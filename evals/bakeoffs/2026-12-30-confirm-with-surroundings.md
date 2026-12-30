@@ -2,7 +2,7 @@
 summary: "Confirming questions saw one line alone: a second look at a short line with its heading and neighbours, only after a clear no."
 kind: proof
 status: current
-read-when: changing confirm_place.md, confirm_line.md, confirm_repeat.md, PLACE_WORDS, or the check of held reports
+read-when: changing confirm_place.md, confirm_deleted_place.md, confirm_line.md, confirm_repeat.md, PLACE_WORDS, or the check of held reports
 ---
 
 # Does a confirming question need the lines around it? (#1921, 2026-12-30)
@@ -52,7 +52,35 @@ line, so no confirming question is reached. That is unchanged by this work.
 A report also stays blank now when the month's money runs out at a confirming question;
 before, the line was cut and the report came back.
 
+## The same look for deleted mail (#2986)
+
+The second look at a line the deleted-mail question names also saw one line alone. A short
+line it clears is now asked once more with its surroundings (`confirm_deleted_place.md`).
+Compared with the automatic fixer's draft (#2991), which shows every grouped line to both
+follow-up questions with target and context marks. `two.json` is new and was frozen before
+any wording (sha256 5217a90078ca2bfd); the other sets are from the deleted-mail record.
+Two runs each.
+
+| Set | Before | Second question (shipped) | Fixer's draft |
+| --- | ---: | ---: | ---: |
+| New two-line or heading cases, only in deleted mail: stayed (of 20) | 5 / 6 | 4 / 4 | 4 / 4 |
+| Same shapes, told by no message: cut (of 13) | 0 / 0 | 0 / 0 | 0 / 0 |
+| Same shapes, also said elsewhere: cut (of 6) | 0 / 1 | 0 / 1 | 0 / 0 |
+| Deleted-only lines of both earlier sets: stayed (of 48 and 180) | 0 / 0 | 0 / 0 | 0 / 0 |
+| Real lines live had cut wrongly: cut (of 36) | 1 / 1 | 1 / 2 | 1 / 1 |
+| Earlier set, also said elsewhere: cut (of 60) | 2 / 3 | 3 / 2 | 2 / 1 |
+| Earlier sets, told by no message: cut (of 60 and 224) | 0 / 0 | 0 / 0 | 0 / 0 |
+
+The long real lines are over 30 words and are never asked the second question, so their
+one-line difference is run-to-run variation. The two approaches tie on what they catch.
+The second question was kept because it can only add a cut and leaves the existing
+questions as measured.
+
+The four lines that stay are bare items under a section heading. The first question never
+sees section headings, so it names nothing and no follow-up is asked (#2992).
+
 ## Evidence archive
 
-`Dropbox/ai/bake-offs/theoracle/2026-12-30-confirm-with-surroundings.zip`, 22 files, sha256
-4c3917a6c27d9d6a. The two older sets are in the 2026-12-29 confirm archives.
+`Dropbox/ai/bake-offs/theoracle/2026-12-30-confirm-with-surroundings.zip`, 41 files, sha256
+74665ac714e2f76b. The older sets are in the 2026-12-29 confirm archives and the 2026-12-30
+deleted-mail archive.

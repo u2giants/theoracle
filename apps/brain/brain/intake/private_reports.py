@@ -61,6 +61,7 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "private_report.
 DELETED_PATH = PROMPT_PATH.with_name("removed_report.md")
 ELSEWHERE_PATH = PROMPT_PATH.with_name("removed_elsewhere.md")
 TELLS_PATH = PROMPT_PATH.with_name("confirm_deleted.md")
+TELLS_PLACE_PATH = PROMPT_PATH.with_name("confirm_deleted_place.md")
 CONFIRM_PATH = PROMPT_PATH.with_name("confirm_line.md")
 REPEAT_PATH = PROMPT_PATH.with_name("confirm_repeat.md")
 PLACE_PATH = PROMPT_PATH.with_name("confirm_place.md")
@@ -407,6 +408,7 @@ def _rests_on_deleted(
     deleted: list[str],
     remaining: Mapping[str, list[str]],
     stored: bool,
+    report_md: str = "",
 ) -> set[int] | None:
     """The places in ``texts`` that rest on a deleted line and on nothing that remains.
 
@@ -454,7 +456,13 @@ def _rests_on_deleted(
             # The first question often names a line for a signature, a greeting or a
             # shared word, and the next one presumes it was right (#1921).
             if not _repeated(texts[n], sure) and not _confirmed(
-                cfg, "\n".join(part), texts[n], stored, TELLS_PATH
+                cfg,
+                "\n".join(part),
+                texts[n],
+                stored,
+                TELLS_PATH,
+                _around(report_md, texts[n], texts[n]),
+                TELLS_PLACE_PATH,
             ):
                 continue
             kept = False
@@ -479,18 +487,22 @@ def _around(report_md: str, first: str, last: str) -> str:
     """The heading over the lines ``first`` to ``last`` and the line on each side.
 
     A confirming question sees them: a name says nothing until a heading or a
-    neighbour does (#1921). Empty when the report does not show the lines.
+    neighbour does (#1921). Lines that stand more than once show every place
+    (#2995). Empty when the report does not show them.
     """
     rows = [row for row in report_md.split("\n") if row.strip()]
-    if first not in rows or last not in rows:
-        return ""
-    start, end = rows.index(first), rows.index(last)
-    over = next((row for row in reversed(rows[:start]) if _OVER.match(row)), "")
-    before = rows[start - 1] if start and rows[start - 1] != over else ""
-    after = rows[end + 1] if end + 1 < len(rows) else ""
-    if after.startswith("#"):
-        after = ""
-    return "\n".join(row for row in (over, before, after) if row)
+    places: dict[str, None] = {}
+    for start, row in enumerate(rows):
+        if row != first or last not in rows[start:]:
+            continue
+        end = rows.index(last, start)
+        over = next((row for row in reversed(rows[:start]) if _OVER.match(row)), "")
+        before = rows[start - 1] if start and rows[start - 1] != over else ""
+        after = rows[end + 1] if end + 1 < len(rows) else ""
+        if after.startswith("#"):
+            after = ""
+        places["\n".join(row for row in (over, before, after) if row)] = None
+    return "\n\n".join(place for place in places if place)
 
 
 def confirms(
@@ -518,6 +530,7 @@ def _confirmed(
     stored: bool,
     path: Path = CONFIRM_PATH,
     around: str = "",
+    place: Path = PLACE_PATH,
 ) -> bool:
     """Whether a named line goes: everything but a clear no, within the money limits.
 
@@ -530,11 +543,12 @@ def _confirmed(
             stored,
             lambda: confirms(cfg, removed, line, path),
         )
-        if said is False and around and count_units(_sentence(line)) <= PLACE_WORDS:
+        # The whole line: what stands before a colon counts too.
+        if said is False and around and count_units(_plain(line)) <= PLACE_WORDS:
             said = _cached(
-                ["confirm", PLACE_PATH.read_text(encoding="utf-8"), removed, line, around],
+                ["confirm", place.read_text(encoding="utf-8"), removed, line, around],
                 stored,
-                lambda: confirms(cfg, removed, line, PLACE_PATH, around),
+                lambda: confirms(cfg, removed, line, place, around),
             )
     except Exception as exc:  # a failed question cuts the line, as before it was asked
         if is_billing_refusal(exc) or isinstance(exc, _NoMoneyError):
@@ -626,7 +640,7 @@ def _judged(
             if _confirmed(cfg, line, both, stored, REPEAT_PATH, around):
                 return _blank(why, "joined")
     if deleted:
-        more = _rests_on_deleted(cfg, texts, list(deleted), remaining or {}, stored)
+        more = _rests_on_deleted(cfg, texts, list(deleted), remaining or {}, stored, report_md)
         if more is None:
             return _blank(why, "unreadable")
         bad |= more
