@@ -1,8 +1,8 @@
 """Matching names with a decision model: it picks one listed thing, or none (Q215).
 
-The wording and the cuts are those of the test in
-``evals/bakeoffs/2026-12-30-decision-models-matching.md``; changing them needs a
-new test. The first calls of a day can go through Google's free channel
+The wording, the cuts and the cutoff are those of the test in
+``evals/bakeoffs/2026-12-30-gemini-fresh-names.md``; changing them needs a new
+test. The first calls of a day can go through Google's free channel
 (``brain/google_free.py``); every other call is paid.
 """
 
@@ -19,10 +19,20 @@ from brain.llm import bare_model_id, strip_endpoint_prefix
 STAGE = "resolve_match"
 # A usual answer takes 0.2 seconds; a backup model is waiting for the slow ones.
 TIMEOUT_SECONDS = 10.0
+# Two listed things that each get this share, in a likely match, may be one thing twice.
+DOUBLE_SHARE = 0.2
+DOUBLE_TOGETHER = 0.7
+DOUBLE_NOTE = "possible double"
 
 _INSTRUCTIONS = (
-    "Which listed thing is the same real-world person, team, process, system or thing as NAME? "
-    "Names may be in different languages. A similar sound across languages is not the same thing."
+    "Is NAME another way of writing one of the listed things? Pick the listed thing that is the same "
+    "real-world person, team, company, place, document, step, system or thing as NAME. The same thing"
+    " may be written longer or shorter, with other word order, spelling, plural, abbreviation or "
+    "code, or in another language. Same: 'ask the buyer' and 'check with buyer'; 'Port of Los "
+    "Angeles' and 'USLAX'; '采购流程' and 'purchasing process'. Not the same: a date and a time; a check "
+    "of one feature and quality checking in general; a file and the order it is about; PO 1234-A and"
+    " PO 1234-B; a role and the person holding it. If several listed things are the same as NAME, "
+    "pick the closest in wording. A similar sound across languages is not the same thing."
 )
 _NONE = (
     "None of the listed things is the same real-world thing as the name, or it cannot be told. "
@@ -69,6 +79,9 @@ def decide(
 ) -> tuple[dict[str, Any], int]:
     """``(verdict, tokens)``; the verdict has the shape of the chat models' answer.
 
+    A map that holds one thing twice splits the certainty between the two, so the
+    shares of all listed things are added and the name joins the largest.
+
     Raises ``error_cls`` for any refusal, failure or unusable answer, so that the
     caller can ask the backup model.
     """
@@ -100,16 +113,23 @@ def _verdict(
     if not all(isinstance(chance, int | float) for chance in chances.values()):
         return None
     names = {f"c{n}": item["canonical_name"] for n, item in enumerate(question.candidates, 1)}
-    best = max(chances, key=lambda key: chances[key])
-    sure = float(chances[best])
+    ranked = sorted((key for key in chances if key != "none"), key=lambda key: -chances[key])
+    together = round(sum(float(chances[key]) for key in ranked), 6)
+    nothing = float(chances.get("none", 0.0))
     cutoff = settings.brain_match_min_confidence
-    said = "none of these" if best == "none" else f"the same thing as {names[best]}"
-    if best != "none" and sure < cutoff:
-        # Kept in cmap.resolve_decision: these names can be found and asked again.
-        said = f"unsure, perhaps {names[best]}"
+    # The reason is kept in cmap.resolve_decision: unsure names and possible
+    # doubles are found there, to ask again or to look at.
+    if not ranked or nothing > together:
+        best, sure, said = None, nothing, "none of these"
+    else:
+        best, sure = ranked[0], together
+        said = f"the same thing as {names[best]}" if sure >= cutoff else f"unsure, perhaps {names[best]}"
+    reason = f"{bare_model_id(model)}: {said}, {sure:.0%} sure"
+    if together >= DOUBLE_TOGETHER and len(ranked) > 1 and chances[ranked[1]] >= DOUBLE_SHARE:
+        reason += f"; {DOUBLE_NOTE}: {known[ranked[0]]} {known[ranked[1]]}"
     return {
-        "same_as": known.get(best),
+        "same_as": known[best] if best else None,
         "confidence": sure,
         "cutoff": cutoff,
-        "reason": f"{bare_model_id(model)}: {said}, {sure:.0%} sure",
+        "reason": reason,
     }

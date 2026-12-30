@@ -77,8 +77,13 @@ def _paid(monkeypatch: pytest.MonkeyPatch, status: int, body: Any) -> list[dict[
 @pytest.mark.parametrize(
     ("chances", "joined", "reason"),
     [
-        ({"none": 0.1, "c1": 0.7, "c2": 0.2}, "id-1", "the same thing as Acme Ltd, 70% sure"),
-        ({"none": 0.11, "c1": 0.69, "c2": 0.2}, None, "unsure, perhaps Acme Ltd, 69% sure"),
+        ({"none": 0.1, "c1": 0.9, "c2": 0.0}, "id-1", "the same thing as Acme Ltd, 90% sure"),
+        ({"none": 0.1, "c1": 0.75, "c2": 0.15}, "id-1", "the same thing as Acme Ltd, 90% sure"),
+        ({"none": 0.11, "c1": 0.89, "c2": 0.0}, None, "unsure, perhaps Acme Ltd, 89% sure"),
+        # One thing listed twice: the shares count together and the pair is noted.
+        ({"none": 0.05, "c1": 0.35, "c2": 0.6}, "id-2", "the same thing as Acorn, 95% sure; possible double: id-2 id-1"),
+        ({"none": 0.2, "c1": 0.5, "c2": 0.3}, None, "unsure, perhaps Acme Ltd, 80% sure; possible double: id-1 id-2"),
+        ({"none": 0.45, "c1": 0.3, "c2": 0.25}, None, "unsure, perhaps Acme Ltd, 55% sure"),
         ({"none": 0.9, "c1": 0.05, "c2": 0.05}, None, "none of these, 90% sure"),
     ],
 )
