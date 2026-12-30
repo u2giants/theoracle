@@ -838,6 +838,22 @@ def run_contradictions(
     return stats
 
 
+def _goes_on(conn: Any, job_id: Any, source_id: Any, left: int) -> bool:
+    """Whether the next run follows at once: always for one source, and for the
+    whole map only while fewer pairs are left than after the scan before. Every
+    scan finds new pairs, so it went round without end (#3004)."""
+    if source_id or not left:
+        return bool(left)
+    before = conn.execute(
+        "SELECT (payload->'stats'->>'left_for_next_run')::int FROM cmap.job "
+        "WHERE kind = 'contradictions' AND state = 'done' AND id <> %s "
+        "AND NOT payload ? 'source_id' AND payload->'stats' ? 'left_for_next_run' "
+        "ORDER BY finished_at DESC LIMIT 1",
+        (job_id,),
+    ).fetchone()
+    return before is not None and left < before[0]
+
+
 def handle_contradictions(job: dict[str, Any]) -> None:
     """Job ``contradictions``: classify pairs and flag cycles."""
     payload = job.get("payload") or {}
@@ -850,9 +866,9 @@ def handle_contradictions(job: dict[str, Any]) -> None:
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
                 (Json(stats), job_id),
             )
-            if stats["left_for_next_run"]:
-                # The chain waits for a newer resolve. Continue this same scope
-                # independently, skipping verdicts already stored by this run.
+            if _goes_on(conn, job_id, source_id, stats["left_for_next_run"]):
+                # Same scope, skipping verdicts already stored by this run. Else the
+                # chain queues the next full scan, after newer linking.
                 conn.execute(
                     "INSERT INTO cmap.job (kind, payload) "
                     "SELECT 'contradictions', %s::jsonb WHERE NOT EXISTS ("
