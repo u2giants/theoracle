@@ -35,7 +35,7 @@ _SMALL_START = re.compile(
 )
 # The stop after a citation that closed its sentence already: no sentence.
 _STRAY_STOP = re.compile(r"[\s.,;:!?]+")
-_LAST_SEMICOLON = re.compile(r";(?=(?:[ \t]*\[\d+\])*\s*$)")
+_LAST_SEMICOLON = re.compile(r";(?=(?:[ \t]*\[\d+\]|\*\*)*\s*$)")
 
 
 def unmarked(text: str) -> str:
@@ -68,6 +68,23 @@ def _items(slices: list[tuple[str, str]]) -> dict[int, list[int]]:
             items[start].append(index)
         blank = bool(_BLANK_LINE.search(separator))
     return items
+
+
+def _split_bold(slices: list[tuple[str, str]]) -> list[tuple[int, int]]:
+    """Where bold opens in one sentence and closes in a later one of the same line."""
+    pairs: list[tuple[int, int]] = []
+    opened: int | None = None
+    for index, (sentence, separator) in enumerate(slices):
+        for _ in range(sentence.count("**")):
+            if opened is None:
+                opened = index
+                continue
+            if opened != index:
+                pairs.append((opened, index))
+            opened = None
+        if "\n" in separator:
+            opened = None
+    return pairs
 
 
 def _takers(
@@ -175,6 +192,21 @@ def assemble(
         if shown[taker].count("**") % 2 == 0:
             opening = _DRESSING.sub("", opening)
         handed[taker] = opening
+    # Bold that lost one end with its sentence gets it back on what is left.
+    for first, last in _split_bold(slices):
+        left = [
+            i
+            for i in range(first, last + 1)
+            if i in shown and not _STRAY_STOP.fullmatch(slices[i][0])
+        ]
+        opens = "**" in shown.get(first, "")
+        closes = "**" in shown.get(last, "")
+        if not left or opens == closes:
+            continue
+        if opens:
+            shown[left[-1]] = shown[left[-1]].rstrip() + "**"
+        elif "**" not in handed.get(left[0], ""):
+            shown[left[0]] = "**" + shown[left[0]]
     pieces: list[str] = []
     cut = False  # the sentence before this one was left out
     before = ""  # the separator before this sentence
