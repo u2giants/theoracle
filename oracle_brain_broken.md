@@ -223,7 +223,7 @@ The same holds for what Oracle concludes. A stored disagreement or loop does not
 **31. It decides once, at first sight, for the whole company, and does not look again. Proven.**
 The first decision about a spelling becomes the rule for every later message ([resolve.py](apps/brain/brain/resolve/resolve.py), rules 1 and 2). A bare first name went to the first person found with it, and then followed that person everywhere, also in a message that names someone else with that first name in full. The count of December 26 found 183 such first names with 98,949 mentions in the wrong place, and 101 things that stand in the map twice. What Oracle learns later changes nothing by itself: the count ([repair.py](apps/brain/brain/resolve/repair.py)) and the repair are started by hand, a few names at a time. So the map does not get more right as it reads more; an early mistake grows with it. *(Task 7, December 30, 2026)*
 
-**32. Oracle mixes many documents into one text and cannot say which words came from which. Proven in the code; the size is an estimate.**
+**33. Oracle mixes many documents into one text and cannot say which words came from which. Proven in the code; the size is an estimate.**
 A fact keeps its quote and source. The texts people read are mixed from many documents, and that link gets lost. Most descriptions of names list no documents at all. Process steps and reports list theirs, but not which words came from which (for reports, see problem 9). Three consequences:
 
 - About 330,000 of the descriptions (estimated from a 2% sample) have no record of the documents behind them. The record exists only since December 26. So nobody can say whether such a text is still true, or what must go when a document is withdrawn.
