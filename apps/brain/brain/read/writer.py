@@ -30,6 +30,10 @@ _OTHER = re.compile(
     re.I,
 )
 _LABEL = re.compile(rf"\s*[*_]*({_WORD}(?:,? {_WORD}){{0,5}})[*_]*\s*[:：]")
+# The next message of the same passage: "Name: text". Senders are called anything
+# ("cindy wu", "RSL - Bo (SH)", a phone number), so every short start counts. That also
+# drops the name after "please note: ...": no name is better than a wrong one.
+_MESSAGE = re.compile(r"[^\s:：][^:：]{0,89}: ")
 
 
 def _may_be_another(line: str) -> bool:
@@ -57,7 +61,7 @@ def _states(speaker: str, text: str, own: bool) -> list[tuple[int, int, bool, bo
             own, first = True, False
         if _OTHER.match(said):
             can_restore = False
-        if _may_be_another(said):
+        if _may_be_another(said) or (said == line and _MESSAGE.match(line)):
             own = False
         lines.append((start, start + len(line), own, first))
         start += len(line) + 1
