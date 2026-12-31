@@ -941,8 +941,11 @@ def _not_given_by_staff(conn: Any, ids: list[str]) -> list[str]:
     return [i for i, etype, name, given in rows if normalize_name(name, etype) not in given]
 
 
-def _finish_closed(conn: Any, source_id: str) -> None:
-    """What the closing of this source had no time for: names and roles (#3173)."""
+def _finish_closed(conn: Any, source_id: str, *, roles: bool) -> None:
+    """What the closing of this source had no time for: its names, or its roles (#3173).
+
+    Never both for one of them: a role taken at once may be back from an open document.
+    """
     from brain.visibility import forget_read_roles
 
     if conn.execute(
@@ -950,12 +953,14 @@ def _finish_closed(conn: Any, source_id: str) -> None:
         (source_id,),
     ).fetchone():
         return  # open again
+    if roles:
+        forget_read_roles(conn, source_id)
+        conn.commit()
+        return
     ids = _names_as_spelled_in(conn, _passages(conn, [source_id]))
     for start in range(0, len(ids), RESPELL_SLICE):
         _name_as_open_documents_do(conn, ids[start : start + RESPELL_SLICE])
         conn.commit()
-    forget_read_roles(conn, source_id)
-    conn.commit()
 
 
 def handle_entity_orphans(job: dict[str, Any]) -> None:
@@ -965,13 +970,15 @@ def handle_entity_orphans(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
     sources = [str(s) for s in payload.get("source_ids") or []]
     ids = [str(s) for s in payload.get("entity_ids") or []]
-    closed = [str(s) for s in payload.get("closed_source_ids") or []]
+    names_of, roles_of = payload.get("names_of_source"), payload.get("roles_of_source")
     erased = [str(s) for s in payload.get("erased_name_ids") or []]
-    if not (sources or ids or closed or erased):
+    if not (sources or ids or names_of or roles_of or erased):
         return
     with get_pool().connection() as conn:
-        for source_id in closed:
-            _finish_closed(conn, source_id)
+        if names_of:
+            _finish_closed(conn, str(names_of), roles=False)
+        if roles_of:
+            _finish_closed(conn, str(roles_of), roles=True)
         for start in range(0, len(erased), RESPELL_SLICE):
             part = erased[start : start + RESPELL_SLICE]
             _name_as_open_documents_do(conn, _not_given_by_staff(conn, part), erased=True)

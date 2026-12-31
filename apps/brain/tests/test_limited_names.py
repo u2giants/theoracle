@@ -414,6 +414,10 @@ def test_roles_out_of_time_are_taken_by_the_job(db: Any, monkeypatch: Any) -> No
     )
     _set_visibility(db, page, "restricted", [READER], None, False)
     assert state() == (role, "inner words")
+    # The names were done in time, so only the roles are left.
+    assert db.execute(
+        "SELECT payload FROM cmap.job WHERE kind = 'entity_orphans' AND NOT payload ? 'entity_ids'"
+    ).fetchall() == [({"roles_of_source": page},)]
     monkeypatch.setattr(visibility, "forget_read_roles", real)
     _run_jobs(db)
     assert state() == (None, None)

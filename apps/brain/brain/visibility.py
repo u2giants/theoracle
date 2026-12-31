@@ -399,20 +399,25 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     from brain.intake.mail_copies import drop_reports_for_sources
 
     # First, because a process can take the name of what it is about.
-    done = respell_names(conn, [str(source_id)])
-    done &= within_limit(conn, AT_ONCE_MS, lambda: forget_read_roles(conn, source_id))
-    if not done:
-        conn.execute(
-            "INSERT INTO cmap.job (kind, payload) VALUES ('entity_orphans', "
-            "jsonb_build_object('closed_source_ids', jsonb_build_array(%s::text)))",
-            (str(source_id),),
-        )
+    named = respell_names(conn, [str(source_id)])
+    if not within_limit(conn, AT_ONCE_MS, lambda: forget_read_roles(conn, source_id)):
+        _finish_later(conn, "roles_of_source", source_id)
+    if not named:
+        _finish_later(conn, "names_of_source", source_id)
     forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
     forget_replacements(conn, [str(source_id)])
     drop_reports_for_sources(conn, [source_id])
     _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
     _forget_shared_text(conn, source_id)
     _queue_project(conn, {"retracted_source_ids": [source_id]})
+
+
+def _finish_later(conn: Any, what: str, source_id: str) -> None:
+    conn.execute(
+        "INSERT INTO cmap.job (kind, payload) "
+        "VALUES ('entity_orphans', jsonb_build_object(%s::text, %s::text))",
+        (what, str(source_id)),
+    )
 
 
 def forget_read_roles(conn: Any, source_id: str) -> None:
