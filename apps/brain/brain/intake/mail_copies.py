@@ -599,7 +599,8 @@ def _clear_reports(
         str(row[0])
         for row in conn.execute(
             "UPDATE cmap.community SET title = NULL, report_md = NULL, findings = NULL, "
-            "content_hash = NULL, incomplete = true, rewrite_sources = NULL "
+            "content_hash = NULL, input_key = NULL, incomplete = true, "
+            "rewrite_sources = NULL "
             "WHERE (content_hash IS NOT NULL OR report_md IS NOT NULL "
             f"OR findings IS NOT NULL){where} RETURNING id::text",
             params,
