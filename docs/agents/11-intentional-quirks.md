@@ -577,3 +577,13 @@ Code: `_same_rows_once`, `apps/brain/brain/read/office.py`; `SAME_ROW_NOTE`, `ap
 - Actually: three or more word-for-word equal rows directly under each other are kept as one row and that note. Two equal rows stay two rows, and equal rows that are not neighbours all stay.
 - Why: forms filled down empty lines gave thousands of equal passages (one quote sheet: 6,368 passages, 933 different). The count is of rows, not of passages: passages overlap by at least a row, so counting passages would be wrong and equal order lines could not be added up.
 - Do not change: keep the note in the text, where every answer reads it, and keep `_ROW_START` in `private_papers.py` in step with it, or a figure in the last column stops being seen by the private check.
+
+## Standing rules: a repeated notice is not a decision (#768, 2026-12-31)
+
+Code: `apps/brain/brain/extract/standing_rules.py`, `apps/brain/brain/sql/192_standing_rule.sql`, `rule_of`, `settle`, `propose`
+
+- Looks like: a message holds a clear instruction, but the decision list has no record of it, or a record of kind `rule` quotes another message.
+- Actually: a quote that is an unbroken part of an approved wording is only noted in `cmap.decision_repeat`. One other word, another kind than `decision`, or a word of change within 80 characters ("from now on", "instead", "no longer") keeps it a decision.
+- Why: half of 45,582 stored decisions were copies of one sample notice, each under the name of whoever sent it.
+- Do not change: the rule is quoted only from a message everybody may open, and `settle` moves it in the step that closes or withdraws that message. Counts and dates are read per reader. Never copy them into the record.
+- To decide on a proposal (the open issue labelled `standing-rule-proposal`, renewed by the nightly quality run): an AI chat reads the example records. It is a rule when many people send the same text as an instruction that always applies; a decision about one order, item or customer is not. Then the release owner queues a `decisions` job with `{"standing_rule": {"records": [ids]}}` for a new rule, plus `"rule": id` to add a wording to the `near_rule`, or plus `"decline": true`. Nothing becomes a rule by itself, and old copies stay as they are until the separate clean-up.
