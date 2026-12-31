@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi.testclient import TestClient
-from flow_seed import entity, mention, relation, source
+from flow_seed import entity, make_flow, mention, relation, source
 
 from brain.answer.impact import _flow_rows
 from brain.extract.normalize import normalize_name
@@ -236,3 +236,81 @@ def test_an_impact_answer_leaves_out_what_the_reader_may_not_read(db: Any) -> No
     assert _flow_rows(db, [person], READER)[0][0:4] == (
         "Inner process", 1, "Inner check", "inner words"
     )
+
+
+def test_before_cleanup_each_reader_gets_a_readable_spelling(db: Any) -> None:
+    name, limited, _ = _seed(db)
+    _set_visibility(db, limited, "restricted", [READER], None, False)
+    assert visible_names(db, [name]) == {name: OPEN}
+    assert visible_names(db, [name], READER) == {name: LIMITED}
+
+
+def test_erasing_the_last_mention_does_not_publish_an_alias(db: Any) -> None:
+    from brain.intake.retract import retract_or_delete_source_data
+
+    name, limited, _ = _seed(db)
+    _alias(db, name, "Independent", "admin")
+    _audience(db, limited, "restricted", [READER])
+    retract_or_delete_source_data(db, [limited], hard_delete=True)
+    expected = {normalize_name(s, "System") for s in (OPEN, "Independent")}
+    assert _spellings(db, name) == _spellings(db, name, READER) == expected
+
+
+def test_graph_replaces_a_stale_name_after_cleanup(db: Any, monkeypatch: Any) -> None:
+    from unittest.mock import Mock
+
+    from brain.answer import answer as answer_mod
+    from brain.config import get_settings
+
+    name, limited, _ = _seed(db)
+    _audience(db, limited, "restricted", [READER])
+    graph = Mock()
+    graph.query.return_value.result_set = []
+    monkeypatch.setattr(answer_mod, "connect_graph", lambda settings: graph)
+    stale = {"id": name, "type": "System", "name": LIMITED, "description": ""}
+    nodes, _ = answer_mod._graph_context([stale], get_settings(), [0.0] * 1024)
+    assert [node["name"] for node in nodes] == [OPEN]
+
+
+def test_process_title_uses_the_remaining_documents_spelling(db: Any) -> None:
+    flow = make_flow(db, LIMITED, [])
+    other = source(db, "Other page")
+    for page, spelling in ((flow["source"], LIMITED), (other, OPEN)):
+        mention(db, page, flow["process"], spelling, "Process", spelling)
+    db.execute(
+        "UPDATE cmap.process_flow SET sources = sources || %s::uuid WHERE id = %s",
+        (other, flow["id"]),
+    )
+    db.commit()
+    _set_visibility(db, flow["source"], "restricted", [READER], None, False)
+    assert db.execute(
+        "SELECT title FROM cmap.process_flow WHERE id = %s", (flow["id"],)
+    ).fetchone() == (OPEN,)
+
+
+def test_closing_a_role_source_clears_copies_on_other_steps(db: Any) -> None:
+    _, role, page = _person_with_role(db)
+    flow = make_flow(
+        db,
+        "Ordering",
+        [
+            {"name": "Order paper", "performer": "Pat Example", "performer_type": "Person"},
+            {"name": "Check paper", "performer": "Inner auditor"},
+        ],
+    )
+    lift_person_roles(db)
+
+    def roles() -> list[str | None]:
+        rows = db.execute(
+            "SELECT performer_role_entity_id::text FROM cmap.flow_step "
+            "WHERE flow_id = %s ORDER BY ordinal",
+            (flow["id"],),
+        ).fetchall()
+        return [row[0] for row in rows]
+
+    assert roles() == [role, role]
+    _set_visibility(db, page, "restricted", [READER], None, False)
+    assert roles() == [None, role]
+    assert db.execute(
+        "SELECT main_steps FROM cmap.process_flow WHERE id = %s", (flow["id"],)
+    ).fetchone() == (None,)

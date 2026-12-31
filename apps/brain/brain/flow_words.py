@@ -19,7 +19,7 @@ from typing import Any
 
 from brain.db import get_pool
 from brain.intake.retract import SHARED_SOURCE_SQL
-from brain.visibility import source_visible_sql
+from brain.visibility import readable_spelling_sql, source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -257,16 +257,12 @@ def _drop_words(
         "SELECT 1 FROM cmap.flow_step b WHERE b.flow_id = s.flow_id AND b.ordinal = s.branch_of)",
         (flow_ids,),
     )
+    spelling = readable_spelling_sql(f"s.id <> ALL(%s::uuid[]) AND {SHARED_SOURCE_SQL}")
     conn.execute(
         "UPDATE cmap.process_flow f SET trigger = NULL, outcome = NULL, "
-        # Its own name only while another open document has it (#2263).
-        "title = CASE WHEN EXISTS (SELECT 1 FROM cmap.mention m "
-        "  JOIN cmap.chunk c ON c.id = m.chunk_id JOIN cmap.source s ON s.id = c.source_id "
-        f"  WHERE m.entity_id = e.id AND s.id <> ALL(%s::uuid[]) AND {SHARED_SOURCE_SQL}) "
-        "OR NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id) "
-        "THEN e.canonical_name ELSE '(name not shown)' END "
+        f"title = COALESCE({spelling}, '(name not shown)') "
         "FROM cmap.entity e WHERE e.id = f.process_entity_id AND f.id = ANY(%s::uuid[])",
-        (source_ids, named),
+        (source_ids, source_ids, named),
     )
     changed = sorted({*named, *(row[0] for row in pruned if row[1] or row[3])})
     conn.execute(

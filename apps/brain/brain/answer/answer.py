@@ -3345,6 +3345,7 @@ def _graph_context(
         named = visible_names(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
     nodes = [node for node in nodes if node["id"] in named]
     for node in nodes:
+        node["name"] = named[node["id"]]
         if node["id"] not in shown:
             node["description"] = ""
     node_ids = [node["id"] for node in nodes]

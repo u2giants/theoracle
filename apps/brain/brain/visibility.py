@@ -118,6 +118,29 @@ def shown_descriptions(
     return {str(row[0]) for row in rows}
 
 
+def readable_spelling_sql(visible: str) -> str:
+    """Name for entity e from readable sources or independent names.
+
+    The source predicate for s occurs twice, once per spelling probe.
+    """
+    mentions = (
+        "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "JOIN cmap.source s ON s.id = c.source_id WHERE m.entity_id = e.id "
+    )
+    # Prefer the exact spelling. A canonical name no document supplied (e.g. a
+    # manual rename) stays, but only if the entity itself is visible.
+    return (
+        "CASE WHEN NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id) "
+        "THEN e.canonical_name "
+        f"WHEN EXISTS (SELECT 1 {mentions}AND m.surface_name = e.canonical_name "
+        f"AND {visible}) THEN e.canonical_name "
+        "ELSE (SELECT CASE WHEN EXISTS (SELECT 1 FROM cmap.mention original "
+        "WHERE original.entity_id = e.id AND original.surface_name = e.canonical_name) "
+        f"THEN m.surface_name ELSE e.canonical_name END {mentions}"
+        f"AND m.surface_name <> '' AND {visible} LIMIT 1) END"
+    )
+
+
 def visible_names(
     conn: Any,
     entity_ids: Iterable[str | None],
@@ -135,24 +158,23 @@ def visible_names(
     ids = sorted({str(i) for i in entity_ids if i})
     if not ids:
         return {}
-    vis_sql, vis_params = source_visible_sql("src", employee_id, unchecked_files=unchecked_files)
+    vis_sql, vis_params = source_visible_sql("s", employee_id, unchecked_files=unchecked_files)
     rows = conn.execute(
-        "SELECT e.id::text, e.canonical_name FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
-        "AND (EXISTS (SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-        f"JOIN cmap.source src ON src.id = c.source_id WHERE m.entity_id = e.id AND {vis_sql}) "
-        "OR EXISTS (SELECT 1 FROM cmap.entity_alias a WHERE a.entity_id = e.id "
-        "AND a.source IN ('directory', 'directory_employee_identity')) "
-        "OR NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id))",
-        [ids, *vis_params],
+        f"SELECT e.id::text, COALESCE({readable_spelling_sql(vis_sql)}, "
+        "CASE WHEN EXISTS (SELECT 1 FROM cmap.entity_alias a "
+        "WHERE a.entity_id = e.id AND a.source IN ('directory', 'directory_employee_identity')) "
+        "THEN e.canonical_name END) "
+        "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
+        [*vis_params, *vis_params, ids],
     ).fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
+    return {str(row[0]): str(row[1]) for row in rows if row[1] is not None}
 
 
 def alias_visible_sql(alias: str, employee_id: str | None = None) -> tuple[str, list[Any]]:
     """True for another spelling of a name that this employee may see (#2263).
 
-    When documents use it, this employee must be able to open one of them. One that
-    no document uses came from the staff list, an administrator or a merge.
+    A resolver spelling came from a document even if its last mention was erased.
+    Independent spellings from staff, administrators or merges need no mention.
     """
     vis_sql, vis_params = source_visible_sql("said", employee_id)
     used = (
@@ -164,7 +186,8 @@ def alias_visible_sql(alias: str, employee_id: str | None = None) -> tuple[str, 
         f"AND spelled.entity_id IS NOT DISTINCT FROM {alias}.entity_id"
     )
     return (
-        f"(EXISTS ({used} AND {vis_sql}) OR NOT EXISTS ({used}))",
+        f"(EXISTS ({used} AND {vis_sql}) OR "
+        f"({alias}.source IS DISTINCT FROM 'resolve' AND NOT EXISTS ({used})))",
         vis_params,
     )
 
@@ -396,10 +419,20 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
     # The next lift gives the person a role again if open documents state one.
     conn.execute(
+        "WITH removed AS ("
         "DELETE FROM cmap.person_role_map WHERE origin = 'extracted' AND person_entity_id IN ("
         "SELECT m.entity_id FROM cmap.chunk c JOIN cmap.relation r ON r.chunk_id = c.id "
         "JOIN cmap.mention m ON m.id = r.from_mention_id "
-        "WHERE c.source_id = %s::uuid AND r.rel_type IN ('PERFORMS', 'OWNS'))",
+        "WHERE c.source_id = %s::uuid AND r.rel_type IN ('PERFORMS', 'OWNS'))"
+        " RETURNING person_entity_id, role_entity_id), changed AS ("
+        "UPDATE cmap.flow_step s SET performer_role_entity_id = NULL FROM removed r "
+        "WHERE s.performer_role_entity_id = r.role_entity_id "
+        "AND (s.performer_entity_id = r.person_entity_id OR "
+        "(s.observed_person_entity_ids[1] = r.person_entity_id "
+        "AND s.performer_entity_id IS DISTINCT FROM r.role_entity_id)) RETURNING s.flow_id) "
+        "UPDATE cmap.process_flow SET version = version + 1, scope = NULL, scope_reason = NULL, "
+        "main_steps = NULL, main_trigger = NULL, main_outcome = NULL, understood_hash = NULL, "
+        "understood_version = NULL, understood_at = NULL WHERE id IN (SELECT flow_id FROM changed)",
         (source_id,),
     )
     _forget_shared_text(conn, source_id)
