@@ -70,6 +70,10 @@ BUILD_LATE_HOURS = 30
 NIGHT_STARTS, NIGHT_ENDS = 22, 4
 # A build and the advice that follows it run once a day, so a day is not late.
 DAILY_LATE_HOURS = 36
+# A repair reads the whole map again, so blank reports wait for one another.
+REPAIR_EVERY_HOURS = 3
+# A repair run is a ``communities`` job that is no build.
+_REPAIR = "COALESCE(payload ? 'repair', false)"
 
 
 def maybe_queue_ensure_chain() -> bool:
@@ -113,7 +117,8 @@ def _rag_fa_probe(conn: Any, prompt_hash: str) -> Any:
 def _recently_failed(conn: Any, kind: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'failed' "
-        f"AND {_LINKING} AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
+        f"AND {_LINKING} AND NOT {_REPAIR} "
+        "AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
         (kind, FAILED_COOLDOWN_SECONDS),
     ).fetchone()
     return row is not None
@@ -286,7 +291,7 @@ def build_due(conn: Any) -> bool:
         "extract(epoch FROM now() - finished_at) / 3600, "
         "extract(hour FROM now() AT TIME ZONE 'America/New_York') "
         "FROM cmap.job WHERE kind = 'communities' AND state IN ('done', 'failed') "
-        "ORDER BY finished_at DESC NULLS LAST LIMIT 1"
+        f"AND NOT {_REPAIR} ORDER BY finished_at DESC NULLS LAST LIMIT 1"
     ).fetchone()
     if row is None or not row[0] or row[1] is None:
         return True
@@ -305,7 +310,8 @@ def _queue_build(conn: Any, stats: dict[str, int]) -> None:
         "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = 'project' "
         f"AND state = 'done' AND {_GRAPH_CHANGE}) "
         "> COALESCE((SELECT max(started_at) FROM cmap.job "
-        "            WHERE kind = 'communities' AND state = 'done'), '-infinity'::timestamptz)"
+        "            WHERE kind = 'communities' AND state = 'done' "
+        f"            AND NOT {_REPAIR}), '-infinity'::timestamptz)"
     ).fetchone()[0]
     if (
         behind
@@ -320,13 +326,42 @@ def _queue_build(conn: Any, stats: dict[str, int]) -> None:
         conn.commit()
 
 
+def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
+    """Queue a run that writes only the reports left without text (#3070).
+
+    A withdrawal or a failed check must not leave a gap until the night.
+    """
+    from brain.graph.communities import blank_reports  # noqa: PLC0415
+
+    recent = conn.execute(
+        f"SELECT 1 FROM cmap.job WHERE kind = 'communities' AND {_REPAIR} "
+        "AND (state IN ('queued', 'running') "
+        "OR finished_at > now() - make_interval(hours => CASE WHEN state = 'failed' "
+        "THEN %s ELSE %s END)) LIMIT 1",
+        (FAILED_COOLDOWN_SECONDS // 3600, REPAIR_EVERY_HOURS),
+    ).fetchone()
+    if recent or _active(conn, "communities"):
+        return
+    # What a repair since the last build tried and could not write.
+    tried = conn.execute(
+        "SELECT payload#>'{usage,left_blank}' FROM cmap.job WHERE kind = 'communities' "
+        f"AND {_REPAIR} AND state = 'done' AND finished_at > COALESCE((SELECT max(finished_at) "
+        "FROM cmap.job WHERE kind = 'communities' AND state = 'done' "
+        f"AND NOT {_REPAIR}), '-infinity') ORDER BY finished_at DESC LIMIT 1"
+    ).fetchone()
+    if set(blank_reports(conn)) - set((tried and tried[0]) or ()):
+        _queue(conn, "communities", '{"repair": true}')
+        stats["report_repair"] += 1
+        conn.commit()
+
+
 def steps_without_success(conn: Any) -> list[dict[str, Any]]:
     """Whole-company steps with no success in the last day, for the health page."""
     kinds = ["resolve", *(kind for kind, _ in GRAPH_STEPS), "recommend"]
     rows = conn.execute(
         "SELECT k.kind, max(j.finished_at) FROM unnest(%s::text[]) WITH ORDINALITY k(kind, n) "
         f"LEFT JOIN cmap.job j ON j.kind = k.kind AND j.state = 'done' AND {_WHOLE} "
-        f"AND {_LINKING} GROUP BY k.kind, k.n "
+        f"AND {_LINKING} AND NOT COALESCE(j.payload ? 'repair', false) GROUP BY k.kind, k.n "
         "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => "
         "CASE WHEN k.kind IN ('communities', 'recommend') THEN %s ELSE %s END) "
         "ORDER BY k.n",
@@ -433,12 +468,14 @@ def run_ensure_chain() -> dict[str, int]:
         "process_pass": 0,
         "contradictions": 0,
         "communities": 0,
+        "report_repair": 0,
         "decisions": 0,
     }
     with get_pool().connection() as conn:
         _heal_sources(conn, stats)
         _heal_graph(conn, stats)
         _queue_build(conn, stats)
+        _queue_repair(conn, stats)
         _heal_decisions(conn, stats)
         conn.commit()
     return stats

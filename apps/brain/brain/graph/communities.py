@@ -3497,8 +3497,102 @@ def _keep_returning_topics(
     }
 
 
+def blank_reports(conn: psycopg.Connection) -> list[str]:
+    """Reports of the shown version with no text of their own (#3070).
+
+    Topics blanked or never written, and departments and the company showing
+    nothing or a stand-in. One waiting for a private-line check comes back by
+    itself and is left out.
+    """
+    return [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT c.id::text FROM cmap.community c WHERE c.content_hash IS NULL "
+            "AND c.graph_version = (SELECT max(graph_version) FROM cmap.community) "
+            "AND (c.level <> 1 OR c.id IN (SELECT id FROM cmap.function WHERE active)) "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id) "
+            "ORDER BY 1"
+        ).fetchall()
+    ]
+
+
+def _topics_as_grouping(
+    conn: psycopg.Connection, graph_version: int, buckets: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The shown version's topics as they are, each with its stored row (#3070)."""
+    nodes = {node["id"]: node for bucket in buckets for node in bucket["nodes"]}
+    names = {bucket["function_id"]: bucket["function_name"] for bucket in buckets}
+    names.setdefault(None, None)
+    shown = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT id::text FROM cmap.community WHERE level = 0 AND graph_version = %s",
+            (graph_version,),
+        ).fetchall()
+    }
+    held = {
+        str(row[0])
+        for row in conn.execute("SELECT community_id::text FROM cmap.held_report").fetchall()
+    }
+    clusters: list[dict[str, Any]] = []
+    for row in _previous_l0_rows(conn):
+        members = sorted(eid for eid in row["entity_ids"] if eid in nodes)
+        if row["row_id"] not in shown or not members or row["function_id"] not in names:
+            continue
+        clusters.append(
+            {
+                "function_id": row["function_id"],
+                "function_name": names[row["function_id"]],
+                "member_ids": members,
+                "members": [nodes[eid] for eid in members],
+                "stored_row": row,
+                "held": row["row_id"] in held,
+            }
+        )
+    return clusters
+
+
+def _keep_blank_topics(
+    conn: psycopg.Connection, graph_version: int, clusters: list[dict[str, Any]]
+) -> list[str]:
+    """Give each chosen topic left without text a blank row on this version.
+
+    A repair run finds it there and writes only it (#3070). Returns the ids.
+    """
+    rows: list[str] = []
+    for cluster in clusters:
+        if cluster["row_id"] is None:
+            cluster["row_id"] = str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO cmap.community (id, level, entity_ids, graph_version, "
+                "incomplete, function_id, source_ids) "
+                "VALUES (%s, 0, %s::uuid[], %s, true, %s, %s::uuid[])",
+                (
+                    cluster["row_id"],
+                    cluster["member_ids"],
+                    graph_version,
+                    cluster["function_id"],
+                    cluster["source_ids"],
+                ),
+            )
+            rows.append(cluster["row_id"])
+        else:
+            rows += [
+                str(row[0])
+                for row in conn.execute(
+                    "UPDATE cmap.community SET graph_version = %s "
+                    "WHERE id = %s AND report_md IS NULL RETURNING id::text",
+                    (graph_version, cluster["row_id"]),
+                ).fetchall()
+            ]
+    return rows
+
+
 def run_communities(  # noqa: C901 - over the limit before the check existed
-    settings: Settings | None = None, *, build_since: str | None = None
+    settings: Settings | None = None,
+    *,
+    build_since: str | None = None,
+    repair: bool = False,
 ) -> dict[str, Any]:
     """Detect communities and write their reports at levels 0, 1 and 2.
 
@@ -3506,6 +3600,10 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
     (row id = the function's id), level 2 is the company report. A report is
     reused only while its content hash is unchanged and every child report is
     present; otherwise it is regenerated in place under its stable id.
+
+    ``repair`` writes only what has no text of its own (``blank_reports``): the
+    topics stay as they are grouped, no stored text is written again, nothing
+    moves to a new version and nothing is pruned (#3070).
     """
     from brain.intake.mail_copies import (
         ReportInputsWithdrawn,
@@ -3619,13 +3717,16 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         run_started = conn.execute("SELECT now()").fetchone()[0]
         graph_version = int(
             conn.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM cmap.graph_version"
+                "SELECT COALESCE(MAX(graph_version), 0) FROM cmap.community"
+                if repair
+                else "SELECT COALESCE(MAX(version), 0) FROM cmap.graph_version"
             ).fetchone()[0]
         )
         _repair_reports(conn)
         conn.commit()
         source_texts = SourceTexts()
-        _reword_stored(conn, source_texts, cfg, stats)
+        if not repair:
+            _reword_stored(conn, source_texts, cfg, stats)
         # Each statement already sees its own moment (read committed), so the
         # build ends its transaction between the large reads: an open one holds
         # up index builds and vacuum for as long as the grouping runs (#1921).
@@ -3671,7 +3772,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # Level 0: one Leiden pass per function bucket — an entity assigned to
         # several functions appears in one cluster per function. Cache fetched
         # embeddings across buckets so multi-function entities are loaded once.
-        saved = _saved_clusters(conn, graph_version, buckets, build_since)
+        saved = (
+            _topics_as_grouping(conn, graph_version, buckets)
+            if repair
+            else _saved_clusters(conn, graph_version, buckets, build_since)
+        )
         stats["clustering_reused"] = int(saved is not None)
         clusters: list[dict[str, Any]] = saved or []
         if saved is None:
@@ -3760,7 +3865,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             cluster["previous"] = None
             by_function.setdefault(cluster["function_id"], []).append(cluster)
         for function_id, group in by_function.items():
-            matched = _match_previous(group, previous_by_function.get(function_id, []))
+            matched = (
+                {position: cluster["stored_row"] for position, cluster in enumerate(group)}
+                if repair
+                else _match_previous(group, previous_by_function.get(function_id, []))
+            )
             for position, cluster in enumerate(group):
                 previous = matched.get(position)
                 if previous is None:
@@ -3786,6 +3895,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     and bool(previous["title"])
                     and previous["content_hash"] == cluster["content_hash"]
                 )
+                if repair:
+                    # A repair writes no stored text again, and its lineage stays.
+                    cluster["reuse"] = previous["has_text"]
+                    cluster["title_override"] = previous["title"] or None
+                    if previous["has_text"]:
+                        cluster["source_ids"] = sorted(previous["source_ids"] or ())
                 stats["cluster_ids_reused"] += 1
 
         # Ask level 0 only where the content hash changed or the row is new,
@@ -3797,6 +3912,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 continue
             cluster["summary"] = _summary_of(cluster["previous"])
             cluster["kept"] = True
+            if repair:
+                continue
             cluster["source_ids"] = sorted(
                 set(cluster["source_ids"])
                 | {
@@ -3824,7 +3941,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             [
                 source_id
                 for cluster in clusters
-                if cluster["reuse"]
+                if cluster["reuse"] and not repair
                 for source_id in cluster["source_ids"]
             ],
             batch=True,
@@ -3846,7 +3963,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 previous = cluster["previous"]
                 cluster["rank"] = rank
                 cluster["marked"] = bool(previous and previous["rewrite"])
-                cluster["selected"] = rank < L0_TOPICS_PER_AREA or cluster["marked"]
+                cluster["selected"] = (
+                    not (cluster["held"] or cluster["reuse"])
+                    if repair
+                    else rank < L0_TOPICS_PER_AREA or cluster["marked"]
+                )
                 cluster["stored"] = bool(
                     previous
                     and previous["has_text"]
@@ -4237,6 +4358,16 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             function_id, retried = pending.pop(0)
             group = function_groups[function_id]
             function_name = group[0]["function_name"]
+            existing = _stored_row(conn, function_id) if repair else None
+            if existing and existing["content_hash"]:
+                # A repair keeps a written department as it is.
+                level1_rows[function_id] = function_id
+                kept_summary = {**_summary_of(existing), "title": function_name}
+                kept_summary["row_id"] = function_id
+                level1_summaries.append(
+                    (sum(len(c["member_ids"]) for c in group), kept_summary)
+                )
+                continue
             member_ids = sorted(
                 {member for cluster in group for member in cluster["member_ids"]}
             )
@@ -4533,7 +4664,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             # the flow-step hand-offs too, so a flow change regenerates it.
             company_hash = _content_hash(conn, entity_ids, flows=flows, index=hash_index)
             existing_company = _company_row(conn)
-            if (
+            if repair and existing_company and existing_company["content_hash"]:
+                company_row = existing_company["row_id"]
+            elif (
                 existing_company
                 and not existing_company["incomplete"]
                 and not existing_company["rewrite"]
@@ -4724,6 +4857,19 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # number, and the map shows only the newest.
         _show_parents(conn, graph_version)
         commit_report([])
+        if repair:
+            stats.update(frontier.usage)
+            return stats
+        blank = (
+            []
+            if stats.get("l0_deferred")  # the continuation writes these
+            else _keep_blank_topics(
+                conn,
+                graph_version,
+                [c for c in clusters if c["selected"] and not c["kept"]],
+            )
+        )
+        conn.commit()  # a rolled-back question refresh must not undo them
         try:
             stats["open_questions_retired"] = _refresh_open_questions(
                 conn, run_started, kept_sets, frontier, cfg, departments=departments
@@ -4737,7 +4883,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 for cluster in clusters
                 if cluster["kept"] and cluster["row_id"]
             ]
-            selected += [*level1_rows.values(), company_row]
+            selected += [*blank, *level1_rows.values(), company_row]
             stats["communities_pruned"] = prune_old_versions(
                 conn, graph_version, selected
             )
@@ -4838,8 +4984,25 @@ def _enqueue_recommend() -> None:
 
 
 def handle_communities(job: dict[str, Any]) -> None:
-    """Job ``communities``: Leiden levels 0-2 and one report per community."""
+    """Job ``communities``: Leiden levels 0-2 and one report per community.
+
+    With ``repair`` in its payload, only the reports without text are written.
+    """
     job_id = job.get("id")
+    if (job.get("payload") or {}).get("repair"):
+        stats = run_communities(repair=True)
+        with get_pool().connection() as conn:
+            # Tried and still blank: left for the night, not asked every hour.
+            stats["left_blank"] = blank_reports(conn)
+            if job_id is not None:
+                conn.execute(
+                    "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
+                    "WHERE id = %s",
+                    (json.dumps(stats), job_id),
+                )
+            conn.commit()
+        logger.info("communities repair stats=%s", stats)
+        return
     # When this build began: restarts and continuations keep its grouping.
     build_since = (job.get("payload") or {}).get("build_since")
     if build_since is None and job_id is not None:

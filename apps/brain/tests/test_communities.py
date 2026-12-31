@@ -3154,3 +3154,89 @@ def test_a_build_waiting_for_the_check_uses_no_try(
     ).fetchone()
     assert (state, attempts) == ("queued", 0)
     assert 0 < wait <= 30 * 60
+
+
+def _texts(db: Any) -> dict[str, tuple[int, str | None, int]]:
+    db.commit()
+    return {
+        str(row[0]): (row[1], row[2], row[3])
+        for row in db.execute(
+            "SELECT id, level, report_md, graph_version FROM cmap.community"
+        ).fetchall()
+    }
+
+
+def test_a_repair_writes_only_what_has_no_text(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#3070: no new grouping and no other report written again."""
+    from brain.graph.communities import blank_reports
+    from brain.intake.mail_copies import _clear_reports
+
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    run_communities()
+    built = _texts(db)
+    blanked = _community_of(db, "Acme Factory")
+    _clear_reports(db, " AND id = %s::uuid", (blanked,))
+    db.commit()
+    assert blank_reports(db) == [blanked]
+    db.commit()
+    # The map moves on: a build would write the other topic again.
+    source = _seed_text(db, "The buyer approves the step.", "moved-on")
+    step = _mention(db, source, "Step", "approval step", _entity_id(db, "approval step"))
+    boss = _mention(
+        db,
+        source,
+        "Role",
+        "Jessica Smith (Licensing Manager)",
+        _entity_id(db, "Jessica Smith (Licensing Manager)"),
+    )
+    _relation(db, source, boss, step, "PERFORMS", "she approves", confidence=0.9)
+    run_project()
+    asked = len(fake.prompts)
+
+    stats = run_communities(repair=True)
+
+    after = _texts(db)
+    assert after[blanked][1] and blank_reports(db) == []
+    assert {k: v for k, v in after.items() if k != blanked} == {
+        k: v for k, v in built.items() if k != blanked
+    }
+    assert after[blanked][2] == built[blanked][2]  # the same map version
+    assert stats["l0_completed"] == 1 and len(fake.prompts) == asked + 1
+    db.commit()
+    assert run_communities(repair=True)["l0_completed"] == 0
+    assert len(fake.prompts) == asked + 1
+
+
+def test_a_new_topic_that_failed_is_left_for_the_repair(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#3070: with no row, nothing but the next night's build would write it."""
+    from brain.graph import communities
+    from brain.graph.communities import blank_reports
+
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    run_project()
+    _fake(monkeypatch)
+    real = communities._ask_many
+
+    def fail_one(frontier: Any, items: list[Any]) -> list[Any]:
+        return [
+            None if "Acme Factory" in item[2] else report
+            for item, report in zip(items, real(frontier, items), strict=True)
+        ]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(communities, "_ask_many", fail_one)
+        assert run_communities()["reports_failed"] == 1
+    db.commit()
+    (blank,) = [k for k in blank_reports(db) if _texts(db)[k][0] == 0]
+    assert blank == _community_of(db, "Acme Factory")
+    db.commit()
+    run_communities(repair=True)
+    assert _texts(db)[blank][1]

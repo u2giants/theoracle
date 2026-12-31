@@ -332,3 +332,35 @@ def test_the_healer_queues_the_daily_build(db: Any) -> None:
     db.commit()
     assert run_ensure_chain()["communities"] == 1
     assert run_ensure_chain()["communities"] == 0  # one is waiting
+
+
+def test_blank_reports_get_one_repair_run_not_a_loop(db: Any) -> None:
+    """#3070: a topic the repair could not write waits for the night."""
+    _job(db, "communities", 10, payload='{"usage": {"reports": 9}}')
+    blank = db.execute(
+        "INSERT INTO cmap.community (id, level, entity_ids, graph_version, incomplete) "
+        "VALUES (gen_random_uuid(), 0, '{}', 1, true) RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    assert run_ensure_chain()["report_repair"] == 1
+    assert run_ensure_chain()["report_repair"] == 0  # one is waiting
+    db.execute(
+        "UPDATE cmap.job SET state = 'done', finished_at = now() - interval '4 hours', "
+        "payload = jsonb_set(payload, '{usage}', jsonb_build_object('left_blank', "
+        "jsonb_build_array(%s::text))) WHERE payload ? 'repair'",
+        (blank,),
+    )
+    db.commit()
+    assert run_ensure_chain()["report_repair"] == 0  # tried since the last build
+    _job(db, "communities", 1, payload='{"usage": {"reports": 9}}')
+    assert run_ensure_chain()["report_repair"] == 1
+    db.commit()
+
+
+def test_a_repair_run_is_no_build(db: Any) -> None:
+    from brain import chain
+
+    _job(db, "communities", 31, payload='{"usage": {"reports": 9}}')
+    _job(db, "communities", 1, payload='{"repair": true}')
+    assert chain.build_due(db)
+    db.commit()
