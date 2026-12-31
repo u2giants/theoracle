@@ -661,6 +661,27 @@ def test_an_unclear_split_is_refused(db: Any, parts: list[Any]) -> None:
     assert _state(db) == before
 
 
+@pytest.mark.parametrize(("parts", "error"), [
+    ([["B", ["missing"]]], "no matching mention"),
+    ([["B", ["mfw62nbck01", "missing"]]], "no matching mention"),
+    ([["B", ["mfw62nbck01"]], ["C", ["missing"]]], "no matching mention"),
+    ([["B", ["mfw62nbck01"]], ["B", ["mfw62nbck01 art"]]], "named twice"),
+])
+def test_invalid_split_leaves_everything_unchanged(
+    db: Any, parts: list[Any], error: str
+) -> None:
+    both = _two_products(db)
+    before = _state(db)
+    job_id = _job(db, step="split", splits=[[both, "A", parts]])
+    with pytest.raises(ValueError, match=error):
+        _run(db, job_id)
+    db.rollback()
+    assert _state(db) == before
+    assert not db.execute(
+        "SELECT 1 FROM cmap.entity_repair WHERE job_id = %s", (job_id,)
+    ).fetchone()
+
+
 def test_what_is_said_of_a_sku_goes_with_it(db: Any) -> None:
     """Relations, decisions and departments of the split SKU, and all of it back."""
     both = _two_products(db)
