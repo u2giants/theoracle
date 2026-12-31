@@ -1,10 +1,13 @@
 """Join double names and move first names, from a count someone has read (#520 G3).
 
 Never decides by itself: it carries out pairs of a finished ``count_repairs``
-report, a few per run, and leaves out what the job names. Queued by hand as a
+report, or pairs named in the job, a few per run, and leaves out what the job
+names. Queued by hand as a
 ``resolve`` job, ``{"mode": "count_repairs", ...}`` with:
 
 - ``"step": "join", "report": <count job>``: double entries become one;
+- ``"step": "join", "pairs": [[<goes>, <stays>], ...]``: the same for pairs someone
+  read that no count finds, as one person's nickname and full name;
 - ``"step": "move", "report": <count job>, "after": <name>``: a first name goes
   to the person its document names in full;
 - ``"step": "numbers"``: short bare numbers leave the entries they joined
@@ -389,11 +392,16 @@ def _wanted(ids: set[str], payload: dict[str, Any]) -> bool:
 
 
 def _join_step(conn: Any, job_id: str, payload: dict[str, Any], report: Any) -> dict[str, Any]:
-    pairs = [
-        (entry["id"], group["entries"][0]["id"])
-        for group in report["same_name"]["sample"]
-        for entry in group["entries"][1:]
-    ]
+    if "pairs" in payload:
+        pairs = [(str(old), str(new)) for old, new in payload["pairs"]]
+        if {old for old, _ in pairs} & {new for _, new in pairs}:
+            raise ValueError("an entry cannot both go and stay")
+    else:
+        pairs = [
+            (entry["id"], group["entries"][0]["id"])
+            for group in report["same_name"]["sample"]
+            for entry in group["entries"][1:]
+        ]
     pairs = [pair for pair in pairs if _wanted(set(pair), payload)]
     here = {
         row[0]
@@ -509,6 +517,8 @@ def handle_step(job: dict[str, Any]) -> None:
             }
         elif step == "numbers":
             result = clean_numbers(conn, job_id, payload)
+        elif step == "join" and "pairs" in payload:
+            result = _join_step(conn, job_id, payload, None)
         elif step in ("join", "move"):
             row = conn.execute(
                 "SELECT payload->'report' FROM cmap.job WHERE id = %s", (payload["report"],)
