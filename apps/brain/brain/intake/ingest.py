@@ -413,6 +413,11 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
     """Take the same secrets out of the versions already made of this conversation."""
     clean = older_copy(removed)
     ids = thread_source_ids(conn, origin, key)
+    # A reading that is replacing the passages goes first, so its new ones are cut too.
+    conn.execute(
+        "SELECT id FROM cmap.source WHERE id = ANY(%s::uuid[]) ORDER BY id FOR NO KEY UPDATE",
+        (ids,),
+    )
     for cid, text in conn.execute(
         "SELECT id, text FROM cmap.chunk WHERE source_id = ANY(%s::uuid[])", (ids,)
     ).fetchall():

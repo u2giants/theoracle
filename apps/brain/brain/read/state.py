@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 FAILED_HASH = "failed"
 MAX_ERROR_CHARS = 2000
 NO_CONTENT_ERROR = "no readable content"
+# Stands beside the state ``read``: see ``brain.read.kept_marks``.
+KEPT_MARKS_ERROR = "the old passages stay: the stored file still shows something that was taken out"
 CHUNK_ATTEMPTS = 3
 BACKOFF_SECONDS = 1.0
 
@@ -180,8 +182,9 @@ def finish_source(
         else:
             state, error = "read", None
         conn.execute(
-            "UPDATE cmap.source SET read_state = %s, read_error = %s WHERE id = %s",
-            (state, error, source_id),
+            "UPDATE cmap.source SET read_state = %s, read_error = "
+            "CASE WHEN read_error = %s THEN read_error ELSE %s END WHERE id = %s",
+            (state, KEPT_MARKS_ERROR, error, source_id),
         )
         conn.commit()
     return state
