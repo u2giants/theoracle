@@ -21,8 +21,7 @@ until the conversation is rebuilt (``arrived``). The question then is another: a
 line goes when it rests on a deleted line and neither the rebuilt conversation nor
 another source it cites says it. Until then the report stays off view. After a
 deletion, no money or no answer is not a verdict: the report goes on waiting and
-a later run asks again, and without money one is queued for the new month. A reply
-that cannot be read is asked for once more. The full build also queues one check
+a later run asks again. A reply that cannot be read is asked for once more. The full build also queues one check
 when reports wait and there is money, and the check counts why each still waits.
 
 A conversation with no message left is never rebuilt (``_emptied``). The same
@@ -196,10 +195,8 @@ def arrived(conn: Any, old_id: str, new_id: str) -> None:
 
 
 def _queue(conn: Any) -> None:
-    if not conn.execute(  # the job for the new month must not stand in for this one
-        "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'queued' "
-        "AND NOT payload ? 'new_month' LIMIT 1",
-        (KIND,),
+    if not conn.execute(
+        "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'queued' LIMIT 1", (KIND,)
     ).fetchone():
         insert_job(conn, KIND, {})
 
@@ -212,20 +209,6 @@ def queue_nightly(conn: Any) -> None:
     kinds = conn.execute("SELECT DISTINCT stored FROM cmap.held_report").fetchall()
     if any(_money_left(conn, stored) for (stored,) in kinds):
         _queue(conn)
-
-
-def _queue_new_month(conn: Any) -> None:
-    """One check for when the month's money is new again."""
-    if not conn.execute(
-        "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'queued' "
-        "AND payload ? 'new_month' LIMIT 1",
-        (KIND,),
-    ).fetchone():
-        conn.execute(
-            "UPDATE cmap.job SET run_after = date_trunc('month', now()) + interval '1 month' "
-            "WHERE id = %s::uuid",
-            (insert_job(conn, KIND, {"new_month": True}),),
-        )
 
 
 # A report's questions carry its title as their ``why`` and its entities. Lists
@@ -1365,8 +1348,6 @@ def handle_check_held_reports(job: dict[str, Any]) -> None:
     with get_pool().connection() as conn:
         if outcomes["again"]:
             insert_job(conn, KIND, {})
-        if outcomes["waiting_money"]:
-            _queue_new_month(conn)
         conn.execute(
             "UPDATE cmap.job SET payload = payload || %s::jsonb WHERE id = %s",
             (Json({"report": dict(outcomes)}), job["id"]),

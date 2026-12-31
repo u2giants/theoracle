@@ -158,7 +158,7 @@ def _rebuild(db: Any, key: str) -> None:
 
 def _run(db: Any) -> dict[str, int]:
     job = db.execute(
-        "SELECT id::text FROM cmap.job WHERE kind = 'check_held_reports' AND state = 'queued' AND run_after <= now()"
+        "SELECT id::text FROM cmap.job WHERE kind = 'check_held_reports' AND state = 'queued'"
     ).fetchone()[0]
     db.commit()
     private_reports.handle_check_held_reports({"id": job})
@@ -328,16 +328,6 @@ def test_no_money_after_a_deletion_waits(
 
     assert _run(db) == {"waiting_money": 1}
     assert _shown(db, report) is None and _waiting(db) == 1 and not judge
-    later = (
-        "SELECT count(*) FROM cmap.job WHERE kind = 'check_held_reports' "
-        "AND state = 'queued' AND run_after > now() AND payload ? 'new_month'"
-    )
-    assert db.execute(later).fetchone() == (1,)
-
-    # A new event still queues a check of its own, and no second one for the month.
-    private_reports._queue(db)
-    assert _run(db) == {"waiting_money": 1}
-    assert db.execute(later).fetchone() == (1,)
 
 
 @pytest.mark.parametrize("unreadable,outcome", [(1, "cut"), (2, "blank")])
