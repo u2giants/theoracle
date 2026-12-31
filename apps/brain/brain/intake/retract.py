@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # A source mentioning more described entities than this has them cleared ahead
 # of its withdrawal. At the slowest measured 0.75 s a row, this many fit.
 PRECLEAR_OVER = 100
+RESPELL_AT_ONCE = 500
 PRECLEAR_SLICE = 100
 CHUNK_SLICE = 500
 ORPHAN_JOB_SLICE = 500
@@ -818,6 +819,22 @@ def _name_as_open_documents_do(conn: Any, ids: list[str]) -> None:
         "WHERE e.id = closed.id AND open.name IS NOT NULL",
         (ids,),
     )
+
+
+def respell_names(conn: Any, source_id: str) -> None:
+    """At once for the names shown as a source just closed spells them; job
+    ``entity_orphans`` does the rest of a source that has very many."""
+    ids = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT DISTINCT e.id FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id "
+            "JOIN cmap.entity e ON e.id = m.entity_id AND e.canonical_name = m.surface_name "
+            "WHERE c.source_id = %s::uuid LIMIT %s",
+            (source_id, RESPELL_AT_ONCE),
+        ).fetchall()
+    ]
+    if ids:
+        _name_as_open_documents_do(conn, ids)
 
 
 def handle_entity_orphans(job: dict[str, Any]) -> None:
