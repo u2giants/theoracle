@@ -472,3 +472,106 @@ def test_a_secret_found_later_leaves_every_profile(db):
     assert "hunter22pass" in json.dumps(_samples(db, A))
     assert screen_legacy_rows(db, storage=object()) == 1
     assert "hunter22pass" not in json.dumps([_samples(db, A), _samples(db, B)])
+
+
+def _box(email, *names, staff=""):
+    from brain.resolve.own_entry import Mailbox
+
+    return Mailbox("email:" + email, (email,), names, staff)
+
+
+def test_an_address_leads_to_an_entry_only_when_it_is_one_persons_own():
+    from brain.resolve.own_entry import own_name
+
+    said = {
+        ("jdoe@shop.example", "Doe, Jane (NYBO)", "jdoe@shop.example"): ("jane doe", "name_fits_address"),
+        # A sender's wrong contact card beside the right name.
+        ("jane.doe@shop.example", "Jane Doe", "Max Muster"): ("jane doe", "name_fits_address"),
+        ("sales7@shop.example", "Jane Doe", "sales7", "Jane"): ("jane doe", "one_name"),
+        # The mailbox went from one person to another.
+        ("sales7@shop.example", "Jane Doe", "Iris"): ("", "several_names"),
+        ("sales7@shop.example", "Jane Doe", "Max Muster"): ("", "several_names"),
+        ("info@shop.example", "Jane Doe"): ("", "shared_mailbox"),
+        ("jane@shop.example", "Jane"): ("", "no_full_name"),
+        ("both@shop.example", "Jane Doe and Max Muster"): ("", "no_full_name"),
+    }
+    for (email, *names), expected in said.items():
+        assert own_name(_box(email, *names)) == expected, (email, names)
+
+
+def test_a_name_at_two_companies_or_under_two_entries_is_only_listed():
+    from brain.resolve.own_entry import entries_by_name, own_entries
+
+    entries = entries_by_name([
+        ("jane doe", "e1"), ("eric chan", "e2"), ("max muster", "e3"), ("max muster", "e4"),
+        ("ann lee", "e5"), ("bo ray", "e6"), ("cy fox", "e7"),
+    ])
+    found = own_entries(
+        [
+            _box("jane.doe@shop.example", "Jane Doe"),
+            _box("sunny77@gmail.com", "Jane Doe"),
+            _box("ericchan@one.example", "Eric Chan"),
+            _box("echan@two.com.cn", "Eric Chan"),
+            _box("max.muster@shop.example", "Max Muster"),
+            _box("no.body@shop.example", "No Body"),
+            _box("alee@popcre.com", "Ann Lee", staff="Ann Lee"),
+            _box("alee@edgeho.me", "Ann Lee", staff="Ann Lee"),
+            _box("ann@elsewhere.example", "Ann Lee"),
+            _box("bo.ray@popcre.com", "Bo Ray", staff="Bo Ray"),
+            _box("bray@popcre.com", "Bo Ray", staff="Bo Ray"),
+            _box("cy.fox@popcre.com", "Cy Fox", staff="Cy Fox"),
+            _box("cfox@popcre.com", "Cy Fox"),
+        ],
+        entries,
+    )
+    assert {key[6:]: value for key, value in found.items()} == {
+        "jane.doe@shop.example": ("e1", "name_fits_address"),
+        "sunny77@gmail.com": ("e1", "one_name"),
+        "ericchan@one.example": (None, "same_name_elsewhere"),
+        "echan@two.com.cn": (None, "same_name_elsewhere"),
+        "max.muster@shop.example": (None, "several_entries"),
+        "no.body@shop.example": (None, "no_entry"),
+        "alee@popcre.com": ("e5", "directory"),
+        "alee@edgeho.me": ("e5", "directory"),
+        "ann@elsewhere.example": (None, "same_name_elsewhere"),
+        "bo.ray@popcre.com": (None, "same_name_elsewhere"),
+        "bray@popcre.com": (None, "same_name_elsewhere"),
+        "cy.fox@popcre.com": ("e7", "directory"),
+        "cfox@popcre.com": ("e7", "name_fits_address"),
+    }
+
+
+def test_a_sync_connects_an_address_and_takes_it_back_when_the_name_is_shared(db):
+    db.execute("DELETE FROM cmap.intake_item")
+    db.execute("DELETE FROM cmap.party WHERE identity_key LIKE '%@r1own.example'")
+    entity_id = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) VALUES ('Person', 'Jane Ownbox') "
+        "RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+        "VALUES (%s, 'Person', 'jane ownbox', 'en', 'resolve')",
+        (entity_id,),
+    )
+
+    def mail(ref, sender, name):
+        raw = {"from": _addr(sender, name), "toRecipients": []}
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, raw) "
+            "VALUES ('email', %s, %s, now(), 'words', %s::jsonb)",
+            (ref, ref, json.dumps(raw)),
+        )
+        db.commit()
+
+    def entry():
+        parties._SCANNED.clear()
+        _sync(db)
+        return db.execute(
+            "SELECT person_entity_id, profile->>'entry_reason' FROM cmap.party "
+            "WHERE identity_key = 'email:sales7@r1own.example'"
+        ).fetchone()
+
+    mail("r1own-1", "sales7@r1own.example", "Jane Ownbox")
+    assert entry() == (entity_id, "one_name")
+    mail("r1own-2", "sales7@r1own.example", "Max Otherman")
+    assert entry() == (None, "several_names")
