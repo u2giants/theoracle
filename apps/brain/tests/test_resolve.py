@@ -1731,6 +1731,31 @@ def test_the_model_sees_how_often_each_name_is_used(
     assert '{"artwork log": 2, "artwork log for foil": 1, "log": 1}' in prompt
 
 
+def test_repeated_quotes_count_for_names_but_appear_only_once(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "artwork log", "repeated-quotes")
+    entity = _admin_entity(db, "System", "artwork log", _unit("artwork log"))
+    mentions = [("artwork log", "Use the artwork log.")] * 50 + [
+        ("foil log", "Open the foil log."),
+        ("foil log", "Check the foil log."),
+    ]
+    for name, quote in mentions:
+        mention = _mention(db, source, "System", name, None, quote)
+        db.execute("UPDATE cmap.mention SET entity_id = %s WHERE id = %s", (entity, mention))
+    db.execute("UPDATE cmap.entity SET mention_count = 52, described_at_count = 0")
+    db.commit()
+
+    run_resolve()
+
+    (prompt,) = fake.describe_prompts
+    assert '{"artwork log": 50, "foil log": 2}' in prompt
+    for _, quote in set(mentions):
+        assert prompt.count(quote) == 1
+
+
 def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
     db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
