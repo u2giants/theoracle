@@ -43,6 +43,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
+from brain.constitution import say_in_pop_words
 from brain.contradiction_pairs import (
     CONFLICT_REL_TYPES,
     STATEMENT_ENTITY_TYPES,
@@ -655,6 +656,7 @@ def _write_gap(
     Store the function and suggested contributor, leaving priority and target
     unset until the report rebuild vets the question. Return True on insert.
     """
+    summary = say_in_pop_words(summary)
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext('open_question'), hashtext(%s))",
         (question.strip().lower(),),

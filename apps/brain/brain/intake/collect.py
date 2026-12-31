@@ -46,6 +46,7 @@ from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
 from brain.db import INTAKE_BACKFILL_LANE, INTAKE_LANE, MAIN_LANE, get_pool, insert_job
+from brain.intake import clickup_docs_daily
 from brain.intake.retract import (
     has_mail_occurrence,
     lock_intake_source_changes,
@@ -2212,6 +2213,9 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
             run_clickup_workspace(get_settings(), limit=payload.get("limit")),
         )
         return
+    if payload.get("mode") == "clickup_docs":
+        logger.info("intake_collect: %s", clickup_docs_daily.run(get_settings()))
+        return
     if payload.get("mode") == "clickup_content":
         kw: dict[str, Any] = {}
         for k in (
@@ -2293,6 +2297,7 @@ def maybe_queue_intake_collect(settings: Settings | None = None) -> bool:
                 (Json({"mode": "delta"}), INTAKE_LANE, interval),
             ).fetchone()
             queued = queued or row is not None
+        queued = clickup_docs_daily.queue_when_due(conn) or queued
         for (emp,) in conn.execute(
             "SELECT r.employee_id::text FROM cmap.intake_roster r "
             "WHERE r.active AND r.backfill_done_at IS NULL "

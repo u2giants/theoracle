@@ -536,7 +536,7 @@ def get_company_constitution_and_glossary(args: dict[str, Any]) -> dict[str, Any
         cv = int(row[0]) if row else None
         terms = conn.execute(
             "SELECT t.term, t.definition, t.aliases, t.status, t.version, f.name, "
-            "t.evidence_source_ids::text[] FROM cmap.business_term t "
+            "t.evidence_source_ids::text[], t.avoid FROM cmap.business_term t "
             "LEFT JOIN cmap.function f ON f.id = t.owning_function_id "
             "WHERE t.status = 'canonical' ORDER BY t.normalized_term LIMIT %s",
             (limit,),
@@ -554,6 +554,7 @@ def get_company_constitution_and_glossary(args: dict[str, Any]) -> dict[str, Any
                 "term": t[0],
                 "definition": untrusted(t[1]),
                 "aliases": list(t[2] or [])[:10],
+                "do_not_use": t[7],
                 "status": t[3],
                 "version": t[4],
                 "owning_function": t[5],

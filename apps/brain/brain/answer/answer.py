@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import hashlib
 import json
 import logging
@@ -77,7 +78,7 @@ from brain.answer.numbers import (
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
-from brain.constitution import framing_block, framing_used
+from brain.constitution import framing_block, framing_used, say_in_pop_words
 from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
     _RENAME_ALIAS_SOURCE,
@@ -1567,6 +1568,89 @@ def _check_and_rewrite(
     return verdicts, adopted, tokens, failed, rechecks
 
 
+def _shown_calculations(
+    slices: list[tuple[str, str]],
+    calc_ok: set[int],
+    calc_failed: set[int],
+    verified_at: str,
+) -> tuple[dict[str, dict[str, Any]], dict[int, str], list[str], set[int]]:
+    """The references to show, the sentences worked out again, and their ids.
+
+    The last value holds the places that would only say one of them a second time.
+
+    A source hidden while the answer is checked takes its calculation with it. That
+    calculation is worked out again from what the reader may still see (#1921); the
+    new sentence passes the same check and reference build, or stays out. Indexes
+    move between ``calc_ok`` and ``calc_failed``.
+    """
+
+    def build(ids: list[str]) -> dict[str, dict[str, Any]]:
+        if not ids:
+            return {}
+        visible = calc.visible_source_ids(_EMPLOYEE_ID.get())
+        shown = _build_calculation_references(ids, verified_at, visible)
+        return {item["id"]: item for item in shown}
+
+    # A calculation whose sources cannot be shown takes its sentence with it.
+    calc_ids = {index: calc.CALC_MARKER.findall(slices[index][0]) for index in sorted(calc_ok)}
+    references = build([cid for ids in calc_ids.values() for cid in ids])
+    unshown = {index for index, ids in calc_ids.items() if not references.keys() >= set(ids)}
+    calc_ok -= unshown
+    calc_failed |= unshown
+    reworked: dict[int, str] = {}
+    ids_again: list[str] = []
+    done: set[str] = set()  # the lost calculations already said again
+    said_again: set[int] = set()
+    for index in sorted(calc_failed):
+        named = calc.CALC_MARKER.findall(slices[index][0])
+        if len(named) == 1 and named[0] in done:
+            said_again.add(index)
+            continue
+        try:
+            again = _reworked_sentence(slices[index][0])
+            if again is None:
+                continue
+            sentence, calc_id = again
+            shown = build([calc_id])
+        except Exception as exc:  # noqa: BLE001 - the sentence stays out, as before
+            logger.warning("a calculation could not be worked out again: %s", type(exc).__name__)
+            break  # a slow database must not be waited for once per calculation
+        if calc_id in shown:
+            references |= shown
+            reworked[index] = calc.CALC_MARKER.sub(calc.CALC_TAG, sentence)
+            ids_again.append(calc_id)
+            done.add(named[0])
+    calc_failed.difference_update(reworked.keys() | said_again)
+    calc_ok.update(reworked)
+    if reworked:
+        logger.info("calculations worked out again: %d", len(reworked))
+    return references, reworked, ids_again, said_again
+
+
+def _reworked_sentence(sentence: str) -> tuple[str, str] | None:
+    """The sentence and id of a calculation that lost a source, worked out again.
+
+    ``None`` when it stated no single calculation, lost no source, or cannot be
+    worked out from what the reader may see.
+    """
+    ids = calc.CALC_MARKER.findall(sentence)
+    old = calc.registered().get(ids[0]) if len(ids) == 1 else None
+    if old is None or old.rework is None:
+        return None
+    visible = calc.visible_source_ids(_EMPLOYEE_ID.get())
+    if visible(old.source_ids()) == old.source_ids():
+        return None  # it failed for another reason
+    new = old.rework()
+    if new is None:
+        return None
+    marker = calc.register(new)
+    lead = re.match(r"(?:[-*+] |[0-9]+[.)] )?", sentence)
+    again = f"{lead[0] if lead else ''}{calc.claim(new)} {marker}."
+    if calc.check_computed_claim(again, new, visible) is not None:
+        return None
+    return again, new.id
+
+
 def _verify_support_inner(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
@@ -1659,24 +1743,10 @@ def _verify_support_inner(
             quotes_of[index] = [str(citations[n - 1]["quote"]) for n in found]
     out: dict[int, str] = {}  # what is shown of each sentence, by its place
     lost = uncited = 0
-    kept_calc_ids: list[str] = []
-    # A calculation whose sources cannot be shown takes its sentence with it.
-    calc_ids = {index: calc.CALC_MARKER.findall(slices[index][0]) for index in sorted(calc_ok)}
-    references = (
-        {
-            item["id"]: item
-            for item in _build_calculation_references(
-                [cid for ids in calc_ids.values() for cid in ids],
-                verified_at,
-                calc.visible_source_ids(_EMPLOYEE_ID.get()),
-            )
-        }
-        if calc_ids
-        else {}
+    references, reworked, kept_calc_ids, said_again = _shown_calculations(
+        slices, calc_ok, calc_failed, verified_at
     )
-    unshown = {index for index, ids in calc_ids.items() if not references.keys() >= set(ids)}
-    calc_ok -= unshown
-    calc_failed |= unshown
+    adopted = {index: text for index, text in adopted.items() if index not in reworked}
     unknowns = list(result.get("unknowns") or [])
     if calc_failed:
         unknowns = ["Could not verify a calculation."]
@@ -1693,6 +1763,9 @@ def _verify_support_inner(
         quotes_of,
         set(adopted),
     )
+    # A sentence worked out again takes its place, and is no one's repeat.
+    adopted.update(reworked)
+    repeats |= said_again
     before_cut = False  # the sentence before this one, in its paragraph, was left out
     for index, (sentence, separator) in enumerate(slices):
         if re.fullmatch(r"[\s.,;:!?]+", sentence):
@@ -1831,6 +1904,14 @@ def _build_calculation_references(
     for item in calculations:
         item_sources = item.source_ids()
         if item_sources and not (item_sources <= visible_ids and item_sources <= titles.keys()):
+            # The sentence goes without a failed check to show why. Numbers only.
+            logger.warning(
+                "calculation left out: kind=%s sources=%d not_visible=%d no_title=%d",
+                item.kind,
+                len(item_sources),
+                len(item_sources - visible_ids),
+                len((item_sources & visible_ids) - titles.keys()),
+            )
             continue
         permitted = sorted(
             (
@@ -2845,6 +2926,106 @@ _ROLLUP_QUESTION = re.compile(
 )
 
 
+_FIRST_ACTION = ("first_action", "")
+
+
+def _ranked_actions(found: dict[tuple[str, str], calc.Calculation]) -> list[calc.Action]:
+    """The candidate first actions, from the counts alone."""
+    return calc.rollup_actions(
+        {
+            "cells": [
+                {"function": name, "exceptions": item.result}
+                for (kind, name), item in found.items()
+                if kind == "count"
+            ],
+            "undated_exceptions": int(("undated", "") in found),
+        }
+    )
+
+
+def _rollup_calculations(
+    rows: list[tuple[Any, ...]], period: str
+) -> dict[tuple[str, str], calc.Calculation]:
+    """The roll-up's counts, largest first, then the undated one and the first action."""
+    from brain.api.decisions import ROLLUP_KINDS  # noqa: PLC0415
+
+    by_function: dict[str, list[calc.Input]] = {}
+    undated: list[calc.Input] = []
+    for record_id, source_id, name, kind, missing_date in rows:
+        if missing_date:
+            undated.append(calc.Input(record_id, 1.0, (source_id,)))
+            continue
+        by_function.setdefault(str(name), []).append(
+            calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
+        )
+    counts = {
+        name: calc.Calculation(
+            "count",
+            "records",
+            f"recorded in {name} {period} among {len(inputs):,} decisions",
+            inputs,
+            numerator_ids=tuple(item.record_id for item in inputs if item.value),
+            label=_ROLLUP_COUNT,
+        )
+        for name, inputs in by_function.items()
+    }
+    found = {
+        ("count", name): counts[name]
+        for name in sorted(counts, key=lambda name: (-(counts[name].result or 0), name))
+    }
+    if undated:
+        found["undated", ""] = calc.Calculation(
+            "count", "records", "with no decision date", undated, label=_ROLLUP_COUNT
+        )
+    actions = _ranked_actions(found)
+    if not actions:
+        return found
+    first = calc.Calculation(
+        "first_action",
+        "actions",
+        f"exception roll-up {period}",
+        [item for c in counts.values() for item in c.inputs] + list(undated),
+        label=(
+            "Recommended first next check, not confirmed"
+            if actions[0].next_check
+            else "Recommended first action by evidenced count, not confirmed"
+        ),
+        action_groups=tuple(
+            (name, tuple(item.record_id for item in c.inputs if item.value))
+            for name, c in sorted(counts.items())
+        ),
+        undated_ids=tuple(item.record_id for item in undated),
+    )
+    if first.expected_action:
+        found[_FIRST_ACTION] = first
+    return found
+
+
+def _read_again_with(
+    read: Callable[[], list[tuple[Any, ...]]], period: str
+) -> Callable[[], dict[tuple[str, str], calc.Calculation]]:
+    """A roll-up reader whose calculations can check and rework themselves."""
+
+    def wired(rows: list[tuple[Any, ...]]) -> dict[tuple[str, str], calc.Calculation]:
+        found = _rollup_calculations(rows, period)
+        # One new reading serves every calculation that lost a source.
+        reread = functools.cache(lambda: wired(read()))
+        for key, item in found.items():
+            item.rework = lambda key=key: reread().get(key)
+        first = found.get(_FIRST_ACTION)
+        if first is not None:
+            expected = first.expected_action
+
+            def current() -> bool:
+                now = _rollup_calculations(read(), period).get(_FIRST_ACTION)
+                return now is not None and now.expected_action == expected
+
+            first.inputs_current = current
+        return found
+
+    return wired
+
+
 def _exception_rollup_lines(
     question: str, function_ids: list[str] | None = None
 ) -> list[str]:
@@ -2919,43 +3100,14 @@ def _exception_rollup_lines(
         rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
         rows = conn.execute(rollup_sql, rollup_params).fetchall()
 
-    def _current_first_action() -> str | None:
+    def read_again() -> list[tuple[Any, ...]]:
         with get_pool().connection() as check_conn, check_conn.transaction():
             check_conn.execute("SET LOCAL statement_timeout = '5s'")
             check_conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
-            latest = check_conn.execute(rollup_sql, rollup_params).fetchall()
-        cur_by_fn: dict[str, list[calc.Input]] = {}
-        cur_undated: list[calc.Input] = []
-        for record_id, source_id, name, kind, missing_date in latest:
-            if missing_date:
-                cur_undated.append(calc.Input(record_id, 1.0, (source_id,)))
-                continue
-            cur_by_fn.setdefault(str(name), []).append(
-                calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
-            )
-        cur_inputs = calc.dedupe_inputs(
-            [item for group in cur_by_fn.values() for item in group] + cur_undated
-        )
-        cur_groups = tuple(
-            (name, tuple(item.record_id for item in group if item.value))
-            for name, group in sorted(cur_by_fn.items())
-        )
-        cur_action, _cur_impact, _cur_denom = calc._compute_first_action(
-            cur_inputs,
-            cur_groups,
-            tuple(item.record_id for item in cur_undated),
-        )
-        return cur_action
-    by_function: dict[str, list[calc.Input]] = {}
-    undated: list[calc.Input] = []
-    for record_id, source_id, name, kind, missing_date in rows:
-        if missing_date:
-            undated.append(calc.Input(record_id, 1.0, (source_id,)))
-            continue
-        by_function.setdefault(str(name), []).append(
-            calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
-        )
-    if not by_function and not undated:
+            return check_conn.execute(rollup_sql, rollup_params).fetchall()
+
+    found = _read_again_with(read_again, period)(rows)
+    if not found:
         return []
     lines = [
         f"Exception roll-up, {period}, records this reader may see. These are counts of "
@@ -2963,80 +3115,14 @@ def _exception_rollup_lines(
         "each count as 'about N' and say once that it is not confirmed. Counts show "
         "concentration, not cause:"
     ]
-    counts = {
-        name: calc.Calculation(
-            "count",
-            "records",
-            f"recorded in {name} {period} among {len(inputs):,} decisions",
-            inputs,
-            numerator_ids=tuple(item.record_id for item in inputs if item.value),
-            label=_ROLLUP_COUNT,
-        )
-        for name, inputs in by_function.items()
-    }
-    ordered = [
-        counts[name]
-        for name in sorted(counts, key=lambda name: (-(counts[name].result or 0), name))
-    ]
-    if undated:
-        ordered.append(
-            calc.Calculation(
-                "count",
-                "records",
-                "with no decision date",
-                undated,
-                label=_ROLLUP_COUNT,
-            )
-        )
-    for count in ordered:
-        marker = calc.register(count)
-        lines.append(
-            f"VERIFIED CALCULATION {marker}: {_ROLLUP_COUNT} "
-            f"{int(count.result or 0):,} {count.population} {marker}."
-        )
-    actions = calc.rollup_actions(
-        {
-            "cells": [
-                {"function": name, "exceptions": count.result}
-                for name, count in counts.items()
-            ],
-            "undated_exceptions": len(undated),
-        }
-    )
+    for item in found.values():
+        marker = calc.register(item)
+        lines.append(f"VERIFIED CALCULATION {marker}: {calc.claim(item)} {marker}.")
+    actions = _ranked_actions(found)
     if actions:
-        all_inputs = [item for c in counts.values() for item in c.inputs] + list(undated)
-        action_groups = tuple(
-            (name, tuple(item.record_id for item in c.inputs if item.value))
-            for name, c in sorted(counts.items())
-        )
-        undated_ids = tuple(item.record_id for item in undated)
-        first_label = (
-            "Recommended first next check, not confirmed"
-            if actions[0].next_check
-            else "Recommended first action by evidenced count, not confirmed"
-        )
-        first_calc = calc.Calculation(
-            "first_action",
-            "actions",
-            f"exception roll-up {period}",
-            all_inputs,
-            label=first_label,
-            action_groups=action_groups,
-            undated_ids=undated_ids,
-        )
-        expected = first_calc.expected_action
-        first_calc.inputs_current = lambda: _current_first_action() == expected
-        if first_calc.expected_action:
-            first_marker = calc.register(first_calc)
-            lines.append(
-                f"VERIFIED CALCULATION {first_marker}: {first_label}: "
-                f"{first_calc.expected_action} {first_marker}."
-            )
         lines.append(
             "Ranked candidate first actions by evidenced count: "
-            + "; ".join(
-                f"{i}. {a.id}" for i, a in enumerate(actions, 1)
-            )
+            + "; ".join(f"{i}. {a.id}" for i, a in enumerate(actions, 1))
         )
     return lines
 
@@ -6766,6 +6852,11 @@ def _answer_question_inner(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
         result = _say_search_cut(_state_offered_numbers(text, turns, result, cfg, counters))
+        # Last, so the checks above compared the words the model wrote (shared-db#8064).
+        if "answer_md" in result:
+            result["answer_md"] = say_in_pop_words(result["answer_md"])
+        if "unknowns" in result:
+            result["unknowns"] = [say_in_pop_words(item) for item in result["unknowns"]]
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)

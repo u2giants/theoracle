@@ -344,8 +344,12 @@ def test_one_run_moves_no_more_than_its_limit(db: Any) -> None:
 def test_copying_a_quote_looks_its_mention_up_by_key(db: Any) -> None:
     """#520: it read all mentions each time, so one run would have taken ten hours."""
     db.execute("SET LOCAL enable_seqscan = off")
-    # In an almost empty table reading this whole small index can look cheaper; rolled back.
-    db.execute("DROP INDEX IF EXISTS cmap.mention_resolved_chunk_entity_idx")
+    # In an almost empty table reading a whole small index can look cheaper; rolled back.
+    for (index,) in db.execute(
+        "SELECT indexrelid::regclass::text FROM pg_index "
+        "WHERE indrelid = 'cmap.mention'::regclass AND NOT indisunique"
+    ).fetchall():
+        db.execute(f"DROP INDEX {index}")
     plan = "\n".join(
         row[0]
         for row in db.execute(
