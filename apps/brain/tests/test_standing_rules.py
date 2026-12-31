@@ -518,6 +518,22 @@ def test_a_rule_replaces_its_copies_up_to_the_limit_and_gives_them_back(models, 
     assert db.execute(RECORD).fetchall() == before
 
 
+def test_admin_must_restore_a_replaced_copy_before_editing(models, db, client, admin_headers) -> None:
+    _rule(db)
+    _clean(db, replace=1)
+    [record_id] = _replaced(db)
+    path = f"/decisions/{record_id}"
+    for state in ("active", "reverted"):
+        response = client.patch(path, headers=admin_headers, json={"lifecycle_state": state})
+        assert response.status_code == 409
+    assert _replaced(db) == {record_id}
+
+    _clean(db, restore=True)
+    assert not _replaced(db)
+    response = client.patch(path, headers=admin_headers, json={"lifecycle_state": "reverted"})
+    assert response.status_code == 200
+
+
 def test_only_an_untouched_copy_of_a_visible_rule_is_replaced(models, db) -> None:
     _, sources = _rule(db, (1, 2))
     plain = {r for (r,) in db.execute("SELECT id::text FROM cmap.decision_record WHERE kind = 'decision'").fetchall()}
