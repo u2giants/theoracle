@@ -440,6 +440,7 @@ def remove_occurrence(
     junked = reason == "folder_removal" and evidence.get("folder") == "junk_or_deleted"
     shared: frozenset[str] = frozenset()
     held_versions: frozenset[str] = frozenset()
+    versions: list[tuple[str, bool]] = []
     if not live:
         versions = _thread_versions(conn, item_id)
         if junked:
@@ -461,6 +462,10 @@ def remove_occurrence(
         return "copy_removed"
     final_reason = "mandatory_erasure" if reason == "mandatory_erasure" else "last_copy"
     _withdraw(conn, item_id, final_reason, f"{tenant_id}:{mailbox}", evidence)
+    if junked and versions:
+        from brain.intake.private_reports import queue_check  # noqa: PLC0415
+
+        queue_check(conn, [sid for sid, _ in versions])
     return "last_copy_retracted"
 
 
