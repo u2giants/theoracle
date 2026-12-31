@@ -44,6 +44,13 @@ _CHANGES = re.compile(
 )
 _CONVERSATION = "coalesce(s.external_ref, s.id::text)"
 _COPY = "d.kind = 'decision' AND d.lifecycle_state = 'active' AND d.retracted_at IS NULL"
+# An old copy that its rule stands for now (``replace_copies``). Lists leave it out.
+REPLACED_SQL = (
+    "(d.kind = 'decision' AND d.lifecycle_state = 'superseded' AND d.standing_rule_id IS NOT NULL)"
+)
+_ANY_COPY = f"({_COPY} OR {REPLACED_SQL} AND d.retracted_at IS NULL)"
+_FIRST = "00000000-0000-0000-0000-000000000000"
+CLEAN_PAGE = 200
 
 
 def load(conn: Any) -> dict[str, str]:
@@ -299,7 +306,8 @@ def _move_repeats(conn: Any) -> set[str]:
     texts = load(conn)
     lost = set()
     for held_by, quote in conn.execute(
-        "SELECT DISTINCT rule_id::text, quote FROM cmap.decision_repeat"
+        "SELECT rule_id::text, quote FROM cmap.decision_repeat UNION "
+        f"SELECT d.standing_rule_id::text, d.quote FROM cmap.decision_record d WHERE {REPLACED_SQL}"
     ).fetchall():
         owner = _rule_of_words(_folded(quote), texts)
         if owner is None or owner == held_by:
@@ -313,6 +321,11 @@ def _move_repeats(conn: Any) -> set[str]:
         )
         conn.execute(
             "DELETE FROM cmap.decision_repeat WHERE rule_id = %s AND quote = %s", (held_by, quote)
+        )
+        conn.execute(
+            f"UPDATE cmap.decision_record d SET standing_rule_id = %s WHERE {REPLACED_SQL} "
+            "AND d.standing_rule_id = %s AND d.quote = %s",
+            (owner, held_by, quote),
         )
         lost.add(held_by)
     return lost
@@ -357,17 +370,17 @@ def _note_old_copies(conn: Any, rule_id: str) -> None:
     quotes = [
         quote
         for (quote,) in conn.execute(
-            f"SELECT DISTINCT d.quote FROM cmap.decision_record d WHERE {_COPY}"
+            f"SELECT DISTINCT d.quote FROM cmap.decision_record d WHERE {_ANY_COPY}"
         ).fetchall()
         if _rule_of_words(_folded(quote), texts) == rule_id
     ]
-    after = "00000000-0000-0000-0000-000000000000"
+    after = _FIRST
     while True:
         rows = conn.execute(
             "SELECT d.id::text, d.quote, d.chunk_id::text, d.source_id::text, d.decided_at, "
             "d.decided_at_precision, c.text FROM cmap.decision_record d "
             "JOIN cmap.chunk c ON c.id = d.chunk_id "
-            f"WHERE d.quote = ANY(%s) AND {_COPY} AND d.id > %s::uuid ORDER BY d.id LIMIT %s",
+            f"WHERE d.quote = ANY(%s) AND {_ANY_COPY} AND d.id > %s::uuid ORDER BY d.id LIMIT %s",
             (quotes, after, PAGE),
         ).fetchall()
         for _, quote, chunk_id, source_id, at, precision, text in rows:
@@ -376,3 +389,89 @@ def _note_old_copies(conn: Any, rule_id: str) -> None:
         if len(rows) < PAGE:
             return
         after = rows[-1][0]
+
+
+# ------------------------------------------------------------ the old copies
+
+
+def replace_copies(conn: Any, limit: int) -> int:
+    """Let the rules stand for up to ``limit`` old copies of their notices; how many it did.
+
+    Only a decision that the extractor wrote, that nobody changed or refers to, and
+    that ``rule_of`` still calls a copy of a rule people can see. The record keeps
+    every word, its passage and its source. It is marked superseded and loses its
+    search vector: a marked copy that stays in the vector index takes the place of
+    real hits (2026-12-31: all 60 test searches near a notice came up short).
+    Commits after every page. ``restore_copies`` takes all of it back.
+    """
+    done, after = 0, _FIRST
+    while done < limit:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.standing_rule'))")
+        texts = load(conn)
+        shown = {
+            rule_id
+            for (rule_id,) in conn.execute(
+                "SELECT standing_rule_id::text FROM cmap.decision_record "
+                "WHERE kind = 'rule' AND lifecycle_state = 'active' AND retracted_at IS NULL"
+            ).fetchall()
+        }
+        rows = conn.execute(
+            "SELECT d.id::text, d.quote, c.text, ARRAY(SELECT p.rule_id::text "
+            "FROM cmap.decision_repeat p WHERE p.chunk_id = d.chunk_id) "
+            "FROM cmap.decision_record d JOIN cmap.chunk c ON c.id = d.chunk_id "
+            f"WHERE {_COPY} AND d.standing_rule_id IS NULL AND d.superseded_by IS NULL "
+            "AND d.prompt_hash <> '' AND d.id > %s::uuid AND d.id NOT IN "
+            "(SELECT superseded_by FROM cmap.decision_record WHERE superseded_by IS NOT NULL) "
+            "ORDER BY d.id LIMIT %s FOR UPDATE OF d",
+            (after, CLEAN_PAGE),
+        ).fetchall()
+        copies = [
+            (record_id, rule_id)
+            for record_id, quote, text, held in rows
+            if (rule_id := rule_of("decision", quote, text, texts)) in shown and rule_id in held
+        ][: limit - done]
+        if copies:
+            ids, rule_ids = map(list, zip(*copies, strict=True))
+            done += conn.execute(
+                "UPDATE cmap.decision_record d SET lifecycle_state = 'superseded', "
+                "standing_rule_id = v.rule_id, embedding = NULL "
+                "FROM unnest(%s::uuid[], %s::uuid[]) AS v(id, rule_id) WHERE d.id = v.id",
+                (ids, rule_ids),
+            ).rowcount
+        conn.commit()
+        if len(rows) < CLEAN_PAGE:
+            break
+        after = rows[-1][0]
+    logger.info("standing rules: %s old copies replaced", done)
+    return done
+
+
+def restore_copies(conn: Any, cfg: Settings, rule_id: str | None = None) -> int:
+    """Undo ``replace_copies``, for one rule or all: active again, with a search vector."""
+    from brain.extract.decisions import record_embed_text
+
+    done = 0
+    while True:
+        rows = conn.execute(
+            "SELECT d.id::text, d.retracted_at IS NULL, d.summary, d.condition_text, d.outcome_text "
+            f"FROM cmap.decision_record d WHERE {REPLACED_SQL} "
+            "AND (%s::uuid IS NULL OR d.standing_rule_id = %s::uuid) ORDER BY d.id LIMIT %s",
+            (rule_id, rule_id, CLEAN_PAGE),
+        ).fetchall()
+        conn.commit()  # no transaction stays open during the model call
+        if not rows:
+            logger.info("standing rules: %s old copies restored", done)
+            return done
+        live = [(row[0], record_embed_text(*row[2:])) for row in rows if row[1]]
+        vectors = embed_texts([text for _, text in live], cfg) if live else []
+        new = {
+            record_id: vector_literal(vector)
+            for (record_id, _), vector in zip(live, vectors, strict=True)
+        }
+        done += conn.execute(
+            "UPDATE cmap.decision_record d SET lifecycle_state = 'active', standing_rule_id = NULL, "
+            "embedding = CASE WHEN d.retracted_at IS NULL THEN v.vector::vector END "
+            f"FROM unnest(%s::uuid[], %s::text[]) AS v(id, vector) WHERE d.id = v.id AND {REPLACED_SQL}",
+            ([row[0] for row in rows], [new.get(row[0]) for row in rows]),
+        ).rowcount
+        conn.commit()

@@ -912,8 +912,12 @@ def _record_drops(
     )
 
 
+def record_embed_text(summary: str, condition: str | None, outcome: str | None) -> str:
+    return " ".join(p for p in (summary, condition, outcome) if p)
+
+
 def embed_text(c: Candidate) -> str:
-    return " ".join(p for p in (c.summary, c.condition, c.outcome) if p)
+    return record_embed_text(c.summary, c.condition, c.outcome)
 
 
 # ------------------------------------------------------------------ run
@@ -1094,11 +1098,21 @@ def handle_decisions(job: dict[str, Any]) -> None:
     ``{"standing_rule": {"records": [ids]}}`` makes the words of these records one
     rule; with ``"rule"`` they are added to that rule, with ``"decline": true`` they
     are no rule and are not proposed again.
+    ``{"standing_rule": {"replace": N}}`` lets the rules stand for up to N old copies;
+    ``{"standing_rule": {"restore": true}}`` undoes that, with ``"rule"`` for one rule.
     """
     payload = job.get("payload") or {}
+    chosen = payload.get("standing_rule") or {}
+    if chosen.get("replace") or chosen.get("restore"):
+        with get_pool().connection() as conn:
+            if chosen.get("restore"):
+                standing_rules.restore_copies(conn, get_settings(), chosen.get("rule"))
+            else:
+                standing_rules.replace_copies(conn, int(chosen["replace"]))
+        return
     with get_pool().connection() as conn:
         fill_names(conn)
-        if chosen := payload.get("standing_rule"):
+        if chosen:
             standing_rules.decide(
                 conn,
                 [str(r) for r in chosen.get("records") or []],
