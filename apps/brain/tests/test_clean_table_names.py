@@ -269,3 +269,73 @@ def test_a_saved_name_goes_with_its_passage(db: Any) -> None:
     db.execute("DELETE FROM cmap.chunk WHERE id = %s", (skipped[0],))
     db.commit()
     assert _saved(db) == [0, 0, 0, 0]
+
+
+def test_finding_id_and_both_correction_keys_keep_names(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_id, skipped, _ = _sales(db)
+    found = _name(db, "Person", "reported")
+    renamed = _name(db, "Person", "new name")
+    paired = _name(db, "Person", "counterpart")
+    _alias(db, "Person", "old name", renamed)
+    _mention(db, skipped[0], "Person", "reported", found)
+    _mention(db, skipped[0], "Person", "old name", renamed)
+    _mention(db, skipped[1], "Person", "new name", renamed)
+    _mention(db, skipped[1], "Person", "counterpart", paired)
+    db.execute(
+        "INSERT INTO cmap.community (level, title, findings, entity_ids, graph_version) "
+        "VALUES (0, 't', %s, '{}', 1)",
+        (Json([{"text": "x", "entity_ids": [found], "source_ids": []}]),),
+    )
+    db.execute(
+        "INSERT INTO cmap.correction (target_kind, target_key, action, payload) "
+        "VALUES ('entity', 'old name|Person', 'split', %s)",
+        (Json({"pair": "counterpart|Person"}),),
+    )
+    db.commit()
+    assert count(source_id)["names_that_keep_a_last_place"] == 3
+    monkeypatch.setattr(clean_table_names, "PART", 1)
+    act(source_id)
+    assert {"reported", "new name", "counterpart"} <= _names(db)
+    assert db.execute(
+        "SELECT 1 FROM cmap.entity_alias WHERE entity_id = %s AND normalized_name = 'old name'",
+        (renamed,),
+    ).fetchone()
+
+
+@pytest.mark.parametrize("candidate_first", [False, True])
+@pytest.mark.parametrize("reverse_undo", [False, True])
+def test_match_decision_waits_for_both_files(
+    db: Any, candidate_first: bool, reverse_undo: bool
+) -> None:
+    first, left, _ = _sales(db, "left")
+    second, right, _ = _sales(db, "right")
+    candidate = _name(db, "Person", "candidate")
+    _mention(db, left[0], "Person", "unmatched")
+    _mention(db, right[0], "Person", "candidate", candidate)
+    db.execute(
+        "INSERT INTO cmap.resolve_decision (mention_id, candidate_entity_id, decided_same) "
+        "SELECT id, %s, false FROM cmap.mention WHERE surface_name = 'unmatched'",
+        (candidate,),
+    )
+    db.commit()
+    before = _state(db)
+    if candidate_first:
+        first, second = second, first
+    act(first)
+    act(second)
+    if reverse_undo:
+        first, second = second, first
+    assert undo(first)["match_decisions"] == 0
+    assert _saved(db)[3] == 1
+    assert undo(second)["match_decisions"] == 1
+    assert _state(db) == before
+    assert _saved(db) == [0, 0, 0, 0]
+
+
+def test_protected_file_ids_accept_no_spelling_bypass(db: Any) -> None:
+    for source_id in clean_table_names.NEVER:
+        for spelling in (source_id.upper(), source_id.replace("-", "")):
+            with pytest.raises(Refused, match="never cleaned"):
+                act(spelling)

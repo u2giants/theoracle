@@ -27,9 +27,11 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
+from uuid import UUID
 
 from psycopg import sql
 
+from brain.corrections import entity_key
 from brain.db import get_pool, lock_entity_writes
 from brain.extract.normalize import normalize_name
 from brain.extract.old_table_names import (
@@ -126,6 +128,13 @@ _FINDING_NAMES_SQL = """
 SELECT DISTINCT lower(j #>> '{}') FROM cmap.community c
 CROSS JOIN LATERAL jsonb_path_query(c.findings, '$[*].entity_ids[*]') j
 """
+_CORRECTED_KEYS_SQL = """
+SELECT target_key FROM cmap.correction WHERE active AND target_kind = 'entity'
+UNION SELECT payload->>'pair' FROM cmap.correction
+WHERE active AND target_kind = 'entity' AND action IN ('merge', 'split', 'reject')
+  AND payload ? 'pair'
+"""
+_CORRECTED_ALIAS = f"t.normalized_name || '|' || t.entity_type IN ({_CORRECTED_KEYS_SQL})"
 _GLOSSARY_SQL = """
 SELECT lower(term) FROM cmap.business_term
 UNION SELECT lower(a) FROM cmap.business_term, unnest(aliases) a
@@ -160,9 +169,15 @@ def _stay(conn: Any, source_id: str, ids: list[str]) -> set[str]:
         return {row[0] for row in conn.execute(query, params).fetchall()}
 
     stay = first(_RESTS_ON_SQL, {"ids": ids})
-    in_use = first(_FINDING_NAMES_SQL) | first(_GLOSSARY_SQL)
-    corrected = first(
-        "SELECT target_key FROM cmap.correction WHERE active AND target_kind = 'entity'"
+    findings = first(_FINDING_NAMES_SQL)
+    in_use = findings | first(_GLOSSARY_SQL)
+    corrected = first(_CORRECTED_KEYS_SQL)
+    stay.update(
+        first(
+            "SELECT t.entity_id::text FROM cmap.entity_alias t "
+            f"WHERE t.entity_id = ANY(%s::uuid[]) AND {_CORRECTED_ALIAS}",
+            (ids,),
+        )
     )
     names = conn.execute(_NAMES_SQL, {"ids": ids, "source": source_id}).fetchall()
     # A character stored as a product or paper, but known as a licensed name elsewhere.
@@ -179,7 +194,8 @@ def _stay(conn: Any, source_id: str, ids: list[str]) -> set[str]:
             described_elsewhere
             or kind in LICENSED
             or name.lower() in in_use
-            or f"{normalize_name(name, kind)}|{kind}" in corrected
+            or entity_id in findings
+            or entity_key(name, kind) in corrected
             or any((other, normalize_name(name, other)) in licensed for other in LICENSED)
         ):
             stay.add(entity_id)
@@ -274,6 +290,15 @@ def _clean_part(conn: Any, source_id: str, wanted: list[str]) -> Counter[str]:
     dropped = drop_orphaned(conn, touched)
     if removed != len(ids) or dropped["entities"] != len(going):
         raise Refused("what was removed is not what was saved; this part was taken back")
+    # An earlier part may remove the last mention of a corrected alias before
+    # the entity itself reaches its last place. Keep that correction reachable.
+    _put_back(
+        conn,
+        "entity_alias",
+        "t.source_id = %(source)s AND t.entity_id = ANY(%(touched)s::uuid[]) "
+        f"AND {_CORRECTED_ALIAS} AND EXISTS (SELECT 1 FROM cmap.entity e WHERE e.id = t.entity_id)",
+        params,
+    )
     # The saved copy keeps only the aliases that are really gone.
     conn.execute(
         "DELETE FROM cmap.removed_entity_alias r USING cmap.entity_alias a "
@@ -331,6 +356,7 @@ def _in_parts(
 
 def _passages_to_clean(conn: Any, source_id: str) -> list[str]:
     """The passages to clean, or ``Refused``."""
+    source_id = str(UUID(source_id))
     if source_id in NEVER:
         raise Refused("this file is a record of item facts and is never cleaned")
     if conn.execute(
@@ -483,18 +509,19 @@ def undo(source_id: str) -> dict[str, Any]:
         conn.execute("SET LOCAL statement_timeout = '60s'")
         lock_entity_writes(conn, "5min")
         done["aliases"] = _put_back(conn, "entity_alias", of_the_file + "entity_id)", params)
-        done["match_decisions"] = _put_back(
-            conn,
-            "resolve_decision",
-            of_the_file
-            + "candidate_entity_id) AND EXISTS ("
-            + "SELECT 1 FROM cmap.mention m WHERE m.id = t.mention_id)",
-            params,
-        )
+        # Either endpoint can be the last one restored, in a different file
+        # from the one that saved the decision. Retire only ready pairs.
+        ready = """
+            EXISTS (SELECT 1 FROM cmap.entity e WHERE e.id = t.candidate_entity_id)
+            AND EXISTS (SELECT 1 FROM cmap.mention m WHERE m.id = t.mention_id)
+            AND (t.source_id = %(source)s OR EXISTS (
+                SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id
+                WHERE c.source_id = %(source)s
+                  AND (m.id = t.mention_id OR m.entity_id = t.candidate_entity_id)))
+        """
+        done["match_decisions"] = _put_back(conn, "resolve_decision", ready, params)
         conn.execute("DELETE FROM cmap.removed_entity_alias WHERE source_id = %(source)s", params)
-        conn.execute(
-            "DELETE FROM cmap.removed_resolve_decision WHERE source_id = %(source)s", params
-        )
+        conn.execute(f"DELETE FROM cmap.removed_resolve_decision t WHERE {ready}", params)
         conn.commit()
     return done
 
