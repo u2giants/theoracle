@@ -80,7 +80,7 @@ from brain.read.detect import (
 )
 from brain.read.fill_messages import store_messages
 from brain.read.image import read_image
-from brain.read.kept_marks import KEPT_MARKS_ERROR, keeps_old_passages
+from brain.read.kept_marks import keep, keeps_old_passages
 from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
 from brain.read.picture_secrets import PictureSecretError, screen_pictures
@@ -395,12 +395,14 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)
             _record_read_notes(source_id, notes)
-            with pool.connection() as conn:
-                kept = keeps_old_passages(conn, source_id, [c.text for c in chunks])
-            if kept:
-                set_read_state(source_id, "failed", KEPT_MARKS_ERROR)
+            if keeps_old_passages(source_id, [c.text for c in chunks]):
+                unfinished, bare = keep(source_id)
+                embed_and_store(bare, usage=usage)
                 record_job_usage(job.get("id"), usage)
-                source_chain_ended(source_id, failed=True)
+                if unfinished:
+                    enqueue_job("classify_extract", {"source_id": source_id})
+                else:
+                    source_chain_ended(source_id, failed=False)
                 return
             pairs = _store_chunks(source_id, chunks, turns)
             if is_checked_file:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -10,9 +11,12 @@ import pytest
 from conftest import TEST_TOKEN
 
 from brain.corrections import record_correction, relation_key
+from brain.extract.decisions import function_sources
 from brain.intake.passwords import PASSWORD_REMOVED
 from brain.read import pipeline
-from brain.read.kept_marks import KEPT_MARKS_ERROR, puts_back
+from brain.read.kept_marks import puts_back
+from brain.read.state import KEPT_MARKS_ERROR, finish_source
+from brain.versions import skip_if_replaced
 
 PW = "Garden2041x"
 LINE = "The login for the sample portal is {} so keep it safe"
@@ -27,6 +31,10 @@ MARKED, WHOLE = LINE.format(PASSWORD_REMOVED), LINE.format(PW)
         ([MARKED], ["The login for the sample portal", f"is {PW} so keep it safe"], True),
         ([f"the sample portal opens with {PASSWORD_REMOVED}"], [f"the sample portal opens with {PW}"], True),
         ([MARKED.replace("password removed", "withheld: private")], [WHOLE], True),
+        # A passage that begins with the mark, and the mark between two others.
+        ([f"{PASSWORD_REMOVED} opens the sample portal"], [f"Kim: {PW} opens the sample portal"], True),
+        ([f"{PASSWORD_REMOVED} opens the sample portal"], [f"Kim: {PASSWORD_REMOVED} opens the sample portal"], False),
+        ([f"user {PASSWORD_REMOVED} sample portal {PASSWORD_REMOVED} thanks"], [f"user kim sample portal {PASSWORD_REMOVED} thanks"], True),
         ([MARKED], [MARKED], False),
         ([MARKED], ["The portal closes on Friday"], False),
         ([WHOLE], [WHOLE], False),  # no mark: nothing was taken out
@@ -36,6 +44,19 @@ MARKED, WHOLE = LINE.format(PASSWORD_REMOVED), LINE.format(PW)
 )
 def test_a_mark_that_would_go_is_seen(old: list[str], new: list[str], back: bool) -> None:
     assert puts_back(old, new) is back
+
+
+def test_a_long_file_with_many_marks_is_compared_fast() -> None:
+    filler = "The box holds twelve frames and the label is on the left side. " * 320
+    old = [
+        f"{PASSWORD_REMOVED} opens portal {n} for us. {filler}" if n % 2 else f"Portal {n} opens with {PASSWORD_REMOVED} today. {filler}"
+        for n in range(50)
+    ]
+    assert sum(map(len, old)) > 1_000_000
+    began = time.perf_counter()
+    assert not puts_back(old, old)
+    assert puts_back(old, [*old[:49], old[49].replace(PASSWORD_REMOVED, PW)])
+    assert time.perf_counter() - began < 2  # two comparisons
 
 
 @pytest.fixture(autouse=True)
@@ -87,8 +108,10 @@ def test_a_reading_that_would_put_a_password_back_changes_nothing(
     db.execute("UPDATE cmap.chunk SET text = %s WHERE source_id = %s", (f"Kim: {MARKED}", source_id))
     db.commit()
     before = _passages(db, source_id)
-    assert _read(db, source_id) == (before, "failed", KEPT_MARKS_ERROR)
-    assert kept() == others + 1
+    # Its passages were never extracted, so that goes on, and the reason stays to the end.
+    assert _read(db, source_id) == (before, "extracting", KEPT_MARKS_ERROR)
+    assert _jobs(db, source_id) == 2
+    assert finish_source(source_id) == "read" and kept() == others + 1
 
     # A number put back on purpose comes as a new version of the conversation: that one is read.
     [(_, text)], state, _ = _read(db, _source(db, storage, WHOLE, key)[0])
@@ -98,6 +121,45 @@ def test_a_reading_that_would_put_a_password_back_changes_nothing(
     _change(storage, path, PW, PASSWORD_REMOVED)
     [(_, text)], state, _ = _read(db, source_id)
     assert text == f"Kim: {MARKED}" and state != "failed" and kept() == others
+
+
+def _jobs(db: Any, source_id: str) -> int:
+    return db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'classify_extract' AND payload->>'source_id' = %s",
+        (source_id,),
+    ).fetchone()[0]
+
+
+def test_a_stopped_version_still_counts(db: Any, storage: Any) -> None:
+    key = str(uuid4())
+    older, newest = (_source(db, storage, text, key)[0] for text in ("An older text", WHOLE))
+    _read(db, newest)
+    db.execute("UPDATE cmap.chunk SET text = %s WHERE source_id = %s", (f"Kim: {MARKED}", newest))
+    db.execute(
+        "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
+        "SELECT id, 'flat', 'x', 'x', '{}' FROM cmap.chunk WHERE source_id = %s", (newest,)
+    )
+    db.execute("DELETE FROM cmap.job WHERE payload->>'source_id' = %s", (newest,))
+    db.execute(
+        "INSERT INTO cmap.job (kind, state, payload) "
+        "VALUES ('relations', 'done', jsonb_build_object('source_id', %s::text))", (newest,)
+    )
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        "VALUES (%s, %s, 'intake_update', now())", (newest, older)
+    )
+    function = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('portals-test', 'Portals') RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.source_function (source_id, function_id, weight) VALUES (%s, %s, 1)",
+        (newest, function),
+    )
+    db.commit()
+    before = _passages(db, newest)
+    assert _read(db, newest) == (before, "read", KEPT_MARKS_ERROR) and _jobs(db, newest) == 0
+    assert skip_if_replaced(older)
+    assert newest in function_sources(db, function, 1000)
 
 
 def test_a_correction_by_staff_stops_no_reading(db: Any, storage: Any) -> None:
