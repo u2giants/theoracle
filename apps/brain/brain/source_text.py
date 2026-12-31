@@ -201,7 +201,7 @@ REGISTER: dict[str, Rule] = {
             ),
             "Item numbers, stages and counts.": (
                 "metric_value", "process_coverage", "process_event_object", "process_object",
-                "sample_delay", "stage_timing_finding", "function_coverage",
+                "sample_delay", "stage_timing_finding", "function_coverage", "question_list_key",
             ),
             "Settings, positions and states of jobs and collectors.": (
                 "ai_cost_daily", "clickup_webhook", "colab_lease", "community_clustering", "connector_state",
