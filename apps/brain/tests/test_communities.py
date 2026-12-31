@@ -1159,6 +1159,7 @@ def test_a_carried_over_title_is_put_in_pop_words(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
     """A rewritten report keeps its title, which may be older than the glossary."""
+    fake_embeddings(monkeypatch)
     entities = _seed_approval_map(db)
     run_project()
     fake = _fake(monkeypatch)
