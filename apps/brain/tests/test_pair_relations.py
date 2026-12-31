@@ -262,6 +262,7 @@ def test_only_uploaded_documents_with_both_seats_use_pairs(
         monkeypatch.setattr(rel, name, lambda *_a, **_k: None)
     monkeypatch.setattr(rel, "finish_source", lambda *_a, **_k: None)
     monkeypatch.setattr(rel, "reopen_failed_source", lambda *_a: None)
+    monkeypatch.setattr(rel, "skip_if_replaced", lambda _sid: False)
     rel.handle_relations({"payload": {"source_id": "s"}})
     wanted = pairs.prompt_hash() if expected == "pairs" else rel.relations_prompt_hash()
     assert used == [("hash", wanted), ("method", expected)]
@@ -305,6 +306,7 @@ def test_nothing_is_written_until_a_new_result_is_in_hand(
         monkeypatch.setattr(rel, name, lambda *_a, **_k: None)
     monkeypatch.setattr(rel, "finish_source", lambda *_a, **_k: None)
     monkeypatch.setattr(rel, "reopen_failed_source", lambda *_a: None)
+    monkeypatch.setattr(rel, "skip_if_replaced", lambda _sid: False)
 
     job = {"payload": {"source_id": "s"}}
     if models_up:
