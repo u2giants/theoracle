@@ -101,19 +101,41 @@ def superseded_source_ids(conn: Any) -> set[str]:
 REPLACED = "skipped:replaced"
 # A newer version of the same conversation (``s``) holds its text and is, or will be,
 # read. One that is closed, withdrawn, failed or kept off the Map does not count.
-# Equal text is stored once, so another conversation can still use a version that one
-# replaced: it stays as long as any conversation with messages uses it (#3209).
 REPLACED_SQL = (
     "(EXISTS (SELECT 1 FROM cmap.source_version sv JOIN cmap.source n ON n.id = sv.source_id "
     "WHERE sv.supersedes_source_id = s.id AND sv.origin = 'intake_update' "
     "AND sv.decided_at IS NOT NULL AND n.retracted_at IS NULL "
     "AND n.visibility_scope = 'workspace' AND (n.map_eligible OR NOT s.map_eligible) "
     "AND n.read_state <> 'failed' "
-    f"AND (n.read_state <> 'skipped' OR n.read_error = '{REPLACED}')) "
-    "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t JOIN cmap.intake_item i "
-    "ON i.origin = t.origin AND i.thread_key = t.thread_key "
-    "WHERE t.source_id = s.id AND i.retracted_at IS NULL AND i.drop_reason IS NULL))"
+    f"AND (n.read_state <> 'skipped' OR n.read_error = '{REPLACED}')))"
 )
+# Equal text is stored once, so another conversation can still use a version that one
+# replaced. It stays while any conversation with messages uses it (#3209), unless the
+# newer version is the same text without its private lines.
+_STILL_USED = (
+    "(NOT n.private_cut AND EXISTS (SELECT 1 FROM cmap.intake_thread t "
+    "JOIN cmap.intake_item i ON i.origin = t.origin AND i.thread_key = t.thread_key "
+    "WHERE t.source_id = v.supersedes_source_id "
+    "AND i.retracted_at IS NULL AND i.drop_reason IS NULL))"
+)
+
+
+def settle_replaced(conn: Any, older: list[str] | None = None) -> int:
+    """Bring ``decided_at`` of the conversations' version links up to date.
+
+    Every reader takes a version as replaced only by a link with ``decided_at``. A link
+    without it still tells which version came before, which withdrawals follow.
+    """
+    return conn.execute(
+        "UPDATE cmap.source_version sv SET decided_at = CASE WHEN x.used THEN NULL ELSE now() END "
+        f"FROM (SELECT v.source_id, v.supersedes_source_id, {_STILL_USED} AS used "
+        "FROM cmap.source_version v JOIN cmap.source n ON n.id = v.source_id "
+        "WHERE v.origin = 'intake_update' "
+        "AND (%(older)s::uuid[] IS NULL OR v.supersedes_source_id = ANY(%(older)s::uuid[]))) x "
+        "WHERE sv.source_id = x.source_id AND sv.supersedes_source_id = x.supersedes_source_id "
+        "AND x.used = (sv.decided_at IS NOT NULL)",
+        {"older": older},
+    ).rowcount
 
 
 def skip_if_replaced(source_id: str) -> bool:
