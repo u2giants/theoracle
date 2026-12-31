@@ -315,6 +315,7 @@ def test_offline_message_reader_timestamp() -> None:
 
 
 def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
+    monkeypatch.setattr(dec, "standing_notices", lambda _: frozenset())
     conn = Mock()
     monkeypatch.setattr(
         dec, "get_pool", lambda: Mock(connection=lambda: nullcontext(conn))
@@ -351,6 +352,7 @@ def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
 
 
 def test_billing_refusal_stops_the_source_at_once(monkeypatch) -> None:
+    monkeypatch.setattr(dec, "standing_notices", lambda _: frozenset())
     monkeypatch.setattr(dec, "get_pool", lambda: Mock(connection=lambda: nullcontext(Mock())))
     monkeypatch.setattr(
         dec, "_load_source",
