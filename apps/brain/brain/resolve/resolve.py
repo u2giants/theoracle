@@ -42,7 +42,7 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -79,6 +79,7 @@ from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.lang import detect_language
 from brain.llm import is_non_retryable_exception
 from brain.questions import pause_job_thread
+from brain.resolve.customer_number import another_customer, customer_numbers
 from brain.resolve.index import (
     EntityVectorCache,
     ResolveIndex,
@@ -1123,8 +1124,26 @@ def _entity_by_key(conn: psycopg.Connection, key: str) -> str | None:
     return None
 
 
+def _names_another_customer(
+    name_key: str, entity_keys: set[str], known: Callable[[str], bool]
+) -> bool:
+    """Whether a name and an entry carry different customer numbers."""
+    name, _, etype = name_key.rpartition("|")
+    return etype == "Customer" and another_customer(
+        name, (key.rpartition("|")[0] for key in entity_keys), known
+    )
+
+
 def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) -> Any:
-    """``blocked(entity_id)`` honours never-merge / split pairs (G1)."""
+    """``blocked(entity_id)`` honours never-merge / split pairs (G1) and customer numbers."""
+
+    def known(number: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM cmap.entity_alias "
+            "WHERE entity_type = 'Customer' AND normalized_name = %s",
+            (number,),
+        ).fetchone() is not None
+
     cache: dict[str, bool] = {}
 
     def blocked(entity_id: str) -> bool:
@@ -1135,7 +1154,9 @@ def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) 
             ).fetchone()
             canonical = entity_key(str(row[0]), str(row[1])) if row else None
             keys = entity_key_sets(conn, [entity_id]).get(entity_id, set())
-            cache[entity_id] = corrections.blocks_join(name_key, canonical, keys)
+            cache[entity_id] = corrections.blocks_join(
+                name_key, canonical, keys
+            ) or _names_another_customer(name_key, keys, known)
         return cache[entity_id]
 
     return blocked
@@ -1751,7 +1772,13 @@ def _blocker_for(
     corrections: Corrections, name_key: str, index: ResolveIndex
 ) -> Any:
     """Zero-DB blocking predicate backed by ``ResolveIndex``."""
-    if not corrections.has_blocking_pair(name_key):
+
+    def known(number: str) -> bool:
+        return index.by_alias("Customer", number) is not None
+
+    name, _, etype = name_key.rpartition("|")
+    numbered = etype == "Customer" and bool(customer_numbers([name], known))
+    if not numbered and not corrections.has_blocking_pair(name_key):
         return lambda _eid: False
     cache: dict[str, bool] = {}
 
@@ -1760,7 +1787,9 @@ def _blocker_for(
             meta = index.entity_meta.get(entity_id)
             canonical = entity_key(meta[1], meta[0]) if meta else None
             keys = index.entity_keys.get(entity_id, set())
-            cache[entity_id] = corrections.blocks_join(name_key, canonical, keys)
+            cache[entity_id] = corrections.blocks_join(
+                name_key, canonical, keys
+            ) or _names_another_customer(name_key, keys, known)
         return cache[entity_id]
 
     return blocked

@@ -2718,3 +2718,24 @@ def test_a_number_a_person_decided_about_is_linked(
     mention = _mention(db, source, "Artifact", "1513", _unit("n"))
     run_resolve()
     assert _entity_of(db, mention) == order
+
+
+def test_a_customer_number_keeps_a_name_from_the_entry_of_another(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """Even when the model takes Walmart.com for the Wal-Mart stores (#3071)."""
+    _fake(monkeypatch, same={"WAL060 WAL-MART": "WAL-MART STORES"})
+    fake_embeddings(monkeypatch)
+    stores = _admin_entity(db, "Customer", "WAL-MART STORES INC")
+    online = _admin_entity(db, "Customer", "WAL-MART.COM")
+    _alias(db, stores, "Customer", "wal010")
+    _alias(db, online, "Customer", "wal060")
+    name = "WAL060 WAL-MART"
+    mail = _mail(db, name, "customer-number")
+    mention = _mention(db, mail, "Customer", name, None)
+    blocked = resolve_mod._blocker(
+        db, resolve_mod.load_corrections(db), "wal060 walmart|Customer"
+    )
+    assert blocked(stores) and not blocked(online)
+    run_resolve()
+    assert _entity_of(db, mention) not in {"None", stores}
