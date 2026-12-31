@@ -118,6 +118,46 @@ def test_junk_and_deleted_folder_messages_are_skipped() -> None:
     assert stats.skipped == {"junk_or_deleted": 2}
 
 
+@pytest.mark.parametrize("recent", [True, False])
+@pytest.mark.parametrize(
+    ("subject", "folder", "folder_known", "skipped"),
+    [
+        ("Synchronization Log: ", "sync", True, True),
+        ("同步处理日志: ", "sync", True, True),
+        ("Modification Resolution", "sync", True, True),
+        # Email about a synchronization problem, or anything a person files there.
+        ("Synchronization Log: ", "inbox", True, False),
+        ("RE: Synchronization Log: ", "sync", True, False),
+        ("Synchronization problem with the item list", "inbox", True, False),
+        ("Order 1234", "sync", True, False),
+        # An unknown folder skips nothing.
+        ("Synchronization Log: ", "sync", False, False),
+    ],
+)
+def test_only_the_logs_outlook_writes_for_itself_are_skipped(
+    subject: str, folder: str, folder_known: bool, skipped: bool, recent: bool
+) -> None:
+    when = "2026-11-06T10:00:00Z" if recent else "2026-10-01T00:00:00Z"
+    message = mail("m", "conv", when, parentFolderId=folder, subject=subject)
+    root = f"/v1.0/users/{BOX_A}"
+    client = make_client({
+        f"{root}/messages": [{"value": [message]}],
+        "/v1.0/$batch": [{"responses": [{"id": "0", "status": 200, "body": message}]}],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+        f"{root}/mailFolders/syncissues": [{"id": "sync"} if folder_known else {}],
+    })
+    floor = datetime(2026, 9, 1, tzinfo=UTC)
+    stats = graph_mail.Stats()
+    threads, present = graph_mail.reconcile_mailbox(client, BOX_A, SINCE, stats, [], floor)
+    assert (len(threads), present) == (0 if skipped else 1, {"m"})
+    # A log stored before this rule is left alone, not reported as removed.
+    stats = graph_mail.Stats()
+    tracked = [("m", message["internetMessageId"], False, None, 1)]
+    _, present = graph_mail.reconcile_mailbox(client, BOX_A, SINCE, stats, tracked, floor)
+    assert (present, stats.removed) == ({"m"}, [])
+
+
 def test_threads_by_conversation_paging_drafts_and_both_mailboxes() -> None:
     shared = mail("s1", "conv-1", "2026-11-05T10:00:00Z")
     client = make_client(

@@ -30,6 +30,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from itertools import chain
 from typing import Any
 from urllib.parse import quote
@@ -205,12 +206,50 @@ def _excluded_folder_ids(
     return ids
 
 
+# The subjects of the logs Outlook writes for itself, in the languages staff use.
+_OUTLOOK_LOG = re.compile(
+    r"\s*(?:synchronization log|同步处理日志|modification resolution|ost integrity check)\s*[:：]?\s*",
+    re.I,
+)
+
+
+class _OutlookLogs:
+    """Tells the logs Outlook keeps in Sync Issues from email about the same thing (#2271).
+
+    Both the folder and the subject must fit. The folder is looked up only when a
+    subject fits; when it cannot be found, nothing is skipped.
+    """
+
+    def __init__(self, client: httpx.Client, mailbox: str) -> None:
+        self._client, self._mailbox = client, mailbox
+
+    @cached_property
+    def _folder(self) -> str | None:
+        try:
+            resp = self._client.get(
+                f"{GRAPH}/users/{self._mailbox}/mailFolders/syncissues",
+                params={"$select": "id"},
+            )
+            return str(resp.json()["id"]) if resp.status_code == 200 else None
+        except Exception:  # noqa: BLE001 - never block collection on folder lookup
+            return None
+
+    def holds(self, m: dict[str, Any]) -> bool:
+        folder = m.get("parentFolderId")
+        return (
+            bool(folder)
+            and _OUTLOOK_LOG.fullmatch(m.get("subject") or "") is not None
+            and folder == self._folder
+        )
+
+
 def mailbox_messages(
     client: httpx.Client, mailbox: str, since: datetime, stats: Stats,
     *, excluded_folders: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Non-draft, non-junk messages of one mailbox received inside the window."""
     kept: list[dict[str, Any]] = []
+    logs = _OutlookLogs(client, mailbox)
     params = {
         "$select": SELECT,
         "$filter": f"receivedDateTime ge {_since_param(since)}",
@@ -223,6 +262,9 @@ def mailbox_messages(
             break
         if m.get("isDraft"):
             stats.skip("draft")
+            continue
+        if logs.holds(m):
+            stats.skip("outlook_log")
             continue
         capture_body(m)
         kept.append(m)
@@ -481,7 +523,7 @@ def reconcile_mailbox(
     tracked_external = {ext for _, ext, *_ in tracked}
     url = f"{GRAPH}/users/{mailbox}/messages"
     inventory = graph_pages(
-        client, url, {"$select": "id,internetMessageId,parentFolderId,isDraft,receivedDateTime",
+        client, url, {"$select": "id,internetMessageId,parentFolderId,isDraft,receivedDateTime,subject",
          "$top": INVENTORY_PAGE},
         require_value=True,
     )
@@ -493,6 +535,7 @@ def reconcile_mailbox(
     recent = {str(m["id"]) for _, m in stats.copies}
     present: set[str] = set()
     pending: list[tuple[str, str, str]] = []
+    logs = _OutlookLogs(client, mailbox)
     missed: list[tuple[str, str, str, datetime]] = []
     for m in chain(() if first is None else (first,), inventory):
         pid = str(m["id"])
@@ -504,7 +547,7 @@ def reconcile_mailbox(
             continue
         present.add(pid)
         # By mailbox id first: the list shortens an internet id of over 255 characters.
-        if pid in recent or ext in withdrawn or tracked_ids.get(pid) is False:
+        if pid in recent or ext in withdrawn or tracked_ids.get(pid) is False or logs.holds(m):
             continue
         if ext not in tracked_external:
             when = m.get("receivedDateTime")
