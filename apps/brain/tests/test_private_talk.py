@@ -550,7 +550,7 @@ def test_the_stored_job_counts_and_changes_no_source(
 
     report = private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render, price)
     assert report["counts"]["reread_passages"] == 1 and report["reread_usd"] >= 0
-    assert report["stopped"] == "limit" and report["usd"] == 0.0011
+    assert report["stopped"] == "limit" and report["usd"] == 0.0013  # three answers
     assert report["kinds"] == {"health": 1} and len(report["cut_threads"]) == 1
     assert report["counts"]["cut_conversations"] == 1 and report["counts"]["left_out"] == 0
     assert len(saved) == 1
@@ -1268,7 +1268,7 @@ def test_ingest_releases_lock_before_rechecking_changed_turns(
     outcome, _ = ingest.ingest_thread(None, "teams_chat", "k1", "t", T0)
     assert outcome == "created"
     assert pool.rollbacks == 1
-    assert len(seen) == 3  # both versions, then the whole conversation
+    assert len(seen) == 5  # both versions, then three times the whole conversation
     assert all(op == 0 and not held for op, held, _ in seen)
     assert "Monday" in seen[1][2]
     assert uploaded and PRIVATE.encode() not in uploaded[-1] and b"Monday" in uploaded[-1]
