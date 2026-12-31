@@ -999,8 +999,27 @@ def test_entity_lookup_uses_indexes(db: Any) -> None:
 
     # Start-up skips CONCURRENTLY index files; apply them here as production has.
     db.rollback()
+    run_sql(SQL_DIR / "073_mention_resolved_chunk_entity_index.sql")
     run_sql(SQL_DIR / "093_mention_entity_chunk_index.sql")
     run_sql(SQL_DIR / "167_retire_redundant_indexes.sql")
+
+    # Both mention indexes exist, as in production. On an empty table they cost
+    # the same, so give the planner enough names for the entity-first one to win.
+    _, chunk_id = _seed_rel_fixture(db, tag="lookup", title="Lookup Doc")
+    db.execute(
+        "INSERT INTO cmap.entity (id, entity_type, canonical_name, source_count) "
+        "SELECT ('00000000-0000-4000-9200-' || lpad(i::text, 12, '0'))::uuid, "
+        "'System', 'Lookup Name ' || i::text, 1 FROM generate_series(1, 2000) AS g(i)"
+    )
+    db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
+        "normalized_name, quote, entity_id) "
+        "SELECT %s::uuid, 'System', 'lk-' || i::text, 'lk-' || i::text, 'q', "
+        "('00000000-0000-4000-9200-' || lpad((i %% 2000 + 1)::text, 12, '0'))::uuid "
+        "FROM generate_series(1, 20000) AS g(i)",
+        (chunk_id,),
+    )
+    db.execute("ANALYZE cmap.mention")
 
     entity_id = "00000000-0000-4000-8000-000000002289"
     rel_sql, rel_params = relation_ids_touching(entity_id)
