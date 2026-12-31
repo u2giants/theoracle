@@ -392,9 +392,9 @@ def test_a_step_that_waited_a_day_does_not_wait_for_linking(db: Any) -> None:
     add("process_pass", "done", 70)
     add("contradictions", "done", 70)
     add("contradictions", "done", 1, '{"source_id": "x"}')  # one source is not the whole map
-    add("resolve", "done", 20)
+    add("resolve", "done", 11)
     add("resolve", "running", 0.5)
-    # Linking finished 20 hours ago: not a day yet, so both steps still wait for it.
+    # Linking finished 11 hours ago: too short for both the scan (12) and the pass (24).
     assert not any(run_ensure_chain().values())
     db.commit()
     late = steps_without_success(db)
