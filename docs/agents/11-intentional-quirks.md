@@ -320,6 +320,12 @@ Code: `apps/brain/brain/questions.py`, `apps/brain/brain/db.py`, `brain_db_quest
 - The linked-passages search runs 40 documents at a time, strongest links first, within one statement's time limit. Finished batches are kept, so `skipped_passages_linked_timeout` can mean partial, not empty.
 - Name recounts commit every 50 names and give up the entity-write lock between batches.
 
+A report's question lists only the members its own words name, at most 20 (cmap.named_in). Which report it belongs to is the fingerprint of all the report's members, stored in cmap.question_list_key as the question is written; never match a report to a question by its list, which may be empty. Holding, restoring and the question clean-up use the fingerprint; hiding uses the sources. The old lists of waiting questions are kept in cmap.question_list_before_names.
+
+Evidence: apps/brain/tests/test_question_names.py
+
+<!-- kb-decision {"id":"oracle.report-question-names-a-report-question-is-its-report-s-by-fingerprint-not-by-its-list-1920","kind":"incident","scope":"report-question-names","authority":"application","date":"2026-12-31","status":"settled","source":"docs/agents/11-intentional-quirks.md#questions-come-before-background-reading-1920","terms":["question_list_key","named_in","entity_ids","fingerprint"],"bindings":[],"includes":["A report's question lists only the members its own words name, at most 20 (cmap.named_in). Which report it belongs to is the fingerprint of all the report's members, stored in cmap.question_list_key as the question is written; never match a report to a question by its list, which may be empty. Holding, restoring and the question clean-up use the fingerprint; hiding uses the sources. The old lists of waiting questions are kept in cmap.question_list_before_names."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
 ## Uploaded documents: two models label every pair of names (2026-12-23)
 
 Code: `apps/brain/brain/extract/pair_relations.py`, `relations_second`, `pairs_one_answer`, `described_at_count`
@@ -538,6 +544,8 @@ Code: `_pool_distances_sql`, `_graph_context`, `apps/brain/brain/entity_vector.p
 ## Report questions are matched on why first, entity lists after (#1920)
 
 Code: `_SAME_ENTITIES`, `_ASKED`, `apps/brain/brain/intake/private_reports.py`
+
+Now only fingerprints are compared (see "A report question is its report's by fingerprint"). The measurement below is why lists are never a join key.
 
 cmap.open_question.entity_ids lists are large (about 2 GB in all on 2026-12-29), so a report join compares them as (q.entity_ids = h.entity_ids) IS TRUE after why has matched; a plain equality makes it a join key and every list is unpacked on every call. why has a hash index (sql/178) because it is free text that can outgrow a btree. Measured on live: one lookup 14.6 s and 2,066 MB read as a join key, 0.24 s and 8 MB with IS TRUE before the index.
 

@@ -986,12 +986,17 @@ def test_rerun_retires_answered_and_replaced_questions(
             "VALUES (%s, 'old', %s, now() - interval '1 day')",
             (text, ids),
         )
+    report = db.execute(
+        "INSERT INTO cmap.community (level, title, entity_ids, graph_version) "
+        "VALUES (0, 'Kept area', %s::uuid[], 1) RETURNING id::text",
+        ([kept],),
+    ).fetchone()[0]
     db.commit()
     fake.answered = ["Now answered question?"]
     retired = comm._refresh_open_questions(
         db,
         db.execute("SELECT now()").fetchone()[0],
-        {frozenset([kept])},
+        {report},
         _Frontier(get_settings(), "reports"),
         get_settings(),
     )

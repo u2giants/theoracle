@@ -1312,7 +1312,7 @@ def _report_question(db: Any, person: str, sources: list[str]) -> str:
         "INSERT INTO cmap.function (key, name) VALUES ('licensing', 'Licensing') "
         "ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, active = true"
     )
-    question = f"Who decides after \u201c{HIDDEN_QUOTE}\u201d?"
+    question = f"Who decides after the Reviewer says \u201c{HIDDEN_QUOTE}\u201d?"
     verdict = {"importance": 4, "person": "", "department": "Licensing"}
     communities._insert_open_questions(
         db, {"title": "Licensing report"}, [person], sources, [(question, verdict)]
@@ -1354,8 +1354,13 @@ def test_a_report_question_follows_each_document_it_can_come_from(
     monkeypatch.setattr(communities, "_vet_question_groups", _no_model)
     now = db.execute("SELECT now() + interval '1 hour'").fetchone()[0]
     frontier, settings = _Frontier(get_settings(), "reports"), get_settings()
-    kept = {frozenset([person])}
-    assert communities._refresh_open_questions(db, now, kept, frontier, settings) == 0
+    kept = db.execute(
+        "INSERT INTO cmap.community (level, title, entity_ids, graph_version) "
+        "VALUES (0, 'Licensing report', %s::uuid[], 1) RETURNING id::text",
+        ([person],),
+    ).fetchone()[0]
+    db.commit()
+    assert communities._refresh_open_questions(db, now, {kept}, frontier, settings) == 0
 
     _narrow(db, note, "workspace", [])
     db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (note,))
