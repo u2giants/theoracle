@@ -137,6 +137,15 @@ Reports are written about groups of things that a formula puts together, and the
 
 The groups are mostly not topics. 269 of the 302 stored topics hold exactly 150 names, the most a group may have, because they are slices of much larger groups. The names in one topic are hardly closer in meaning to each other than a random mix from the same departments (0.692 against 0.666, where 1 means the same). Two builds in a row on December 30 were compared for 20 topics: 13 overlapped even their closest older topic by 15% or less, though nearly all their names (at least 146 of 150) were already in some topic of the build before. So the same names are dealt out again and written up again. These counts are measured. Not proven: that the slicing is what moves the names; no build was replayed. (Chat "Oracle pays for useless names (#3070)", December 30.)
 
+Update, December 31, 2026: the slicing does move the names, but it is not the whole cause.
+
+- From made-up data: the real slicing and matching code kept every topic when the input was the same. With 1.25% more names it kept only 57% to 77% of the topics, in groups of 5,000 to 60,000 names.
+- From the live map: it had grown by 1.2% between two builds. Of the 349 topics stored after the second build, 299 were created during that build, which ended at 7:44 AM EST. That is a larger loss than in the test, so something else adds to it. The grouping step before the slicing and the choice of 24 topics per department are not measured.
+- Also live: a topic that keeps its identity is written again when one of its names is only counted again, a number the report writer never sees. In a sample of 20 older topics, 13 of the 14 large ones had such names.
+- Still not done: a replay of a build on saved live input.
+
+The correction is [#3254](https://github.com/u2giants/theoracle/issues/3254). (Chat "Task 6: AI spending and the held jobs", December 31.)
+
 A report also cannot say what it rests on. Its source list holds everything its writer was shown, including summaries that rest on thousands of emails: a median of 8,364 sources for a topic report and about 47,000 for a department. So when one private line is cut from one email, 119 to 201 reports are taken off view and read again. One cut that removed no old line still held 119 reports. (Chat "Fix Oracle blank reports (#1921)", measured December 29 and 30, [#3085](https://github.com/u2giants/theoracle/issues/3085).)
 
 **13. It does not keep who said a thing, and when. The design and the counts are proven; how many comparisons came out wrong is not measured.**
