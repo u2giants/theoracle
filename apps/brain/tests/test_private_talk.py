@@ -322,6 +322,15 @@ def test_a_private_telephone_number_goes_in_every_copy() -> None:
     ]
 
 
+def test_chinese_label_touching_a_private_number_is_no_signature() -> None:
+    call = "At home: 13800001234"
+    marks = {"At home": "health"}
+    reply = "PO 4471\nCall +86 138-0000-1234"
+    assert _marked(call, "手机13800001234", reply, marks=marks) == ["PO 4471"]
+    signature = "Lee Example\nInvented Frames Inc\n手机：13800001234"
+    assert _marked(call, signature, reply, marks=marks) == [signature, reply]
+
+
 def test_a_number_that_is_no_private_telephone_number_stays(caplog: Any) -> None:
     marks = {"at home": "health"}
     call = "Kim is ill at home, call 212-555-0123."
