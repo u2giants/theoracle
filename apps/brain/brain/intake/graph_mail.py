@@ -207,8 +207,12 @@ def _excluded_folder_ids(
 
 
 # Mail a program writes to staff that says nothing Oracle does not get elsewhere (#2271).
-# Exact sender addresses: Teams' notices repeat the opening of a chat message (#520).
-_MACHINE_SENDERS = {"no-reply@teams.mail.microsoft": "teams_notice"}
+# Teams' notices repeat the opening of a chat message (#520), except those that link to
+# a channel post: channels are not collected, so such a notice is their only trace.
+_TEAMS_NOTICES = "no-reply@teams.mail.microsoft"
+_CHANNEL_POST = re.compile(
+    r"teams\.microsoft\.com/l/message/19(?::|%3a)[^/?\s<>\"]+(?:@|%40)thread\.(?:tacv2|skype)", re.I
+)
 # The subjects of the logs Outlook writes for itself, in the languages staff use.
 _OUTLOOK_LOG = re.compile(
     r"\s*(?:synchronization log|同步处理日志|modification resolution|ost integrity check)\s*[:：]?\s*",
@@ -239,10 +243,17 @@ class _MachineMail:
             return None
 
     def kind(self, m: dict[str, Any]) -> str | None:
-        """Why the message is not collected; None for ordinary email."""
+        """Why the message is not collected; None for ordinary email.
+
+        The mailbox list has no text, so there every notice counts as one of a chat:
+        one of a channel is collected when it is new, never by catching up later.
+        """
         sender = ((m.get("from") or {}).get("emailAddress") or {}).get("address") or ""
-        if known := _MACHINE_SENDERS.get(sender.strip().lower()):
-            return known
+        if sender.strip().lower() == _TEAMS_NOTICES:
+            text = "\n".join(
+                str((m.get(part) or {}).get("content") or "") for part in ("uniqueBody", "body")
+            )
+            return None if _CHANNEL_POST.search(text) else "teams_notice"
         folder = m.get("parentFolderId")
         if folder and _OUTLOOK_LOG.fullmatch(m.get("subject") or "") and folder == self._folder:
             return "outlook_log"

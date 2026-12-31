@@ -171,6 +171,33 @@ def test_only_mail_a_program_writes_is_skipped(
     assert (present, stats.removed) == ({"m"}, [])
 
 
+@pytest.mark.parametrize(
+    ("link", "skipped"),
+    [
+        ("chat/19:a1@thread.v2/conversations?tenantId=t", True),
+        ("chat/19:a_b@unq.gbl.spaces/conversations?tenantId=t", True),
+        ("message/19:a_B-1@thread.tacv2/1700000000000?tenantId=t", False),
+        ("message/19%3aa_B-1%40thread.tacv2/1700000000000?tenantId=t", False),
+        # A summary of several chats and one channel.
+        ("chat/19:a1@thread.v2/x> <https://teams.microsoft.com/l/message/19:b@thread.tacv2/1", False),
+    ],
+)
+@pytest.mark.parametrize("part", ["uniqueBody", "body"])
+def test_a_notice_of_a_channel_post_is_collected(link: str, skipped: bool, part: str) -> None:
+    text = f"Ana posted <https://teams.microsoft.com/l/{link}>"
+    message = mail("m", "conv", "2026-11-06T10:00:00Z", parentFolderId="inbox")
+    message["from"] = {"emailAddress": {"address": "no-reply@teams.mail.microsoft"}}
+    message[part] = {"contentType": "text", "content": text}
+    root = f"/v1.0/users/{BOX_A}"
+    client = make_client({
+        f"{root}/messages": [{"value": [message]}],
+        f"{root}/mailFolders/junkemail": [{"id": "junk"}],
+        f"{root}/mailFolders/deleteditems": [{"id": "deleted"}],
+    })
+    threads, present = graph_mail.reconcile_mailbox(client, BOX_A, SINCE, graph_mail.Stats(), [])
+    assert (len(threads), present) == (0 if skipped else 1, {"m"})
+
+
 def test_threads_by_conversation_paging_drafts_and_both_mailboxes() -> None:
     shared = mail("s1", "conv-1", "2026-11-05T10:00:00Z")
     client = make_client(
