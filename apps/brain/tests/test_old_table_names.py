@@ -153,7 +153,7 @@ def test_the_top_of_each_sheet_is_never_cleaned(
         (f"{sheet}{n}", "", {"sheet": sheet}) for sheet in "AB" for n in range(4)
     ]
     skip = {"A1", "A2", "A3", "B0", "B3"}
-    assert old_table_names._to_clean(passages, skip) == ["A2", "A3", "B3"]
+    assert old_table_names.to_clean_ids(passages, skip) == ["A2", "A3", "B3"]
 
 
 def test_a_file_that_fails_is_named_and_the_count_goes_on(
