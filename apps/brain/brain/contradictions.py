@@ -942,6 +942,19 @@ def _store_verdict(
     return True, False
 
 
+def _store_repeat(
+    heads: list[dict[str, Any]], rel_a: dict[str, Any], rel_b: dict[str, Any]
+) -> bool | None:
+    """Store a pair whose two sentences are a finding already; None when they are not."""
+    known = _known_as(heads, _side(rel_a), _side(rel_b))
+    if known is None:
+        return None
+    with get_pool().connection() as conn:
+        return _store_verdict(
+            conn, rel_a, rel_b, known["kind"], known["summary"], known["id"]
+        )[0]
+
+
 # --------------------------------------------------------------------- job
 
 
@@ -997,28 +1010,22 @@ def run_contradictions(
             if worded is None:
                 continue
             rel_a, rel_b = worded
-            known = _known_as(heads, _side(rel_a), _side(rel_b)) if by_model else None
-            if known is not None:
+            if by_model and (repeats := _store_repeat(heads, rel_a, rel_b)) is not None:
                 asked -= 1
-                with get_pool().connection() as conn:
-                    stored, _ = _store_verdict(
-                        conn, rel_a, rel_b, known["kind"], known["summary"], known["id"]
-                    )
-                stats["repeats"] += stored
+                stats["repeats"] += repeats
                 continue
             classification, summary = classify_pair(rel_a, rel_b, cfg)
             kind = _CLASS_TO_KIND[classification]
             with get_pool().connection() as conn:
                 stored, wrote_gap = _store_verdict(conn, rel_a, rel_b, kind, summary)
                 conn.commit()
-                if stored and kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
-                    heads = _heads(_findings(conn))
             if not stored:
                 continue
             if kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
-                if wrote_gap:
-                    stats["gaps"] += 1
+                stats["gaps"] += wrote_gap
                 stats["conflicts"] += 1
+                with get_pool().connection() as conn:
+                    heads = _heads(_findings(conn))
             elif kind == KIND_CHANGED:
                 stats["changed_over_time"] += 1
             else:
@@ -1404,7 +1411,7 @@ def list_rows(
         "JOIN cmap.source s ON s.id IN (sa.id, sb.id) "
         f"WHERE ct.repeats = ANY(%s::uuid[]) AND {_LIVE_CONFLICT_EVIDENCE} AND {visible} "
         "ORDER BY 1, 3, 2",
-        [[row[0] for row in rows], *visible_params],
+        [[row[0] for row in rows if row[1] != KIND_CHANGED], *visible_params],
     ).fetchall():
         also.setdefault(known_id, []).append({"id": source_id, "title": str(title)})
     items: list[dict[str, Any]] = []
