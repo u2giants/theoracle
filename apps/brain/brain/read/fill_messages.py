@@ -60,7 +60,11 @@ def store_messages(conn: Any, source_id: str, turns: Sequence[Turn] | None) -> b
         (source_id,),
     ).fetchall()
     known = turns is not None and _follows(passages, turns)
-    messages = [[t.speaker, t.t0, t.text.strip().count("\n") + 1] for t in turns or ()]
+    messages = [
+        # A break in the sender's name is a line of the passage too.
+        [t.speaker, t.t0, f"{t.speaker}: {t.text.strip()}".count("\n") + 1]
+        for t in turns or ()
+    ]
     conn.execute(
         "INSERT INTO cmap.conversation_messages (source_id, messages, passages) "
         "VALUES (%s, %s, %s) ON CONFLICT (source_id) DO UPDATE "

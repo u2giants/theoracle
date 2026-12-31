@@ -123,6 +123,25 @@ def test_a_passage_changed_later_never_gets_a_shifted_name() -> None:
     assert _names({**passage.locator, "turn": 2}, passage.text, CHANGED, messages) == NOBODY
 
 
+def test_a_count_that_does_not_fit_gives_the_careful_rule() -> None:
+    [passage], messages = _read(("Ann Lee", FIRST, f"One.\n{READY}"), ("Bo Chan", SECOND, CHANGED))
+    short = messages._replace(senders=[["Ann Lee", FIRST, 1], ["Bo Chan", SECOND, 1]])
+    known = (passage.locator, passage.text)
+    for quote in (READY, CHANGED, None):
+        assert _names(*known, quote, short) == _names(*known, quote)
+
+
+def test_a_break_in_a_senders_name_moves_nobody(db: Any, storage: Any) -> None:
+    data = _file(("Ann\nLee", FIRST, READY), ("Bo Chan", SECOND, CHANGED), ("Cy Diaz", THIRD, "Ok."))
+    source = _source(db, storage, data)
+    chunks, turns = read_message_thread(data.decode())
+    _store_chunks(source, chunks, turns)
+    messages = messages_of(db, [source])[source]
+    known = (chunks[0].locator, chunks[0].text)
+    assert _names(*known, CHANGED, messages) == ("Bo Chan", SECOND)
+    assert _names(*known, "Ok.", messages) == ("Cy Diaz", THIRD)
+
+
 def test_a_long_message_goes_on_in_its_next_passages() -> None:
     long = " ".join(f"Carton {n} is packed and ready to go." for n in range(120))
     chunks, messages = _read(

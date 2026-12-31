@@ -91,13 +91,14 @@ def fingerprint(turn: int, text: str) -> str:
 
 
 def _message_lines(turn: Any, text: str, messages: Messages) -> list[int] | None:
-    """Per line of the passage the message it belongs to; None when it was changed."""
+    """Per line of the passage the message it belongs to; None when they do not fit."""
     if not isinstance(turn, int) or fingerprint(turn, text) not in messages.passages:
         return None
     # A piece of one long message has at most its lines; whole messages have all of theirs.
     counts = [count for _, _, count in messages.senders[turn - 1 :]]
     lines = text.count("\n") + 1
-    return [n for n, count in enumerate(counts, turn - 1) for _ in range(count)][:lines]
+    out = [n for n, count in enumerate(counts, turn - 1) for _ in range(count)][:lines]
+    return out if len(out) == lines else None
 
 
 def _known_lines(
