@@ -200,7 +200,9 @@ def hold(
         f"WHERE q.why = r.title AND {_SAME_ENTITIES.format(h='r')}",
         {"old": old},
     )
-    drop_reports_for_sources(conn, old)
+    drop_reports_for_sources(
+        conn, old, reason="message_removed" if removed else "private_cut"
+    )
     if held and not removed:
         _queue(conn)
 
