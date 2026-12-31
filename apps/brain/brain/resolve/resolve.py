@@ -101,6 +101,7 @@ from brain.seats import stage_fallback_model, stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import simplified_fold
 from brain.translate import upsert_translation
+from brain.versions import REPLACED_SQL
 
 logger = logging.getLogger(__name__)
 
@@ -519,7 +520,7 @@ _MENTION_COLUMNS = (
     "m.quote, s.title, m.embedding IS NOT NULL, s.created_at, c.ordinal "
     "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
     "JOIN cmap.source s ON s.id = c.source_id "
-    f"WHERE {MENTION_DUE} AND {SOURCE_OPEN} "
+    f"WHERE {MENTION_DUE} AND {SOURCE_OPEN} AND NOT {REPLACED_SQL} "
 )
 
 

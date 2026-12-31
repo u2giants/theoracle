@@ -29,6 +29,7 @@ from brain.intake.clean import REMOVED_MARKER
 from brain.intake.email_files import SKIPPED
 from brain.intake.ingest import CREDENTIAL_REMOVED
 from brain.intake.passwords import PASSWORD_REMOVED
+from brain.versions import REPLACED_SQL
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ def names_are_due(conn: Any, source_id: str | None = None) -> bool:
     row = conn.execute(
         "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
         "JOIN cmap.source s ON s.id = c.source_id "
-        f"WHERE {MENTION_DUE} AND {SOURCE_OPEN}{only} LIMIT 1",
+        f"WHERE {MENTION_DUE} AND {SOURCE_OPEN} AND NOT {REPLACED_SQL}{only} LIMIT 1",
         params,
     ).fetchone()
     return row is not None

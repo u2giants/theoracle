@@ -92,6 +92,7 @@ from brain.read.state import (
 )
 from brain.seats import message_relations_chosen, stage_model
 from brain.stage_chat import stage_chat
+from brain.versions import skip_if_replaced
 
 logger = logging.getLogger(__name__)
 
@@ -2251,6 +2252,10 @@ def _add_siblings(
         if email_files.skip_unless_allowed(source_id):
             _settle_sibling(unsettled, job_id, requeue=False)
             continue
+        if skip_if_replaced(source_id):
+            note_skipped(job_id, SKIPPED_SUPERSEDED)
+            _settle_sibling(unsettled, job_id, requeue=False)
+            continue
         reopen_failed_source(source_id, first_chunk)
         mentions = _load_mentions(source_id)
         done = _load_done(source_id, this.prompt_hash)
@@ -2566,6 +2571,9 @@ def handle_relations(job: dict[str, Any]) -> None:
     if origin == "email" and email_files.skip_unless_allowed(source_id):
         return
     if origin in CHECKED_ORIGINS and closed_as_private(source_id):
+        return
+    if skip_if_replaced(source_id):
+        note_skipped(job.get("id"), SKIPPED_SUPERSEDED)
         return
     if "skipped" in payload:
         note_skipped(job.get("id"), None)

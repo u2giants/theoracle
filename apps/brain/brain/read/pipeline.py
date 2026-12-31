@@ -297,6 +297,8 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 conn.commit()
                 if skipped is not None:
                     return
+    if is_message_source and versions_mod.skip_if_replaced(source_id):
+        return None
     set_read_state(source_id, "reading", None)
     notes = start_read_notes()
     turns: list[Turn] | None = None

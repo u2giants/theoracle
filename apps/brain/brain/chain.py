@@ -36,6 +36,7 @@ from brain.process_pass import queue_next_sweep
 from brain.read.state import set_read_state
 from brain.relation_quality import queue_weekly_count
 from brain.resolve.waiting import names_are_due
+from brain.versions import REPLACED, REPLACED_SQL
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,13 @@ def _colab_deferral_active(conn: Any, source_id: str) -> bool:
 
 
 def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
+    # The newer version was closed or failed, so the one before it is read after all.
+    conn.execute(
+        "UPDATE cmap.source s SET read_state = 'queued', read_error = NULL "
+        "WHERE s.read_state = 'skipped' AND s.read_error = %s AND s.retracted_at IS NULL "
+        f"AND NOT {REPLACED_SQL}",
+        (REPLACED,),
+    )
     unread = conn.execute(
         "SELECT s.id::text, s.created_at FROM cmap.source s "
         "WHERE s.read_state IN ('queued', 'reading') "
