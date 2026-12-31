@@ -324,6 +324,29 @@ def test_a_name_linked_while_its_passage_is_being_sorted_is_not_missed(
     _same_as_full(db)
 
 
+@pytest.mark.parametrize("move", [False, True], ids=["delete", "move"])
+def test_department_counted_before_mention_removal_commits(
+    db: Any, world: dict[str, str], move: bool
+) -> None:
+    mention = _mention_id(db, world["third"], world["b"])
+    with psycopg.connect(get_settings().database_url) as other:
+        if move:
+            other.execute(
+                "UPDATE cmap.mention SET entity_id = %s WHERE id = %s", (world["c"], mention)
+            )
+        else:
+            other.execute("DELETE FROM cmap.mention WHERE id = %s", (mention,))
+        _function(db, world["third"], "sampling", 0.8)
+        _narrow(db)
+        assert db.execute(
+            "SELECT 1 FROM cmap.entity_function WHERE entity_id = %s AND function_id = %s",
+            (world["b"], _known(db)["sampling"]),
+        ).fetchone()
+        db.commit()
+    _narrow(db)
+    _same_as_full(db)
+
+
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_random_changes_match_a_full_recount(
     db: Any, seeded: list[dict[str, Any]], seed: int
