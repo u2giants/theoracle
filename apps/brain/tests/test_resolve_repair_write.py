@@ -602,3 +602,58 @@ def test_a_named_entry_cannot_both_go_and_stay(db: Any) -> None:
     with pytest.raises(ValueError, match="both go and stay"):
         _run(db, job_id)
     assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 3
+
+
+def _two_products(db: Any) -> str:
+    """One Product that wrongly holds two SKUs."""
+    both = str(_admin_entity(db, "Product", "AAW62NBCK01 / MFW62NBCK01", _unit("AAW62NBCK01")))
+    source = _seed_text(db, "AAW62NBCK01, MFW62NBCK01 and MFW62NBCK01 art.", "two SKUs")
+    for name in ("aaw62nbck01", "mfw62nbck01", "mfw62nbck01 art"):
+        db.execute(
+            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+            "VALUES (%s, 'Product', %s, 'en', 'resolve')",
+            (both, name),
+        )
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, "
+            "entity_id) SELECT id, 'Product', %s, %s, %s, %s FROM cmap.chunk WHERE source_id = %s",
+            (name, name, name, both, source),
+        )
+    db.commit()
+    return both
+
+
+def test_a_split_gives_each_sku_its_entry_and_can_be_put_back(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(repair_write, "BATCH", 1)
+    both = _two_products(db)
+    before = _state(db)
+    job_id = _job(db, step="split", splits=[
+        [both, "AAW62NBCK01", [["MFW62NBCK01", ["mfw62nbck01", "mfw62nbck01 art"]]]],
+    ])
+    result = _run(db, job_id)
+    (new,) = result["split"][both]
+    assert result == {"split": {both: {new: 2}}, "gone": [], "last_entry": both, "left": 0}
+    names = db.execute("SELECT id::text, canonical_name FROM cmap.entity").fetchall()
+    assert dict(names) == {both: "AAW62NBCK01", new: "MFW62NBCK01"}
+    for table in ("mention", "entity_alias"):
+        held = db.execute(
+            f"SELECT entity_id::text, count(*) FROM cmap.{table} GROUP BY 1"
+        ).fetchall()
+        assert dict(held) == {both: 1, new: 2}
+    after = _state(db)
+    _run(db, job_id)  # a stopped job runs again: nothing doubles
+    assert _state(db) == after
+    assert _run(db, _job(db, step="undo", of=job_id)) == {"put_back": 2}
+    assert _state(db) == before
+
+
+@pytest.mark.parametrize("parts", [[["B", []]], [["B", ["x"]], ["C", ["x"]]]])
+def test_an_unclear_split_is_refused(db: Any, parts: list[Any]) -> None:
+    both = _two_products(db)
+    before = _state(db)
+    with pytest.raises(ValueError, match="a new entry has no spelling"):
+        _run(db, _job(db, step="split", splits=[[both, "A", parts]]))
+    db.rollback()
+    assert _state(db) == before
