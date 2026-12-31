@@ -86,6 +86,7 @@ from brain.resolve.index import (
     get_entity_vector_cache,
 )
 from brain.resolve.match_decision import MatchQuestion, decide, is_match_decision_model
+from brain.resolve.sales_channel import other_channel, walmart_channel
 from brain.resolve.waiting import (
     MENTION_DUE,
     MENTION_WAITS,
@@ -593,6 +594,31 @@ def _merged_elsewhere(corrections: Corrections, linked: dict[str, str]) -> set[s
     }
 
 
+def _on_another_channel(rows: list[Any]) -> set[tuple[str, str, str]]:
+    """The (type, name, entity) whose entry is another of Walmart's customers."""
+    named = {
+        (etype, name, eid)
+        for _, etype, _, name, eid in rows
+        if etype == "Customer" and name and walmart_channel(name)
+    }
+    if not named:
+        return set()
+    with get_pool().connection() as conn:
+        canonical = {
+            str(eid): str(cname)
+            for eid, cname in conn.execute(
+                "SELECT id::text, canonical_name FROM cmap.entity "
+                "WHERE id = ANY(%s::uuid[])",
+                (sorted({eid for _, _, eid in named}),),
+            ).fetchall()
+        }
+    return {
+        item
+        for item in named
+        if other_channel(item[0], item[1], canonical.get(item[2], ""))
+    }
+
+
 def _commit_known(
     rows: list[Any],
     corrections: Corrections,
@@ -609,10 +635,12 @@ def _commit_known(
         corrections,
         {mention_key(name, etype): eid for _, etype, _, name, eid in rows if name},
     )
+    misplaced = _on_another_channel(rows)
     known = [
         (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
         for mid, etype, surface, name, eid in rows
         if name
+        and (etype, name, eid) not in misplaced
         and (key := mention_key(name, etype)) not in elsewhere
         and not corrections.has_blocking_pair(key)
     ]
@@ -1124,7 +1152,8 @@ def _entity_by_key(conn: psycopg.Connection, key: str) -> str | None:
 
 
 def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) -> Any:
-    """``blocked(entity_id)`` honours never-merge / split pairs (G1)."""
+    """``blocked(entity_id)`` honours never-merge / split pairs (G1) and channels."""
+    name, _, etype = name_key.rpartition("|")
     cache: dict[str, bool] = {}
 
     def blocked(entity_id: str) -> bool:
@@ -1135,7 +1164,9 @@ def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) 
             ).fetchone()
             canonical = entity_key(str(row[0]), str(row[1])) if row else None
             keys = entity_key_sets(conn, [entity_id]).get(entity_id, set())
-            cache[entity_id] = corrections.blocks_join(name_key, canonical, keys)
+            cache[entity_id] = corrections.blocks_join(
+                name_key, canonical, keys
+            ) or (row is not None and other_channel(etype, name, str(row[0])))
         return cache[entity_id]
 
     return blocked
@@ -1751,7 +1782,9 @@ def _blocker_for(
     corrections: Corrections, name_key: str, index: ResolveIndex
 ) -> Any:
     """Zero-DB blocking predicate backed by ``ResolveIndex``."""
-    if not corrections.has_blocking_pair(name_key):
+    name, _, etype = name_key.rpartition("|")
+    has_channel = etype == "Customer" and walmart_channel(name) is not None
+    if not has_channel and not corrections.has_blocking_pair(name_key):
         return lambda _eid: False
     cache: dict[str, bool] = {}
 
@@ -1760,7 +1793,9 @@ def _blocker_for(
             meta = index.entity_meta.get(entity_id)
             canonical = entity_key(meta[1], meta[0]) if meta else None
             keys = index.entity_keys.get(entity_id, set())
-            cache[entity_id] = corrections.blocks_join(name_key, canonical, keys)
+            cache[entity_id] = corrections.blocks_join(
+                name_key, canonical, keys
+            ) or (meta is not None and other_channel(etype, name, meta[1]))
         return cache[entity_id]
 
     return blocked
