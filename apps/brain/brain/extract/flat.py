@@ -30,6 +30,7 @@ from typing import Any
 from psycopg.types.json import Json
 from psycopg_pool import PoolTimeout
 
+from brain import reuse
 from brain.config import Settings, get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.decisions import decision_model, decisions_available, post_decision
@@ -194,6 +195,8 @@ class ChunkOutcome:
     records: list[ModelRecord] = field(default_factory=list)
     skipped_chatter: bool = False
     extract_done: bool = False
+    # Answers of an earlier version used here, by instruction (brain.reuse).
+    donors: dict[str, reuse.Donor] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -413,6 +416,8 @@ class _CallCounters:
         self.lock = threading.Lock()
         self.usage: dict[str, int] = {}
         self.prior_frontier_calls = prior_frontier_calls
+        # (instruction, passage) -> the answer an earlier version already has.
+        self.donors: dict[tuple[str, str], reuse.Donor] = {}
 
     def bump(self, key: str, amount: int = 1) -> None:
         with self.lock:
@@ -459,16 +464,21 @@ def _call_decision_classify(
     if not isinstance(top_label, str) or not isinstance(probs, dict):
         return None
     used = decision_model(counters.settings) or "decision"
-    return {"top_label": top_label, "scores": probs}, used
+    asked = reuse.question(used, [text, classify_questions()])
+    return {"top_label": top_label, "scores": probs, "question": asked}, used
+
+
+def _frontier_messages(text: str, positions: list[int]) -> list[dict[str, Any]]:
+    """All the reading model sees: the instruction and the passage."""
+    prompt = load_flat_prompt().replace("{{chunk_text}}", without_blank_columns(text, positions))
+    return [{"role": "user", "content": prompt}]
 
 
 def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
     """Run the frontier fallback prompt over one chunk."""
     counters.frontier_allowed()
     positions: list[int] = []
-    model_text = without_blank_columns(text, positions)
-    prompt = load_flat_prompt().replace("{{chunk_text}}", model_text)
-    messages = [{"role": "user", "content": prompt}]
+    messages = _frontier_messages(text, positions)
     try:
         body = _post_chat(messages, counters.settings)
     except Exception as exc:
@@ -487,13 +497,50 @@ def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
         counters.bump("frontier_tokens", tokens)
     payload = parse_model_json(content)
     if positions:
+        model_text = without_blank_columns(text, [])
         for item in _extract_half(payload):
             span = _locate_span(model_text, item)
             if span is not None:
                 start, end = span
                 if end <= len(positions):
                     item["start"], item["end"] = positions[start], positions[end - 1] + 1
+    payload.pop("question", None)
+    model = stage_model(counters.settings, "flat") or ""
+    if isinstance(payload.get("entities"), list) and reuse.is_whole(body, model):
+        payload["question"] = reuse.question(model, messages)
     return payload
+
+
+def _names_left(donor: reuse.Donor) -> set[str]:
+    return {
+        f"{m.entity_type} {m.surface_name}"
+        for m in mentions_from_entities(donor.text, _extract_half(donor.payload))
+    }
+
+
+def _find_donors(
+    pending: Sequence[tuple[str, str, int, dict[str, Any] | None]], settings: Settings
+) -> dict[tuple[str, str], reuse.Donor]:
+    """The answers earlier versions of the conversation have for these passages."""
+    label_model = decision_model(settings) if decisions_available(settings) else None
+    asked_labels = {
+        chunk_id: (text, reuse.question(label_model, [text, classify_questions()]))
+        for chunk_id, text, _, classify_done in pending
+        if label_model and classify_done is None
+    }
+    model = stage_model(settings, "flat")
+    asked_names = {
+        chunk_id: (text, reuse.question(model, _frontier_messages(text, [])))
+        for chunk_id, text, _, _ in pending
+        if model
+    }
+    labels, names = classify_prompt_hash(), frontier_prompt_hash()
+    with get_pool().connection() as conn:
+        found = {
+            labels: reuse.find(conn, "flat", labels, asked_labels, lambda _: set()),
+            names: reuse.find(conn, "flat", names, asked_names, _names_left),
+        }
+    return {(p, chunk_id): donor for p, by_id in found.items() for chunk_id, donor in by_id.items()}
 
 
 def _process_chunk(
@@ -506,17 +553,28 @@ def _process_chunk(
     outcome = ChunkOutcome(chunk_id=chunk_id)
     frontier_cache: dict[str, Any] | None = None
 
+    def reused(prompt_hash: str) -> dict[str, Any] | None:
+        donor = counters.donors.get((prompt_hash, chunk_id))
+        if donor is None:
+            return None
+        outcome.donors[prompt_hash] = donor
+        return {**donor.payload, "reused_from": donor.extraction_id}
+
     def frontier() -> dict[str, Any]:
         nonlocal frontier_cache
         if frontier_cache is None:
-            frontier_cache = _frontier_flat(text, counters)
+            frontier_cache = reused(frontier_prompt_hash()) or _frontier_flat(text, counters)
         return frontier_cache
 
     if classify_done is not None:
         top_label, scores = _classify_half(classify_done)
     else:
         top_label, scores = None, {}
-        decision_res = _call_decision_classify(text, counters)
+        labelled = reused(classify_prompt_hash())
+        if labelled is not None:
+            decision_res = labelled, outcome.donors[classify_prompt_hash()].model
+        else:
+            decision_res = _call_decision_classify(text, counters)
         if decision_res is not None:
             response, used_model = decision_res
             top_label, scores = _classify_half(response)
@@ -678,6 +736,12 @@ def _write_outcome(outcome: ChunkOutcome) -> None:
                     else None,
                 ),
             )
+        names = frontier_prompt_hash()
+        for prompt_hash, donor in outcome.donors.items():
+            reuse.confirm(
+                conn, "flat", prompt_hash, outcome.chunk_id, donor,
+                _names_left if prompt_hash == names else lambda _: set(),
+            )
         conn.commit()
 
 
@@ -802,6 +866,8 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         # Traverse them without waiting for new job claims or repeating calls.
         after = chunks[-1][2]
 
+    if pending:
+        counters.donors = _find_donors(pending, settings)
     outcomes: list[ChunkOutcome] = []
     failed = 0
     last_error: Exception | None = None
@@ -819,7 +885,15 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
             fatal=(FlatCapReached,),
         )
         _embed_outcomes([outcome], counters)
-        _write_outcome(outcome)
+        try:
+            _write_outcome(outcome)
+        except reuse.DonorGoneError:
+            for prompt_hash in outcome.donors:
+                counters.donors.pop((prompt_hash, chunk_id), None)
+            return _one(chunk_id, text, classify_done)
+        for prompt_hash in outcome.donors:
+            names = prompt_hash == frontier_prompt_hash()
+            counters.bump("names_reused" if names else "labels_reused")
         return outcome
 
     last_ordinal = after

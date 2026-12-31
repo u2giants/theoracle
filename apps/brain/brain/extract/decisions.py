@@ -29,7 +29,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -38,7 +38,7 @@ from typing import Any
 import httpx
 from psycopg.types.json import Json
 
-from brain import ai_cost
+from brain import ai_cost, reuse
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
@@ -157,17 +157,22 @@ def _post_chat(
 
 
 def call_model(
-    chunk_text: str, settings: Settings, stage: str
+    chunk_text: str, settings: Settings, stage: str, reply: dict[str, Any] | None = None
 ) -> tuple[list[Any], str]:
-    """Return the raw ``decisions`` list and the model id used."""
-    body = _post_chat(
-        [{"role": "user", "content": build_prompt(chunk_text)}], settings, stage
-    )
+    """Return the raw ``decisions`` list and the model id used.
+
+    ``reply`` gets what a later version needs to use a whole answer again.
+    """
+    messages = [{"role": "user", "content": build_prompt(chunk_text)}]
+    body = _post_chat(messages, settings, stage)
     try:
         parsed = parse_json_reply(message_content(body))
     except ValueError as exc:
         raise DecisionsError(f"decisions reply not JSON: {exc}") from exc
     items = parsed.get("decisions") if isinstance(parsed, dict) else None
+    model = stage_model(settings, stage) or ""
+    if reply is not None and isinstance(items, list) and reuse.is_whole(body, model):
+        reply.update(question=reuse.question(model, messages), answer=items)
     return (items if isinstance(items, list) else []), str(body.get("model") or stage_model(settings, stage))
 
 
@@ -643,10 +648,12 @@ def write_chunk(
     p_hash: str,
     model: str,
     copies: Sequence[tuple[str, Candidate]] = (),
+    reply: Mapping[str, Any] | None = None,
 ) -> int:
     """Replace this chunk's generated active records and mark it done.
 
     ``copies`` are ``(standing rule, candidate)``: noted as repeats, never as decisions.
+    ``reply`` is the model's own answer, kept for a later version (``brain.reuse``).
     """
     # Serialize concurrent writes for a source and avoid reviving retracted data.
     if conn.execute(
@@ -772,7 +779,12 @@ def write_chunk(
             chunk.chunk_id,
             p_hash,
             model,
-            Json({"decisions": [c.__dict__ for c in (*kept, *(c for _, c in copies))]}),
+            Json(
+                {
+                    "decisions": [c.__dict__ for c in (*kept, *(c for _, c in copies))],
+                    **(reply or {}),
+                }
+            ),
         ),
     )
     return written
@@ -925,16 +937,42 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         rules = standing_rules.load(conn) if chunks else {}
     notices = frozenset(map(decision_check.wording, rules))
     stage = seat_for(src.origin)
+
+    def made(donor: reuse.Donor) -> set[str]:
+        """The decisions this answer makes; a repeat of a rule is none."""
+        return {
+            c.quote
+            for c in validate("", donor.text, donor.answer, notices).kept
+            if standing_rules.rule_of(c.kind, c.quote, donor.text, rules) is None
+        }
+
+    donors: dict[str, reuse.Donor] = {}
+    seat = stage_model(cfg, stage)
+    if seat and src.external_ref:
+        asked_now = {
+            c.chunk_id: (
+                c.text, reuse.question(seat, [{"role": "user", "content": build_prompt(c.text)}])
+            )
+            for c in chunks
+        }
+        with pool.connection() as conn:
+            donors = reuse.find(conn, "decision", p_hash, asked_now, made)
     drops = dict.fromkeys(DROP_REASONS, 0)
     written = 0
     repeated = 0
     asked = 0
+    reused = 0
     failed = 0
     non_retryable_failed = 0
     embed_failed = 0
     for chunk in chunks:
+        donor = donors.get(chunk.chunk_id)
+        reply: dict[str, Any] = {}
         try:
-            items, model = call_model(chunk.text, cfg, stage)
+            if donor is None:
+                items, model = call_model(chunk.text, cfg, stage, reply)
+            else:
+                items, model, reply = donor.answer, donor.model, donor.reply()
         except (DecisionsError, httpx.HTTPError) as exc:
             if is_billing_refusal(exc):
                 # Every later call would be refused too; the job is tried again.
@@ -957,10 +995,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
                     conn.commit()
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
-        asked += 1
         result = validate(chunk.chunk_id, chunk.text, items, notices)
-        for reason, count in result.drops.items():
-            drops[reason] += count
         kept: list[Candidate] = []
         copies: list[tuple[str, Candidate]] = []
         for cand in result.kept:
@@ -979,17 +1014,30 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
                 logger.warning("decisions embed failed for %s: %s", chunk.chunk_id, exc)
                 embed_failed += len(kept)
                 vectors = [[] for _ in kept]
-        with pool.connection() as conn:
-            written += write_chunk(
-                conn, src, chunk, kept, vectors, p_hash, model, copies
-            )
-            conn.commit()
+        try:
+            with pool.connection() as conn:
+                saved = write_chunk(
+                    conn, src, chunk, kept, vectors, p_hash, model, copies, reply
+                )
+                if donor is not None:
+                    reuse.confirm(conn, "decision", p_hash, chunk.chunk_id, donor, made)
+                conn.commit()
+        except reuse.DonorGoneError:
+            del donors[chunk.chunk_id]
+            chunks.append(chunk)  # asked afresh at the end of this loop
+            continue
+        written += saved
+        asked += donor is None
+        reused += donor is not None
+        for reason, count in result.drops.items():
+            drops[reason] += count
         repeated += len(copies)
     with pool.connection() as conn:
         _record_drops(conn, source_id, drops, written)
         conn.commit()
     stats = {
         "asked": asked,
+        "reused": reused,
         "written": written,
         "repeated": repeated,
         "failed": failed,
@@ -998,9 +1046,9 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         "drops": drops,
         "seat": stage,
     }
-    if failed and not asked and non_retryable_failed == failed:
+    if failed and not (asked or reused) and non_retryable_failed == failed:
         raise mark_non_retryable(DecisionsError(f"every decisions call failed for source {source_id} with non-retryable errors"))
-    if failed and not asked:
+    if failed and not (asked or reused):
         raise DecisionsError(f"every decisions call failed for source {source_id}")
     logger.info("decisions source=%s %s", source_id, json.dumps(stats))
     return stats

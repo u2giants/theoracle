@@ -201,7 +201,8 @@ def _record_read_notes(source_id: str, notes: list[dict[str, Any]]) -> None:
     pool = get_pool()
     with pool.connection() as conn:
         conn.execute(
-            "UPDATE cmap.source SET read_notes = %s WHERE id = %s",
+            "UPDATE cmap.source SET read_notes = %s::jsonb || jsonb_strip_nulls("
+            "jsonb_build_object('read_again', read_notes->'read_again')) WHERE id = %s",
             (Json({"unreadable_regions": notes} if notes else {}), source_id),
         )
         conn.commit()

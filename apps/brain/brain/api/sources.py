@@ -782,6 +782,12 @@ def update_source_authority(
 def _queue_reread(conn: Any, source_ids: list[str]) -> int:
     """Queue ``read_source`` for each source that has none waiting or running."""
     queued = 0
+    # Asked for by a person, so no stored answer from before now is used (brain.reuse).
+    conn.execute(
+        "UPDATE cmap.source SET read_notes = COALESCE(read_notes, '{}'::jsonb) "
+        "|| jsonb_build_object('read_again', now()) WHERE id = ANY(%s::uuid[])",
+        (source_ids,),
+    )
     for source_id in source_ids:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) "
