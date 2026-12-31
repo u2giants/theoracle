@@ -31,7 +31,8 @@ be stripped."**
    each sentence that names a colleague, or whose sources do, with its quotes, and is asked once per person: does this
    person blame somebody here? The test and the cutoff are in
    [the test record](../evals/bakeoffs/2026-12-31-who-blames.md).
-4. **Yes, unsure or no reply:** that name becomes "a colleague" in the whole answer, its open points and its sources.
+   All questions of one answer together get 12 seconds; the log line "names in the answer" gives the real time.
+4. **Yes, unsure or no reply in that time:** that name becomes "a colleague" in the whole answer, its open points and its sources.
 5. **When the question names the person,** "a colleague" would hide nobody. Only that
    sentence is left out; the rest may keep the name. The answer says that a detail was left out, but not why, because the reason
    would tell who blamed somebody.

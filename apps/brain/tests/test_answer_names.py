@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Any
 
 import pytest
@@ -185,6 +187,34 @@ def test_a_name_only_in_the_quote_goes_too(
         citations=[{"quote": quote}],
     )
     assert kept["citations"][0]["quote"] == quote
+
+
+def test_a_slow_model_costs_the_name_not_the_time(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[str] = []
+
+    def slow(name: str, _text: str) -> float:
+        calls.append(name)
+        if name == "Ana Diaz":
+            time.sleep(1.5)
+        return 0.0
+
+    monkeypatch.setattr(names, "STEP_S", 0.3)
+    monkeypatch.setattr(names, "WORKERS", 2)
+    caplog.set_level(logging.INFO, logger=names.__name__)
+    started = time.monotonic()
+    out = _run(
+        monkeypatch,
+        "Ben Okoro chose the box.\n" + "\n".join(f"Ana Diaz chose frame {n}." for n in range(20)),
+        slow,
+    )
+    assert time.monotonic() - started < 1.2
+    assert "Ana" not in out["answer_md"]
+    assert out["answer_md"].startswith("Ben Okoro chose the box.")
+    assert "asked=21 hidden=20 late=20 seconds=" in caplog.text
+    time.sleep(1.6)
+    assert calls.count("Ana Diaz") == 2  # what was still waiting never started
 
 
 def test_the_second_model_answers_when_the_first_is_down(

@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Any
@@ -32,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 STAGE = "answer_names"
 TIMEOUT_S = 5.0
+# For all questions of one answer together: a call is tried twice, on two models.
+STEP_S = 12.0
 WORKERS = 8
 # The tested models, and from which probability of blame on the name goes
 # (evals/bakeoffs/2026-12-31-who-blames.md). Another model or wording needs a new test.
@@ -202,7 +205,13 @@ def _models(settings: Settings) -> list[str]:
     return [model for model in dict.fromkeys(names) if model in HIDE_FROM]
 
 
-def blames(name: str, text: str, models: list[str], settings: Settings) -> bool:
+def blames(
+    name: str,
+    text: str,
+    models: list[str],
+    settings: Settings,
+    until: float = float("inf"),
+) -> bool:
     """Whether ``name`` may blame somebody in ``text``; True when it cannot be told."""
     criteria = {key: words.format(name=name) for key, words in _CRITERIA.items()}
     asked = {
@@ -211,12 +220,14 @@ def blames(name: str, text: str, models: list[str], settings: Settings) -> bool:
         "criteria": criteria,
     }
     for model in models:
+        if (left := until - time.monotonic()) <= 0:
+            break
         try:
             body = post_decision(
                 text,
                 {"blame": asked},
                 settings=settings,
-                timeout=TIMEOUT_S,
+                timeout=min(TIMEOUT_S, left),
                 label=STAGE,
                 model=model,
             )
@@ -290,15 +301,29 @@ def hide_who_blames(
     if not asked:
         return result
     models = _models(settings)
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        said = [
-            pool.submit(copy_context().run, blames, person.name, text, models, settings)
-            for _index, person, text in asked
-        ]
-        blaming = [
-            item for item, reply in zip(asked, said, strict=True) if reply.result()
-        ]
-    logger.info("names in the answer: asked=%d hidden=%d", len(asked), len(blaming))
+    started = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=WORKERS)
+    said = [
+        pool.submit(
+            copy_context().run, blames, person.name, text, models, settings, started + STEP_S
+        )
+        for _index, person, text in asked
+    ]
+    done, late = wait(said, timeout=STEP_S)
+    # Not a "with" block: that would wait for the calls still running.
+    pool.shutdown(wait=False, cancel_futures=True)
+    blaming = [
+        item
+        for item, reply in zip(asked, said, strict=True)
+        if reply not in done or reply.result()
+    ]
+    logger.info(
+        "names in the answer: asked=%d hidden=%d late=%d seconds=%.1f",
+        len(asked),
+        len(blaming),
+        len(late),
+        time.monotonic() - started,
+    )
     if not blaming:
         return result
     named = {person.name: person for _index, person, _text in blaming}.values()
