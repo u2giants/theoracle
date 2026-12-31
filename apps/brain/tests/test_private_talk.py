@@ -314,6 +314,12 @@ def test_a_private_telephone_number_goes_in_every_copy() -> None:
     marks = {"5 Invented": "legal", "13800001234": "legal"}
     # The name alone stays.
     assert _marked(mail, *replies, marks=marks) == ["Kim", "Ship it here:\nKim", "PO 4471"]
+    # Chinese stands right against the number, before and after it.
+    chinese = "PO 4471\n请联系13800001234收"
+    assert _marked(mail, chinese, marks=marks) == ["Kim", "PO 4471"]
+    assert _marked("At home: 请联系13800001234收", replies[0], marks={"At home": "health"}) == [
+        "Ship it here:\nKim"
+    ]
 
 
 def test_a_number_that_is_no_private_telephone_number_stays(caplog: Any) -> None:
@@ -329,6 +335,16 @@ def test_a_number_that_is_no_private_telephone_number_stays(caplog: Any) -> None
     marked = f"At home: {others.replace(chr(10), ' ')} {LINK}?policy=2013945158"
     marked = marked.replace("Policy 2013945158 ", "")
     assert _marked(marked, others, marks={"At home": "health"}) == [others]
+
+
+@pytest.mark.parametrize(
+    "order",
+    ["PO 12345678", "P.O #12345678", "Order number 1234567890", "Invoice: 1234567890", "订单号12345678"],
+)
+def test_an_order_number_in_a_marked_line_is_no_telephone_number(order: str) -> None:
+    call = f"Kim is ill at home, call 212-555-0123 about {order}."
+    texts = (call, f"{order} ships Friday.", "Order lunch, 212 555 0123")
+    assert _marked(*texts, marks={"at home": "health"}) == [texts[1]]
 
 
 def test_the_word_design_is_no_signature() -> None:

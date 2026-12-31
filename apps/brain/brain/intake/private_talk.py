@@ -114,10 +114,17 @@ _BANK_LABEL = re.compile(
     r"\b(?:account|acct|routing|aba|iban)\b[^\d\n]{0,30}(\d[\d -]{5,}\d)?", re.IGNORECASE
 )
 _LONG_NUMBER = re.compile(r"\d[\d -]{5,}\d")
-# A telephone number: no amount, date, or part of a link or a code.
+# A telephone number: no amount, date, or part of a link or a code. Chinese is written
+# right against a number, so only Latin letters make it part of a code.
 _PHONE = re.compile(
-    r"(?<![\w$€£¥.,/=-])(?!\d{1,4}[.-]\d{1,2}[.-]\d{2,4}(?!\d))"
-    r"\+?\(?\d(?:[ .()-]{0,3}\d){6,14}(?![\w/]|[.,]\d)"
+    r"(?<![A-Za-z0-9_$€£¥.,/=-])(?!\d{1,4}[.-]\d{1,2}[.-]\d{2,4}(?!\d))"
+    r"\+?\(?\d(?:[ .()-]{0,3}\d){6,14}(?![A-Za-z0-9_/]|[.,]\d)"
+)
+# Right before a number: it names an order, an article or a parcel, no telephone.
+_WORK_NUMBER = re.compile(
+    r"(?:\b(?:p\.?o|purchase order|order|invoice|inv|style|sku|upc|item|rfq|awb|tracking)\b|"
+    r"订单|单号|款号|发票)[\s.:：#]*(?:(?:no|nr|num|number)\b|号码?)?[\s.:：#]*$",
+    re.IGNORECASE,
 )
 _PHONE_LABEL = re.compile(
     r"(?:\b(?:tel|telephone|phone|ph|cell|mobile|mob|fax|direct|office|main|[tfmocpdw])\b|"
@@ -443,6 +450,7 @@ def _phones(text: str) -> dict[str, bool]:
     return {
         re.sub(r"\D", "", m[0])[-10:]: bool(_PHONE_LABEL.search(text[: m.start()]))
         for m in _PHONE.finditer(text)
+        if not _WORK_NUMBER.search(text[: m.start()])
     }
 
 
