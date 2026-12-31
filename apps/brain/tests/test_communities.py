@@ -1179,6 +1179,7 @@ def test_a_carried_over_title_is_put_in_pop_words(
     )
     run_project()
     fake.title = "A different title entirely"
+    fake.open_questions = ["Who handles sample approval?"]
     run_communities()
     said = ("Sample approval and licensor release",)
     assert db.execute(old).fetchall() == [said]
