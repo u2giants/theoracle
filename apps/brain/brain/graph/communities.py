@@ -4476,8 +4476,10 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             l1_source_ids = sorted(
                 set(l1_source_ids).union(*(shown.get(row, ()) for row in read))
             )
+            # A name waiting for its description marks its topic only. Withdrawals
+            # leave some name waiting nearly always, so a parent's mark never cleared.
             complete = len(available) == len(reportable) and not any(
-                c["stale"] or c.get("awaiting") for c in reportable
+                c["stale"] for c in reportable
             )
             existing = _stored_row(conn, function_id)
             stats["communities_l1"] += not retried
@@ -4713,11 +4715,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     input_sources.update(topic["source_ids"])
                     input_rows.append(topic_id)
                     company_inputs.append(_summary_of(topic))
-            incomplete_children = (
-                missing_inputs
-                or stats["reports_failed"] > 0
-                or any(c.get("awaiting") for c in clusters)
-            )
+            incomplete_children = missing_inputs or stats["reports_failed"] > 0
             flows = _load_flow_steps(conn)
             matrix_lines = _handoff_matrix_lines(
                 edges, function_names, _flow_performer_pairs(flows)
