@@ -141,6 +141,76 @@ def test_a_number_is_back_in_the_conversation_too(
     assert ingested() == ("unchanged", back)
 
 
+def _read_conversation(db: Any) -> Any:
+    """A stored conversation with one passage; the id of the passage."""
+    _cut(db, "m", "a", WHOLE)
+    ingest.ingest_thread(db, "email", "m", "t", T0)
+    return db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "SELECT source_id, 0, '{}'::jsonb, 'x', 5 FROM cmap.intake_thread "
+        "WHERE thread_key = 'm' RETURNING id"
+    ).fetchone()[0]
+
+
+def _mention(db: Any, chunk: Any, name: str, quote: str, entity: Any = None) -> Any:
+    return db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
+        "quote, entity_id) VALUES (%s, 'System', %s, lower(%s), %s, %s) RETURNING id",
+        (chunk, name, name, quote, entity),
+    ).fetchone()[0]
+
+
+def _entry(db: Any, name: str, *spellings: str) -> Any:
+    entity = db.execute(
+        "INSERT INTO cmap.entity (entity_type, canonical_name) VALUES ('System', %s) RETURNING id",
+        (name,),
+    ).fetchone()[0]
+    for spelling in spellings:
+        db.execute(
+            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+            "VALUES (%s, 'System', %s, 'resolve')",
+            (entity, spelling),
+        )
+    return entity
+
+
+def _name(db: Any, mention: Any) -> Any:
+    return db.execute(
+        "SELECT surface_name, normalized_name, quote, entity_id FROM cmap.mention WHERE id = %s",
+        (mention,),
+    ).fetchone()
+
+
+def test_a_removed_password_leaves_the_names_too(
+    db: Any, boxes: dict[str, Any], storage: Any
+) -> None:
+    """A password that was read as a name; the real name beside it stays (#520)."""
+    chunk = _read_conversation(db)
+    portal = _entry(db, "Portal", "portal", "zebra7")
+    only = _entry(db, "Zebra8", "zebra8")
+    kept = _mention(db, chunk, "Portal", "Portal login is Zebra7", portal)
+    gone = _mention(db, chunk, "Zebra7", "Portal login is Zebra7", portal)
+    _mention(db, chunk, "Zebra8", "or Zebra8", only)
+    ingest._clean_versions(db, "email", "m", Removed(2, False, ("Zebra7", "Zebra8")))
+
+    quote = f"Portal login is {PASSWORD_REMOVED}"
+    assert _name(db, kept) == ("Portal", "portal", quote, portal)
+    assert _name(db, gone) == (PASSWORD_REMOVED, "password removed", quote, None)
+    names = {n for (n,) in db.execute("SELECT normalized_name FROM cmap.entity_alias").fetchall()}
+    assert "portal" in names and not any("zebra" in n for n in names)
+    assert not db.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (only,)).fetchone()
+
+
+def test_an_ordinary_name_that_is_also_a_password_stays(
+    db: Any, boxes: dict[str, Any], storage: Any
+) -> None:
+    chunk = _read_conversation(db)
+    portal = _entry(db, "Portal", "portal")
+    mention = _mention(db, chunk, "Portal", "The Portal is down", portal)
+    ingest._clean_versions(db, "email", "m", Removed(1, False, (), (("Portal", "Portal"),)))
+    assert _name(db, mention) == ("Portal", "portal", "The Portal is down", portal)
+
+
 @pytest.mark.parametrize("count", [0, 51])
 def test_it_needs_a_short_list(db: Any, boxes: dict[str, Any], count: int) -> None:
     with pytest.raises(ValueError, match="1 to 50"):
