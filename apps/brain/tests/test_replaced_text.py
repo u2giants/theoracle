@@ -39,7 +39,7 @@ from brain.intake.retract import (
     quarantine_or_revoke_source,
     retract_or_delete_source_data,
 )
-from brain.kept_log import _SafeFormatter
+from brain.kept_log import safe_value
 from brain.resolve.resolve import _drop_unrewritable, run_resolve
 from brain.translate import upsert_translation
 from brain.visibility import _set_visibility, replaced_visible_sql
@@ -540,8 +540,8 @@ def test_each_blanking_logs_its_source_reason_and_count(
     assert "reports blanked" not in caplog.text  # kept and marked: nothing to count
 
     retract_or_delete_source_data(db, [new])
-    record = next(r for r in caplog.records if r.msg.startswith("reports blanked"))
-    assert record.args == ("withdrawn", new, 1, 1)
+    # By message: another test's handler may already have rendered the record.
+    said = [r.getMessage() for r in caplog.records]
+    assert f"reports blanked: reason=withdrawn source={new} sources=1 reports=1" in said
     # The kept log leaves out free text; the id and the code word must survive it.
-    line = _SafeFormatter().format(record)
-    assert f"reason=withdrawn source={new} sources=1 reports=1" in line
+    assert safe_value(new) == new and safe_value("withdrawn") == "withdrawn"
