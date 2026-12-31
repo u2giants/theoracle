@@ -2228,7 +2228,7 @@ def test_build_reads_quotes_once_for_all_report_groups(
 def test_a_report_on_a_cleared_description_is_rewritten_once_it_has_one(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
-    """#1921: waiting for a description marks a report incomplete, not cut."""
+    """#1921: waiting for a description marks the topic incomplete, not cut."""
     _seed_approval_map(db)
     run_project()
     fake = _fake(monkeypatch)
@@ -2246,7 +2246,8 @@ def test_a_report_on_a_cleared_description_is_rewritten_once_it_has_one(
     first = run_communities()
     rows = db.execute(reports, (entity,)).fetchall()
     assert {level for level, _, _ in rows} == {0, 2}
-    assert all(incomplete for _, incomplete, _ in rows)
+    assert all(incomplete for level, incomplete, _ in rows if level == 0)
+    assert not any(incomplete for level, incomplete, _ in rows if level == 2)
     assert not any(communities_mod.CUT_NOTE in text for _, _, text in rows)
     waiting = db.execute(
         "SELECT count(*) FROM cmap.community WHERE level = 0 AND incomplete"
@@ -2263,6 +2264,48 @@ def test_a_report_on_a_cleared_description_is_rewritten_once_it_has_one(
     run_communities()
     assert any("Rewritten." in prompt for prompt in fake.prompts[asked:])
     assert not any(row[1] for row in db.execute(reports, (entity,)).fetchall())
+
+
+def test_a_waiting_name_leaves_its_department_and_company_complete(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#1921: they read topic reports, and on live some name is always waiting."""
+    _seed_approval_map(db)
+    function_id = _seed_function(db, "ops", "Operations")
+    for name in (
+        "Jessica Smith (Licensing Manager)",
+        "approval step",
+        "the approval step is the bottleneck",
+    ):
+        _assign_function(db, _entity_id(db, name), function_id)
+    run_project()
+    _fake(monkeypatch)
+    db.execute(
+        "UPDATE cmap.entity SET description = NULL, described_at_count = 0 "
+        "WHERE id = %s",
+        (_entity_id(db, "approval step"),),
+    )
+    db.commit()
+    run_communities()
+    marks = db.execute(
+        "SELECT level, bool_or(incomplete) FROM cmap.community GROUP BY level"
+    ).fetchall()
+    assert dict(marks) == {0: True, 1: False, 2: False}
+
+    # The description comes back: the department and the company are written again.
+    above = "SELECT level, content_hash FROM cmap.community WHERE level > 0"
+    before = dict(db.execute(above).fetchall())
+    db.commit()
+    _fake_resolve(monkeypatch)
+    fake_embeddings(monkeypatch)
+    frontier = resolve_mod._Frontier(resolve_mod.get_settings())
+    assert resolve_mod._describe(db, frontier, only_marked=True) == 1
+    db.commit()
+    _fake(monkeypatch)
+    run_communities()
+    after = dict(db.execute(above).fetchall())
+    assert after[1] != before[1]
+    assert after[2] != before[2]
 
 
 def test_a_report_uses_the_description_as_it_is_when_written(
