@@ -933,17 +933,22 @@ def people_context(conn: Any, origin: str, thread_key: str, max_lines: int = 25)
         "AND retracted_at IS NULL ORDER BY sent_at", (origin, thread_key)
     ).fetchall()
     order: list[str] = []
+    names: dict[str, str] = {}  # for a sender not synced yet
     for (raw,) in items:
         if not isinstance(raw, dict):
             continue
-        (s, _), recips = item_parties(origin, raw)
-        for k in [s] + [r[0] for r in recips]:
+        sender, recips = item_parties(origin, raw)
+        for k, name in [sender, *recips]:
+            if k and name:
+                names.setdefault(k, name)
             if k and k not in order:
                 order.append(k)
     resolved = resolve_keys(conn, order)
     canonical_order = list(dict.fromkeys(resolved.get(key, key) for key in order))[:max_lines]
     desc = describe(conn, canonical_order)
-    return "\n".join(f"- {desc.get(k, k)}" for k in canonical_order)
+    return "\n".join(
+        f"- {desc.get(k) or (f'{names[k]} — {k}' if k in names else k)}" for k in canonical_order
+    )
 
 
 def people_context_for_source(conn: Any, source_id: str) -> str:

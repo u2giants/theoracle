@@ -178,10 +178,14 @@ def test_party_sync_disabled_and_interval_gating(db, monkeypatch) -> None:
     disabled = Settings(brain_party_sync_enabled=False)
     assert parties.run_party_sync(disabled) == {"enabled": False}
     assert not parties.maybe_queue_party_sync(disabled)
-    enabled = Settings(brain_party_sync_enabled=True, brain_party_sync_interval_seconds=900)
+    enabled = Settings(brain_party_sync_enabled=True)
     assert parties.maybe_queue_party_sync(enabled)
     assert not parties.maybe_queue_party_sync(enabled)
-    db.execute("UPDATE cmap.job SET state='done', finished_at=now()-interval '901 seconds' WHERE kind='party_sync'")
+    # Six hours from the last finished run, so a restart does not start one (#3222).
+    db.execute("UPDATE cmap.job SET state='done', finished_at=now()-interval '5 hours' WHERE kind='party_sync'")
+    db.commit()
+    assert not parties.maybe_queue_party_sync(enabled)
+    db.execute("UPDATE cmap.job SET finished_at=now()-interval '21601 seconds' WHERE kind='party_sync'")
     db.commit()
     assert parties.maybe_queue_party_sync(enabled)
     db.execute("DELETE FROM cmap.job WHERE kind = 'party_sync'")
@@ -364,3 +368,14 @@ def test_correction_resolves_alias_again_after_reading_evidence():
     writes = [args for args, _ in conn.execute.call_args_list if args[0].startswith(("INSERT", "UPDATE cmap.party"))]
     assert writes[0][1][1] == new_key
     assert writes[1][1] == ("Buyer", new_key)
+
+
+def test_a_sender_not_synced_yet_keeps_their_name(db):
+    raw = {"from": {"user": {"id": "r1-new-user", "displayName": "Nora New"}}}
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, raw) "
+        "VALUES ('teams_chat', 'r1-new-item', 'r1-new-thread', %s::jsonb)",
+        (json.dumps(raw),),
+    )
+    db.commit()
+    assert parties.people_context(db, "teams_chat", "r1-new-thread") == "- Nora New — teams:r1-new-user"
