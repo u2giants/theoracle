@@ -78,7 +78,10 @@ def test_a_list_of_unique_facts_is_read_in_full(header: list[str], row: list[str
 def test_a_giant_lookup_sheet_is_sampled() -> None:
     texts = [_table(["Code", "Name"], [str(n), "Tariff line"]) for n in range(tables.LOOKUP_SHEET)]
     plan = tables.plan_table(_grid("Codes", texts))
-    assert len(texts) - len(plan.skip) == 20
+    read = [n for n in range(len(texts)) if f"Codes-{n}" not in plan.skip]
+    assert read[:40] == list(range(40)), "a form at the top of such a sheet is read whole"
+    assert len(read) == 55
+    assert max(b - a for a, b in zip(read[39:], [*read[40:], 799], strict=True)) <= 51
     assert plan.keys == []
 
 

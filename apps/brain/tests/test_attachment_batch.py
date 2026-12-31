@@ -469,7 +469,7 @@ def test_slow_orphan_cleanup_aborts_withdrawal(db, monkeypatch, hard_delete):
     ).fetchone()[0]
     db.commit()
 
-    def slow(conn, ids, kept=None):
+    def slow(conn, ids, kept=None, **_):
         raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
 
     monkeypatch.setattr(retract, "_clear_orphan_entities", slow)

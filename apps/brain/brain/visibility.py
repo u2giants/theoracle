@@ -400,9 +400,11 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     from brain.intake.mail_copies import drop_reports_for_sources
 
     # First, because a process can take the name of what it is about.
-    respell_names(conn, [str(source_id)])
-    # The regular lift takes a role away too, when this runs out of time.
-    within_limit(conn, AT_ONCE_MS, lambda: _forget_read_roles(conn, source_id))
+    named = respell_names(conn, [str(source_id)])
+    if not within_limit(conn, AT_ONCE_MS, lambda: forget_read_roles(conn, source_id)):
+        _finish_later(conn, "roles_of_source", source_id)
+    if not named:
+        _finish_later(conn, "names_of_source", source_id)
     # Every decisions job settles too; till then the rule is only not shown.
     within_limit(conn, AT_ONCE_MS, lambda: settle_rules(conn))
     forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
@@ -413,7 +415,15 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     _queue_project(conn, {"retracted_source_ids": [source_id]})
 
 
-def _forget_read_roles(conn: Any, source_id: str) -> None:
+def _finish_later(conn: Any, what: str, source_id: str) -> None:
+    conn.execute(
+        "INSERT INTO cmap.job (kind, payload) "
+        "VALUES ('entity_orphans', jsonb_build_object(%s::text, %s::text))",
+        (what, str(source_id)),
+    )
+
+
+def forget_read_roles(conn: Any, source_id: str) -> None:
     """Take the role this source may have given a person off them and their steps.
 
     The next lift gives the person a role again if open documents state one.
