@@ -43,6 +43,7 @@ from psycopg.types.json import Json
 
 from brain.corrections import invalidate_function_counts, load_corrections
 from brain.db import get_pool, lock_entity_writes
+from brain.extract.normalize import normalize_name
 from brain.resolve.number_cleanup import clean_numbers, put_numbers_back
 
 logger = logging.getLogger(__name__)
@@ -248,6 +249,10 @@ def split(
 
     Returns the mentions each new entry got, or None when the entry is gone. A
     stopped job goes on: its new entries have the same ids again.
+
+    Relations hang on the mentions and go with them. Departments, relation facts,
+    counts and the graph are worked out again from the mentions. A decision goes
+    to the entry its own subject names; one that names several things stays.
     """
     from brain.resolve.resolve import mark_for_recount
 
@@ -281,6 +286,19 @@ def split(
             _move(
                 conn, job_id, "entity_alias", "entity_id", entry, new,
                 "AND t.entity_type = %s AND t.normalized_name = ANY(%s)", (row[0], spellings),
+            )
+            about = [
+                decision
+                for decision, subject in conn.execute(
+                    "SELECT id::text, subject_text FROM cmap.decision_record "
+                    "WHERE subject_entity_id = %s",
+                    (entry,),
+                ).fetchall()
+                if normalize_name(subject or "", row[0]) in spellings
+            ]
+            _move(
+                conn, job_id, "decision_record", "subject_entity_id", entry, new,
+                "AND t.id = ANY(%s::uuid[])", (about,),
             )
         given[new] = 0
         while True:
