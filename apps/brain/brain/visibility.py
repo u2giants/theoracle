@@ -15,12 +15,14 @@ from psycopg.types.json import Jsonb
 
 from brain.db import checked_file_sql
 from brain.intake.retract import (
+    AT_ONCE_MS,
     _clear_orphan_entities,
     _queue_project,
     forget_replacements,
     preclear_descriptions,
     respell_names,
     retract_or_delete_source_data,
+    within_limit,
 )
 
 VISIBILITY_SCOPES = frozenset({"workspace", "restricted", "quarantined"})
@@ -397,8 +399,9 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     from brain.intake.mail_copies import drop_reports_for_sources
 
     # First, because a process can take the name of what it is about.
-    respell_names(conn, source_id)
-    _forget_read_roles(conn, source_id)
+    respell_names(conn, [str(source_id)])
+    # The regular lift takes a role away too, when this runs out of time.
+    within_limit(conn, AT_ONCE_MS, lambda: _forget_read_roles(conn, source_id))
     forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
     forget_replacements(conn, [str(source_id)])
     drop_reports_for_sources(conn, [source_id])
@@ -413,10 +416,13 @@ def _forget_read_roles(conn: Any, source_id: str) -> None:
     The next lift gives the person a role again if open documents state one.
     """
     conn.execute(
-        "WITH gone AS (DELETE FROM cmap.person_role_map WHERE origin = 'extracted' "
-        "AND person_entity_id IN (SELECT m.entity_id FROM cmap.chunk c "
+        # Materialized: from the few people with a role, PostgreSQL would read
+        # all their mentions, 28 seconds (2026-12-30).
+        "WITH said AS MATERIALIZED (SELECT DISTINCT m.entity_id FROM cmap.chunk c "
         "JOIN cmap.relation r ON r.chunk_id = c.id JOIN cmap.mention m ON m.id = r.from_mention_id "
-        "WHERE c.source_id = %s::uuid AND r.rel_type IN ('PERFORMS', 'OWNS')) "
+        "WHERE c.source_id = %s::uuid AND r.rel_type IN ('PERFORMS', 'OWNS')), "
+        "gone AS (DELETE FROM cmap.person_role_map WHERE origin = 'extracted' "
+        "AND person_entity_id IN (SELECT entity_id FROM said) "
         "RETURNING person_entity_id AS person, role_entity_id AS role), "
         "changed AS (UPDATE cmap.flow_step s SET performer_role_entity_id = NULL FROM gone "
         "WHERE s.performer_role_entity_id = gone.role AND (s.performer_entity_id = gone.person "

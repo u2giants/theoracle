@@ -18,7 +18,8 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import Any
 
 import psycopg
@@ -32,7 +33,10 @@ logger = logging.getLogger(__name__)
 # A source mentioning more described entities than this has them cleared ahead
 # of its withdrawal. At the slowest measured 0.75 s a row, this many fit.
 PRECLEAR_OVER = 100
-RESPELL_AT_ONCE = 500
+# What a closing corrects itself, and for how long; a later job does the rest.
+AT_ONCE_MS = 4000
+RESPELL_PASSAGES = 50
+RESPELL_SLICE = 20
 PRECLEAR_SLICE = 100
 CHUNK_SLICE = 500
 ORPHAN_JOB_SLICE = 500
@@ -338,6 +342,8 @@ def retract_or_delete_source_data(
     )
     from brain.flow_words import follow_flow_sources, forget_flow_words, replaced_copies
 
+    if hard_delete:  # while the passages still tell which spelling was theirs
+        respell_names(conn, ids)
     gone = [i for i in ids if i not in kept]
     gone += replaced_copies(conn, gone)
     _record_replacements(conn, ids, kept)
@@ -797,7 +803,9 @@ def _name_as_open_documents_do(conn: Any, ids: list[str]) -> None:
     """
     used = (
         "SELECT 1 FROM cmap.entity_alias a JOIN cmap.mention m ON m.entity_type = a.entity_type "
-        "AND m.normalized_name = a.normalized_name AND m.entity_id = a.entity_id "
+        "AND m.normalized_name = a.normalized_name "
+        # Not "=": PostgreSQL would read every mention of the name for each spelling.
+        "AND m.entity_id IS NOT DISTINCT FROM a.entity_id "
         "JOIN cmap.chunk c ON c.id = m.chunk_id JOIN cmap.source s ON s.id = c.source_id "
         "WHERE a.entity_id = e.id AND m.surface_name = e.canonical_name"
     )
@@ -821,20 +829,65 @@ def _name_as_open_documents_do(conn: Any, ids: list[str]) -> None:
     )
 
 
-def respell_names(conn: Any, source_id: str) -> None:
-    """At once for the names shown as a source just closed spells them; job
-    ``entity_orphans`` does the rest of a source that has very many."""
-    ids = [
-        str(row[0])
-        for row in conn.execute(
-            "SELECT DISTINCT e.id FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id "
-            "JOIN cmap.entity e ON e.id = m.entity_id AND e.canonical_name = m.surface_name "
-            "WHERE c.source_id = %s::uuid LIMIT %s",
-            (source_id, RESPELL_AT_ONCE),
+def within_limit(conn: Any, ms: int, work: Callable[[], Any]) -> bool:
+    """Do ``work``, or nothing of it when one of its statements runs past ``ms``.
+
+    For what a later job repeats: a closing must never fail on it, because then
+    the text stays open.
+    """
+    try:
+        with conn.transaction():
+            limit = conn.execute("SELECT current_setting('statement_timeout')").fetchone()
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{ms}ms",))
+            work()
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", limit)
+    except psycopg.errors.QueryCanceled:
+        logger.warning("closing: left to the later job after %s ms", ms)
+        return False
+    return True
+
+
+def respell_names(conn: Any, source_ids: list[str]) -> None:
+    """Correct at once the names shown as sources just closed spell them (#2263).
+
+    Processes first and all of them, since their titles are copied from the name.
+    Of the others as many as fit in the time (the largest file holds 20,000
+    passages); job ``entity_orphans`` does the rest.
+    """
+    _name_as_open_documents_do(
+        conn,
+        [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT process_entity_id FROM cmap.process_flow "
+                "WHERE sources && %s::uuid[]",
+                (source_ids,),
+            ).fetchall()
+        ],
+    )
+    ids: list[str] = []
+
+    def find() -> None:
+        # The passages apart: joined at once, PostgreSQL reads every name there is.
+        rows = conn.execute(
+            "WITH said AS MATERIALIZED (SELECT DISTINCT m.entity_id, m.surface_name FROM ("
+            "  SELECT id FROM cmap.chunk WHERE source_id = ANY(%s::uuid[]) "
+            "  ORDER BY ordinal LIMIT %s) c JOIN cmap.mention m ON m.chunk_id = c.id "
+            "  WHERE m.entity_id IS NOT NULL) "
+            "SELECT e.id FROM said JOIN cmap.entity e ON e.id = said.entity_id "
+            "AND e.canonical_name = said.surface_name",
+            (source_ids, RESPELL_PASSAGES),
         ).fetchall()
-    ]
-    if ids:
-        _name_as_open_documents_do(conn, ids)
+        ids.extend(str(row[0]) for row in rows)
+
+    deadline = time.monotonic() + AT_ONCE_MS / 1000
+    within_limit(conn, AT_ONCE_MS, find)
+    for start in range(0, len(ids), RESPELL_SLICE):
+        left = math.floor((deadline - time.monotonic()) * 1000)
+        part = ids[start : start + RESPELL_SLICE]
+        correct = partial(_name_as_open_documents_do, conn, part)
+        if left <= 0 or not within_limit(conn, left, correct):
+            break
 
 
 def handle_entity_orphans(job: dict[str, Any]) -> None:

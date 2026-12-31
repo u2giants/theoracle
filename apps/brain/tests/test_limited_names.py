@@ -346,3 +346,38 @@ def test_closing_a_role_source_clears_copies_on_other_steps(db: Any) -> None:
     assert db.execute(
         "SELECT main_steps FROM cmap.process_flow WHERE id = %s", (flow["id"],)
     ).fetchone() == (None,)
+
+
+def test_a_closing_out_of_time_still_closes_and_the_job_corrects(
+    db: Any, monkeypatch: Any
+) -> None:
+    from brain.intake import retract
+
+    name, limited, _ = _seed(db)
+    real = retract._name_as_open_documents_do
+
+    def slow(conn: Any, ids: list[str]) -> None:
+        if ids:
+            conn.execute("SELECT pg_sleep(5)")
+        real(conn, ids)
+
+    monkeypatch.setattr(retract, "AT_ONCE_MS", 300)
+    monkeypatch.setattr(retract, "_name_as_open_documents_do", slow)
+    before = db.execute("SHOW statement_timeout").fetchone()
+    _set_visibility(db, limited, "restricted", [READER], None, False)
+    assert db.execute("SHOW statement_timeout").fetchone() == before
+    db.commit()
+    assert db.execute(
+        "SELECT visibility_scope FROM cmap.source WHERE id = %s", (limited,)
+    ).fetchone() == ("restricted",)
+    monkeypatch.setattr(retract, "_name_as_open_documents_do", real)
+    handle_entity_orphans({"payload": {"entity_ids": [name]}})
+    assert visible_names(db, [name]) == {name: OPEN}
+
+
+def test_deleting_the_page_that_gave_the_name_takes_its_spelling(db: Any) -> None:
+    from brain.intake.retract import retract_or_delete_source_data
+
+    name, limited, _ = _seed(db)
+    retract_or_delete_source_data(db, [limited], hard_delete=True)
+    assert visible_names(db, [name]) == {name: OPEN}
