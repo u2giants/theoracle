@@ -197,6 +197,27 @@ def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool
     )
 
 
+def beside_secret_word(value: str, text: str, at: int) -> bool:
+    """Whether the ``value`` at ``at`` in ``text`` has a word for a secret beside it.
+
+    On its own line or the three before it. "code" counts for a short value that is
+    no order number.
+    """
+    end = text.find("\n", at)
+    lines = [line for line in text[:at].split("\n")[:-1] if line.strip()][-3:]
+    line = text[text.rfind("\n", 0, at) + 1 : end if end >= 0 else len(text)]
+    near = re.sub(r"\S+://\S+", "", "\n".join([*lines, line]).replace(PASSWORD_REMOVED, ""))
+    return bool(
+        CREDENTIAL_WORD.search(near)
+        or _LABEL.search(near)
+        or (
+            _CODE_WORD.search(near)
+            and len(value) <= SHORT_CODE
+            and not _is_known_number(value, line, "")
+        )
+    )
+
+
 def _suspects(lines: tuple[str, ...]) -> list[tuple[int, str]]:
     """What the word check itself points at, for when the model has no answer.
 

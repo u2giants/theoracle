@@ -9,6 +9,7 @@ out. Changes nothing unless told to; the report holds ids and fixed words only.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -28,7 +29,12 @@ from brain.intake.held_copies import (
 )
 from brain.intake.ingest import _items
 from brain.intake.mail_copies import LINKS
-from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
+from brain.intake.passwords import (
+    PASSWORD_REMOVED,
+    _without,
+    beside_secret_word,
+    strip_passwords,
+)
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
 from brain.intake.screen import screen
@@ -45,6 +51,34 @@ _COPIES_SQL = (
 
 def _marks(body_text: str | None, raw: Any) -> int:
     return str((body_text, raw)).count(PASSWORD_REMOVED)
+
+
+def _back_beside_secret_words(before: str, after: str) -> set[str] | None:
+    """The values back in ``after`` that stand beside a word for a password, login or code.
+
+    None when a mark of ``before`` cannot be matched to its value.
+    """
+    # Copies of one email differ in spaces and empty lines.
+    before, after = (
+        re.sub(r"\s*\n\s*", "\n", re.sub(r"[^\S\n]+", " ", text)).strip() for text in (before, after)
+    )
+    first, *parts = before.split(PASSWORD_REMOVED)
+    if not after.startswith(first):
+        return None
+    at, found = len(first), set()
+    for part in parts:
+        if after.startswith(PASSWORD_REMOVED, at):
+            end = at + len(PASSWORD_REMOVED)
+            if not after.startswith(part, end):
+                return None
+        else:
+            end = after.find(part, at + 1) if part else len(after)
+            if end < 0 or "\n" in after[at:end]:
+                return None
+            if beside_secret_word(after[at:end], after, at):
+                found.add(after[at:end])
+        at = end + len(part)
+    return found if at == len(after) else None
 
 
 def _matching_copy(
@@ -107,8 +141,27 @@ def _checked(
         mine |= {"body_text": text, "raw": new_raw}
         removed = strip_passwords(rows, conn)
         conn.commit()
-    if any(secret in str((stored, raw)) for secret in removed.secrets):
+    # The check can miss one. What stood beside a word for a secret stays out anyway.
+    pairs = [(stored, mine["body_text"])]
+    pairs += [
+        (
+            str((raw.get(k) or {}).get("content") or ""),
+            str((mine["raw"].get(k) or {}).get("content") or ""),
+        )
+        for k in ("uniqueBody", "body")
+    ]
+    beside: set[str] = set()
+    for old, new in pairs:
+        if PASSWORD_REMOVED in old:
+            values = _back_beside_secret_words(old, new)
+            if values is None:
+                return "unclear_value"
+            beside |= values
+    if any(secret in str((stored, raw)) for secret in {*removed.secrets, *beside}):
         return "takes_more_out"  # a value that is still there today
+    mine |= _without(
+        {"body_text": mine["body_text"], "raw": mine["raw"]}, sorted(beside, key=len, reverse=True)
+    )
     return "no_answer" if removed.guessed else (mine["body_text"], mine["raw"])
 
 

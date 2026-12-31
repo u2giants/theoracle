@@ -91,6 +91,41 @@ def test_a_real_password_stays_out(
     assert _text(db, item) == CUT
 
 
+X = PASSWORD_REMOVED
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "stays_out"),
+    [
+        (f"I received two DHL code:\n{X}\n\n{X}\n\nOk?", "I received two DHL code:\r\n481516\r\n002342\r\nOk?",
+         {"481516", "002342"}),
+        (f"Order {X} is ready.\nThe password is:\n{X}", "Order 2AB345 is ready.\nThe password is:\nGarden",
+         {"Garden"}),
+        (f"Your login: {X}", "Your login: 2AB345", {"2AB345"}),
+        # A mark is no word for a password itself, nor is one that stands far above.
+        (f"PO {X} and {X}", "PO 2AB345 and AB12CDEF01", set()),
+        (f"Password help\na\nb\nc\n{X}", "Password help\na\nb\nc\n2AB345", set()),
+        (f"Codes: {X} {X}", "Codes: 2AB345 ABCDEF20-ABCDEF-123456", set()),
+        (f"password {X} for {X}", f"password {X} for 2AB345", {"2AB345"}),
+        (f"see {X} now", "see 2AB345 later", None),
+    ],
+)
+def test_a_value_beside_a_word_for_a_secret_is_named(
+    before: str, after: str, stays_out: set[str] | None
+) -> None:
+    assert numbers_back._back_beside_secret_words(before, after) == stays_out
+
+
+def test_a_password_the_check_misses_stays_out(
+    db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _cut(db, "m", "a")
+    monkeypatch.setattr(numbers_back, "beside_secret_word", lambda value, *_: value == "zebra")
+    _run(mode="numbers_back", ids=[item], act=True)
+    assert _saved(db, "numbers_back")["held"] == {item: ["still_removed"]}
+    assert _text(db, item) == CUT
+
+
 def test_a_value_that_is_still_there_is_not_taken_out(
     db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
