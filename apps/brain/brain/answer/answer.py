@@ -77,7 +77,7 @@ from brain.answer.numbers import (
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
-from brain.constitution import framing_block, framing_used
+from brain.constitution import framing_block, framing_used, say_in_pop_words
 from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
     _RENAME_ALIAS_SOURCE,
@@ -6765,6 +6765,11 @@ def _answer_question_inner(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
         result = _say_search_cut(_state_offered_numbers(text, turns, result, cfg, counters))
+        # Last, so the checks above compared the words the model wrote (shared-db#8064).
+        if "answer_md" in result:
+            result["answer_md"] = say_in_pop_words(result["answer_md"])
+        if "unknowns" in result:
+            result["unknowns"] = [say_in_pop_words(item) for item in result["unknowns"]]
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)
