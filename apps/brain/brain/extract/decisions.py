@@ -9,8 +9,8 @@ decisions, approvals, exceptions and overrides, then:
 
 * keeps a record only when its quote is found verbatim in the persisted chunk
   (``find_quote``), counting drops in ``read_notes['decisions']``;
-* empties a decider or subject the passage does not bear out, and drops a quote
-  that states nothing (``decision_check``);
+* empties a decider or subject the passage does not bear out
+  (``decision_check``);
 * never names a decider for routine approvals, automated senders, portal
   templates or the literal ``ClickUp`` author;
 * builds ``context_snapshot`` in Python/SQL with zero model tokens, from state
@@ -102,7 +102,6 @@ DROP_REASONS = (
     "bad_kind",
     "low_confidence",
     "missing_fields",
-    "states_nothing",
 )
 # Authors that never decide anything: the ClickUp header speaker and the
 # generic labels the intake renderer and portals use.
@@ -235,9 +234,6 @@ def validate(
         # The quote must be in THIS persisted chunk (not merely in the prompt).
         if find_quote([(chunk_id, chunk_text)], quote) != chunk_id:
             out.drops["quote_not_found"] += 1
-            continue
-        if decision_check.states_nothing(quote):
-            out.drops["states_nothing"] += 1
             continue
         out.kept.append(
             _borne_out(chunk_text, notices, Candidate(

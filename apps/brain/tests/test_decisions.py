@@ -746,7 +746,7 @@ def test_other_spaces_and_quote_marks_are_the_same_words(models, db, monkeypatch
     ("first", "expected"),
     [
         ("Any news?", (FEB, "timestamp")),
-        ("What is approved as submitted?", ("2026-01-05T00:00:00+00:00", "date_only")),
+        ("Is it approved as submitted?", ("2026-01-05T00:00:00+00:00", "date_only")),
     ],
 )
 def test_a_short_quote_counts_only_when_one_message_has_it(
@@ -755,7 +755,7 @@ def test_a_short_quote_counts_only_when_one_message_has_it(
     sid, _ = _conversation(
         db, ("Ann Lee", JAN, first), ("Bo Chan", FEB, "It is approved as submitted")
     )
-    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote="is approved as submitted")]))
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote="approved as submitted")]))
     dec.extract_source(sid)
     assert _dates(db) == [expected]
 

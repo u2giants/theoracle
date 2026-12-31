@@ -59,7 +59,6 @@ _DECIDES = (
     r"(?:said|says|mentioned|suggested|confirmed|confirms|decided|approved|issued|wants|"
     r"agreed|asked (?:for|to|that|us|me)|has (?:made|decided|approved|confirmed))"
 )
-_ANNOUNCES = re.compile(r"\b(?:follow|see) (?:the )?(?:below|following)\b", re.I)
 _GENERAL = frozenset(
     {
         "and", "item", "items", "license", "option", "options", "or", "order",
@@ -189,13 +188,6 @@ def subject_borne_out(subject: str, passage: str) -> bool:
         return False
     folded = passage.lower()
     return sum(w in folded for w in words) >= 0.6 * len(words)
-
-
-def states_nothing(quote: str) -> bool:
-    """A line that only announces what follows, or a few bare status words."""
-    if _ANNOUNCES.search(quote):
-        return True
-    return len(_words(quote)) <= 3 and not re.search(rf"[{_CJK}]", quote)
 
 
 def names(text: str, person: str) -> bool:

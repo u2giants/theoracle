@@ -80,19 +80,6 @@ def test_a_subject_must_stand_in_the_passage(subject: str, kept: bool) -> None:
     assert check.subject_borne_out(subject, text) is kept
 
 
-@pytest.mark.parametrize(
-    ("quote", "nothing"),
-    [
-        ("you must follow below guidelines", True),
-        ("Mark submitted -", True),
-        ("Ok to move to mass", False),
-        ("以后都用蓝色的样品", False),
-    ],
-)
-def test_a_line_that_only_announces_states_nothing(quote: str, nothing: bool) -> None:
-    assert check.states_nothing(quote) is nothing
-
-
 def _reply(**over: object) -> dict[str, object]:
     return {
         "kind": "decision",
@@ -124,8 +111,7 @@ def test_a_proven_name_changes_nothing() -> None:
     assert kept.emptied == {}
 
 
-def test_a_quote_that_states_nothing_is_dropped_and_counted() -> None:
-    quote = "you must follow below guidelines"
-    out = dec.validate("c1", f"Pat: {quote}", [_reply(quote=quote)])
-    assert out.kept == []
-    assert out.drops["states_nothing"] == 1
+def test_a_short_real_approval_is_kept() -> None:
+    quote = "approved as submitted"
+    [kept] = dec.validate("c1", f"Pat Sender: {quote}", [_reply(quote=quote)]).kept
+    assert kept.decider == "Pat Sender"
