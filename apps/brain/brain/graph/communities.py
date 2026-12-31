@@ -3712,9 +3712,16 @@ def _keep_blank_topics(
             rows += [
                 str(row[0])
                 for row in conn.execute(
-                    "UPDATE cmap.community SET graph_version = %s "
+                    "UPDATE cmap.community SET graph_version = %s, "
+                    "entity_ids = %s::uuid[], source_ids = %s::uuid[], function_id = %s "
                     "WHERE id = %s AND report_md IS NULL RETURNING id::text",
-                    (graph_version, cluster["row_id"]),
+                    (
+                        graph_version,
+                        cluster["member_ids"],
+                        cluster["source_ids"],
+                        cluster["function_id"],
+                        cluster["row_id"],
+                    ),
                 ).fetchall()
             ]
     return rows
@@ -5007,14 +5014,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         if repair:
             stats.update(frontier.usage)
             return stats
-        blank = (
-            []
-            if stats.get("l0_deferred")  # the continuation writes these
-            else _keep_blank_topics(
-                conn,
-                graph_version,
-                [c for c in clusters if c["selected"] and not c["kept"]],
-            )
+        # Saved even when some are deferred: a continuation may never come, and
+        # a repair finds only topics that have a row.
+        blank = _keep_blank_topics(
+            conn,
+            graph_version,
+            [c for c in clusters if c["selected"] and not c["kept"]],
         )
         conn.commit()  # a rolled-back question refresh must not undo them
         try:

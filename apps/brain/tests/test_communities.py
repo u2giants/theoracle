@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from datetime import date
 from types import SimpleNamespace
@@ -2096,6 +2097,10 @@ def test_cap_defers_level0_but_writes_company_report(
     assert stats["l0_completed"] == stats["reports_failed"] == 0
     assert stats["l0_deferred"] > 0
     assert stats.get("frontier_calls", 0) <= 50
+    # Nothing was done, so no continuation follows: a repair must find them.
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level = 0 AND report_md IS NULL"
+    ).fetchone()[0] == stats["l0_deferred"]
     company = db.execute(
         "SELECT count(*) FROM cmap.community WHERE level = 2 AND incomplete"
     ).fetchone()[0]
@@ -3418,3 +3423,21 @@ def test_a_repair_reads_the_same_inputs_from_its_departments_alone(
     assert outside_name in again[0]
     assert again[0] in built
     assert communities.blank_reports(db) == []
+
+
+def test_a_blank_topic_that_changed_keeps_its_new_members(db: Any) -> None:
+    from brain.graph.communities import _keep_blank_topics
+
+    row, old, new = (str(uuid.uuid4()) for _ in range(3))
+    db.execute(
+        "INSERT INTO cmap.community (id, level, entity_ids, graph_version, incomplete, "
+        "source_ids) VALUES (%s, 0, %s::uuid[], 1, true, %s::uuid[])",
+        (row, [old], []),
+    )
+    cluster = {"row_id": row, "member_ids": [new], "source_ids": [], "function_id": None}
+    assert _keep_blank_topics(db, 2, [cluster]) == [row]
+    assert db.execute(
+        "SELECT graph_version, entity_ids::text[] FROM cmap.community WHERE id = %s",
+        (row,),
+    ).fetchone() == (2, [new])
+    db.rollback()
