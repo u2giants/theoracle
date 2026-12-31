@@ -1744,7 +1744,7 @@ def test_a_copy_that_never_had_a_question_gets_one_when_it_stands_alone(
     _seed_relation(db, _seed_source(db, "Mail 2", "2026-03-01"), face, dots, "d", DELETE)
     _fake_classifier(monkeypatch, "true contradiction")
     assert cx.run_contradictions()["gaps"] == 1
-    _seed_relation(db, _seed_source(db, "Mail 3", "2026-03-01"), face, dots, "k3", KEEP)
+    _seed_relation(db, _seed_source(db, "Mail 3", "2026-03-01"), face, dots, "k3", "Hi. " + KEEP)
     # Its own twin is no disagreement.
     _fake_classifier(monkeypatch, "same")
     assert cx.run_contradictions()["repeats"] == 1
