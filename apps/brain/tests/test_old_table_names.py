@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import sys
 from typing import Any
 
+import psycopg
+import pytest
 from psycopg.types.json import Json
 
-from brain.extract import tables
+from brain.extract import old_table_names, tables
 from brain.extract.old_table_names import Together, count_old_names, count_together
 
 HEADER = "| Customer | PO Number | Item # | Order Qty |\n| --- | --- | --- | --- |\n"
+
+
+@pytest.fixture(autouse=True)
+def _clean_from_the_first_passage(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(old_table_names, "KEEP_FIRST", 0)
 
 
 def _file(db: Any, tag: str, texts: list[str]) -> list[str]:
@@ -134,3 +143,39 @@ def _skipped(db: Any, source_ids: list[str]) -> list[str]:
         ).fetchall()
         out += tables.plan_table(rows).skip
     return out
+
+
+def test_the_top_of_each_sheet_is_never_cleaned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(old_table_names, "KEEP_FIRST", 2)
+    passages = [
+        (f"{sheet}{n}", "", {"sheet": sheet}) for sheet in "AB" for n in range(4)
+    ]
+    skip = {"A1", "A2", "A3", "B0", "B3"}
+    assert old_table_names._to_clean(passages, skip) == ["A2", "A3", "B3"]
+
+
+def test_a_file_that_fails_is_named_and_the_count_goes_on(
+    db: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = old_table_names.count_old_names
+    source_id, *_chunks = _file(
+        db, "old-names-after-a-failure", [f"{HEADER}| ROSS | 1 | 2 | 3 |"]
+    )
+    db.commit()
+
+    def count(conn: Any, wanted: str, together: Together) -> dict[str, Any]:
+        if wanted == "slow":
+            raise psycopg.errors.QueryCanceled("secret text")
+        return real(conn, wanted, together)
+
+    monkeypatch.setattr(old_table_names, "count_old_names", count)
+    monkeypatch.setattr(sys, "argv", ["old_table_names", "slow", source_id])
+    old_table_names.main()
+    out = capsys.readouterr().out
+    first, second, last = [json.loads(line) for line in out.splitlines()]
+    assert first == {"source_id": "slow", "failed": "QueryCanceled"}
+    assert second["source_id"] == source_id
+    assert (last["files_counted"], last["files_failed"]) == (1, 1)
+    assert "secret" not in out

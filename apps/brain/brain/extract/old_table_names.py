@@ -5,6 +5,8 @@ before that rule (#1922) still hold a name for nearly every cell of the skipped 
 This only counts; it writes nothing. What a later clean-up would keep:
 
 - every passage and its text, so every row stays searchable;
+- all names in the first ``KEEP_FIRST`` passages of each sheet: a customs form stood there,
+  above a list of 11,000 tariff codes;
 - the names the column rule gives (items, orders, customers). ``column_names_missing`` are
   the ones it has not stored yet: that must be 0 before anything is removed;
 - every mention of the same name in other passages.
@@ -23,7 +25,7 @@ import argparse
 import json
 import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,6 +34,7 @@ from brain.extract.normalize import normalize_name
 from brain.extract.tables import COLUMN_NOTE, plan_table
 
 PIECE = 250  # passages, or names, read together
+KEEP_FIRST = 100  # passages at the top of each sheet that a clean-up never touches
 
 _MENTIONS_SQL = """
 SELECT m.chunk_id::text, m.entity_id::text, m.entity_type, m.normalized_name,
@@ -54,6 +57,20 @@ WHERE (SELECT count(*) FROM (
 def _pieces(ids: list[str]) -> Iterator[list[str]]:
     for start in range(0, len(ids), PIECE):
         yield ids[start : start + PIECE]
+
+
+def _to_clean(
+    passages: Sequence[tuple[str, str, dict[str, Any] | None]], skip: set[str]
+) -> list[str]:
+    """The skipped passages below the first ``KEEP_FIRST`` of their sheet, in order."""
+    seen: Counter[str] = Counter()
+    out: list[str] = []
+    for chunk_id, _text, locator in passages:
+        sheet = str((locator or {}).get("sheet") or "")
+        seen[sheet] += 1
+        if chunk_id in skip and seen[sheet] > KEEP_FIRST:
+            out.append(chunk_id)
+    return out
 
 
 @dataclass
@@ -99,7 +116,8 @@ def count_old_names(
         (source_id,),
     ).fetchall()
     plan = plan_table(passages)
-    skipped = [passage[0] for passage in passages if passage[0] in plan.skip]
+    skipped = _to_clean(passages, plan.skip)
+    cleaned = set(skipped)
     held: Counter[str] = Counter()  # name → its old mentions in skipped passages
     types: Counter[str] = Counter()
     by_rule: set[tuple[str, str]] = set()
@@ -109,14 +127,10 @@ def count_old_names(
         ).fetchall():
             if rule:
                 by_rule.add((kind, name))
-            elif chunk_id in plan.skip:
+            elif chunk_id in cleaned:
                 types[kind] += 1
                 held[entity_id or ""] += 1
     not_linked = held.pop("", 0)
-    if together is not None:
-        together.held.update(held)
-        together.mentions += types.total()
-        together.not_linked += not_linked
     relations = events = 0
     for piece in _pieces(skipped):
         tied = conn.execute(_TIED_SQL, {"ids": piece}).fetchone()
@@ -136,15 +150,22 @@ def count_old_names(
         (key.entity_type, normalize_name(key.name, key.entity_type))
         for key in plan.keys
     }
+    only_here = _only_here(conn, held)
+    # Last, so a file that fails above adds nothing to the total.
+    if together is not None:
+        together.held.update(held)
+        together.mentions += types.total()
+        together.not_linked += not_linked
     return {
         "source_id": source_id,
         "passages": len(passages),
-        "skipped": len(skipped),
+        "skipped": len(plan.skip),
+        "to_clean": len(skipped),
         "old_mentions": types.total(),
         "old_mentions_by_type": dict(types.most_common()),
         "not_linked_to_a_name": not_linked,
         "names": len(held),
-        "names_only_here": _only_here(conn, held),
+        "names_only_here": only_here,
         "column_names": len(column_names),
         "column_names_missing": len(column_names - by_rule),
         "relations": relations,
@@ -167,21 +188,29 @@ def main() -> None:
     parser.add_argument("source_ids", nargs="+", metavar="ID")
     source_ids = list(dict.fromkeys(parser.parse_args().source_ids))
     together = Together()
+    counted = 0
     for source_id in source_ids:
         # A connection per file: a long list holds no snapshot open.
-        with get_pool().connection() as conn:
-            _read_only(conn)
-            found = count_old_names(conn, source_id, together)
-            conn.rollback()
+        try:
+            with get_pool().connection() as conn:
+                _read_only(conn)
+                found = count_old_names(conn, source_id, together)
+                conn.rollback()
+        except Exception as exc:  # one slow file must not cost the whole count
+            print(
+                json.dumps({"source_id": source_id, "failed": type(exc).__name__}),
+                flush=True,
+            )
+            continue
+        counted += 1
         print(json.dumps(found, ensure_ascii=False), flush=True)
     if len(source_ids) > 1:
         with get_pool().connection() as conn:
             _read_only(conn)
             total = count_together(conn, together)
             conn.rollback()
-        print(
-            json.dumps({"files_together": len(source_ids), **total}, ensure_ascii=False)
-        )
+        covers = {"files_counted": counted, "files_failed": len(source_ids) - counted}
+        print(json.dumps({**covers, **total}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
