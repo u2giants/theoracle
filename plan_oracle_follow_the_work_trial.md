@@ -56,7 +56,7 @@ A **piece of work** is one job somebody needed done, from the first request to t
 | End | Approved, delivered, dropped or replaced: when, and decided by whom |
 | Not known | Every field with no evidence. "Not known" is a proper answer |
 
-Every line has one of three labels: **said** (exact quote, writer, time, source), **recorded** (system, record number, date) or **worked out** (which lines it follows from). Code checks that each quote stands in its source and calculates all days. The model never does either. A line that fails is removed and counted.
+Fixed choices in a record (how it ended, whether the right person was asked) are made by a decision model after the reading, from the text the reader pulled out. Every line has one of three labels: **said** (exact quote, writer, time, source), **recorded** (system, record number, date) or **worked out** (which lines it follows from). Code checks that each quote stands in its source and calculates all days. The model never does either. A line that fails is removed and counted.
 
 ## 2. Finding and joining what belongs together
 
@@ -98,7 +98,7 @@ Limits of the set: mail reaches back to March 2026, and Teams chats are thin bef
 | Patterns | 4 | **"Which of our planned times no longer match what really happens, and what should we change?"** Where does work wait longest? What do we do twice, and why? Which step most often makes work late? |
 | No answer in the records | 4 | The right reply is "not known" |
 
-**The 15 and 21 days.** The question does not say "sampling" or "3D". Before any question is asked, the trial must also list its five most important findings by itself. The records do contain the pattern: where the plan gives the factory 15 days, 18 batches (24 items) took 24 days in the middle case, and 13 of the 18 ran over. Counted by item it is 22 days in the middle case. No record says "3D"; these are planters, watering cans, lap desks and similar.
+**The 15 and 21 days.** The question does not say "sampling" or "3D". Before any question is asked, the trial must also list its five most important findings by itself. Code compares planned and real days for every step and kind of product, without being told which matters, and ranks them by days lost. The records do contain the pattern: where the plan gives the factory 15 days, 18 batches (24 items) took 24 days in the middle case, and 13 of the 18 ran over. Counted by item it is 22 days in the middle case. No record says "3D"; these are planters, watering cans, lap desks and similar.
 
 *Trap:* Albert's example is written in POP's rule library, and Oracle reads that library. Repeating "15 and 21" from there scores **nothing**. Only figures calculated from the records count, with the number of batches.
 
@@ -106,13 +106,51 @@ Limits of the set: mail reaches back to March 2026, and Teams chats are thin bef
 
 - **A. Oracle today**, through its normal way of answering, with everything it holds.
 - **B. The trial**, from the records.
-- **C. Control:** the same collected messages and dates as B, but no records. This shows whether the records help, or only the smaller, cleaner pile.
+- **C. Control:** the same collected messages, dates and calculated days as B, but no records. This shows whether the records help, or only the smaller, cleaner pile and the calculations.
 
 All three use the same model to write answers and the same check of each sentence.
 
 **The answer key** is written first, from the original messages and system records, before anything is built, by an AI session that sees no version's records or answers. A second session checks it. Unclear points are removed before the run.
 
-**Blind judging.** Answers are stripped of their style marks, shuffled and named X, Y and Z. Two judges from different companies mark each expected point as right, missing or wrong. Where they disagree, a third AI session decides without knowing the version. An AI session also reads at least 20 marks by hand. The versions are revealed only after all marks are stored. If today's Oracle gives no answer because a search ran out of time, a known fault ([#1920](https://github.com/u2giants/theoracle/issues/1920)), the question is asked once more. If it fails again, it is left out of the comparison for all three versions and reported separately. Nobody at POP is asked for anything. Albert gets the 40 questions with the answers of A and B side by side, on a private page.
+**Blind judging, by decision models** (Albert, December 30, 7:25 PM EST: "Judging blindly is exactly what decision model should be doing"). Code strips style marks, shuffles the answers and names them X, Y and Z.
+
+| Judgment | Who makes it |
+| --- | --- |
+| Each expected point: right, missing or wrong | Two decision models, separately |
+| Each sentence of an answer: supported, contradicted or not in the records | Code splits the sentences and compares days, dates and numbers with the system records. The two decision models judge the rest against the original messages and records: the passages cited plus the best matching ones of that piece. "Not in the records" is asked once more with a wider set of passages |
+| "Not known" given or not | The two decision models |
+| Scores and ranges | Code |
+
+A sentence counts as a **wrong statement** when it is contradicted. "Not in the records" is reported separately. No part of the judging needs a writing model.
+
+**The two judges: Drex Max v2.5 (Nace) and SubQ Snap 1.3 (SubQ).** Drex was the best decision model in both of our sentence tests: 102 of 122 and 90 of 118 hard cases right ([first](evals/bakeoffs/2026-12-30-decision-models-matching.md), [second](evals/bakeoffs/2026-12-30-answer-check-drex-savant.md)). Snap was right in 94 of 122, but accepts too easily (26 wrongly), so its cutoff must be set in practice. D1.3 Ultra scored the same as Snap, but does the sorting here. Gemini Decision 2 was the weakest at judging sentences (84). Neither judge does other work in this trial. Drex's supplier keeps text for 30 days; Albert accepted that for the sentence check (Q168), and private text is already removed.
+
+**Proof before sealing.** An AI session that does not know the versions first marks by hand at least 200 expected points and 150 sentences. They come from the practice answers of B and C, 20 stored answers of today's Oracle from an earlier test, and at least 30 sentences made wrong on purpose. One half is used to set the cutoffs, the other half to test them. Each model must reach, on the second half:
+
+- points: the same mark as by hand in at least **90%**, and at most 5% of the missing or wrong points marked right;
+- sentences: at least **85%** of the contradicted ones found, and at most 5% of the supported ones called contradicted;
+- no favorite: its agreement with the marks by hand differs by at most 5 points between versions.
+
+If both pass, both judge. If one passes, it judges alone and 60 marks are read by hand instead of 20. **If neither passes, the test stops before the sealed pieces and this is reported. There is no silent return to a writing model.** Passing is not certain: on the hard cases above, both stayed below 90%.
+
+**Afterwards.** Where the two disagree, a third AI session that does not know the version decides. An AI session also reads at least 20 marks by hand. The versions are revealed only after all marks are stored. If today's Oracle gives no answer because a search ran out of time, a known fault ([#1920](https://github.com/u2giants/theoracle/issues/1920)), the question is asked once more. If it fails again, it is left out of the comparison for all three versions and reported separately. Nobody at POP is asked for anything. Albert gets the 40 questions with the answers of A and B side by side, on a private page.
+
+### Who does each step
+
+The rule: a fixed choice goes to a decision model, anything countable to code. A writing model is used only where text must be written or details pulled out.
+
+| Step | Done by | Why |
+| --- | --- | --- |
+| Draw the pieces, join record numbers, collect candidates, drop repeated mail | Code | Exact matching and counting |
+| Private? About the work? Which area? Belongs to this piece? Which label for leftover text? | Decision model, D1.3 Ultra | Fixed choices |
+| Pull out requests, reasons and waits | **Writing model, Muse Ember 1.1** | Details must be found in free text and put into words |
+| Check quotes, calculate days, rank overruns | Code | Exact comparison and sums |
+| How it ended, right person asked | Decision model, D1.3 Ultra | Fixed choices |
+| Which pieces a question is about | Code by item number, otherwise D1.3 Ultra | Exact match, then a fixed choice |
+| Write the five findings and the answers | **Writing model, Claude Haiku 5.5** | Text for people |
+| Check each sentence before an answer goes out | **Writing model, Muse Ember 1.1, as in today's Oracle** | This is a fixed choice, but all versions must pass the same check as today's Oracle. Another check here would measure the check, not the idea |
+| Judge the answers | Drex and Snap, with code | Fixed choices and counting |
+| Write the answer key, mark by hand, settle disagreements | AI session | It sets the truth the models are measured against, so it cannot be one of them |
 
 ## 5. Go on or stop: fixed before the test
 
@@ -137,18 +175,22 @@ The limits do not move after the draw. The result is published on #3109 whatever
 
 ## 6. The most it can cost: $25, once
 
-Prices per million units of text (tokens) on December 30: D1.3 Ultra $0.042; Muse Ember 1.1 $0.07 in and $0.35 out; Claude Haiku 5.5 and GPT-6 Luna $0.10 in and $0.50 out.
+Prices per million units of text (tokens) on December 30: D1.3 Ultra $0.042; Muse Ember 1.1 $0.07 in and $0.35 out; Claude Haiku 5.5 $0.10 in and $0.50 out; SubQ Snap 1.3 $0.02; Drex $0.06 (the listed price of version 2, taken for version 2.5).
 
 | Work | Calculation, at its largest | Dollars |
 | --- | --- | ---: |
 | Sorting, D1.3 Ultra (decision model) | 60 pieces × 100 conversations × 4,000 tokens × 4 questions = 96 million | 4.03 |
 | Reading and writing records, Muse Ember 1.1 | 60 pieces × 2 runs × (200,000 in + 30,000 out) | 2.94 |
 | Practice on the 12 pieces | 5 more rounds, 60 readings | 1.47 |
+| Fixed choices in the records, D1.3 Ultra | 180 records × 20 choices × 4,000 | 0.60 |
 | Answers of B and C, Claude Haiku 5.5 | 160 answers × (100,000 in + 10,000 out) = $2.40, plus $0.01 each for the sentence check | 4.00 |
+| Practice answers of B and C | 24 answers × $0.025 | 0.60 |
 | Answers of Oracle today | 80 answers, allowed $0.05 each | 4.00 |
-| Two judges, Claude Haiku 5.5 and GPT-6 Luna | 240 answers × 2 × (15,000 in + 2,000 out) | 1.20 |
-| **Together** | | **17.64** |
-| Reserve for failed calls and longer texts | about 40% | 7.36 |
+| Judging points, Drex and Snap | 240 answers × 6 points × 3,000 | 0.35 |
+| Judging sentences, Drex and Snap | 240 answers × 15 sentences × 4,000, plus 360 again × 20,000 | 1.73 |
+| Proving the judges | 44 answers, two rounds | 0.76 |
+| **Together** | | **20.48** |
+| Reserve for failed calls and longer texts | about 22% | 4.52 |
 | **Limit** | | **25.00** |
 
 The run keeps its own count and stops before the call that would pass $25. A stop is reported, never topped up. The $0.05 for today's Oracle is an allowance: on December 30 all answer writing, including 40 test answers, cost $1.00. Not included: the AI chats that build the test, write the key and settle disagreements, which are not billed to Oracle.
@@ -157,7 +199,7 @@ The reading and answering models are those Oracle uses now, so the test compares
 
 **Release owner's view, December 30:** $25 fits beside the present limits if it is spread out. Conditions, all accepted:
 
-- Everything except the 80 live questions runs on the separate tests-only key, at most $6 a day, after one made-up call for each model. So neither the $30 a month for private-talk checks nor a daily stop of the live Oracle is touched.
+- Everything except the 80 live questions runs on the separate tests-only key, at most $6 a day, after one made-up call for each model. A judge that key cannot reach is called at its own supplier and counted in the same $6 and $25. So neither the $30 a month for private-talk checks nor a daily stop of the live Oracle is touched.
 - The 80 live questions run on Oracle's normal keys, at most 40 a day, one at a time, between 10 AM and 4 PM EST. Five go first to measure the real price. If 80 would cost more than $4, stop and report.
 - All 80 come from one release. If a new release lands in between, that part starts again, within the same $25.
 - No live question during a release or the hour after it, a report build, a search test or a paid batch. Ask the release owner on the day.
@@ -182,8 +224,8 @@ The test can show each of these: C and the pattern question for the first, point
 | --- | --- |
 | 1. Write the draw rule, seed and lists on #3109, then draw | The seed is posted before the draw; pieces are kept privately |
 | 2. Write and check the questions and the answer key | Stored and sealed before anything is built |
-| 3. Build the collecting, sorting and record steps as a separate tool with its own local file | Tests pass for: quote not in source, wrong writer, one mail in two pieces, unknown field, money limit reached |
-| 4. Practice on 12 pieces, then seal instructions and code | Their fingerprint is posted on #3109 |
+| 3. Build the collecting, sorting and record steps as a separate tool with its own local file | Tests pass for: quote not in source, wrong writer, one mail in two pieces, unknown field, money limit reached, version names hidden from the judges |
+| 4. Practice on 12 pieces, prove the two judges, then seal instructions, cutoffs and code | Each judge's result against section 4 and the fingerprint are posted on #3109 |
 | 5. Samples first, B and C, judged blind | Checked against the early stop in section 7 |
 | 6. The other pieces, then today's Oracle, then judging | All marks stored before versions are revealed |
 | 7. Report | Result on #3109, record in `evals/bakeoffs/`, private page for Albert, answer to section 5 |

@@ -49,6 +49,9 @@ One more line in the check's instruction: a duty, number or person must stand in
 seem to follow. It stopped the first case above, but right sentences that need the heading fell from 8 of 8
 to 3 of 8, and the other right ones from 18 to 16 of 18.
 
+Five other lines, added on December 28 without a run, were measured and
+[removed](2026-12-30-check-instruction-lines.md) as well.
+
 ## Evidence archive
 
 `Dropbox/ai/bake-offs/theoracle/2026-12-26-check-sees-rule-heading.zip`: 9 files, SHA-256 starts `9b470e531e0bb7ed`.
