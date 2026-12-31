@@ -253,6 +253,85 @@ def test_a_passage_that_disappears_and_returns_uses_the_newest_answer(
     assert _reused(db, fourth) == [(stage, third) for stage in ("decision", "flat", "flat", "function")]
 
 
+def _next(db: Any, models: Models, old: str | None, new_words: list[str], day: int) -> str:
+    """One more version with ``new_words`` on top; only those may be paid for."""
+    before = []
+    if old:
+        before = [r[0] for r in db.execute(
+            "SELECT text FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal", (old,)
+        ).fetchall()]
+    models.passages += [w for w in new_words if w not in models.passages]
+    source = _version(db, new_words + before, old, day=day)
+    models.take()
+    _read(source)
+    return source
+
+
+REPLIES = [f"Robin: Reply number {word} about the lamps." for word in ("two", "three", "four", "five")]
+
+
+def _repairs(db: Any, source: str, step: str) -> None:
+    """Take away what this step found in the late sample's passage of one version."""
+    table = {"names": "mention", "area": "chunk_function", "decisions": "decision_record"}[step]
+    gone = db.execute(
+        f"DELETE FROM cmap.{table} x USING cmap.chunk c WHERE c.id = x.chunk_id "
+        f"AND c.source_id = %s AND c.text = %s",
+        (source, LATE),
+    ).rowcount
+    db.commit()
+    assert gone
+
+
+def test_every_later_version_goes_on_reusing(db: Any, models: Models) -> None:
+    source = _next(db, models, None, [LATE], 1)
+    assert models.take() == _all(LATE)
+    versions = [source]
+    for day, reply in enumerate(REPLIES[:3], 2):
+        # What the daily work does to older versions says nothing about the reading.
+        db.execute("UPDATE cmap.mention SET entity_id = gen_random_uuid(), waits_since = NULL")
+        db.execute("UPDATE cmap.decision_record SET subject_text = 'x', embedding = NULL")
+        db.commit()
+        source = _next(db, models, source, [reply], day)
+        assert models.take() == _all(reply)
+        versions.append(source)
+        made = _made(db, source)
+        assert [r[2] for r in made["names"] if r[2] == "Dana"] == ["Dana"]
+        assert len(made["decisions"]) == 1 and len(made["area"]) == day
+    # Each copy says which one it came from.
+    assert {s for _, s in _reused(db, versions[3])} == {versions[2]}
+
+
+@pytest.mark.parametrize("step", ["names", "area", "decisions"])
+@pytest.mark.parametrize("cleaned", [0, 1, 2], ids=["the fresh one", "a copy", "the newest"])
+def test_a_clean_up_counts_until_the_next_fresh_answer(
+    db: Any, models: Models, step: str, cleaned: int
+) -> None:
+    versions: list[str] = []
+    for day, words in enumerate([LATE, *REPLIES[:2]], 1):
+        versions.append(_next(db, models, versions[-1] if versions else None, [words], day))
+    _repairs(db, versions[cleaned], step)
+    # Read afresh once ...
+    versions.append(_next(db, models, versions[-1], [REPLIES[2]], 4))
+    assert models.take() == _all(REPLIES[2]) | {(step, LATE)}
+    # ... and from then on that answer serves, whatever happened before it or happens there.
+    versions.append(_next(db, models, versions[-1], [REPLIES[3]], 5))
+    assert models.take() == _all(REPLIES[3])
+    _repairs(db, versions[0 if cleaned else 1], step)
+    _next(db, models, versions[-1], [PLAIN], 6)
+    assert models.take() == _all(PLAIN)
+
+
+def test_a_copy_whose_fresh_answer_is_withdrawn_is_not_used(db: Any, models: Models) -> None:
+    first = _next(db, models, None, [LATE], 1)
+    second = _next(db, models, first, [REPLIES[0]], 2)
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (first,))
+    db.commit()
+    third = _next(db, models, second, [REPLIES[1]], 3)
+    assert models.take() == _all(REPLIES[1]) | _all(LATE)
+    _next(db, models, third, [REPLIES[2]], 4)
+    assert models.take() == _all(REPLIES[2])
+
+
 # ------------------------------------------------------------ another question
 
 
@@ -386,13 +465,55 @@ def test_a_closed_version_takes_nothing(db: Any, models: Models, closed: str) ->
 
 
 def test_another_conversation_gives_nothing(db: Any, models: Models) -> None:
-    """Two conversations with the same words can share a version."""
     old = _version(db, [LATE], thread="one")
     _read(old)
     models.take()
-    _read(_version(db, [LATE], old, thread="two"))
+    _read(_version(db, [LATE], thread="two"))
+    assert models.take() == _all(LATE)
     _read(_version(db, [LATE], thread="one"))  # not linked to the version before it
-    assert len(models.calls) == 8
+    assert models.take() == _all(LATE)
+
+
+@pytest.mark.parametrize("origin", ["auto_title", "auto_similarity", "admin"])
+def test_a_proposed_match_is_no_version(db: Any, models: Models, origin: str) -> None:
+    old = _version(db, [LATE])
+    _read(old)
+    models.take()
+    new = _version(db, [LATE], old)
+    db.execute("UPDATE cmap.source_version SET origin = %s, decided_at = NULL", (origin,))
+    db.commit()
+    _read(new)
+    assert models.take() == _all(LATE)
+
+
+def test_a_text_two_conversations_share_serves_both(db: Any, models: Models) -> None:
+    """It is stored under the first one's name, and its link stays open (#3209)."""
+    past = _version(db, [PLAIN], thread="one")
+    _read(past)
+    shared = _version(db, [LATE], past, thread="one")
+    _read(shared)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "VALUES ('email', 'two', 'kept', 1, %s)", (shared,),
+    )
+    ours = _version(db, [LATE, PLAIN], shared, thread="two")
+    theirs = _version(db, [LATE, PLAIN], shared, thread="one")
+    db.execute(
+        "UPDATE cmap.source_version SET decided_at = NULL WHERE supersedes_source_id = %s", (shared,)
+    )
+    db.commit()
+    models.take()
+    # The past of the first conversation is not ours: its answer is not used.
+    _read(ours)
+    assert models.take() == _all(PLAIN)
+    assert {s for _, s in _reused(db, ours)} == {shared}
+    _read(theirs)
+    assert models.take() == set()
+    # Closed for the other conversation, it is closed for ours.
+    db.execute("UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (shared,))
+    db.commit()
+    _read(_version(db, [LATE], shared, thread="two", day=2))
+    assert models.take() == _all(LATE)
 
 
 @pytest.mark.parametrize("held", [False, True], ids=["withdrawn", "being withdrawn"])
@@ -415,6 +536,9 @@ def test_a_version_withdrawn_before_the_writing_leaves_nothing(
             args[0].execute("SET LOCAL lock_timeout = '2s'")  # it must not wait for ``other``
             try:
                 real(*args)
+            except reuse.DonorGoneError:
+                args[0].rollback()  # as the writing step does
+                raise
             finally:
                 other.execute("UPDATE cmap.source SET retracted_at = NULL WHERE id = %s", (old,))
                 other.commit()  # open again, so that every step finds it
@@ -427,10 +551,11 @@ def test_a_version_withdrawn_before_the_writing_leaves_nothing(
     assert [len(made[k]) for k in ("names", "labels", "decisions", "answers")] == [1, 1, 1, 4]
 
 
-def test_words_taken_out_of_both_versions_during_the_reading_do_not_stay(
-    db: Any, models: Models, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("where", ["both", "the old", "the new"])
+def test_words_taken_out_during_the_reading_do_not_stay(
+    db: Any, models: Models, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
-    """The two passages still agree, but the quotes at hand are from before."""
+    """Also when the two passages still agree: the quotes at hand are from before."""
     old = _version(db, [LATE])
     _read(old)
     models.take()
@@ -439,7 +564,11 @@ def test_words_taken_out_of_both_versions_during_the_reading_do_not_stay(
     refused: list[str] = []
 
     def clean_both_first(conn: Any, stage: str, *args: Any) -> None:
-        conn.execute("UPDATE cmap.chunk SET text = replace(text, 'garden', '[removed]')")
+        conn.execute(
+            "UPDATE cmap.chunk SET text = replace(text, 'garden', '[removed]') "
+            "WHERE source_id = ANY(%s::uuid[])",
+            ({"both": [old, new], "the old": [old], "the new": [new]}[where],),
+        )
         try:
             real(conn, stage, *args)
         except reuse.DonorGoneError:
@@ -543,6 +672,22 @@ def test_what_a_person_corrected_is_not_repeated(db: Any, models: Models, correc
     _read(_version(db, [LATE], old))
     step = "area" if "chunk_function" in corrected else "decisions"
     assert models.take() == {(step, LATE)}
+
+
+def test_a_decision_replaced_later_was_still_read_rightly(db: Any, models: Models) -> None:
+    """Its next copy is what a fresh reading writes: active, with no link of its own."""
+    old = _version(db, [LATE, PLAIN])
+    _read(old)
+    models.take()
+    db.execute("UPDATE cmap.decision_record SET lifecycle_state = 'superseded'")
+    db.commit()
+    new = _version(db, [LATE, PLAIN], old, day=5)
+    _read(new)
+    assert models.take() == set()
+    fresh = _version(db, [LATE, PLAIN], day=5, thread="other")
+    _read(fresh)
+    assert _made(db, new)["decisions"] == _made(db, fresh)["decisions"]
+    assert [row[12] for row in _made(db, new)["decisions"]] == ["active"]
 
 
 def test_a_notice_that_became_a_rule_is_a_repeat_when_reused(db: Any, models: Models) -> None:

@@ -10,8 +10,10 @@ dates, access and withdrawal are those of the new version.
 answer's payload, and only when the seat's own model gave a whole answer. An answer
 without one is never reused: it cannot show who gave it or whether it was cut off.
 A passage changed after its answer (a password or a private line taken out) no longer
-matches the fingerprint. An answer whose results somebody has since removed is not
-reused, nor is an older copy of it.
+matches the fingerprint. An answer is judged with the copies it came through, back to
+the fresh answer: when somebody has since removed a result from any of them, or one of
+them is gone, the passage is read afresh. What happened to versions older than that
+fresh answer no longer counts: the model has read the words again since.
 
 To have one passage read again, set ``prompt_hash = 'read_again'`` on its
 ``cmap.extraction`` row instead of deleting the row. A source read again from POP Admin
@@ -28,50 +30,82 @@ from typing import Any
 
 from brain.route_guard import _norm_model
 
-_OPEN = (
-    "{0}.visibility_scope = 'workspace' AND {0}.map_eligible "
-    "AND {0}.retracted_at IS NULL AND {0}.quarantine_reason IS NULL"
-)
-# What an answer left behind and still stands, by step.
+# What an answer left behind and nobody took back, by step. A decision that a later one
+# replaced was read rightly; one marked as reverted was not.
 _STANDING = {
     "flat": "SELECT m.entity_type || ' ' || m.surface_name FROM cmap.mention m "
-    "WHERE m.chunk_id = d.id",
-    "decision": "SELECT r.quote FROM cmap.decision_record r WHERE r.chunk_id = d.id "
-    "AND r.lifecycle_state = 'active' AND r.retracted_at IS NULL "
-    "UNION SELECT p.quote FROM cmap.decision_repeat p WHERE p.chunk_id = d.id",
+    "WHERE m.chunk_id = e.passage",
+    "decision": "SELECT r.kind || ' ' || r.quote FROM cmap.decision_record r "
+    "WHERE r.chunk_id = e.passage AND r.lifecycle_state <> 'reverted' "
+    "AND r.retracted_at IS NULL "
+    "UNION SELECT 'decision ' || p.quote FROM cmap.decision_repeat p "
+    "WHERE p.chunk_id = e.passage",
     "function": "SELECT f.key FROM cmap.chunk_function cf JOIN cmap.function f "
-    "ON f.id = cf.function_id WHERE cf.chunk_id = d.id AND cf.origin = 'auto'",
+    "ON f.id = cf.function_id WHERE cf.chunk_id = e.passage AND cf.origin = 'auto'",
 }
+# Conversations with equal text share one version, stored under the first one's name. A
+# link from this conversation's own version proves that it had that text; what lies behind
+# it may be the other conversation's past. An open link (``decided_at`` NULL) only says
+# that the other one still uses the text; proposals have other origins.
+#
+# Every table is reached by its index, a few rows at a time: ``OFFSET 0`` keeps the planner
+# from reading all versions, sources or passages instead (13 s for six conversations). So
+# the versions are tried from the newest, and the first one with an answer ends the search.
+_ANSWER = (
+    "SELECT e.id, e.chunk_id, e.model, e.payload FROM cmap.extraction e"
+    " WHERE {0} AND e.stage = %(stage)s AND e.prompt_hash = %(prompt)s AND e.error IS NULL"
+    " AND e.payload->>'question' = {1}.question"
+    " AND ({2}.again IS NULL OR e.created_at > {2}.again) OFFSET 0"
+)
 _FIND_SQL = (
     "WITH RECURSIVE asked AS MATERIALIZED ("
-    " SELECT q.chunk_id, q.text, q.question, c.source_id"
+    " SELECT q.chunk_id, q.text, q.question, n.source_id"
     " FROM unnest(%(chunks)s::uuid[], %(texts)s::text[], %(questions)s::text[])"
-    " q(chunk_id, text, question)"
-    " JOIN cmap.chunk c ON c.id = q.chunk_id"
-    "), older(newer, id) AS ("
-    " SELECT DISTINCT source_id, source_id FROM asked"
-    " UNION SELECT o.newer, v.supersedes_source_id FROM older o"
-    " JOIN cmap.source_version v ON v.source_id = o.id"
-    " AND v.origin = 'intake_update' AND v.decided_at IS NOT NULL"
-    ") SELECT n.id::text, a.text, e.id::text, e.model, e.payload, ARRAY({standing})"
-    " FROM asked a JOIN cmap.chunk n ON n.id = a.chunk_id AND n.text = a.text"
-    " JOIN cmap.source ns ON ns.id = n.source_id"
-    " JOIN older o ON o.newer = ns.id AND o.id <> ns.id"
-    " JOIN cmap.source ds ON ds.id = o.id"
-    " AND ds.origin = ns.origin AND ds.external_ref = ns.external_ref"
-    " JOIN cmap.chunk d ON d.source_id = ds.id AND d.text = a.text"
-    " JOIN cmap.extraction e ON e.chunk_id = d.id AND e.stage = %(stage)s"
-    " AND e.prompt_hash = %(prompt)s AND e.error IS NULL"
-    " AND e.payload->>'question' = a.question"
-    f" WHERE {_OPEN.format('ns')} AND {_OPEN.format('ds')}"
-    " AND NOT EXISTS (SELECT 1 FROM older x JOIN cmap.source xs ON xs.id = x.id"
-    " WHERE x.newer = ns.id AND (xs.read_notes->>'read_again')::timestamptz >= e.created_at)"
-    " AND NOT EXISTS (SELECT 1 FROM cmap.extraction r WHERE r.chunk_id = n.id"
-    " AND r.stage = %(stage)s AND r.prompt_hash = 'read_again')"
-    " ORDER BY ds.created_at DESC, d.ordinal"
+    " q(chunk_id, text, question) CROSS JOIN LATERAL (SELECT c.source_id FROM cmap.chunk c"
+    " WHERE c.id = q.chunk_id AND c.text = q.text AND NOT EXISTS ("
+    " SELECT 1 FROM cmap.extraction r WHERE r.chunk_id = c.id"
+    " AND r.stage = %(stage)s AND r.prompt_hash = 'read_again') OFFSET 0) n"
+    "), older(newer, id, next_id) AS ("
+    " SELECT DISTINCT source_id, source_id, source_id FROM asked"
+    " UNION SELECT o.newer, v.supersedes_source_id, o.id FROM older o CROSS JOIN LATERAL ("
+    " SELECT v.supersedes_source_id FROM cmap.source_version v"
+    " WHERE v.source_id = o.id AND v.origin = 'intake_update' OFFSET 0) v"
+    "), known AS MATERIALIZED ("
+    " SELECT o.newer, s.*, max(s.read_again) OVER (PARTITION BY o.newer) AS again,"
+    " (SELECT x.external_ref FROM cmap.source x WHERE x.id = o.next_id) AS next_ref"
+    " FROM older o CROSS JOIN LATERAL (SELECT s.id, s.origin, s.external_ref, s.created_at,"
+    " (s.read_notes->>'read_again')::timestamptz AS read_again,"
+    " s.visibility_scope = 'workspace' AND s.map_eligible"
+    " AND s.retracted_at IS NULL AND s.quarantine_reason IS NULL AS open"
+    " FROM cmap.source s WHERE s.id = o.id OFFSET 0) s"
+    "), usable AS MATERIALIZED ("
+    " SELECT DISTINCT o.newer, o.id, o.created_at, o.again FROM known n"
+    " JOIN known o ON o.newer = n.newer AND o.id <> n.id"
+    " WHERE n.id = n.newer AND n.open AND o.open"
+    " AND o.origin = n.origin AND n.external_ref IN (o.external_ref, o.next_ref)"
+    "), line(chunk_id, text, question, newer, id, passage, model, payload) AS ("
+    " SELECT a.chunk_id, a.text, a.question, a.source_id, b.* FROM asked a CROSS JOIN LATERAL ("
+    " SELECT e.* FROM (SELECT * FROM usable WHERE newer = a.source_id"
+    " ORDER BY created_at DESC OFFSET 0) u"
+    " CROSS JOIN LATERAL (SELECT d.id FROM cmap.chunk d WHERE d.source_id = u.id"
+    " AND d.text = a.text ORDER BY d.ordinal OFFSET 0) d"
+    f" CROSS JOIN LATERAL ({_ANSWER.format('e.chunk_id = d.id', 'a', 'u')}) e LIMIT 1) b"
+    " UNION ALL"
+    " SELECT l.chunk_id, l.text, l.question, l.newer, b.* FROM line l CROSS JOIN LATERAL ("
+    " SELECT e.* FROM cmap.extraction p JOIN cmap.chunk d ON d.id = p.chunk_id"
+    " AND d.text = l.text JOIN usable u ON u.newer = l.newer AND u.id = d.source_id"
+    f" CROSS JOIN LATERAL ({_ANSWER.format('e.id = p.id', 'l', 'u')}) e"
+    " WHERE p.id = (l.payload->>'reused_from')::uuid OFFSET 0) b"
+    ") SELECT e.chunk_id::text, e.text, e.id::text, e.model, e.payload, ARRAY({standing})"
+    " FROM line e"
 )
 # Nothing waits: what somebody else is changing right now is read afresh.
-_LOCK_SQL = " FOR SHARE OF n, ns, ds, d, e SKIP LOCKED"
+_LOCK_SQL = (
+    "SELECT 1 FROM cmap.extraction e JOIN cmap.chunk d ON d.id = e.chunk_id"
+    " JOIN cmap.source ds ON ds.id = d.source_id, cmap.chunk n"
+    " JOIN cmap.source ns ON ns.id = n.source_id"
+    " WHERE e.id = %s AND n.id = %s FOR SHARE OF n, ns, d, ds SKIP LOCKED"
+)
 
 
 class DonorGoneError(RuntimeError):
@@ -124,14 +158,13 @@ def find(
     prompt_hash: str,
     asked: Mapping[str, tuple[str, str]],
     results: Results,
-    *,
-    lock: bool = False,
 ) -> dict[str, Donor]:
     """The newest usable answer for each passage id in ``asked`` (id -> text, question)."""
     if not asked:
         return {}
-    rows = conn.execute(
-        _FIND_SQL.replace("{standing}", _STANDING[stage]) + (_LOCK_SQL if lock else ""),
+    lines: dict[str, dict[str, tuple[Donor, set[str]]]] = {}
+    for chunk_id, *answer, standing in conn.execute(
+        _FIND_SQL.replace("{standing}", _STANDING[stage]),
         {
             "chunks": list(asked),
             "texts": [text for text, _ in asked.values()],
@@ -139,25 +172,31 @@ def find(
             "stage": stage,
             "prompt": prompt_hash,
         },
-    ).fetchall()
-    found: dict[str, Donor] = {}
-    corrected: set[str] = set()
-    for chunk_id, *answer, standing in rows:
+    ).fetchall():
         donor = Donor(*answer)
-        if not results(donor) <= set(standing):
-            corrected.add(chunk_id)
-        found.setdefault(chunk_id, donor)
-    return {chunk_id: donor for chunk_id, donor in found.items() if chunk_id not in corrected}
+        lines.setdefault(chunk_id, {})[donor.extraction_id] = donor, set(standing)
+    found = {}
+    for chunk_id, line in lines.items():
+        copied = {donor.payload.get("reused_from") for donor, _ in line.values()}
+        [newest] = [donor for donor, _ in line.values() if donor.extraction_id not in copied]
+        # Every copy back to the fresh answer is there, and nothing was taken from any.
+        if copied <= {None, *line} and all(results(newest) <= left for _, left in line.values()):
+            found[chunk_id] = newest
+    return found
 
 
 def confirm(
     conn: Any, stage: str, prompt_hash: str, chunk_id: str, donor: Donor, results: Results
 ) -> None:
-    """Lock the answer and check it once more, as the last step before the commit.
+    """Lock the answer's passage and check everything once more, last before the commit.
 
     Last, and without waiting, so that it can never block a withdrawal in a circle.
     Both passages must still hold the words the results were made from.
     """
+    held = conn.execute(_LOCK_SQL, (donor.extraction_id, chunk_id)).fetchone()
     asked = {chunk_id: (donor.text, str(donor.payload["question"]))}
-    if find(conn, stage, prompt_hash, asked, results, lock=True).get(chunk_id) != donor:
+    if (
+        held is None
+        or find(conn, stage, prompt_hash, asked, results).get(chunk_id) != donor
+    ):
         raise DonorGoneError(chunk_id)

@@ -941,7 +941,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
     def made(donor: reuse.Donor) -> set[str]:
         """The decisions this answer makes; a repeat of a rule is none."""
         return {
-            c.quote
+            f"{c.kind} {c.quote}"
             for c in validate("", donor.text, donor.answer, notices).kept
             if standing_rules.rule_of(c.kind, c.quote, donor.text, rules) is None
         }
