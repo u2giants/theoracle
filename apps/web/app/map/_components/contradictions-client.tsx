@@ -112,6 +112,16 @@ export function ContradictionsClient() {
                   <Statement row={row} side="relation_b" />
                 )}
               </div>
+              {row.also_said_in && row.also_said_in.length > 0 && (
+                <p className="mt-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
+                  <span>Also said in:</span>
+                  {row.also_said_in.map((source) => (
+                    <Link key={source.id} href={`/map/source/${source.id}`} className="underline">
+                      {source.title}
+                    </Link>
+                  ))}
+                </p>
+              )}
               <div className="mt-2 flex flex-wrap gap-2">
                 {row.entities.map((entity) => (
                   <Link
