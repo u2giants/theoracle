@@ -28,6 +28,9 @@ a complete answer" line and drops the model's own abstention text, and local/hyb
 searches map-wide when confidence is low or only `executive-company-wide`
 matched.
 
+Who said or decided something is named, except when the words blame somebody (#3259): `brain/answer/names.py`,
+Albert's ruling and the reasons in [`docs/answer-names.md`](../answer-names.md).
+
 What is left after a removal is only tidied (`brain/answer/tidy.py`, #520): a
 dropped first sentence hands its list number on (without its `##` or unclosed
 bold), a list that lost an item is numbered again (unless the cited source gives

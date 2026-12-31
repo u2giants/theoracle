@@ -68,6 +68,7 @@ from psycopg_pool import PoolTimeout
 
 from brain import entity_vector, passage_index
 from brain.answer import calc, check_backup, lexical, tidy
+from brain.answer import names as people
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.answer.numbers import (
@@ -5165,6 +5166,8 @@ def _decision_tag(row: dict[str, Any], *, related: bool = False) -> str:
 
 def _decision_line(row: dict[str, Any], tag: str) -> str:
     parts = [f"{tag} {row['title']}: {row['summary']}"]
+    # The sender of the quote is often not the one who decided (#3259).
+    parts.append(f"recorded as decided by: {row.get('decider_name') or 'nobody'}")
     for label, key in (
         ("when", "condition_text"),
         ("why", "rationale_text"),
@@ -5183,7 +5186,9 @@ _DECISION_COLUMNS = (
     "d.id::text, d.kind, d.title, d.summary, d.condition_text, d.rationale_text, "
     "d.outcome_text, d.lifecycle_state, d.decided_at, d.decided_at_precision, "
     "d.subject_entity_id::text, d.function_id::text, d.source_id::text, "
-    "d.chunk_id::text, d.quote, ps.title AS policy_title"
+    "d.chunk_id::text, d.quote, ps.title AS policy_title, "
+    "coalesce((SELECT pe.canonical_name FROM cmap.entity pe "
+    "WHERE pe.id = d.decider_person_entity_id), nullif(d.decider_text, '')) AS decider_name"
 )
 
 
@@ -6991,6 +6996,13 @@ def _answer_question_inner(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
         result = _say_search_cut(_state_offered_numbers(text, turns, result, cfg, counters))
+        with _timed("names"):
+            result = people.hide_who_blames(
+                "\n".join([*(t["content"] for t in turns if t.get("role") == "user"), text]),
+                result, cfg, _colleagues, _support_slices,
+                lambda slices, left: tidy.assemble(slices, left, {}, _is_heading),
+                _keep_referenced_citations, NOT_VERIFIED,
+            )
         # Last, so the checks above compared the words the model wrote (shared-db#8064).
         if "answer_md" in result:
             result["answer_md"] = say_in_pop_words(result["answer_md"])
@@ -7003,6 +7015,12 @@ def _answer_question_inner(
         result["lens"] = lens
         result.setdefault("lens_trace", default_lens_trace(lens))
     return result
+
+
+def _colleagues(citations: list[dict[str, Any]]) -> list[people.Colleague]:
+    passages = _passage_texts(citations)
+    with get_pool().connection() as conn:
+        return people.colleagues(conn, citations, passages.values())
 
 
 def _answer_core(
