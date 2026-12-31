@@ -132,6 +132,12 @@ REGISTER: dict[str, Rule] = {
     "mention": Rule("evidence_row", "A quote from one passage."),
     "relation": Rule("evidence_row", "A quote from one passage."),
     "extraction": Rule("evidence_row", "What a model read in one passage."),
+    # What the clean-up of old table names took out, kept only for its undo. Triggers in
+    # sql/193 forget it when its document closes or its passage changes.
+    "removed_mention": Rule("not_shown", "Only the undo reads it; it goes when its document closes."),
+    "removed_entity": Rule("not_shown", "Only the undo reads it; it goes with its last mention."),
+    "removed_entity_alias": Rule("not_shown", "Only the undo reads it; it goes with its mentions."),
+    "removed_resolve_decision": Rule("not_shown", "Only the undo reads it; it goes with its mention."),
     "decision_record": Rule("evidence_row", "One quoted decision; also retired on withdrawal."),
     "process_event": Rule("evidence_row", "One quoted event; also deleted on withdrawal."),
     "process_object_link": Rule("evidence_row", "One quoted link; also retired on withdrawal."),
