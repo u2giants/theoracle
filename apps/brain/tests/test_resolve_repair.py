@@ -161,3 +161,29 @@ def test_a_next_run_goes_on_where_the_last_one_stopped(db: Any) -> None:
     assert (stats["names_left"], stats["last_name"]) == (2, "")
     _moves, stats = repair.first_name_moves(db, {}, float("inf"), "amy")
     assert (stats["names_checked"], stats["last_name"]) == (1, "bill")
+
+
+def test_only_documents_that_can_tell_are_read(db: Any) -> None:
+    """Reading each document that names another Amy held up all linking for hours."""
+    holder, chen = (_person(db, name) for name in ("Amy Frank", "Amy Chen"))
+    _alias(db, holder, "amy")
+    _alias(db, chen, "amy chen")
+    both = _seed_text(db, "Amy wrote to Amy Chen.", "both")
+    _named(db, both, "Amy", holder)
+    _named(db, both, "Amy Chen", chen)
+    _named(db, _seed_text(db, "Amy Chen wrote.", "full only"), "Amy Chen", chen)
+    _named(db, _seed_text(db, "Amy wrote.", "bare only"), "Amy", holder)
+    read: list[str] = []
+
+    class Spy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(db, name)
+
+        def execute(self, sql: str, params: Any = ()) -> Any:
+            if "c.source_id = ANY" in sql:
+                read.extend(params[0])
+            return db.execute(sql, params)
+
+    found, stats = repair.first_name_moves(Spy(), {}, float("inf"))
+    assert read == [str(both)]
+    assert (stats["moves"], found[0]["to"]) == (1, {chen: 1})
