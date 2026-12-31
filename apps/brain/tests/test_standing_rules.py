@@ -156,6 +156,60 @@ def test_the_same_job_twice_makes_one_rule(models, db) -> None:
     assert db.execute("SELECT count(*) FROM cmap.decision_record WHERE kind = 'rule'").fetchone()[0] == 1
 
 
+SHORT = "A sample without the label is sent back to the factory"
+LONG = f"{LINE}. {SHORT}"
+
+
+def _held(db: Any) -> dict[str, list[str]]:
+    held: dict[str, list[str]] = {}
+    for words, quote in db.execute(
+        "SELECT d.quote, p.quote FROM cmap.decision_repeat p JOIN cmap.decision_record d "
+        "ON d.standing_rule_id = p.rule_id AND d.kind = 'rule' ORDER BY 1, 2"
+    ).fetchall():
+        held.setdefault(words, []).append(quote)
+    db.commit()
+    return held
+
+
+@pytest.mark.parametrize("booked_twice", [False, True])
+def test_a_notice_inside_the_wording_of_another_rule_gets_its_copies_back(models, db, booked_twice) -> None:
+    """Live 2026-12-31: 1,767 copies stood under two rules, one showing the other's words."""
+    text = f"Please note: {LONG}."
+    short = _copy(db, *_message(db, 1, text), 1, SHORT)
+    both = _message(db, 2, text)
+    _copy(db, *both, 2, LINE)
+    _copy(db, *both, 2, SHORT)
+    long = _copy(db, *_message(db, 3, text), 3, LONG)
+
+    dec.handle_decisions({"payload": {"standing_rule": {"records": [long]}}})
+    assert list(_held(db)) == [SHORT]  # the only rule so far: it holds every copy
+    if booked_twice:
+        db.execute("INSERT INTO cmap.standing_rule DEFAULT VALUES")
+        db.execute(
+            "INSERT INTO cmap.standing_rule_text (words, rule_id) SELECT %s, id FROM cmap.standing_rule "
+            "WHERE id NOT IN (SELECT rule_id FROM cmap.standing_rule_text)",
+            (_folded(SHORT),),
+        )
+        db.commit()
+    for _ in range(2):
+        dec.handle_decisions({"payload": {"standing_rule": {"records": [short]}}})
+        assert _held(db) == {LINE: [LINE, LONG], SHORT: [SHORT, SHORT]}
+    assert db.execute("SELECT count(*) FROM cmap.standing_rule").fetchone()[0] == 2
+    assert db.execute(
+        "SELECT count(*) FROM cmap.decision_record WHERE kind = 'rule' AND embedding IS NOT NULL"
+    ).fetchone()[0] == 2
+
+
+def test_two_approvals_wait_for_each_other(models, db) -> None:
+    record = _copy(db, *_message(db, 1), 1)
+    with psycopg.connect(get_settings().database_url) as other:
+        rules.decide(other, [record])
+        db.execute("SET LOCAL lock_timeout = '200ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            rules.decide(db, [record])
+        db.rollback()
+
+
 def test_a_new_copy_is_a_repeat_and_a_change_is_a_decision(models, db, monkeypatch) -> None:
     rule_id, _ = _rule(db)
     change = "Garden samples carry a blue label from May"
