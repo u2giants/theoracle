@@ -146,11 +146,17 @@ def ready(conn: Any) -> bool:
     )
 
 
+# Ordinary passages and search-only system records are searched apart: every
+# search here reads one of the two.
+_OPEN_TIER = "s.ingest_tier != 'rag_only'"
+_RECORD_TIER = "s.ingest_tier = 'rag_only'"
+
 # Every copy of a text, under the alias ``c`` the shared passage filters use
-# (they read only ``c.id``, ``c.source_id`` and the source ``s``).
+# (they read only ``c.id``, ``c.source_id`` and the source ``s``). One of the
+# tiers above goes in the WHERE after it.
 _COPIES = (
     "(SELECT chunk_id AS id, source_id, key FROM cmap.chunk_passage) c "
-    "JOIN cmap.source s ON s.id = c.source_id WHERE s.ingest_tier != 'rag_only'"
+    "JOIN cmap.source s ON s.id = c.source_id"
 )
 
 
@@ -168,7 +174,7 @@ _COPIES_OF = (
     "CROSS JOIN LATERAL (SELECT chunk_id, source_id, key FROM cmap.chunk_passage "
     "WHERE chunk_id = k.id OFFSET 0) p "
     "WHERE k.source_id = ANY(%s::uuid[])) c "
-    "JOIN cmap.source s ON s.id = c.source_id WHERE s.ingest_tier != 'rag_only'"
+    "JOIN cmap.source s ON s.id = c.source_id"
 )
 FEW_PASSAGES = 5000
 
@@ -221,6 +227,7 @@ def matching(
     limit: int,
     held: list[str] | None = None,
     listing_where: str | None = None,
+    records: bool = False,
 ) -> tuple[str, list[Any]]:
     """One permitted passage per distinct text holding the words, nearest first.
 
@@ -230,8 +237,10 @@ def matching(
     function may hold 1% of the texts, so the closest of all would miss it.
     ``held`` is that list when this question's ``search`` already built it; the
     passage returned is still tested against ``where``. ``listing_where`` is
-    what the listing tests, as in ``search``.
+    what the listing tests, as in ``search``. ``records`` looks among the
+    system records instead of the ordinary passages.
     """
+    tier = _RECORD_TIER if records else _OPEN_TIER
     closest, params = _CLOSEST_SQL, _closest_params(vector, vec)
     if held:
         closest = (
@@ -242,7 +251,7 @@ def matching(
         params = [vec, held]
     elif scoped:
         closest = (
-            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES}"
+            f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {_COPIES} WHERE {tier}"
             f"{where if listing_where is None else listing_where}), "
             "picked AS MATERIALIZED (SELECT g.key FROM cmap.passage_signature g "
             "WHERE (g.key IN (SELECT key FROM held)) IS TRUE "
@@ -256,7 +265,7 @@ def matching(
         "(SELECT chunk_id AS id, source_id, key FROM cmap.chunk_passage) c "
         "JOIN cmap.source s ON s.id = c.source_id "
         "JOIN cmap.chunk ch ON ch.id = c.id "
-        "WHERE s.ingest_tier != 'rag_only'" + where + " AND c.key = r.key "
+        f"WHERE {tier}" + where + " AND c.key = r.key "
         f"AND ch.{word_column} @@ {word_query} "
         "ORDER BY (s.authority_tier = 'authoritative') DESC NULLS LAST, "
         "s.effective_date DESC NULLS LAST, c.id LIMIT 1) hit LIMIT %s"
@@ -279,6 +288,7 @@ def search(
     listing_where: str | None = None,
     within: list[str] | None = None,
     long_listing_where: str | None = None,
+    records: bool = False,
 ) -> tuple[list[Any], dict[str, list[dict[str, str]]]]:
     """The closest permitted passages, one per distinct text.
 
@@ -297,7 +307,12 @@ def search(
 
     ``long_listing_where`` replaces ``listing_where`` when those documents hold
     more than ``FEW_PASSAGES``: the same test, worded for a long list.
+
+    ``records`` searches the system records instead of the ordinary passages.
+    Pass ``scoped`` with it: the records are a small part of all texts, so the
+    closest of all texts could hold few of them or none.
     """
+    tier = _RECORD_TIER if records else _OPEN_TIER
     bits = "".join("1" if value > 0 else "0" for value in vector)
     if scoped:
         # A function may hold very few texts: find them all, then rank them.
@@ -314,9 +329,9 @@ def search(
             few = bool(counted) and counted[0][0] <= FEW_PASSAGES
             if not few and long_listing_where is not None:
                 listing = long_listing_where
-        copies, held_text, of = _COPIES, "(g.key IN (SELECT key FROM held)) IS TRUE", []
+        copies, held_text, of = _COPIES + " WHERE " + tier, "(g.key IN (SELECT key FROM held)) IS TRUE", []
         if few:
-            copies, of = _COPIES_OF, [within]
+            copies, of = _COPIES_OF + " WHERE " + tier, [within]
             held_text = "g.key = ANY(ARRAY(SELECT key FROM held))"
         candidates = run(
             f"WITH held AS MATERIALIZED (SELECT DISTINCT c.key FROM {copies}{listing}) "
@@ -333,7 +348,7 @@ def search(
             "WITH near AS MATERIALIZED (SELECT key FROM cmap.passage_signature "
             "ORDER BY bits <~> %s::bit(1024), key LIMIT %s) "
             "SELECT n.key FROM near n CROSS JOIN LATERAL "
-            f"(SELECT 1 FROM {_COPIES}{where} AND c.key = n.key LIMIT 1) seen "
+            f"(SELECT 1 FROM {_COPIES} WHERE {tier}{where} AND c.key = n.key LIMIT 1) seen "
             "LIMIT %s",
             [bits, SCANNED, *where_params, CANDIDATES],
         )
@@ -348,7 +363,7 @@ def search(
             "AS distance FROM cmap.passage_vector WHERE key = ANY(%s::uuid[]) "
             "ORDER BY distance, key) "
             "SELECT r.key FROM ranked r CROSS JOIN LATERAL "
-            f"(SELECT 1 FROM {_COPIES}{where} AND c.key = r.key LIMIT 1) seen "
+            f"(SELECT 1 FROM {_COPIES} WHERE {tier}{where} AND c.key = r.key LIMIT 1) seen "
             "LIMIT %s",
             [vec, keys, *where_params, limit + 10],
         )
@@ -363,7 +378,7 @@ def search(
     rows = run(
         columns
         + "WHERE c.id IN (SELECT one.id FROM unnest(%s::uuid[]) k(key) CROSS JOIN LATERAL "
-        f"(SELECT c.id FROM {_COPIES}{where} AND c.key = k.key "
+        f"(SELECT c.id FROM {_COPIES} WHERE {tier}{where} AND c.key = k.key "
         "ORDER BY (s.authority_tier = 'authoritative') DESC NULLS LAST, "
         "s.effective_date DESC NULLS LAST, c.id LIMIT 1) one) "
         "AND 1 - (c.embedding <=> %s::vector) >= %s "
@@ -373,9 +388,12 @@ def search(
     if not rows:
         return [], {}
     also: dict[str, list[dict[str, str]]] = {}
+    # A record is shown as itself: nobody reads which others hold its text.
+    if records:
+        return rows, also
     for chunk_id, source_id, title in run(
         "SELECT mine.chunk_id::text, o.source_id::text, o.title FROM cmap.chunk_passage mine "
-        f"CROSS JOIN LATERAL (SELECT DISTINCT c.source_id, s.title FROM {_COPIES}{where} "
+        f"CROSS JOIN LATERAL (SELECT DISTINCT c.source_id, s.title FROM {_COPIES} WHERE {tier}{where} "
         "AND c.key = mine.key AND c.source_id <> mine.source_id) o "
         "WHERE mine.chunk_id = ANY(%s::uuid[]) ORDER BY 1, 3, 2",
         [*where_params, [row[0] for row in rows]],
