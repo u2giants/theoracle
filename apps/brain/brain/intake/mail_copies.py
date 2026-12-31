@@ -255,6 +255,53 @@ def _differs(a: str | None, b: str | None) -> bool:
     return not same_text(a, b) or other_document(a, b)
 
 
+def _read_again(
+    conn: Any,
+    item_id: str,
+    stored: dict[str, Any],
+    body_text: str,
+    raw: dict[str, Any],
+    digest: str,
+) -> None:
+    """Take the later reading of one mailbox copy only when it adds text (#2271).
+
+    Microsoft works out ``uniqueBody`` itself and may answer differently, or more
+    fully, minutes after an email arrives. Oracle reads the reply and what is new
+    in the whole text, so only the whole text decides.
+    """
+    from brain.intake.held_copies import compare  # noqa: PLC0415
+
+    before, after = (
+        str((m.get("body") or m.get("uniqueBody") or {}).get("content") or "")
+        for m in (stored, raw)
+    )
+    first, second = (" ".join(text.split()) for text in (before, after))
+    fuller = bool(stored) and first != second and (
+        not first or f" {first} " in f" {second} "
+    )
+    if fuller:
+        texts = {k: raw[k] for k in ("uniqueBody", "body", "capture_gap") if k in raw}
+        changed = conn.execute(
+            "UPDATE cmap.intake_item SET body_text = %s, content_hash = %s, "
+            "raw = (raw - 'uniqueBody' - 'body' - 'capture_gap') || %s::jsonb, "
+            "drop_reason = NULL WHERE id = %s AND NOT restricted_review "
+            "AND retracted_at IS NULL AND (drop_reason IS NULL "
+            "OR drop_reason IN ('empty', 'duplicate', 'reaction')) RETURNING thread_key",
+            (body_text, digest, Json(texts), item_id),
+        ).fetchone()
+        fuller = changed is not None
+        if changed:
+            reopen_on_change(conn, ORIGIN, changed[0])
+    log.info(
+        "email %s read again from one mailbox: %s, %d then %d characters, %s kept",
+        item_id,
+        compare(before, after),
+        len(before),
+        len(after),
+        "second" if fuller else "first",
+    )
+
+
 def record_occurrence(
     conn: Any,
     *,
@@ -289,8 +336,9 @@ def record_occurrence(
         "tenant_id = COALESCE(cmap.intake_item.tenant_id, EXCLUDED.tenant_id), "
         "identity_basis = COALESCE(cmap.intake_item.identity_basis, EXCLUDED.identity_basis), "
         "normalized_internet_id = COALESCE(cmap.intake_item.normalized_internet_id, EXCLUDED.normalized_internet_id) "
-        "RETURNING id::text, content_hash, author_ref, withdrawal_reason, raw->'body', "
-        "raw->'uniqueBody'->>'content'",
+        "RETURNING id::text, content_hash, author_ref, withdrawal_reason, "
+        "jsonb_strip_nulls(jsonb_build_object("
+        "'body', raw->'body', 'uniqueBody', raw->'uniqueBody'))",
         (
             external_id,
             thread_key,
@@ -305,9 +353,17 @@ def record_occurrence(
             drop,
         ),
     ).fetchone()
-    item_id, have_hash, have_sender, withdrawal, history, original = row
+    item_id, have_hash, have_sender, withdrawal, stored = row
     if withdrawal in STICKY:
         return item_id
+    history = stored.get("body")
+    original = (stored.get("uniqueBody") or {}).get("content")
+    prior = conn.execute(
+        "SELECT removed_at IS NOT NULL, allowed_employee_ids::text[], intake_item_id::text "
+        "FROM cmap.mail_occurrence "
+        "WHERE tenant_id = %s AND mailbox = %s AND provider_id = %s",
+        (tenant_id, mailbox, provider_id),
+    ).fetchone()
     # Contradictory sender or material body variant: keep, but restricted review.
     # Cleaning may have shortened body_text. Compare provider replies when available.
     different_text = (
@@ -318,7 +374,11 @@ def record_occurrence(
         and raw.get("body") is not None
         and _differs(history.get("content"), raw["body"].get("content"))
     )
-    conflict = different_history or different_text or (
+    changed = different_history or different_text
+    # One copy read twice is no contradiction between copies (#2271). A secret
+    # found now, or another sender, still is.
+    same_copy = prior is not None and not prior[0] and prior[2] == item_id and not drop
+    conflict = (changed and not same_copy) or (
         sender and have_sender and have_sender != sender.lower()
     )
     if conflict:
@@ -330,11 +390,6 @@ def record_occurrence(
         if flagged:
             _invalidate_item_sources(conn, item_id, explicit_revocation=False)
             retract_intake_item(conn, ORIGIN, flagged[0])
-    prior = conn.execute(
-        "SELECT removed_at IS NOT NULL, allowed_employee_ids::text[] FROM cmap.mail_occurrence "
-        "WHERE tenant_id = %s AND mailbox = %s AND provider_id = %s",
-        (tenant_id, mailbox, provider_id),
-    ).fetchone()
     conn.execute(
         "INSERT INTO cmap.mail_occurrence (tenant_id, mailbox, provider_id, intake_item_id, "
         "folder_id, allowed_employee_ids, first_seen_at, last_verified_at) "
@@ -376,7 +431,9 @@ def record_occurrence(
         ).fetchone()
     # Add missing history after restoration, keeping the first captured body
     # and the reply text used to compare mailbox copies.
-    if not conflict and history is None and raw.get("body") is not None:
+    if changed and not conflict:
+        _read_again(conn, item_id, stored, body_text, raw, digest)
+    elif not conflict and history is None and raw.get("body") is not None:
         extra = {"body": raw["body"]}
         if raw.get("capture_gap") is not None:
             extra["capture_gap"] = raw["capture_gap"]
