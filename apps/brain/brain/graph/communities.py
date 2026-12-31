@@ -3441,7 +3441,7 @@ def _repair_reports(conn: psycopg.Connection) -> None:
             "SELECT 1 FROM cmap.source s WHERE s.id = x AND s.retracted_at IS NULL)"
         ).fetchall()
     ]
-    drop_reports_for_sources(conn, dead)
+    drop_reports_for_sources(conn, dead, reason="dead_source")
     compose_fallbacks(conn)
 
 
@@ -4999,6 +4999,7 @@ def prune_old_versions(
         conn,
         " AND rewrite_sources IS NOT NULL AND level = 0 AND NOT (id = ANY(%s::uuid[]))",
         (selected,),
+        reason="topic_not_chosen",
     )
     doomed = [
         str(row[0])

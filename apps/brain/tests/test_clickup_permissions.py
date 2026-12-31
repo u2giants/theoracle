@@ -386,7 +386,7 @@ def test_narrowing_a_source_clears_shared_text(
 
     cleared: list[list[str]] = []
     monkeypatch.setattr(
-        mail_copies, "drop_reports_for_sources", lambda _c, ids: cleared.append(ids)
+        mail_copies, "drop_reports_for_sources", lambda _c, ids, **_: cleared.append(ids)
     )
     sid = _ingest(db, _candidate("a1"))["source_id"]
     _ingest(db, _candidate("a1"))

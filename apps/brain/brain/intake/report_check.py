@@ -289,7 +289,10 @@ def _apply(community_id: str, title: str | None, report_md: str, findings: Any) 
         if any(n < len(heads) for n in bad):
             # Blank and incomplete: the next build writes it again, through this check.
             done = _clear_reports(
-                conn, " AND id = %s::uuid AND report_md = %s", (community_id, report_md)
+                conn,
+                " AND id = %s::uuid AND report_md = %s",
+                (community_id, report_md),
+                reason="failed_check",
             )
             return "blanked" if done else "changed"
         gone = [lines[n - len(heads)] for n in sorted(bad)]

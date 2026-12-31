@@ -582,8 +582,19 @@ def _erase_identical(
     return [twin for (twin,) in twins]
 
 
-def _clear_reports(conn: Any, where: str, params: tuple[Any, ...] = ()) -> int:
-    """Blank the matching reports and their translations; return the count."""
+def _clear_reports(
+    conn: Any,
+    where: str,
+    params: tuple[Any, ...] = (),
+    *,
+    reason: str = "withdrawn",
+    sources: Sequence[str] = (),
+) -> int:
+    """Blank the matching reports and their translations; return the count.
+
+    One log line says why, with ids and counts only, so blankings can be counted.
+    ``source`` is the first of ``sources``.
+    """
     ids = [
         str(row[0])
         for row in conn.execute(
@@ -599,6 +610,13 @@ def _clear_reports(conn: Any, where: str, params: tuple[Any, ...] = ()) -> int:
             "DELETE FROM cmap.translation WHERE kind = 'community' "
             "AND ref_id::text = ANY(%s::text[])",
             (ids,),
+        )
+        log.info(
+            "reports blanked: reason=%s source=%s sources=%d reports=%d",
+            reason,
+            str(sources[0]) if sources else "none",
+            len(sources),
+            len(ids),
         )
     return len(ids)
 
@@ -660,11 +678,18 @@ def keep_replaced_reports(
             "OR %(old_id)s IN (SELECT value FROM jsonb_each_text(replaced)))",
             {"old": old, "new": new, "old_id": old, "new_id": new},
         )
-    if _clear_reports(conn, " AND source_ids IS NULL"):
+    if _clear_reports(
+        conn,
+        " AND source_ids IS NULL",
+        reason="unknown_lineage",
+        sources=list(replaced_by),
+    ):
         _refill_reports(conn, list(replaced_by))
 
 
-def drop_reports_for_sources(conn: Any, source_ids: Sequence[str]) -> int:
+def drop_reports_for_sources(
+    conn: Any, source_ids: Sequence[str], *, reason: str = "withdrawn"
+) -> int:
     """Remove retracted sources from every report, whatever their origin.
 
     Affected reports are blanked and, for departments and the company, rebuilt
@@ -674,7 +699,11 @@ def drop_reports_for_sources(conn: Any, source_ids: Sequence[str]) -> int:
     if not ids:
         return 0
     cleared = _clear_reports(
-        conn, f" AND (source_ids IS NULL OR {_RESTS_ON})", (ids, ids)
+        conn,
+        f" AND (source_ids IS NULL OR {_RESTS_ON})",
+        (ids, ids),
+        reason=reason,
+        sources=ids,
     )
     if cleared:
         _refill_reports(conn, ids)
@@ -696,7 +725,7 @@ def invalidate_reports(
     """
     if source_ids is None or force_global:
         advance_rights_version(conn, map_change=True, global_change=True)
-        _clear_reports(conn, "")
+        _clear_reports(conn, "", reason="all_reports")
         conn.execute("DELETE FROM cmap.held_report")
         conn.execute(
             "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
@@ -724,17 +753,27 @@ def invalidate_reports(
                 conn,
                 f" AND (source_ids IS NULL OR {_RESTS_ON})",
                 (scoped_ids, scoped_ids),
+                reason="rights_changed",
+                sources=scoped_ids,
             )
         )
     else:
         # Outside the map, but a disagreement or flow in a report may rest on it.
         if scoped_ids:
             cleared_communities = bool(
-                _clear_reports(conn, f" AND ({_RESTS_ON})", (scoped_ids, scoped_ids))
+                _clear_reports(
+                    conn,
+                    f" AND ({_RESTS_ON})",
+                    (scoped_ids, scoped_ids),
+                    reason="rights_changed",
+                    sources=scoped_ids,
+                )
             )
         if clear_legacy_communities:
             cleared_communities |= bool(
-                _clear_reports(conn, " AND source_ids IS NULL")
+                _clear_reports(
+                    conn, " AND source_ids IS NULL", reason="unknown_lineage"
+                )
             )
     if cleared_communities:
         _refill_reports(conn, scoped_ids)

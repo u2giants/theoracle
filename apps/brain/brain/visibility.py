@@ -409,7 +409,7 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     within_limit(conn, AT_ONCE_MS, lambda: settle_rules(conn))
     forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
     forget_replacements(conn, [str(source_id)])
-    drop_reports_for_sources(conn, [source_id])
+    drop_reports_for_sources(conn, [source_id], reason="access_closed")
     _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
     _forget_shared_text(conn, source_id)
     _queue_project(conn, {"retracted_source_ids": [source_id]})
