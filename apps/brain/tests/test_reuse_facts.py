@@ -207,8 +207,11 @@ def _changed(texts: list[str]) -> Any:
 
 
 def _new_instruction(_model: Any, patch: pytest.MonkeyPatch) -> None:
+    same = rel.message_relations_prompt_hash()
     text = rel.load_message_relations_audit_prompt() + "\nMore."
     patch.setattr(rel, "load_message_relations_audit_prompt", lambda: text)
+    # The fingerprint alone must tell, not only the instruction version of the row.
+    patch.setattr(rel, "message_relations_prompt_hash", lambda: same)
 
 
 @pytest.mark.parametrize(
@@ -440,19 +443,37 @@ def test_what_was_taken_back_does_not_return(
     assert model.take() == (["AB"] if asked else [])
 
 
-def test_a_fact_another_window_wrote_is_watched_too(db: Any, model: Model) -> None:
+def test_a_fact_another_window_wrote_is_watched_too(
+    db: Any, model: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The same sentence in two windows is one fact; its removal counts for both."""
-    old = _talk(db, [A, NOTHING, A.replace("Dana:", "Dana again:"), B])
+    monkeypatch.setattr(rel, "CONCURRENCY", 1)  # one window is saved before the next
+    texts = [A, NOTHING, A.replace("Dana:", "Dana again:"), B]
+    old = _talk(db, texts)
     _read(old)
     assert model.take() == ["A", "AB"] and _quotes(db, old).count("Approve spec A.") == 1
-    new = _talk(db, [A, NOTHING, A.replace("Dana:", "Dana again:"), B], old)
+    new = _talk(db, texts, old)
     _read(new)
-    kept = model.take()
-    assert kept in ([], ["A"], ["AB"])  # at most the window written first is not known yet
+    assert model.take() == [] and _quotes(db, new) == _quotes(db, old)
     db.execute("DELETE FROM cmap.relation WHERE quote = 'Approve spec A.'")
     db.commit()
-    _read(_talk(db, [A, NOTHING, A.replace("Dana:", "Dana again:"), B], new))
+    _read(_talk(db, texts, new))
     assert model.take() == ["A", "AB"]
+
+
+def test_a_removed_name_without_a_fact_does_not_come_back(
+    db: Any, model: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answer = Model.reply("AB")
+    del answer["relations"][0]
+    monkeypatch.setattr(model, "reply", lambda _window: answer)
+    old = _talk(db, [A, B])
+    _read(old)
+    model.take()
+    assert db.execute("DELETE FROM cmap.mention WHERE surface_name = 'dec A'").rowcount == 1
+    db.commit()
+    _read(_talk(db, [A, B], old))
+    assert model.take() == ["AB"]
 
 
 def test_a_removed_password_does_not_come_back(
@@ -602,13 +623,18 @@ def test_windows_read_in_a_bundle_are_reused_and_only_new_ones_are_bundled(
     get_settings.cache_clear()
     rounds: list[list[str]] = []
 
+    def misquoted(window: str) -> dict[str, Any]:
+        answer = Model.reply(window)
+        answer["relations"][0]["quote"] = "Nobody wrote this sentence."
+        return answer
+
     def flex(_model: str, items: list[BatchItem], **_: Any) -> dict[str, BatchResult]:
         windows = [
             "".join(dict.fromkeys(re.findall(r"Approve spec (\w)\.", item.prompt))) for item in items
         ]
         rounds.append(windows)
         return {
-            item.custom_id: BatchResult(item.custom_id, "ok", Model.reply(window))
+            item.custom_id: BatchResult(item.custom_id, "ok", misquoted(window))
             for item, window in zip(items, windows, strict=True)
         }
 
@@ -620,7 +646,9 @@ def test_windows_read_in_a_bundle_are_reused_and_only_new_ones_are_bundled(
     new = _talk(db, [A, B, C, D, E, F], old)
     _read(new)
     assert rounds == [["EF"]] * 3 and model.take() == []
-    assert len(_quotes(db, new)) == 6
+    assert len(_quotes(db, new)) == 3
+    # What was dropped from the reused windows and from the bundle is counted together.
+    assert _made(db, new)["notes"][0][1]["quote_mismatch"] == 3
     # Under a guard on another route the direct account may still answer: not kept.
     guard(db, "relations_messages", "gpt-6-luna", provider="openai")
     rounds.clear()
