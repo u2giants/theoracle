@@ -402,6 +402,60 @@ def test_an_answer_that_may_not_be_whole_is_not_reused(
     assert models.take() == {("names", LATE), ("decisions", LATE)}
 
 
+EMBER = "meta-direct/muse-ember-1.1"
+OVER_OPENROUTER = "meta/muse-ember-1.1"
+OTHERS = ["test/stand-in", "meta/muse-ember", "meta/muse-ember-1.1-20261201"]
+
+
+@pytest.fixture()
+def ember(models: Models, monkeypatch: pytest.MonkeyPatch) -> Models:
+    """Ember reads the names, the decisions and, without the label model, the area."""
+    for name in ("BRAIN_FLAT_MODEL", "BRAIN_MESSAGE_RELATIONS_MODEL"):
+        monkeypatch.setenv(name, EMBER)
+    monkeypatch.setattr(fa, "decisions_available", lambda _settings: False)
+    get_settings.cache_clear()
+
+    def area(messages: list[dict[str, Any]], _settings: Any) -> dict[str, Any]:
+        models._about("area", messages[0]["content"])
+        return models._chat({"functions": [{"key": "licensing", "weight": 0.9}]})
+
+    monkeypatch.setattr(fa, "_post_chat", area)
+    return models
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [(OVER_OPENROUTER, "muse-ember-1.1"), ("muse-ember-1.1", OVER_OPENROUTER)],
+    ids=["OpenRouter first", "direct first"],
+)
+def test_the_same_model_over_another_route_is_reused(
+    db: Any, ember: Models, first: str, later: str
+) -> None:
+    old = _version(db, [LATE])
+    ember.answered_by = first
+    _read(old)
+    assert {("names", LATE), ("area", LATE), ("decisions", LATE)} <= ember.take()
+    ember.answered_by = later
+    new = _version(db, [LATE, PLAIN], old)
+    _read(new)
+    asked = ember.take()
+    assert ("names", PLAIN) in asked and LATE not in {passage for _, passage in asked}
+    # What each route answered serves the version after it.
+    _read(_version(db, [LATE, PLAIN], new))
+    assert ember.take() == set()
+
+
+@pytest.mark.parametrize("other", OTHERS)
+def test_another_model_over_openrouter_is_not_reused(db: Any, ember: Models, other: str) -> None:
+    old = _version(db, [LATE])
+    ember.answered_by = other
+    _read(old)
+    ember.answered_by = OVER_OPENROUTER
+    ember.take()
+    _read(_version(db, [LATE], old))
+    assert ember.take() == {("names", LATE), ("area", LATE), ("decisions", LATE)}
+
+
 def test_a_stand_in_for_the_department_model_is_not_reused(
     db: Any, models: Models, monkeypatch: pytest.MonkeyPatch
 ) -> None:
