@@ -113,7 +113,24 @@ X = PASSWORD_REMOVED
 def test_a_value_beside_a_word_for_a_secret_is_named(
     before: str, after: str, stays_out: set[str] | None
 ) -> None:
-    assert numbers_back._back_beside_secret_words(before, after) == stays_out
+    marks = numbers_back._compare_marks(before, after)
+    assert (marks and marks[1]) == stays_out
+
+
+def test_the_report_names_the_places_that_stay_out(
+    db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """By number, never the value: in the history the value stays out, above it comes back."""
+
+    def cut_history(rows: list[dict[str, Any]], _conn: Any) -> Removed:
+        for row in rows:
+            row["raw"] = row["raw"] | {"body": {"content": f"{CUT} history"}}
+        return Removed(1, False)
+
+    item = _cut(db, "m", "a")
+    monkeypatch.setattr(numbers_back, "strip_passwords", cut_history)
+    _run(mode="numbers_back", ids=[item])
+    assert _saved(db, "numbers_back")["proved_by"] == {f"some_left {item} {{'body': [1]}}": 1}
 
 
 def test_a_password_the_check_misses_stays_out(

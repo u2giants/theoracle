@@ -53,8 +53,9 @@ def _marks(body_text: str | None, raw: Any) -> int:
     return str((body_text, raw)).count(PASSWORD_REMOVED)
 
 
-def _back_beside_secret_words(before: str, after: str) -> set[str] | None:
-    """The values back in ``after`` that stand beside a word for a password, login or code.
+def _compare_marks(before: str, after: str) -> tuple[list[int], set[str]] | None:
+    """Which marks of ``before`` are still in ``after`` (1 is the first), and the values
+    back in ``after`` that stand beside a word for a password, login or code.
 
     None when a mark of ``before`` cannot be matched to its value.
     """
@@ -65,9 +66,10 @@ def _back_beside_secret_words(before: str, after: str) -> set[str] | None:
     first, *parts = before.split(PASSWORD_REMOVED)
     if not after.startswith(first):
         return None
-    at, found = len(first), set()
-    for part in parts:
+    at, stay, found = len(first), [], set()
+    for n, part in enumerate(parts, 1):
         if after.startswith(PASSWORD_REMOVED, at):
+            stay.append(n)
             end = at + len(PASSWORD_REMOVED)
             if not after.startswith(part, end):
                 return None
@@ -78,7 +80,16 @@ def _back_beside_secret_words(before: str, after: str) -> set[str] | None:
             if beside_secret_word(after[at:end], after, at):
                 found.add(after[at:end])
         at = end + len(part)
-    return found if at == len(after) else None
+    return (stay, found) if at == len(after) else None
+
+
+def _pairs(text: str, raw: dict[str, Any], new: str, new_raw: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """The stored and the new form of each text of an email that has a mark."""
+    pairs = {"text": (text, new)}
+    for key in ("uniqueBody", "body"):
+        old, now = (str((r.get(key) or {}).get("content") or "") for r in (raw, new_raw))
+        pairs[key] = (old, now)
+    return {key: pair for key, pair in pairs.items() if PASSWORD_REMOVED in pair[0]}
 
 
 def _matching_copy(
@@ -142,21 +153,12 @@ def _checked(
         removed = strip_passwords(rows, conn)
         conn.commit()
     # The check can miss one. What stood beside a word for a secret stays out anyway.
-    pairs = [(stored, mine["body_text"])]
-    pairs += [
-        (
-            str((raw.get(k) or {}).get("content") or ""),
-            str((mine["raw"].get(k) or {}).get("content") or ""),
-        )
-        for k in ("uniqueBody", "body")
-    ]
     beside: set[str] = set()
-    for old, new in pairs:
-        if PASSWORD_REMOVED in old:
-            values = _back_beside_secret_words(old, new)
-            if values is None:
-                return "unclear_value"
-            beside |= values
+    for old, new in _pairs(stored, raw, mine["body_text"], mine["raw"]).values():
+        marks = _compare_marks(old, new)
+        if marks is None:
+            return "unclear_value"
+        beside |= marks[1]
     if any(secret in str((stored, raw)) for secret in {*removed.secrets, *beside}):
         return "takes_more_out"  # a value that is still there today
     mine |= _without(
@@ -221,7 +223,14 @@ def put_numbers_back(
                 conn.commit()
             return True
 
-        return [], "some_left" if left else "all_back", save
+        if not left:
+            return [], "all_back", save
+        places = {
+            key: marks[0]
+            for key, pair in _pairs(text, raw, new_text, new_raw).items()
+            if (marks := _compare_marks(*pair)) and marks[0]
+        }
+        return [], f"some_left {item_id} {places}", save
 
     return _batch(
         pool, "numbers_back", _WHERE, judge,
