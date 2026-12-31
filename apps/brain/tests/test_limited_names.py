@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from flow_seed import entity, make_flow, mention, relation, source
 
@@ -44,6 +45,10 @@ def _alias(db: Any, name: str, spelling: str, origin: str | None) -> None:
 def _audience(db: Any, page: str, scope: str, allowed: list[str]) -> None:
     """Change who may read a page as the app does, with the job that follows."""
     _set_visibility(db, page, scope, allowed, None, scope == "workspace")
+    _run_jobs(db)
+
+
+def _run_jobs(db: Any) -> None:
     jobs = db.execute(
         "DELETE FROM cmap.job WHERE kind = 'entity_orphans' RETURNING payload"
     ).fetchall()
@@ -371,8 +376,82 @@ def test_a_closing_out_of_time_still_closes_and_the_job_corrects(
         "SELECT visibility_scope FROM cmap.source WHERE id = %s", (limited,)
     ).fetchone() == ("restricted",)
     monkeypatch.setattr(retract, "_name_as_open_documents_do", real)
-    handle_entity_orphans({"payload": {"entity_ids": [name]}})
-    assert visible_names(db, [name]) == {name: OPEN}
+    # When its description came from elsewhere, only the closing itself asks for it.
+    db.execute("DELETE FROM cmap.job WHERE kind = 'entity_orphans' AND payload ? 'entity_ids'")
+    _run_jobs(db)
+    assert _stored(db, name) == OPEN
+
+
+def _stored(db: Any, name: str) -> str:
+    return db.execute(
+        "SELECT canonical_name FROM cmap.entity WHERE id = %s", (name,)
+    ).fetchone()[0]
+
+
+def test_roles_out_of_time_are_taken_by_the_job(db: Any, monkeypatch: Any) -> None:
+    from brain import visibility
+
+    _, role, page = _person_with_role(db)
+    step = {"name": "Order", "performer": "Pat Example", "performer_type": "Person"}
+    flow = make_flow(db, "Ordering", [step])
+    lift_person_roles(db)
+    db.execute(
+        "UPDATE cmap.process_flow SET main_trigger = 'inner words' WHERE id = %s", (flow["id"],)
+    )
+    db.commit()
+
+    def state() -> tuple[Any, ...]:
+        return db.execute(
+            "SELECT s.performer_role_entity_id::text, f.main_trigger FROM cmap.flow_step s "
+            "JOIN cmap.process_flow f ON f.id = s.flow_id WHERE f.id = %s",
+            (flow["id"],),
+        ).fetchone()
+
+    real = visibility.forget_read_roles
+    monkeypatch.setattr(visibility, "AT_ONCE_MS", 200)
+    monkeypatch.setattr(
+        visibility, "forget_read_roles", lambda conn, _: conn.execute("SELECT pg_sleep(5)")
+    )
+    _set_visibility(db, page, "restricted", [READER], None, False)
+    assert state() == (role, "inner words")
+    monkeypatch.setattr(visibility, "forget_read_roles", real)
+    _run_jobs(db)
+    assert state() == (None, None)
+
+
+@pytest.mark.parametrize("staff_name", [False, True])
+@pytest.mark.parametrize("erase", [False, True])
+def test_a_name_past_the_first_passages_is_corrected_by_the_job(
+    db: Any, monkeypatch: Any, erase: bool, staff_name: bool
+) -> None:
+    from brain.intake import retract
+
+    name, limited, _ = _seed(db)
+    if staff_name:
+        db.execute(
+            "UPDATE cmap.entity_alias SET source = 'directory' WHERE normalized_name = %s",
+            (normalize_name(LIMITED, "System"),),
+        )
+        db.commit()
+    monkeypatch.setattr(retract, "RESPELL_PASSAGES", 0)
+    if erase:
+        retract.retract_or_delete_source_data(db, [limited], hard_delete=True)
+    else:
+        _set_visibility(db, limited, "restricted", [READER], None, False)
+    assert _stored(db, name) == LIMITED
+    _run_jobs(db)
+    assert _stored(db, name) == (LIMITED if staff_name else OPEN)
+
+
+def test_the_job_leaves_a_page_that_is_open_again(db: Any, monkeypatch: Any) -> None:
+    from brain.intake import retract
+
+    name, limited, _ = _seed(db)
+    monkeypatch.setattr(retract, "RESPELL_PASSAGES", 0)
+    _set_visibility(db, limited, "restricted", [READER], None, False)
+    _set_visibility(db, limited, "workspace", [], None, True)
+    _run_jobs(db)
+    assert _stored(db, name) == LIMITED
 
 
 def test_deleting_the_page_that_gave_the_name_takes_its_spelling(db: Any) -> None:
