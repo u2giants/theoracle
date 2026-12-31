@@ -120,7 +120,7 @@ def lock_source_generation(
 
 # What a job that did nothing says about itself, in ``payload.skipped`` (#2239).
 SKIPPED_SUPERSEDED = (
-    "nothing done: the source was read again or withdrawn, or its last reading failed"
+    "nothing done: the source was read again, replaced or withdrawn, or its last reading failed"
 )
 
 
