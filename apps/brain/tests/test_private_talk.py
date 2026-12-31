@@ -145,6 +145,69 @@ def test_the_link_to_a_private_paper_goes_too(db: Any, asked: list[str]) -> None
     db.rollback()
 
 
+def _marked(*texts: str, marks: dict[str, str], copies: bool = True) -> list[str]:
+    """What is left when the model marked the first line that holds each of these words."""
+    turns = _turns(*texts)
+    lines = private_talk._lines(turns)
+    asked = questions(turns, "email", lines=lines)
+    found = {next(i for i, x in enumerate(lines) if w in x[2]): k for w, k in marks.items()}
+    answers = {q.sha: {i: k for i, k in found.items() if q.first <= i <= q.last} for q in asked}
+    return [t["text"] for t in private_talk.cut(turns, asked, answers, copies=copies).turns]
+
+
+@pytest.mark.parametrize(
+    ("said", "kind"),
+    [
+        ("Kim's pay stub for May is ready.", "pay"),
+        ("Pat applied for the design job.", "job"),
+        ("Please sign the settlement with Pat.", "legal"),
+    ],
+)
+def test_a_link_beside_a_private_paper_goes(said: str, kind: str) -> None:
+    assert _marked(f"{said}\nOpen it here: {LINK}\nBye", marks={said: kind}) == ["Bye"]
+
+
+def test_a_link_to_samples_or_artwork_stays() -> None:
+    address = "Send the samples to my flat, 5 Invented Street."
+    files = f"Files are here {LINK}/art"
+    assert _marked(f"{address}\n{files}", marks={address: "legal"}) == [files]
+    # A pay stub on top of an older message about artwork: only its own link goes.
+    quoted = f"From: Lee Example\nSubject: Artwork\n{files}\n8.14.2026 Lee: new box {LINK}/box"
+    mail = f"Kim's pay stub\n{LINK}/stub\n{quoted}"
+    assert _marked(mail, marks={"pay stub": "pay"}) == [quoted]
+
+
+def test_the_other_copies_of_a_private_line_go_too() -> None:
+    private = "My own tax return shows a refund of $4,321.00 this year."
+    mail = f"{private}\nThanks!\nKim"
+    reply = f"PO 4471 ships Friday.\nThanks!\nKim\n> {private}\n> Thanks!\n> Kim"
+    marks = {private: "tax", "Thanks!": "tax", "Kim": "tax"}
+    assert _marked(mail, reply, marks=marks) == ["PO 4471 ships Friday.\nThanks!\nKim"]
+    assert _marked(mail, reply, marks=marks, copies=False)[-1].count(private) == 1
+
+
+def test_a_short_or_general_line_is_no_copy() -> None:
+    first = "Thank you for your email.\nKim Example\n12/21/2026\nPO 4471"
+    marks = {"Thank you": "tax", "Kim Example": "tax", "12/21": "pay"}
+    assert _marked(first, "Ship it", first, marks=marks) == ["PO 4471", "Ship it", first]
+
+
+def test_a_login_code_and_a_private_amount_go_in_every_copy() -> None:
+    marks = {"094601": "password", "$6,897.00": "pay"}
+    assert _marked("094601\n$6,897.00\nOk", "Your code:\n094601\n$6,897.00", marks=marks) == [
+        "Ok",
+        "Your code:",
+    ]
+
+
+def test_a_line_marked_once_among_many_copies_is_business() -> None:
+    ask = "Please send two samples to my place as soon as you can."
+    assert _marked(ask, *[f"{ask} {n}\n{ask}" for n in range(11)], marks={ask: "legal"}) == [
+        f"{ask} {n}\n{ask}" for n in range(11)
+    ]
+    assert _marked(ask, f"PO 4471\n{ask}", marks={ask: "legal"}) == ["PO 4471"]
+
+
 def test_an_answer_is_kept_and_never_asked_twice(db: Any, asked: list[str]) -> None:
     turns = _turns(*[f"Line {n} about PO {uuid4()}" for n in range(50)], PRIVATE)
     first = drop_private(db, turns, "teams_chat")

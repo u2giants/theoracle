@@ -72,6 +72,29 @@ PAPER_KINDS = frozenset("health pay tax retirement bank job legal".split())
 # A bank number may be a supplier's; beside one of these it is taken for a person's.
 BANK_KINDS = frozenset("pay tax retirement bank job freelance".split())
 _LINK = re.compile(r"https?://", re.IGNORECASE)
+# "legal" is also an address for samples, which is about no paper.
+_PAPER_ITSELF = PAPER_KINDS - {"legal"}
+_PAPER_WORD = re.compile(
+    r"pay ?(?:stub|slip|roll|check)|salar|wage|bonus|\btax|\bw-?[24]\b|\b10(?:40|99)\b|\bk-1\b|"
+    r"medical|doctor|patient|health|diagnos|insurance|benefit|\bbank|statement|mortgage|loan|"
+    r"401 ?\(?k|retirement|pension|resume\b|résumé|\bcv\b|candidate|applicant|hiring|\bhire|"
+    r"offer letter|employment|onboarding|terminat|severance|visa\b|immigration|passport|"
+    r"licen[sc]e number|\bssn\b|social security|lawsuit|attorney|lawyer|court|"
+    r"divorce|custody|settlement|client portal|secure (?:link|file|message|portal)|e-?sign|"
+    r"工资|薪|税|银行|简历|护照|身份证|签证|病",
+    re.IGNORECASE,
+)
+# Where another message begins inside one: a quoted header or a dated note.
+_NEXT_MESSAGE = re.compile(
+    r"\s*[>|*_ ]*(?:(?:from|sent|发件人)\s*[:：]|on .{6,80} wrote:|"
+    r"\d{1,4}[./-]\d{1,2}(?:[./-]\d{2,4})?\s+\S.{0,30}?:)",
+    re.IGNORECASE,
+)
+_QUOTE_SIGNS = re.compile(r"[\s>|*_\"'“”‘’]+")
+COPY_CHARS = 22  # shorter than this, a sentence such as "Thank you for your email." says nothing
+COPY_SHARE = 0.1  # a sentence marked in fewer of its places is business, marked by mistake
+_ALWAYS_COPIED = _PAPER_ITSELF - {"job"} | {"password"}  # however few are marked
+_CODE_OR_AMOUNT = re.compile(r"(?=(?:\D*\d){6})[^\w/]*\d[\d.,-]*")  # not a date with slashes
 _SOCIAL_NUMBER = re.compile(
     r"(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
 )
@@ -345,22 +368,101 @@ def _keep(conn: Any, sha: str, marks: Marks, usd: float, *, stored: bool) -> Non
     _keep_many(conn, [(sha, marks, usd)], stored=stored)
 
 
+def _links_to_papers(lines: list[tuple[int, int, str]], marks: Marks) -> set[int]:
+    """Links that may open a private paper: the message they stand in speaks of one.
+
+    A link in another message quoted below it stays, and so does one beside a mark that
+    is about no paper, such as an address for samples. In doubt the link goes.
+    """
+    papers = {lines[i][0] for i, kind in marks.items() if kind in PAPER_KINDS}
+    parts: list[list[int]] = []
+    for i, (t, _, text) in enumerate(lines):
+        if not parts or lines[i - 1][0] != t or _NEXT_MESSAGE.match(text):
+            parts.append([])
+        parts[-1].append(i)
+    return {
+        i
+        for part in parts
+        if lines[part[0]][0] in papers
+        and any(marks.get(n) in _PAPER_ITSELF or _PAPER_WORD.search(lines[n][2]) for n in part)
+        for i in part
+        if _LINK.search(lines[i][2])
+    }
+
+
+def _says_something(key: str, text: str) -> bool:
+    """Whether a sentence is long and particular enough to be known again as a copy."""
+    wide = sum(ord(c) > 0x2E7F for c in key)  # a Chinese sign says about two letters' worth
+    words = [w for w in text.split() if w[:1].islower() and "@" not in w]
+    return len(key) + wide >= COPY_CHARS and (
+        len(words) > 1 or wide > 7 or sum(c.isdigit() for c in key) > 4
+    )
+
+
+def _copies(lines: list[tuple[int, int, str]], marks: Marks) -> set[int]:
+    """The other copies of marked lines, as a reply repeats what it answers.
+
+    A copy is the same sentence without quote signs and spaces. A short or general one,
+    such as a name or "Thanks", goes only where it stands beside a copy that goes, as
+    it does beside the marked line. A login code or an amount in a private bill goes too.
+    """
+    keys = [
+        "" if _FILE_NOTE.search(text) else _QUOTE_SIGNS.sub("", text).casefold()
+        for _, _, text in lines
+    ]
+    said = [i for i, key in enumerate(keys) if key]
+    place = {i: n for n, i in enumerate(said)}
+    same: dict[str, list[int]] = {}
+    for i in said:
+        same.setdefault(keys[i], []).append(i)
+    found: set[int] = set()
+    for i, kind in marks.items():
+        if i not in place:
+            continue
+        if kind in _ALWAYS_COPIED:
+            known = _CODE_OR_AMOUNT.fullmatch(keys[i]) or _says_something(keys[i], lines[i][2])
+        else:
+            places = same[keys[i]]
+            known = _says_something(keys[i], lines[i][2]) and (
+                sum(n in marks for n in places) >= COPY_SHARE * len(places)
+            )
+        if not known:
+            continue
+        for copy in same[keys[i]]:
+            if copy in marks:
+                continue
+            found.add(copy)
+            for step in (1, -1):
+                a, b = place[i] + step, place[copy] + step
+                while 0 <= min(a, b) and max(a, b) < len(said):
+                    if said[a] not in marks or keys[said[a]] != keys[said[b]]:
+                        break
+                    if said[b] not in marks:
+                        found.add(said[b])
+                    a, b = a + step, b + step
+    return found
+
+
 def cut(
     turns: list[Turn],
     asked: list[Question],
     answers: dict[str, Marks],
     lines: list[tuple[int, int, str]] | None = None,
+    *,
+    copies: bool = False,
 ) -> Cut:
-    """``turns`` without their private lines. A turn with none is left as it was."""
+    """``turns`` without their private lines. A turn with none is left as it was.
+
+    ``copies``: a marked line also goes where the conversation repeats it.
+    """
     if lines is None:
         lines = _lines(turns)
     marks = all_marks(lines, asked, answers)
     if not marks:
         return Cut(turns, 0)
-    papers = {lines[i][0] for i, kind in marks.items() if kind in PAPER_KINDS}
-    gone = set(marks) | {
-        i for i, (t, _, text) in enumerate(lines) if t in papers and _LINK.search(text)
-    }
+    gone = set(marks) | _links_to_papers(lines, marks)
+    if copies:
+        gone |= _copies(lines, marks)
     touched = {lines[i][0] for i in gone}
     left: dict[int, dict[int, list[str]]] = {t: {} for t in touched}
     for i, (t, n, text) in enumerate(lines):
@@ -487,7 +589,7 @@ def _leave_out(
     An answer that is unsure or unusable counts as private. The latter is not kept.
     With ``conn=None`` no connection is held while the model answers.
     """
-    result = cut(turns, asked, answers, lines=lines)
+    result = cut(turns, asked, answers, lines=lines, copies=True)
     if not result.lines or not result.turns or origin not in WHOLE_ORIGINS:
         return result
     question = whole_question(turns, origin, all_marks(lines, asked, answers), lines)
@@ -627,7 +729,10 @@ def check_stored(
             answers = answer({q.sha: q for found in asked.values() for q in found}, _marks)
             complete = [r for r in read if all(q.sha in answers for q in asked[r[0][0]])]
             counts["failed"] += len(read) - len(complete)
-            cuts = {t[0]: cut(turns, asked[t[0]], answers, lines=ls) for t, turns, ls in complete}
+            cuts = {
+                t[0]: cut(turns, asked[t[0]], answers, lines=ls, copies=True)
+                for t, turns, ls in complete
+            }
             wholes = {
                 t[0]: whole_question(turns, t[1], all_marks(ls, asked[t[0]], answers), ls)
                 for t, turns, ls in complete
