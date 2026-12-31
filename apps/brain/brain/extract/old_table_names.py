@@ -9,9 +9,12 @@ This only counts; it writes nothing. What a later clean-up would keep:
   the ones it has not stored yet: that must be 0 before anything is removed;
 - every mention of the same name in other passages.
 
-Run inside the brain container, one file at a time (no query may take over 30 seconds):
+Files that repeat each other share their names, so "only here" is counted over all files
+given together: a name in two copies of a list goes only when both copies are cleaned.
 
-    python -m brain.extract.old_table_names ID
+Run inside the brain container (no query may take over 30 seconds):
+
+    python -m brain.extract.old_table_names ID [ID ...]
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 from brain.db import get_pool
@@ -52,7 +56,42 @@ def _pieces(ids: list[str]) -> Iterator[list[str]]:
         yield ids[start : start + PIECE]
 
 
-def count_old_names(conn: Any, source_id: str) -> dict[str, Any]:
+@dataclass
+class Together:
+    """What all files counted so far hold between them."""
+
+    held: Counter[str] = field(default_factory=Counter)  # name → its old mentions
+    mentions: int = 0
+    not_linked: int = 0
+
+
+def _only_here(conn: Any, held: Counter[str]) -> dict[str, int]:
+    """Names, by type, that have no mention but the ones in ``held``."""
+    found: Counter[str] = Counter()
+    for piece in _pieces(sorted(held)):
+        found.update(
+            row[0]
+            for row in conn.execute(
+                _ONLY_HERE_SQL, (piece, [held[entity_id] for entity_id in piece])
+            ).fetchall()
+        )
+    return dict(found.most_common())
+
+
+def count_together(conn: Any, together: Together) -> dict[str, Any]:
+    only_here = _only_here(conn, together.held)
+    return {
+        "old_mentions": together.mentions,
+        "not_linked_to_a_name": together.not_linked,
+        "names": len(together.held),
+        "names_only_here": only_here,
+        "names_only_here_total": sum(only_here.values()),
+    }
+
+
+def count_old_names(
+    conn: Any, source_id: str, together: Together | None = None
+) -> dict[str, Any]:
     """What an earlier full reading left in the skipped passages of one file."""
     started = time.monotonic()
     passages = conn.execute(
@@ -74,14 +113,10 @@ def count_old_names(conn: Any, source_id: str) -> dict[str, Any]:
                 types[kind] += 1
                 held[entity_id or ""] += 1
     not_linked = held.pop("", 0)
-    only_here: Counter[str] = Counter()
-    for piece in _pieces(sorted(held)):
-        only_here.update(
-            row[0]
-            for row in conn.execute(
-                _ONLY_HERE_SQL, (piece, [held[entity_id] for entity_id in piece])
-            ).fetchall()
-        )
+    if together is not None:
+        together.held.update(held)
+        together.mentions += types.total()
+        together.not_linked += not_linked
     relations = events = 0
     for piece in _pieces(skipped):
         tied = conn.execute(_TIED_SQL, {"ids": piece}).fetchone()
@@ -98,7 +133,8 @@ def count_old_names(conn: Any, source_id: str) -> dict[str, Any]:
         (source_id,),
     ).fetchone()[0]
     column_names = {
-        (key.entity_type, normalize_name(key.name, key.entity_type)) for key in plan.keys
+        (key.entity_type, normalize_name(key.name, key.entity_type))
+        for key in plan.keys
     }
     return {
         "source_id": source_id,
@@ -108,7 +144,7 @@ def count_old_names(conn: Any, source_id: str) -> dict[str, Any]:
         "old_mentions_by_type": dict(types.most_common()),
         "not_linked_to_a_name": not_linked,
         "names": len(held),
-        "names_only_here": dict(only_here.most_common()),
+        "names_only_here": _only_here(conn, held),
         "column_names": len(column_names),
         "column_names_missing": len(column_names - by_rule),
         "relations": relations,
@@ -121,16 +157,31 @@ def count_old_names(conn: Any, source_id: str) -> dict[str, Any]:
     }
 
 
+def _read_only(conn: Any) -> None:
+    conn.execute("SET TRANSACTION READ ONLY")
+    conn.execute("SET LOCAL statement_timeout = '30s'")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("source_id", metavar="ID")
-    source_id = parser.parse_args().source_id
-    with get_pool().connection() as conn:
-        conn.execute("SET TRANSACTION READ ONLY")
-        conn.execute("SET LOCAL statement_timeout = '30s'")
-        found = count_old_names(conn, source_id)
-        conn.rollback()
-    print(json.dumps(found, indent=2, ensure_ascii=False))
+    parser.add_argument("source_ids", nargs="+", metavar="ID")
+    source_ids = list(dict.fromkeys(parser.parse_args().source_ids))
+    together = Together()
+    for source_id in source_ids:
+        # A connection per file: a long list holds no snapshot open.
+        with get_pool().connection() as conn:
+            _read_only(conn)
+            found = count_old_names(conn, source_id, together)
+            conn.rollback()
+        print(json.dumps(found, ensure_ascii=False), flush=True)
+    if len(source_ids) > 1:
+        with get_pool().connection() as conn:
+            _read_only(conn)
+            total = count_together(conn, together)
+            conn.rollback()
+        print(
+            json.dumps({"files_together": len(source_ids), **total}, ensure_ascii=False)
+        )
 
 
 if __name__ == "__main__":

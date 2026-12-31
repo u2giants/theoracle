@@ -8,7 +8,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.extract import tables
-from brain.extract.old_table_names import count_old_names
+from brain.extract.old_table_names import Together, count_old_names, count_together
 
 HEADER = "| Customer | PO Number | Item # | Order Qty |\n| --- | --- | --- | --- |\n"
 
@@ -36,7 +36,9 @@ def _name(db: Any, kind: str, name: str) -> str:
     ).fetchone()[0]
 
 
-def _mention(db: Any, chunk_id: str, kind: str, name: str, entity_id: str | None = None) -> None:
+def _mention(
+    db: Any, chunk_id: str, kind: str, name: str, entity_id: str | None = None
+) -> None:
     db.execute(
         "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, "
         "description, quote, entity_id) VALUES (%s, %s, %s, %s, 'read by a model', '', %s)",
@@ -46,9 +48,13 @@ def _mention(db: Any, chunk_id: str, kind: str, name: str, entity_id: str | None
 
 def test_counts_what_goes_and_what_stays_and_writes_nothing(db: Any) -> None:
     source_id, *chunks = _file(
-        db, "old-names", [f"{HEADER}| ROSS | PO{n:05d} | VSZ14DY{n:04d} | 12 |" for n in range(60)]
+        db,
+        "old-names",
+        [f"{HEADER}| ROSS | PO{n:05d} | VSZ14DY{n:04d} | 12 |" for n in range(60)],
     )
-    _other, elsewhere = _file(db, "old-names-other", ["| A |\n| --- |\n| Ordinary text |"])
+    _other, elsewhere = _file(
+        db, "old-names-other", ["| A |\n| --- |\n| Ordinary text |"]
+    )
     plan = tables.plan_table(
         db.execute(
             "SELECT id::text, text, locator FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
@@ -74,7 +80,9 @@ def test_counts_what_goes_and_what_stays_and_writes_nothing(db: Any) -> None:
     assert found["not_linked_to_a_name"] == 1
     assert found["names"] == 2
     assert found["names_only_here"] == {"Metric": 1}
-    assert found["decisions"] == found["relations"] == found["findings_of_the_file"] == 0
+    assert (
+        found["decisions"] == found["relations"] == found["findings_of_the_file"] == 0
+    )
     # The column rule has not run on this file yet: nothing may be removed.
     assert found["column_names_missing"] == found["column_names"] > 0
     assert db.execute("SELECT count(*) FROM cmap.mention").fetchone() == before
@@ -84,3 +92,45 @@ def test_counts_what_goes_and_what_stays_and_writes_nothing(db: Any) -> None:
     found = count_old_names(db, source_id)
     assert found["column_names_missing"] == 0
     assert found["old_mentions"] == 5  # the rule's own names are not old ones
+
+
+def test_a_name_in_two_copies_is_only_here_when_both_are_counted(db: Any) -> None:
+    name = _name(db, "Vendor", "in both copies")
+    copies = []
+    for tag in ("old-names-copy-1", "old-names-copy-2"):
+        source_id, *chunks = _file(
+            db,
+            tag,
+            [f"{HEADER}| ROSS | PO{n:05d} | VSZ15DY{n:04d} | 12 |" for n in range(60)],
+        )
+        for chunk_id in chunks:
+            _mention(db, chunk_id, "Vendor", "in both copies", name)
+        copies.append(source_id)
+    db.commit()
+
+    together = Together()
+    first = count_old_names(db, copies[0], together)
+    assert first["names_only_here"] == {}
+    count_old_names(db, copies[1], together)
+    # 20 passages of each copy are still read, so the name keeps those mentions.
+    assert count_together(db, together)["names_only_here"] == {}
+    db.execute(
+        "DELETE FROM cmap.mention WHERE entity_id = %s AND NOT chunk_id = ANY(%s::uuid[])",
+        (name, _skipped(db, copies)),
+    )
+    assert count_old_names(db, copies[0])["names_only_here"] == {}
+    found = count_together(db, together)
+    assert found["names_only_here"] == {"Vendor": 1}
+    assert found["old_mentions"] == 80 and found["names"] == 1
+    db.rollback()
+
+
+def _skipped(db: Any, source_ids: list[str]) -> list[str]:
+    out: list[str] = []
+    for source_id in source_ids:
+        rows = db.execute(
+            "SELECT id::text, text, locator FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal",
+            (source_id,),
+        ).fetchall()
+        out += tables.plan_table(rows).skip
+    return out
