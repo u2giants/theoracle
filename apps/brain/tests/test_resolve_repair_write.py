@@ -575,3 +575,30 @@ def test_a_join_leaves_dismissed_and_whole_area_questions(db: Any) -> None:
     db.commit()
     _run(db, _job(db, step="undo", of=joined))
     assert _state(db) == before
+
+
+def test_named_pairs_join_without_a_count_and_can_be_put_back(db: Any) -> None:
+    """A nickname and a full name are one person, but no count sees that."""
+    nick, full, other = (_person(db, name) for name in ("Ann (Designer)", "Anna Li", "Ann Wu"))
+    source = _seed_text(db, "Ann, Anna Li and Ann Wu.", "all three")
+    for entity_id, name in ((nick, "Ann"), (full, "Anna Li"), (other, "Ann Wu")):
+        _alias(db, entity_id, normalize_name(name, "Person"))
+        _named(db, source, name, entity_id)
+    before = _state(db)
+    joined = _job(db, step="join", pairs=[[full, nick]])
+    assert _run(db, joined) == {"joined": 1, "refused": {}, "left": 0}
+    counts = db.execute(
+        "SELECT entity_id::text, count(*) FROM cmap.mention GROUP BY 1"
+    ).fetchall()
+    db.commit()
+    assert dict(counts) == {nick: 2, other: 1}
+    _run(db, _job(db, step="undo", of=joined))
+    assert _state(db) == before
+
+
+def test_a_named_entry_cannot_both_go_and_stay(db: Any) -> None:
+    one, two, three = (_person(db, name) for name in ("Ann", "Anna", "Annie"))
+    job_id = _job(db, step="join", pairs=[[one, two], [two, three]])
+    with pytest.raises(ValueError, match="both go and stay"):
+        _run(db, job_id)
+    assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 3
