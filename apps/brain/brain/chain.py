@@ -63,8 +63,6 @@ OVERDUE_HOURS = 24
 # A full scan takes about an hour and read the map nine times a day for 0 to 6
 # conflicts a run (#3004).
 SCAN_EVERY_HOURS = 12
-# A repair reads the whole map again, so blank reports wait for one another.
-REPAIR_EVERY_HOURS = 3
 # A repair run is a ``communities`` job that is no build.
 _REPAIR = "COALESCE(payload ? 'repair', false)"
 
@@ -282,14 +280,7 @@ def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
         repair_tries,
     )
 
-    recent = conn.execute(
-        f"SELECT 1 FROM cmap.job WHERE kind = 'communities' AND {_REPAIR} "
-        "AND (state IN ('queued', 'running') "
-        "OR finished_at > now() - make_interval(hours => CASE WHEN state = 'failed' "
-        "THEN %s ELSE %s END)) LIMIT 1",
-        (FAILED_COOLDOWN_SECONDS // 3600, REPAIR_EVERY_HOURS),
-    ).fetchone()
-    if recent or _active(conn, "communities"):
+    if _active(conn, "communities"):  # one run at a time; the hourly look is the pace
         return
     tries = repair_tries(conn)
     targets = [rid for rid in blank_reports(conn) if tries[rid] < REPAIR_TRIES]

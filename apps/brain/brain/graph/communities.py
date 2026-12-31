@@ -76,6 +76,7 @@ from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.graph.project import (
     EDGE_LOAD_TIMEOUT,
+    TOUCHING_SQL,
     _enqueue_communities,
     _load_edges,
     _load_entities,
@@ -452,20 +453,33 @@ _CONTENT_HASH_RELATIONS = (
 )
 
 
-def _load_content_hash_index(conn: psycopg.Connection) -> _ContentHashIndex:
-    """Load entity/relation timestamps and function links in three bulk queries."""
+def _load_content_hash_index(
+    conn: psycopg.Connection, entity_ids: list[str] | None = None
+) -> _ContentHashIndex:
+    """Load entity/relation timestamps and function links in three bulk queries.
+
+    With ``entity_ids``, only the stamps and relations of those names (#3070).
+    """
+    stamps = "SELECT e.id::text, e.updated_at::text FROM cmap.entity e"
+    relations = _CONTENT_HASH_RELATIONS
+    one: tuple[Any, ...] | None = None
+    two: tuple[Any, ...] | None = None
+    if entity_ids is not None:
+        stamps += " WHERE e.id = ANY(%s::uuid[])"
+        relations = relations.replace(
+            "GROUP BY r.id", f"AND r.id IN ({TOUCHING_SQL}) GROUP BY r.id"
+        )
+        one, two = (entity_ids,), (entity_ids, entity_ids)
     with bulk_read(conn):
         entity_stamp = {
             str(eid): str(stamp)
-            for eid, stamp in conn.execute(
-                "SELECT e.id::text, e.updated_at::text FROM cmap.entity e"
-            ).fetchall()
+            for eid, stamp in conn.execute(stamps, one).fetchall()
         }
         rels_by_entity: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
         # A server-side cursor: a million rows are not held twice.
         with conn.cursor(name="content_hash_relations") as cursor:
             cursor.itersize = 10_000
-            cursor.execute(_CONTENT_HASH_RELATIONS)
+            cursor.execute(relations, two)
             for rid, rstamp, feid, teid in cursor:
                 entry = (
                     str(rid),
@@ -1303,9 +1317,27 @@ def _fold_leftovers(  # noqa: C901 - over the limit before the check existed
         _sync_unit(best)
 
 
-def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
-    """Entity id -> ids of map-eligible sources that mention it."""
+def _entity_sources(
+    conn: psycopg.Connection, entity_ids: list[str] | None = None
+) -> dict[str, set[str]]:
+    """Entity id -> ids of map-eligible sources that mention it.
+
+    With ``entity_ids``, read from those names' mentions only (#3070).
+    """
     out: dict[str, set[str]] = {}
+    if entity_ids is not None:
+        with bulk_read(conn):
+            rows = conn.execute(
+                "SELECT DISTINCT m.entity_id::text, ch.source_id::text "
+                "FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+                "JOIN cmap.source s ON s.id = ch.source_id "
+                "WHERE m.entity_id = ANY(%s::uuid[]) AND s.map_eligible = true "
+                "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace'",
+                (entity_ids,),
+            ).fetchall()
+        for entity_id, source_id in rows:
+            out.setdefault(str(entity_id), set()).add(str(source_id))
+        return out
     with bulk_read(conn):
         with conn.cursor(name="entity_sources") as cursor:
             cursor.itersize = 10_000
@@ -3505,16 +3537,17 @@ def _closed_ok(row: Mapping[str, Any], repair: bool) -> frozenset[str]:
 
 
 def blank_reports(conn: psycopg.Connection) -> list[str]:
-    """Reports of the shown version with no text of their own (#3070).
+    """Topics and departments of the shown version with no text of their own (#3070).
 
-    Topics blanked or never written, and departments and the company showing
-    nothing or a stand-in. One waiting for a private-line check comes back by
-    itself and is left out.
+    Blanked or never written, or a department showing a stand-in. The company
+    report reads every link of the map, so its stand-in waits for the night's
+    build. One waiting for a private-line check comes back by itself.
     """
     return [
         str(row[0])
         for row in conn.execute(
             "SELECT c.id::text FROM cmap.community c WHERE c.content_hash IS NULL "
+            "AND c.level < 2 "
             "AND c.graph_version = (SELECT max(graph_version) FROM cmap.community) "
             "AND (c.level <> 1 OR c.id IN (SELECT id FROM cmap.function WHERE active)) "
             "AND NOT EXISTS (SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id) "
@@ -3564,10 +3597,52 @@ def _joined_into(conn: psycopg.Connection, gone: set[str]) -> dict[str, str]:
     return {entity_id: last(entity_id) for entity_id in gone if entity_id in found}
 
 
+def _names_across(
+    conn: psycopg.Connection, edges: list[dict[str, Any]], known: Mapping[str, str]
+) -> dict[str, str]:
+    """Names of the far ends of hand-offs out of a repair's departments."""
+    far = {edge[end] for edge in edges for end in ("from", "to")} - set(known)
+    return {
+        str(row[0]): str(row[1])
+        for row in conn.execute(
+            "SELECT id, canonical_name FROM cmap.entity WHERE id = ANY(%s::uuid[])",
+            (sorted(far),),
+        ).fetchall()
+    }
+
+
+def _repair_scope(
+    conn: psycopg.Connection, only: frozenset[str]
+) -> tuple[set[str | None], list[str]]:
+    """The departments these reports belong to, and the names in their topics.
+
+    A repair loads those names and their links, not the map (#3070). A name
+    joined into another since the build brings the one it went into.
+    """
+    departments: set[str | None] = {
+        row[0]
+        for row in conn.execute(
+            "SELECT CASE WHEN level = 1 THEN id::text ELSE function_id::text END "
+            "FROM cmap.community WHERE id = ANY(%s::uuid[]) AND level < 2",
+            (sorted(only),),
+        ).fetchall()
+    }
+    members = {
+        eid
+        for row in _previous_l0_rows(conn)
+        if row["function_id"] in departments
+        for eid in row["entity_ids"]
+    }
+    return departments, sorted(members | set(_joined_into(conn, members).values()))
+
+
 def _topics_as_grouping(
-    conn: psycopg.Connection, graph_version: int, buckets: list[dict[str, Any]]
+    conn: psycopg.Connection,
+    graph_version: int,
+    buckets: list[dict[str, Any]],
+    scope: set[str | None],
 ) -> list[dict[str, Any]]:
-    """The shown version's topics as they are, each with its stored row (#3070)."""
+    """The shown version's topics in ``scope``, each with its stored row (#3070)."""
     nodes = {node["id"]: node for bucket in buckets for node in bucket["nodes"]}
     names = {bucket["function_id"]: bucket["function_name"] for bucket in buckets}
     names.setdefault(None, None)
@@ -3582,7 +3657,11 @@ def _topics_as_grouping(
         str(row[0])
         for row in conn.execute("SELECT community_id::text FROM cmap.held_report").fetchall()
     }
-    rows = [row for row in _previous_l0_rows(conn) if row["row_id"] in shown]
+    rows = [
+        row
+        for row in _previous_l0_rows(conn)
+        if row["row_id"] in shown and row["function_id"] in scope
+    ]
     # A name joined into another since the build takes the topic with it.
     joined = _joined_into(
         conn, {eid for row in rows for eid in row["entity_ids"] if eid not in nodes}
@@ -3786,12 +3865,16 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # build ends its transaction between the large reads: an open one holds
         # up index builds and vacuum for as long as the grouping runs (#1921).
         conn.commit()
-        nodes = _load_entities(conn)
+        scope: set[str | None] = set()
+        scoped: list[str] | None = None
+        if only is not None:
+            scope, scoped = _repair_scope(conn, only)
+        nodes = _load_entities(conn) if scoped is None else _load_entities(conn, scoped)
         if not nodes:
             stats.update(frontier.usage)
             return stats
         conn.commit()
-        edges = _load_edges(conn)
+        edges = _load_edges(conn) if scoped is None else _load_edges(conn, touching=scoped)
         conn.commit()
         # What a finding may cite, and the wider set a stored report may rest on.
         source_rows = conn.execute(
@@ -3802,11 +3885,13 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         entity_ids = [node["id"] for node in nodes]
         cluster_edges = _clustering_edges(edges)
         conn.commit()
-        entity_sources = _entity_sources(conn)
+        entity_sources = _entity_sources(conn, scoped)
         conn.commit()
         names = {node["id"]: node["name"] for node in nodes}
+        if scoped is not None:
+            names.update(_names_across(conn, edges, names))
         function_names = _function_names(conn)
-        hash_index = _load_content_hash_index(conn)
+        hash_index = _load_content_hash_index(conn, scoped)
         edges_by_entity: dict[str, list[dict[str, Any]]] = {}
         for edge in edges:
             edges_by_entity.setdefault(edge["from"], []).append(edge)
@@ -3828,7 +3913,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # several functions appears in one cluster per function. Cache fetched
         # embeddings across buckets so multi-function entities are loaded once.
         saved = (
-            _topics_as_grouping(conn, graph_version, buckets)
+            _topics_as_grouping(conn, graph_version, buckets, scope)
             if repair
             else _saved_clusters(conn, graph_version, buckets, build_since)
         )
@@ -4645,7 +4730,10 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # view. Fall back to Level-0 summaries only when no functions exist.
         departments_written = level1_summaries
         departments_partial = partial_function
-        for retried in (False, True):
+        if repair:  # the company keeps its text or stand-in until the night
+            kept_company = _company_row(conn)
+            company_row = kept_company["row_id"] if kept_company else None
+        for retried in () if repair else (False, True):
             level1_summaries = departments_written
             partial_function = departments_partial
             asked = set(seen_questions)
@@ -4725,13 +4813,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             # the flow-step hand-offs too, so a flow change regenerates it.
             company_hash = _content_hash(conn, entity_ids, flows=flows, index=hash_index)
             existing_company = _company_row(conn)
-            if only is not None and (
-                not existing_company
-                or existing_company["row_id"] not in only
-                or existing_company["content_hash"]
-            ):
-                company_row = existing_company["row_id"] if existing_company else None
-            elif (
+            if (
                 existing_company
                 and not existing_company["incomplete"]
                 and not existing_company["rewrite"]
@@ -4873,7 +4955,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                             continue
                         company_row = company_fallback(company_row)
             break
-        stats["reports"] += 1
+        stats["reports"] += not repair
 
         returning = _keep_returning_topics(
             conn,

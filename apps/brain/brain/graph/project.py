@@ -238,8 +238,12 @@ def _one_snapshot(conn: psycopg.Connection) -> Iterator[_Copier]:
                 conn.execute(f"DROP TABLE {name}")
 
 
-def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
-    """Every entity as one node row."""
+def _load_entities(
+    conn: psycopg.Connection, entity_ids: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """Every entity as one node row, or with ``entity_ids`` those among them."""
+    if entity_ids is not None:
+        return _node_rows(_named_entity_rows(conn, entity_ids))
     with _one_snapshot(conn) as copier:
         # #1920: the mention table is 6.5 GB and its (chunk, entity) index 0.3 GB,
         # so index-only scans are allowed back for this read. token_count is in no
@@ -279,6 +283,32 @@ def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
             "e.mention_count, e.source_count FROM cmap.entity e "
             "WHERE e.id IN (SELECT id FROM load_entity) ORDER BY e.id"
         ).fetchall()
+    return _node_rows(rows)
+
+
+def _named_entity_rows(
+    conn: psycopg.Connection, entity_ids: list[str]
+) -> list[tuple[Any, ...]]:
+    """The rows of these names that the map shows, read name by name (#3070)."""
+    with bulk_read(conn):
+        return conn.execute(
+            "SELECT e.id, e.entity_type, e.canonical_name, e.description, "
+            "e.mention_count, e.source_count FROM cmap.entity e "
+            "WHERE e.id = ANY(%s::uuid[]) AND EXISTS ("
+            "SELECT 1 FROM cmap.mention m "
+            "JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            "JOIN cmap.source s ON s.id = ch.source_id "
+            "WHERE m.entity_id = e.id AND s.map_eligible = true "
+            "AND s.retracted_at IS NULL AND s.visibility_scope = 'workspace' "
+            "AND ch.token_count IS DISTINCT FROM -1 AND NOT EXISTS ("
+            "SELECT 1 FROM cmap.source_version sv "
+            "WHERE sv.supersedes_source_id = ch.source_id "
+            "AND sv.decided_at IS NOT NULL)) ORDER BY e.id",
+            (entity_ids,),
+        ).fetchall()
+
+
+def _node_rows(rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     for entity_id, entity_type, name, description, mentions, sources in rows:
         if entity_type not in ENTITY_TYPES:
@@ -395,32 +425,55 @@ def _all_relation_rows(conn: psycopg.Connection) -> list[tuple[Any, ...]]:
         return rows
 
 
+# The relations with an end in a set of names, each found from its own end, so
+# the index on a mention's name carries the read (#3070).
+TOUCHING_SQL = (
+    "SELECT x.id FROM cmap.relation x JOIN cmap.mention n ON n.id = x.from_mention_id "
+    "WHERE n.entity_id = ANY(%s::uuid[]) "
+    "UNION SELECT x.id FROM cmap.relation x "
+    "JOIN cmap.mention n ON n.id = x.to_mention_id WHERE n.entity_id = ANY(%s::uuid[])"
+)
+
+_NAMED_RELATIONS = (
+    "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
+    "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
+    "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
+    "FROM cmap.relation r "
+    "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
+    "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
+    "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
+    "JOIN cmap.source s ON s.id = ch.source_id "
+    "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
+    "AND s.map_eligible = true AND s.retracted_at IS NULL "
+    "AND s.visibility_scope = 'workspace' AND r.status = 'current' "
+    "AND r.valid_to IS NULL AND r.retracted_at IS NULL "
+)
+
+
 def _load_edges(
-    conn: psycopg.Connection, entity_ids: list[str] | None = None
+    conn: psycopg.Connection,
+    entity_ids: list[str] | None = None,
+    *,
+    touching: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Group source-level relations into one projected edge per triple.
 
     With ``entity_ids`` only edges whose both ends are in that set are read
-    (the step-10 community graph); without it the whole corpus is read.
+    (the step-10 community graph), with ``touching`` those with either end in
+    it (a repair run); without them the whole corpus is read.
     """
     if entity_ids is not None:
         # A person is waiting on this read, so the caller's time limit stands (#1243).
         rows = conn.execute(
-            "SELECT fm.entity_id AS from_id, tm.entity_id AS to_id, r.rel_type, "
-            "ch.source_id, r.description, r.stance, r.confidence, r.quote, r.chunk_id, "
-            "s.source_role, s.authority_tier, s.effective_date, s.origin, s.kind "
-            "FROM cmap.relation r "
-            "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
-            "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
-            "JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-            "JOIN cmap.source s ON s.id = ch.source_id "
-            "WHERE fm.entity_id IS NOT NULL AND tm.entity_id IS NOT NULL "
-            "AND s.map_eligible = true AND s.retracted_at IS NULL "
-            "AND s.visibility_scope = 'workspace' AND r.status = 'current' "
-            "AND r.valid_to IS NULL AND r.retracted_at IS NULL "
-            "AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])",
+            _NAMED_RELATIONS
+            + "AND fm.entity_id = ANY(%s::uuid[]) AND tm.entity_id = ANY(%s::uuid[])",
             (entity_ids, entity_ids),
         ).fetchall()
+    elif touching is not None:
+        with bulk_read(conn):
+            rows = conn.execute(
+                _NAMED_RELATIONS + f"AND r.id IN ({TOUCHING_SQL})", (touching, touching)
+            ).fetchall()
     else:
         rows = _all_relation_rows(conn)
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
