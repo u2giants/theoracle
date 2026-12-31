@@ -602,3 +602,18 @@ Code: `apps/brain/brain/reuse.py`, `_find_donors` in `apps/brain/brain/extract/f
 - Keep `OFFSET 0` in the lookup. Without it the planner read all version links and all sources: 340,000 page visits for six conversations instead of 7,500.
 - To have a source read again, use the reread in POP Admin: it marks `read_notes.read_again`, and no older answer is used. To have one passage read again, never delete its `cmap.extraction` row (an older answer would come back); mark the one row to be asked again, `UPDATE cmap.extraction SET prompt_hash = 'read_again' WHERE id = ...`, and queue the step. Stage `flat` has two rows for a passage, its names and its label: mark one, never both at once (the key allows only one).
 - To count: `SELECT created_at::date, stage, count(*) FROM cmap.extraction WHERE payload ? 'reused_from' GROUP BY 1, 2`.
+
+## A bare first name is joined to a full name only after a random sample (#520 G3, 2026-12-31)
+
+Code: `apps/brain/brain/resolve/repair_write.py`, `count_repairs`
+
+- **Looks like:** two entries, a first name alone and a full name, share a mail address or a request, so they are one
+  person and can be joined.
+- **Actually:** the first-name entry often holds several people. Names are linked over the whole company, while a first
+  name means one person only inside a conversation or with one customer. The shared address proves one mention, not the
+  thousands beside it. On December 31, 2026, four of the eleven first-name entries sampled before a join failed, with 70 to 83% one person.
+- **Rule:** before a `join` of a bare first name, draw random mentions of that name, at most one per document, over
+  different customers: 60 for a very large entry, otherwise 20 to 30 or more. Join only when at least 95% are that person. Several texts of
+  one mail thread are one proof. If it fails, leave the entry and use `move`, which goes by the document.
+- **Order:** sample before the join, and before `accept`: `accept` removes the rows that `undo` needs, even within the
+  14 days. After that only a `split` by spelling takes a wrong join apart.
