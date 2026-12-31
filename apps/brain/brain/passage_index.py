@@ -161,9 +161,11 @@ _COPIES = (
 
 
 # The same copies, reached from the named documents (one parameter). The list
-# above reads both passage tables whole, about 250 MB, however few documents are
-# asked about; from the documents it reads their passages only (#1920). Past this
-# many passages the look-ups cost more than the two tables, so those keep it.
+# above, with the department test, reads about 500 MB however few documents are
+# asked about; from the documents it reads their passages only (#1920). Up to
+# FEW_PASSAGES passages that is also the faster way once both are in memory
+# (0.1-0.6 s against 0.5-0.9 s), and it took 6 s at most read from disk, where
+# the whole list overran the 8 s a search has. Above it the two cost the same.
 #
 # Each chunk looks up its own row, and the wording forces that: a lateral with
 # OFFSET 0 cannot be flattened into a join. As a plain join the planner's row
@@ -176,7 +178,7 @@ _COPIES_OF = (
     "WHERE k.source_id = ANY(%s::uuid[])) c "
     "JOIN cmap.source s ON s.id = c.source_id"
 )
-FEW_PASSAGES = 5000
+FEW_PASSAGES = 40_000
 
 
 # The texts whose signatures are closest, with each one's exact distance.
