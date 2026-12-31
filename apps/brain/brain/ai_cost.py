@@ -302,8 +302,8 @@ def flush() -> bool:
 
 _SPENT_CACHE_SECONDS = 60.0
 _spent_lock = threading.Lock()
-# (read again after, (Muse through OpenRouter, all AI together, today's own limit)) in dollars
-_spent: tuple[float, tuple[float, float, float]] | None = None
+# (New York day, read again after, (Muse through OpenRouter, all AI together, today's own limit)) in dollars
+_spent: tuple[date, float, tuple[float, float, float]] | None = None
 
 
 def muse_openrouter_today() -> float:
@@ -328,10 +328,13 @@ def _spent_today() -> tuple[float, float, float]:
     global _spent
     with _spent_lock:
         now = time.monotonic()
-        if _spent is None or now >= _spent[0]:
-            dollars = _read_spending(_spent[1] if _spent else (0.0, 0.0, 0.0))
-            _spent = (now + _SPENT_CACHE_SECONDS, dollars)
-        return _spent[1]
+        day = datetime.now(_NEW_YORK).date()
+        if _spent is not None and _spent[0] != day:
+            _spent = None  # Yesterday's figures cannot serve even as a fallback.
+        if _spent is None or now >= _spent[1]:
+            dollars = _read_spending(_spent[2] if _spent else (0.0, 0.0, 0.0))
+            _spent = (day, now + _SPENT_CACHE_SECONDS, dollars)
+        return _spent[2]
 
 
 def _read_spending(last_known: tuple[float, float, float]) -> tuple[float, float, float]:
