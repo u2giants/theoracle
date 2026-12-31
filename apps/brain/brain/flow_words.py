@@ -18,6 +18,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from brain.db import get_pool
+from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -257,9 +258,15 @@ def _drop_words(
         (flow_ids,),
     )
     conn.execute(
-        "UPDATE cmap.process_flow f SET trigger = NULL, outcome = NULL, title = e.canonical_name "
+        "UPDATE cmap.process_flow f SET trigger = NULL, outcome = NULL, "
+        # Its own name only while another open document has it (#2263).
+        "title = CASE WHEN EXISTS (SELECT 1 FROM cmap.mention m "
+        "  JOIN cmap.chunk c ON c.id = m.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+        f"  WHERE m.entity_id = e.id AND s.id <> ALL(%s::uuid[]) AND {SHARED_SOURCE_SQL}) "
+        "OR NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id) "
+        "THEN e.canonical_name ELSE '(name not shown)' END "
         "FROM cmap.entity e WHERE e.id = f.process_entity_id AND f.id = ANY(%s::uuid[])",
-        (named,),
+        (source_ids, named),
     )
     changed = sorted({*named, *(row[0] for row in pruned if row[1] or row[3])})
     conn.execute(

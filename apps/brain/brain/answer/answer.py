@@ -133,7 +133,12 @@ from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import count_units, fold_key, sentence_slices
 from brain.versions import superseded_source_ids
-from brain.visibility import shown_descriptions, source_visible_sql
+from brain.visibility import (
+    alias_visible_sql,
+    shown_descriptions,
+    source_visible_sql,
+    visible_names,
+)
 
 _EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
 _ASK_FAILURES: ContextVar[list[str] | None] = ContextVar("_ASK_FAILURES", default=None)
@@ -2694,13 +2699,14 @@ def _select_entities(
         selected_ids = {str(row[0]) for row in (*rows, *lexical_rows)}
         # Only an alias that appears in the question can match it, so the
         # database drops the rest before the word-boundary check below.
+        spelled_sql, spelled_params = alias_visible_sql("a", _EMPLOYEE_ID.get())
         alias_sql = (
             "SELECT a.entity_id::text, a.normalized_name FROM cmap.entity_alias a "
             "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
             "AND strpos(%s, a.normalized_name) > 0 "
-            "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
+            f"AND a.source IS DISTINCT FROM 'directory_employee_identity' AND {spelled_sql}"
         )
-        alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question)]
+        alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question), *spelled_params]
         if function_ids is not None:
             alias_sql += (
                 " AND EXISTS (SELECT 1 FROM cmap.entity_function ef "
@@ -3239,6 +3245,9 @@ def _graph_context(
         )
     with get_pool().connection() as conn:
         shown = shown_descriptions(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
+        # The graph keeps a name until it is rebuilt after its page closed (#2263).
+        named = visible_names(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
+    nodes = [node for node in nodes if node["id"] in named]
     for node in nodes:
         if node["id"] not in shown:
             node["description"] = ""

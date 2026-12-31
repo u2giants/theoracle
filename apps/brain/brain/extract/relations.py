@@ -53,6 +53,7 @@ from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
 from brain.intake import email_files
 from brain.intake.private_papers import CHECKED_ORIGINS, closed_as_private
+from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.job_usage import record_job_usage
 from brain.llm import (
@@ -443,7 +444,7 @@ def _prior_map_contexts(
             "JOIN cmap.chunk c ON c.id = r.chunk_id "
             "JOIN cmap.source s ON s.id = c.source_id "
             "WHERE r.status = 'current' AND r.valid_to IS NULL "
-            "AND r.retracted_at IS NULL AND s.retracted_at IS NULL"
+            f"AND r.retracted_at IS NULL AND {SHARED_SOURCE_SQL}"
             "), ranked AS ("
             "SELECT *, row_number() OVER (PARTITION BY window_id "
             "ORDER BY source_name, rel_type, target_name) AS position FROM edges"

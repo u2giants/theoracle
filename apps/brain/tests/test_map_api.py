@@ -441,6 +441,7 @@ def test_rebuild_is_admin_only_and_queues_resolve_once(
 def test_name_search_matches_names_aliases_and_hides_unseen(db: Any) -> None:
     """#1920: name, alias and visibility rules hold; best source count first."""
     from brain.api.map import _entity_search_sql
+    from brain.visibility import alias_visible_sql
 
     def entity(name: str, sources: int) -> str:
         return str(
@@ -481,10 +482,10 @@ def test_name_search_matches_names_aliases_and_hides_unseen(db: Any) -> None:
         "VALUES ('Rule', 'old kettle', %s)",
         (aliased,),
     )
-    sql = _entity_search_sql("s.visibility_scope = 'workspace'")
-    rows = db.execute(sql, ["%kettle%"] * 3).fetchall()
+    sql = _entity_search_sql("s.visibility_scope = 'workspace'", alias_visible_sql("a")[0])
+    rows = db.execute(sql, ["%kettle%"] * 5).fetchall()
     assert [str(row[0]) for row in rows] == [high, aliased, long_name, low]
-    assert [str(row[0]) for row in db.execute(sql, ["%po%"] * 3).fetchall()] == [aliased]
+    assert [str(row[0]) for row in db.execute(sql, ["%po%"] * 5).fetchall()] == [aliased]
 
 
 def test_function_detail_only_loads_department_flows(

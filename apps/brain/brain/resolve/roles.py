@@ -26,6 +26,7 @@ from typing import Any
 
 from brain.extract.normalize import normalize_name
 from brain.intake.clickup_projection import EMPLOYEE_ALIAS_SOURCE, _employee_alias
+from brain.intake.retract import SHARED_SOURCE_SQL
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +174,9 @@ def _extracted_candidates(conn: Any) -> dict[str, str]:
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
         "JOIN cmap.entity fe ON fe.id = fm.entity_id AND fe.entity_type = 'Person' "
         "JOIN cmap.entity te ON te.id = tm.entity_id AND te.entity_type = 'Role' "
-        f"WHERE {_ROLE_EDGES} "
+        "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+        # Everybody sees this role, also on steps of other documents (#2263).
+        f"WHERE {_ROLE_EDGES} AND {SHARED_SOURCE_SQL} "
         "GROUP BY fm.entity_id"
     ).fetchall()
     return {str(p): str(roles[0]) for p, roles in rows if roles and len(roles) == 1}

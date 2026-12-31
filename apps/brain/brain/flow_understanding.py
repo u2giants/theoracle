@@ -36,7 +36,7 @@ from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.visibility import source_visible_sql
+from brain.visibility import source_visible_sql, visible_names
 
 logger = logging.getLogger(__name__)
 
@@ -422,12 +422,13 @@ def load_main_flows(
         unchecked_files=unchecked_files,
     )
     entity_ids = {s[k] for s in all_steps for k in ("performer_id", "system_id")} - {None}
+    shown = visible_names(conn, entity_ids, employee_id, unchecked_files=unchecked_files)
     entities = {
         r[0]: {"id": r[0], "name": str(r[1]), "type": str(r[2])}
         for r in conn.execute(
             "SELECT id::text, canonical_name, entity_type FROM cmap.entity "
             "WHERE id = ANY(%s::uuid[])",
-            (sorted(entity_ids),),
+            (sorted(shown),),
         ).fetchall()
     }
     flows: list[dict[str, Any]] = []
