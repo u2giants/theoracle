@@ -3514,6 +3514,19 @@ _CURRENT_CHUNK = (
     "WHERE inactive.chunk_id = c.id "
     "AND (inactive.valid_to IS NOT NULL OR inactive.retracted_at IS NOT NULL))"
 )
+# visibility.source_visible_sql's test of a restricted document, and the same
+# test reading the list by id: source_listing_idx cannot hold the list, and
+# naming the column sends the listing to every document row (#1920).
+_ALLOWED = "%s::uuid = ANY(s.allowed_employee_ids)"
+_ALLOWED_BY_ID = (
+    "(SELECT %s::uuid = ANY(own.allowed_employee_ids) "
+    "FROM cmap.source own WHERE own.id = s.id)"
+)
+
+
+def _listing_where(where: str) -> str:
+    """``where`` as a passage listing tests it (``passage_index.search``)."""
+    return where.replace(_CURRENT_CHUNK, "").replace(_ALLOWED, _ALLOWED_BY_ID)
 
 
 def _chunk_row(row: Any) -> dict[str, Any]:
@@ -3834,7 +3847,7 @@ def _ids_by_text(
         scoped=scoped,
         limit=LEXICAL_CANDIDATE_POOL,
         held=held,
-        listing_where=where.replace(_CURRENT_CHUNK, ""),
+        listing_where=_listing_where(where),
         records=records,
     )
     found = _bounded_rows(
@@ -4140,7 +4153,7 @@ def _ranked_linked_rows(
     started = time.monotonic()
     stop = min(deadline, started + SEARCH_QUERY_TIMEOUT_MS / 1000)
     linked_where = where + " AND c.source_id = ANY(%s::uuid[])"
-    listing_where = linked_where.replace(_CURRENT_CHUNK, "")
+    listing_where = _listing_where(linked_where)
     rows, others = passage_index.search(
         _open_statements(conn, lambda: stop, strategies, "passages_linked"),
         vector,
@@ -4520,7 +4533,7 @@ def _select_chunks(
                     floor=SIMILARITY_FLOOR,
                     limit=CHUNKS_UNRESTRICTED,
                     held=held,
-                    listing_where=where.replace(_CURRENT_CHUNK, ""),
+                    listing_where=_listing_where(where),
                 )
                 also_in.update(others)
             elif name == "passages_linked" and by_text:
