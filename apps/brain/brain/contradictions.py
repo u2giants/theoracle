@@ -23,9 +23,10 @@ each pair on the frontier seat (``prompts/contradiction_compare.md``, stage
   to an eligible evidence contributor in the relevant function.
 
 A PRECEDES cycle (entity-level, current relations only) is flagged as a
-``precedes_cycle`` contradiction without a model call; one of more than
-``MAX_CYCLE_STEPS`` steps, or one read out of a single sentence, is only counted
-in the job's stats. An interview answer that contradicts a document runs the
+``precedes_cycle`` contradiction once a model has read its sentences
+(``prompts/loop_check.md``) and finds that they exclude each other; a "no" is
+stored as ``explained``. One of more than ``MAX_CYCLE_STEPS`` steps, or one read
+out of a single sentence, is only counted in the job's stats. An interview answer that contradicts a document runs the
 same classifier immediately (the
 relations stage queues a scoped scan when the source is an interview answer).
 """
@@ -66,6 +67,7 @@ logger = logging.getLogger(__name__)
 GAP_WHY_PREFIX = "Sources disagree: "
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "contradiction_compare.md"
+LOOP_PROMPT_PATH = PROMPT_PATH.with_name("loop_check.md")
 
 CLASS_SAME = "same"
 CLASS_REFINEMENT = "refinement"
@@ -113,6 +115,7 @@ CHUNKS_PER_READ = 500
 # Model calls one run may make, newest statements first. The other pairs wait for the
 # next run, which skips what is stored; an old rest that stays is only a number.
 MAX_MODEL_PAIRS_PER_RUN = 300
+MAX_MODEL_LOOPS_PER_RUN = 50
 
 
 class ContradictionError(RuntimeError):
@@ -455,8 +458,23 @@ def _one_sentence(quotes: list[str]) -> bool:
 
 # Marks what the scan closed itself, so that it can open it again.
 CLOSED_BY_RULES = "no loop under the current rules; closed by the contradictions scan"
+READ_AS_NO_LOOP = "a model read the sentences: they do not exclude each other. "
 _LOOP_QUESTION = "In what order do these steps actually happen: "
 _LOOP_SUMMARY = "PRECEDES cycle: "
+
+
+def _loop_is_real(links: list[dict[str, Any]], settings: Settings) -> tuple[bool, str] | None:
+    """Whether the sentences of a loop exclude each other, and why (#2857).
+
+    None when the model gave no usable answer; the next scan asks again."""
+    text = json.dumps(links, ensure_ascii=False)
+    prompt = LOOP_PROMPT_PATH.read_text(encoding="utf-8").replace("{{links_json}}", text)
+    try:
+        answer = _parse_response(_post_chat([{"role": "user", "content": prompt}], settings))
+    except ContradictionError:
+        return None
+    real, reason = answer.get("real"), str(answer.get("reason") or "").strip()
+    return (real, reason) if isinstance(real, bool) and reason else None
 
 
 def _still_a_loop(links: list[dict[str, Any] | None], quotes: list[str]) -> bool:
@@ -469,6 +487,16 @@ def _still_a_loop(links: list[dict[str, Any] | None], quotes: list[str]) -> bool
         and len({k["from_entity"] for k in kept}) == len(kept)
         and {k["from_entity"] for k in kept} == {k["to_entity"] for k in kept}
         and not _one_sentence(quotes)
+    )
+
+
+def _loop_stored(conn: Any, summary: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM cmap.contradiction WHERE kind = %s AND summary = %s LIMIT 1",
+            (KIND_CYCLE, summary),
+        ).fetchone()
+        is not None
     )
 
 
@@ -785,6 +813,8 @@ def run_contradictions(
         "cycles": 0,
         "long_cycles": 0,
         "misread_cycles": 0,
+        "loops_read_as_none": 0,
+        "loops_unread": 0,
         "gaps": 0,
     }
     with ScanFile() as scan:
@@ -850,6 +880,7 @@ def run_contradictions(
             ).fetchall()
         }
         rel_by_id = {rel["id"]: rel for rel in steps}
+        new_loops = []
         for cycle in cycles:
             rel_a_id, rel_b_id, summary, names_label = _cycle_record(cycle, names)
             if rel_a_id not in rel_by_id or rel_b_id not in rel_by_id:
@@ -864,23 +895,49 @@ def run_contradictions(
                 for edge in cycle["edges"][1:-1]
             ):
                 continue
+            if not _loop_stored(conn, summary):
+                new_loops.append((cycle, rel_a_id, rel_b_id, summary, names_label))
+    # No connection is held while the model reads.
+    stats["loops_unread"] = max(0, len(new_loops) - MAX_MODEL_LOOPS_PER_RUN)
+    for cycle, rel_a_id, rel_b_id, summary, names_label in new_loops[:MAX_MODEL_LOOPS_PER_RUN]:
+        verdict = _loop_is_real(
+            [
+                {
+                    "before": names.get(rel_by_id[edge]["from_entity"], ""),
+                    "after": names.get(rel_by_id[edge]["to_entity"], ""),
+                    "quote": quotes.get(edge, ""),
+                }
+                for edge in cycle["edges"]
+            ],
+            cfg,
+        )
+        if verdict is None:
+            stats["loops_unread"] += 1
+            continue
+        real, reason = verdict
+        with get_pool().connection() as conn:
             conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('precedes_cycle'), hashtext(%s))",
                 (summary,),
             )
-            exists = conn.execute(
-                "SELECT 1 FROM cmap.contradiction WHERE kind = %s AND summary = %s LIMIT 1",
-                (KIND_CYCLE, summary),
-            ).fetchone()
-            if exists is not None:
-                conn.commit()
+            if _loop_stored(conn, summary):
                 continue
             conn.execute(
                 "INSERT INTO cmap.contradiction "
-                "(relation_a, relation_b, kind, summary, status) "
-                "VALUES (%s::uuid, %s::uuid, %s, %s, 'open')",
-                (rel_a_id, rel_b_id, KIND_CYCLE, summary),
+                "(relation_a, relation_b, kind, summary, status, resolution) "
+                "VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s)",
+                (
+                    rel_a_id,
+                    rel_b_id,
+                    KIND_CYCLE,
+                    summary,
+                    "open" if real else "explained",
+                    None if real else READ_AS_NO_LOOP + reason,
+                ),
             )
+            if not real:
+                stats["loops_read_as_none"] += 1
+                continue
             entity_ids: list[str] = []
             for entity_id in cycle["entities"]:
                 if entity_id not in entity_ids:
@@ -900,9 +957,9 @@ def run_contradictions(
                 source_ids,
             ):
                 stats["gaps"] += 1
-            conn.commit()
             stats["cycles"] += 1
-        if source_id is None:
+    if source_id is None:
+        with get_pool().connection() as conn:
             stats |= _rejudge_loops(conn, steps)
     logger.info("contradictions %s", stats)
     return stats
