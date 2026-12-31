@@ -125,15 +125,23 @@ def _queue(conn: Any) -> None:
         insert_job(conn, KIND, {})
 
 
-# A report's questions carry its title as their ``why`` and its entities. The
-# entity lists average 800 ids, some hundreds of thousands, 2 GB in all: compared
-# as a join key, every list was unpacked on every call (#1920). ``IS TRUE`` keeps
-# the planner from doing that; only rows whose ``why`` matched are compared
-# (``why`` has a hash index, sql/178: it is free text with no length limit).
-_SAME_ENTITIES = "(q.entity_ids = {h}.entity_ids) IS TRUE"
+# A report's questions carry its title as their ``why`` and its entities. Lists
+# run to 400,000 ids, and comparing them unpacked both for every pair of question
+# and report (#1920). Fingerprints are compared instead: a question's is stored
+# (sql/197), a report's is made once, in the materialized ``r``. A question with
+# none yet is still read from its list, so that it can never be missed. ``why``
+# has a hash index (sql/178): it is free text with no length limit.
+_REPORT_KEY = "md5({}entity_ids::text)::uuid AS list_key"
+_QUESTION_KEY = (
+    "COALESCE((SELECT k.list_key FROM cmap.question_list_key k "
+    "WHERE k.question_id = q.id), md5(q.entity_ids::text)::uuid)"
+)
+_SAME_ENTITIES = f"{_QUESTION_KEY} = r.list_key"
 _ASKED = (
-    "SELECT q.question FROM cmap.open_question q JOIN cmap.held_report h "
-    f"ON q.why = h.title AND {_SAME_ENTITIES.format(h='h')} WHERE h.community_id = %s"
+    f"WITH r AS MATERIALIZED (SELECT title, {_REPORT_KEY.format('')} "
+    "FROM cmap.held_report WHERE community_id = %s) "
+    "SELECT q.question FROM cmap.open_question q JOIN r "
+    f"ON q.why = r.title AND {_SAME_ENTITIES}"
 )
 
 
@@ -192,12 +200,16 @@ def hold(
     ).fetchall()
     # The report's questions wait with it: citing a withdrawn version hides them.
     conn.execute(
-        "UPDATE cmap.open_question q SET source_ids = ARRAY(SELECT DISTINCT x "
-        "FROM unnest(q.source_ids || r.old) x) FROM (SELECT h.title, h.entity_ids, "
+        f"WITH r AS MATERIALIZED (SELECT h.title, {_REPORT_KEY.format('h.')}, "
         "ARRAY(SELECT x FROM unnest(h.source_ids || COALESCE(h.rewrite_sources, '{}')) x "
         "WHERE x = ANY(%(old)s::uuid[])) AS old FROM cmap.held_report h "
-        "WHERE h.source_ids && %(old)s::uuid[] OR h.rewrite_sources && %(old)s::uuid[]) r "
-        f"WHERE q.why = r.title AND {_SAME_ENTITIES.format(h='r')}",
+        "WHERE h.source_ids && %(old)s::uuid[] OR h.rewrite_sources && %(old)s::uuid[]) "
+        "UPDATE cmap.open_question q SET source_ids = ARRAY(SELECT DISTINCT x "
+        "FROM unnest(q.source_ids || r.old) x) FROM r "
+        # One that cites them already is not written again: a rewrite puts its
+        # long list into the entity index once more.
+        "WHERE q.why = r.title AND (q.source_ids @> r.old) IS NOT TRUE "
+        f"AND {_SAME_ENTITIES}",
         {"old": old},
     )
     drop_reports_for_sources(
@@ -990,12 +1002,12 @@ def _put_back(
         "(SELECT max(n.graph_version) FROM cmap.community n)) ELSE c.graph_version END "
         "FROM cmap.held_report h WHERE h.community_id = c.id AND c.id = %s "
         # Blank or a stand-in: a build that wrote the row since keeps its text.
-        "AND c.content_hash IS NULL RETURNING h.entity_ids, h.title",
+        "AND c.content_hash IS NULL RETURNING md5(h.entity_ids::text)::uuid, h.title",
         (sorted(asked_closed & lineage) or None, community_id),
     ).fetchone()
     if restored is None:
         return False
-    entity_ids, title = restored
+    list_key, title = restored
     keep_replaced_reports(conn, final, only=community_id)
     # No translation comes back: only the English text was asked about.
     conn.execute(
@@ -1005,10 +1017,10 @@ def _put_back(
     hidden = [report_check.asked_in(line) for line in gone]
     for old, new in final.items():
         conn.execute(
-            "UPDATE cmap.open_question SET source_ids = array_replace(source_ids, %s::uuid, "
-            "%s::uuid) WHERE why = %s AND entity_ids = %s AND %s::uuid = ANY(source_ids) "
+            "UPDATE cmap.open_question q SET source_ids = array_replace(source_ids, %s::uuid, "
+            f"%s::uuid) WHERE why = %s AND {_QUESTION_KEY} = %s AND %s::uuid = ANY(source_ids) "
             "AND NOT question = ANY(%s)",
-            (old, new, title, entity_ids, old, hidden),
+            (old, new, title, list_key, old, hidden),
         )
     if gone:
         report_check.dismiss_questions(conn, gone)
