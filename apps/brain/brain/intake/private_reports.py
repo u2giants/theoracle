@@ -195,8 +195,11 @@ def arrived(conn: Any, old_id: str, new_id: str) -> None:
 
 
 def _queue(conn: Any) -> None:
+    # One put off for long (a month, an older release) must not stand in for this one.
     if not conn.execute(
-        "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'queued' LIMIT 1", (KIND,)
+        "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'queued' "
+        "AND run_after <= now() + interval '30 minutes' LIMIT 1",
+        (KIND,),
     ).fetchone():
         insert_job(conn, KIND, {})
 

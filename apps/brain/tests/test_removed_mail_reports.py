@@ -713,3 +713,19 @@ def test_the_full_build_queues_one_check_for_waiting_reports(
     private_reports.queue_nightly(db)
 
     assert db.execute(jobs).fetchone() == (queued,)
+
+
+@pytest.mark.parametrize("delay,jobs", [("5 minutes", 1), ("20 days", 2)])
+def test_only_a_job_that_runs_soon_stands_for_a_new_check(
+    db: Any, store: None, delay: str, jobs: int
+) -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, run_after) "
+        "VALUES ('check_held_reports', '{}', now() + %s::interval)",
+        (delay,),
+    )
+
+    private_reports._queue(db)
+
+    count = "SELECT count(*) FROM cmap.job WHERE kind = 'check_held_reports' AND state = 'queued'"
+    assert db.execute(count).fetchone() == (jobs,)
