@@ -81,6 +81,10 @@ def _pages(db: Any) -> dict[str, tuple[str, int]]:
     }
 
 
+def _live(db: Any) -> list[str]:
+    return sorted(k for k, (scope, _) in _pages(db).items() if scope != "quarantined")
+
+
 def _late(db: Any) -> list[dict[str, Any]]:
     db.rollback()
     return daily.without_success(db)
@@ -189,6 +193,61 @@ def test_a_failed_doc_stops_no_other_and_is_no_success(site: _Site, db: Any) -> 
     site.page("D1", "Synthetic guidance")
     site.run()
     assert _late(db) == []
+
+
+def test_a_retry_reads_only_the_unread_docs(site: _Site, db: Any) -> None:
+    """A Doc that can never be read must not have every Doc listed again and again."""
+    site.docs = ["D1", "D2"]
+    site.page("D2", "Second guidance")
+    good = site.routes[f"{BASE}/D1/pages"]
+    asked: list[str] = []
+
+    def answer(doc: str, body: Any) -> Any:
+        return lambda _r: asked.append(doc) or body
+
+    site.routes[f"{BASE}/D1/pages"] = answer("D1", None)
+    site.routes[f"{BASE}/D2/pages"] = answer("D2", site.routes[f"{BASE}/D2/pages"])
+    for expected in (["D1", "D2"], ["D1"], ["D1"]):
+        asked.clear()
+        with pytest.raises(ValueError):
+            site.run()
+        assert asked == expected
+        assert len(_late(db)) == 1
+
+    # A day after the last whole reading every Doc is read again.
+    db.execute(
+        "UPDATE cmap.connector_state SET cursor = jsonb_set(cursor, "
+        "'{clickup_docs_rest,at}', to_jsonb(now() - interval '24 hours')) "
+        "WHERE origin = 'clickup'"
+    )
+    db.commit()
+    asked.clear()
+    with pytest.raises(ValueError):
+        site.run()
+    assert asked == ["D1", "D2"]
+
+    site.routes[f"{BASE}/D1/pages"] = answer("D1", good)
+    for expected in (["D1"], ["D1", "D2"]):  # the rest, then a normal day
+        asked.clear()
+        site.run()
+        assert asked == expected
+        assert _late(db) == []
+
+
+def test_an_unread_doc_deleted_meanwhile_is_not_tried_again(site: _Site, db: Any) -> None:
+    site.docs = ["D1", "D2"]
+    site.page("D2", "Second guidance")
+    site.run()
+    _forget_success(db)
+    site.routes[f"{BASE}/D1/pages"] = (500, {})
+    with pytest.raises(httpx.HTTPStatusError):
+        site.run()
+    site.docs = ["D2"]
+    # The retry has nothing left to read; the next whole reading withdraws it.
+    assert site.run()["docs_withdrawn"] == 0
+    assert _late(db) == []
+    assert site.run()["docs_withdrawn"] == 1
+    assert _live(db) == ["D2:P1"]
 
 
 def test_an_unread_doc_never_gets_wider_access(site: _Site, db: Any) -> None:

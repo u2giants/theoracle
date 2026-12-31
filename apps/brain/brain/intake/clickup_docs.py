@@ -1148,14 +1148,17 @@ def sync_workspace_docs(
     workspace_id: str,
     *,
     enqueue_reads: bool = True,
+    only: set[str] | None = None,
+    unread: dict[str, Exception] | None = None,
 ) -> dict[str, Any]:
     """Collect and persist all accessible ClickUp Docs and nested pages.
 
     Returns counts and the list of referenced Doc media descriptors so Step 4
     attachment recovery can fetch and link them under identical ACLs.
 
-    A Doc that fails does not stop the others, but the run then ends with its
-    error: only a run that read every Doc returns.
+    ``only`` limits the reading to these Docs and withdraws no missing one. A
+    Doc that fails does not stop the others: it is put in ``unread``, or without
+    that the run ends with its error.
     """
     acl = resolve_workspace_acl(client, conn, workspace_id)
     docs, list_meta = list_workspace_docs(client, workspace_id)
@@ -1179,6 +1182,8 @@ def sync_workspace_docs(
 
     failure: Exception | None = None
     for doc in docs:
+        if only is not None and str(doc["id"]) not in only:
+            continue
         visibility = acl.resolve_doc_visibility(doc)
         try:
             _sync_doc(
@@ -1194,12 +1199,15 @@ def sync_workspace_docs(
         except Exception as exc:  # noqa: BLE001 - raised again after the last Doc
             conn.rollback()
             logger.warning("clickup doc not read: %s", type(exc).__name__)
-            failure = failure or exc
+            if unread is None:
+                failure = failure or exc
+            else:
+                unread[str(doc["id"])] = exc
             if visibility[0] != "workspace":
                 _narrow_unread_doc(conn, workspace_id, str(doc["id"]), visibility)
                 conn.commit()
 
-    if not list_meta.get("error_details"):
+    if only is None and not list_meta.get("error_details"):
         stats["docs_withdrawn"] = _withdraw_missing_docs(
             conn, client, workspace_id, {str(d["id"]) for d in docs}
         )

@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 MODE = "clickup_docs"
 SUCCESS_KEY = "clickup_content_docs_at"
+# What the last run left: when every Doc was last tried, and the unread ones.
+REST_KEY = "clickup_docs_rest"
 # An hour less than the day after which a missing success is reported.
 RUN_AFTER_HOURS = 23
 LATE_AFTER_HOURS = 24
@@ -83,7 +85,8 @@ def run(
 ) -> dict[str, Any]:
     """Read all Docs and the files their pages show; counts only in the report.
 
-    Anything unread raises, so the job fails and no success is recorded.
+    Anything unread raises, so the job fails and no success is recorded. The
+    retries then read only the rest, until a day after the last whole reading.
     """
     from brain.intake import clickup_docs, clickup_files
     from brain.intake.sizing import CLICKUP, get_retry
@@ -103,9 +106,24 @@ def run(
         raise RuntimeError("no_clickup_workspace")
     workspace_id = str(teams[0]["id"])
     with get_pool(settings).connection() as conn:
-        report = clickup_docs.sync_workspace_docs(conn, client, workspace_id)
+        rest = conn.execute(
+            "SELECT cursor->%(rest)s FROM cmap.connector_state WHERE origin = 'clickup' "
+            "AND (cursor->%(rest)s->>'at')::timestamptz "
+            "> now() - make_interval(hours => %(hours)s)",
+            {"rest": REST_KEY, "hours": RUN_AFTER_HOURS},
+        ).fetchone()
+        tried_at = rest[0]["at"] if rest else datetime.now(UTC).isoformat()
+        unread: dict[str, Exception] = {}
+        report = clickup_docs.sync_workspace_docs(
+            conn,
+            client,
+            workspace_id,
+            only=set(rest[0]["docs"]) if rest else None,
+            unread=unread,
+        )
         media = report.pop("media_links")
         if report.pop("list_meta").get("error_details"):
+            # Nothing is kept: only a whole reading withdraws missing Docs.
             raise RuntimeError("ClickUp refused part of the list of Docs")
         report["files"] = 0
         for cand in clickup_files.candidates_from_doc_media(workspace_id, media):
@@ -114,8 +132,18 @@ def run(
             )
             conn.commit()
             report["files"] += 1
+        if unread:
+            conn.execute(
+                "UPDATE cmap.connector_state SET cursor = cursor || "
+                "jsonb_build_object(%s::text, %s::jsonb), updated_at = now() "
+                "WHERE origin = 'clickup'",
+                (REST_KEY, Jsonb({"at": tried_at, "docs": sorted(unread)})),
+            )
+            conn.commit()
+            logger.warning("clickup docs unread: %d, %s", len(unread), report)
+            raise next(iter(unread.values()))
         conn.execute(
-            "UPDATE cmap.connector_state SET cursor = cursor || "
+            f"UPDATE cmap.connector_state SET cursor = (cursor - '{REST_KEY}') || "
             "jsonb_build_object(%s::text, %s::text), updated_at = now() "
             "WHERE origin = 'clickup'",
             (SUCCESS_KEY, datetime.now(UTC).isoformat()),
