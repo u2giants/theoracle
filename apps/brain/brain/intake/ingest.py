@@ -455,6 +455,7 @@ def _clean_names(conn: Any, source_ids: list[str], clean: Callable[[Any], Any]) 
                 (*clean(old), rid),
             )
     left: set[str] = set()
+    described: set[str] = set()  # an entry's description may repeat a quote
     for mid, kind, name, entity, *old in conn.execute(
         "SELECT m.id, m.entity_type, m.surface_name, m.entity_id::text, m.quote, m.description "
         "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
@@ -466,6 +467,8 @@ def _clean_names(conn: Any, source_ids: list[str], clean: Callable[[Any], Any]) 
             conn.execute(
                 "UPDATE cmap.mention SET quote = %s, description = %s WHERE id = %s", (*new, mid)
             )
+            if entity:
+                described.add(entity)
         # A plain word can be a password on one line and an ordinary name on another.
         if clean(name) != name and name not in new[0]:
             conn.execute(
@@ -475,14 +478,17 @@ def _clean_names(conn: Any, source_ids: list[str], clean: Callable[[Any], Any]) 
             )
             if entity:
                 left.add(entity)
-    for eid, *old in conn.execute(
-        "SELECT id, canonical_name, description FROM cmap.entity WHERE id = ANY(%s::uuid[])",
-        (sorted(left),),
+    for eid, name, text, other in conn.execute(
+        "SELECT e.id, e.canonical_name, e.description, (SELECT m.surface_name "
+        "FROM cmap.mention m WHERE m.entity_id = e.id GROUP BY 1 "
+        "ORDER BY count(*) DESC, 1 LIMIT 1) FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
+        (sorted(left | described),),
     ).fetchall():
-        if clean(old) != old:
+        shown = (other or clean(name)) if str(eid) in left and clean(name) != name else name
+        if (shown, clean(text)) != (name, text):
             conn.execute(
                 "UPDATE cmap.entity SET canonical_name = %s, description = %s WHERE id = %s",
-                (*clean(old), eid),
+                (shown, clean(text), eid),
             )
     drop_orphaned(conn, left)
 

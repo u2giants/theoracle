@@ -186,7 +186,10 @@ def test_a_removed_password_leaves_the_names_too(
 ) -> None:
     """A password that was read as a name; the real name beside it stays (#520)."""
     chunk = _read_conversation(db)
-    portal = _entry(db, "Portal", "portal", "zebra7")
+    portal = _entry(db, "Zebra7", "portal", "zebra7")
+    other = _entry(db, "Login", "login")
+    db.execute("UPDATE cmap.entity SET description = 'The code is Zebra7' WHERE id = %s", (other,))
+    _mention(db, chunk, "Login", "Portal login is Zebra7", other)
     only = _entry(db, "Zebra8", "zebra8")
     kept = _mention(db, chunk, "Portal", "Portal login is Zebra7", portal)
     gone = _mention(db, chunk, "Zebra7", "Portal login is Zebra7", portal)
@@ -196,6 +199,9 @@ def test_a_removed_password_leaves_the_names_too(
     quote = f"Portal login is {PASSWORD_REMOVED}"
     assert _name(db, kept) == ("Portal", "portal", quote, portal)
     assert _name(db, gone) == (PASSWORD_REMOVED, "password removed", quote, None)
+    shown = "SELECT canonical_name, description FROM cmap.entity WHERE id = %s"
+    assert db.execute(shown, (portal,)).fetchone() == ("Portal", None)
+    assert db.execute(shown, (other,)).fetchone() == ("Login", f"The code is {PASSWORD_REMOVED}")
     names = {n for (n,) in db.execute("SELECT normalized_name FROM cmap.entity_alias").fetchall()}
     assert "portal" in names and not any("zebra" in n for n in names)
     assert not db.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (only,)).fetchone()
