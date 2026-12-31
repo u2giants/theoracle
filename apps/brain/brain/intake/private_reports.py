@@ -594,6 +594,7 @@ def _rests_on_deleted(
                 TELLS_PATH,
                 _around(report_md, texts[n], texts[n]),
                 TELLS_PLACE_PATH,
+                must_answer=True,  # a deleted line: the report waits instead
             ):
                 continue
             kept = False
@@ -662,6 +663,7 @@ def _confirmed(
     path: Path = CONFIRM_PATH,
     around: str = "",
     place: Path = PLACE_PATH,
+    must_answer: bool = False,
 ) -> bool:
     """Whether a named line goes: everything but a clear no, within the money limits.
 
@@ -682,7 +684,7 @@ def _confirmed(
                 lambda: confirms(cfg, removed, line, place, around),
             )
     except Exception as exc:  # a failed question cuts the line, as before it was asked
-        if is_billing_refusal(exc) or isinstance(exc, _NoMoneyError):
+        if must_answer or is_billing_refusal(exc) or isinstance(exc, _NoMoneyError):
             raise
         logger.warning("%s: a confirming question failed: %s", KIND, type(exc).__name__)
         return True
@@ -1218,12 +1220,16 @@ def _check(cfg: Settings, community_id: str) -> str:
                     "AND visibility_scope <> 'workspace'",
                     (sorted(targets),),
                 ).fetchall()
-            } - emptied
+            }
             # Compare each cut before following the citation to a later copy,
             # which may contain a line the cut removed.
             comparisons: dict[tuple[bool, str], list[str]] = {}
             for old, new in replaced.items():
-                if final[old] in targets - emptied and old != new:
+                # A private cut stays one when the rest of the conversation is deleted:
+                # its lines go whatever else repeats them.
+                if final[old] in targets and old != new and (
+                    final[old] not in emptied or old not in removed
+                ):
                     comparisons.setdefault((old in removed, new), []).append(old)
             rebuilt: set[str] = set()
             for (mail, new), old_ids in sorted(comparisons.items()):

@@ -729,3 +729,26 @@ def test_only_a_job_that_runs_soon_stands_for_a_new_check(
 
     count = "SELECT count(*) FROM cmap.job WHERE kind = 'check_held_reports' AND state = 'queued'"
     assert db.execute(count).fetchone() == (jobs,)
+
+
+def test_a_confirmation_that_fails_waits_instead_of_cutting(
+    db: Any, store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _naming(monkeypatch, "refused", "refused")
+    named = private_reports.stage_chat
+
+    def down(*a: Any, **k: Any) -> dict[str, Any]:
+        prompt = a[1][0]["content"]
+        if "\nREPORT LINE:\n<<<" in prompt and "\nREMAINING LINES:\n<<<" not in prompt:
+            raise PrivateTalkError("no answer")
+        return named(*a, **k)
+
+    monkeypatch.setattr(private_reports, "stage_chat", down)
+    key = _conversation(db, "The buyer refused the blue sample on Monday.")
+    other = _other_source(db, STAYS)
+    report = _report(db, STAYS, "Blue sample refused.", others={STAYS: other})
+
+    _junk(db, key, "0")
+
+    assert _run(db) == {"waiting_answer": 1}
+    assert _shown(db, report) is None and _waiting(db) == 1
