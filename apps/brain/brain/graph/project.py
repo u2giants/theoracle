@@ -32,7 +32,7 @@ from brain.corrections import (
     entity_key_sets,
     load_corrections,
 )
-from brain.db import EDGE_LOAD_TIMEOUT, bulk_read, get_pool  # noqa: F401 - imported from here elsewhere
+from brain.db import EDGE_LOAD_TIMEOUT, bulk_read, get_pool, index_only_pass  # noqa: F401 - imported from here elsewhere
 from brain.questions import pause_job_thread
 from brain.resolve.bitemporal import expire_exclusive_relations
 from brain.scoring import (
@@ -135,6 +135,7 @@ def _drop(graph_client: FalkorDB) -> Graph:
 # Ranges are table blocks: a range of ids reads a heap at random.
 LOAD_BLOCKS = 2_048  # 16 MB of heap per statement, so a question waits for little (#1920)
 LOAD_ID_RANGES = 16  # index ranges for the mention read of the node load
+LOAD_MENTION_RANGES = 256  # about 45,000 links a statement, so a question waits for little
 LOAD_MAX_PAUSE_S = 180.0  # per load: an open snapshot holds up vacuum
 # The last join is split by a hash of the mention key, so it also leaves room
 # for a question; partitions of temporary tables cost no random reads.
@@ -203,6 +204,20 @@ class _Copier:
             )
             self.check_space()
 
+    def id_ranges(self, insert: str, count: int) -> None:
+        """Run ``insert`` once per range of random ids. It ends in the id column."""
+        step = 2**128 // count
+        for part in range(count):
+            self.pause()
+            self.conn.execute(
+                f"{insert} BETWEEN %s AND %s",
+                (
+                    uuid.UUID(int=part * step),
+                    uuid.UUID(int=(part + 1) * step - 1),
+                ),
+            )
+            self.check_space()
+
     def analyze(self, name: str) -> None:
         self.conn.execute(f"ANALYZE {name}")
 
@@ -259,19 +274,12 @@ def _load_entities(conn: psycopg.Connection) -> list[dict[str, Any]]:
         )
         copier.analyze("load_chunk")
         copier.create("load_entity", "SELECT m.entity_id AS id FROM cmap.mention m")
-        step = 2**128 // LOAD_ID_RANGES
-        for part in range(LOAD_ID_RANGES):
-            copier.pause()
-            conn.execute(
-                "INSERT INTO load_entity SELECT DISTINCT m.entity_id "
-                "FROM cmap.mention m JOIN load_chunk lc ON lc.id = m.chunk_id "
-                "WHERE m.entity_id IS NOT NULL AND m.chunk_id BETWEEN %s AND %s",
-                (
-                    uuid.UUID(int=part * step),
-                    uuid.UUID(int=(part + 1) * step - 1),
-                ),
-            )
-            copier.check_space()
+        copier.id_ranges(
+            "INSERT INTO load_entity SELECT DISTINCT m.entity_id "
+            "FROM cmap.mention m JOIN load_chunk lc ON lc.id = m.chunk_id "
+            "WHERE m.entity_id IS NOT NULL AND m.chunk_id",
+            LOAD_ID_RANGES,
+        )
         copier.analyze("load_entity")
         copier.pause()
         rows = conn.execute(
@@ -341,11 +349,13 @@ def _all_relation_rows(conn: psycopg.Connection) -> list[tuple[Any, ...]]:
         # #1920: mention is the largest table; read it once, not once for each
         # end of a relation.
         copier.create_split("load_mention", "id uuid, entity_id uuid", "id")
-        copier.blocks(
-            "cmap.mention",
-            "INSERT INTO load_mention SELECT t.id, t.entity_id "
-            "FROM cmap.mention t WHERE t.entity_id IS NOT NULL AND",
-        )
+        # The links are 0.6 GB in an index of their own; the table is 9 GB.
+        with index_only_pass(conn):
+            copier.id_ranges(
+                "INSERT INTO load_mention SELECT t.id, t.entity_id "
+                "FROM cmap.mention t WHERE t.entity_id IS NOT NULL AND t.id",
+                LOAD_MENTION_RANGES,
+            )
         copier.analyze("load_mention")
         kept = (
             "rel_type text, source_id uuid, description text, stance text, "
