@@ -210,6 +210,8 @@ Nor can anyone tell whether Oracle found something out or was told it. The figur
 
 *The model that was chosen and tested is not always the one that answers.* One refused request moves a whole kind of work to another model, and it stays there until a person clears it ([route_guard.py](apps/brain/brain/route_guard.py)). Three such moves are active: links from messages and the `resolve` step (names) since December 16, pictures since December 18, after one or two refusals each. All 2,057 calls that compared statements on December 30 went to the replacement model. The owner gets one alert and the daily cost record names the model, but tests do not look at it: twice on December 31 a chat built or tested for the model that no longer answers ([#3210](https://github.com/u2giants/theoracle/pull/3210), [#3257](https://github.com/u2giants/theoracle/pull/3257)). Proven. Moving only the refused text, and keeping with each judgement the model that made it, would be the cure (a reading). (Chat "Company brain architecture review", December 31.)
 
+*Copies of one model differ too, December 31.* On hard pairs of names, 8-bit copies of a model were right in 60 of 80 cases and 4-bit copies in 41 of 80 ([record](evals/bakeoffs/2026-12-30-ember-deepseek-1214.md)), and the daily cost record does not name the seller. Partly proven: harm in the live map is not shown, the sellers got different pairs, and it is repaired for this model ([#3083](https://github.com/u2giants/theoracle/pull/3083)). (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 31.)
+
 *A stricter check has a price that nobody sees.* Five new lines of instruction for the check of reworded sentences went in without a measurement. Tested later, 14 wrong sentences passed with them against 17 without, but 240 of 278 were judged right against 246. The gaps are small and may be chance. (Chat "Task 11: judge the 18 held automatic fixes", December 31.)
 
 **11. We build the way Oracle thinks: collect first, patch later. The counts are proven; the judgment is mine.**
@@ -249,6 +251,8 @@ A "thing" has a kind, a name and a description, but no field for the item number
 The kinds of links have nothing for a request, a promise, an event or a state. So the [message instruction](apps/brain/brain/prompts/relations_messages.md) orders requests, questions, proposals and status updates to be filed under "applies to". The [list of links](apps/brain/brain/prompts/relations_types.txt) says that the same link is "never for general relevance". The empty links are made on purpose.
 
 There is also no shared meaning of "started", "finished" and "late": six tools each have their own, so a new question about time tends to become another tool. The separate definitions are proven in the code. (Chat "Plan the test of an Oracle that follows the work", December 31.)
+
+*More proof, December 31: the asker is left out by instruction.* The message instruction gives the reader the list of people "to know who is asking whom and why", and then has requests linked from the subject of the work, not from the person. Of 11,562 facts from messages on December 30, 27 (0.2%) link a person or role to another, and 21% have one at either end. *Against:* the sentence kept with a fact may still name who asked. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 31.)
 
 **24. Rules, records and talk are kept apart. Proven in the code; the effect is my reading.**
 POP's rule library and the order records are stored outside the map, so the steps that find facts, links and work processes never see them. Some records reach the insights as summaries, and an answer can put all three side by side. But no background step lays the rule beside what really happened, so Oracle does not notice by itself that "the rule says X and we do Y".
@@ -389,7 +393,7 @@ No step can say "I know enough about this matter to conclude". Problem 17 is abo
 
 Found by asking every chat that works on the brain, December 31, on Albert's order: "see if any of them found any more foundational problems with the core logic of the Brain and how it thinks". Gathered and checked by chat "Company brain architecture review"; each problem names the chats it came from.
 
-**What joins these eight (my reading).** Oracle keeps *statements*. It keeps almost nothing of its own *thinking*: what it is unsure of, what it wanted to find out, what it concluded last month, what turned out wrong, how a matter ended. Somebody who runs a company works mostly with those. A better reader or a better model would not add them, because there is no place to put them.
+**What joins most of these nine (my reading).** Oracle keeps *statements*. It keeps almost nothing of its own *thinking*: what it is unsure of, what it wanted to find out, what it concluded last month, what turned out wrong, how a matter ended. Somebody who runs a company works mostly with those. A better reader or a better model would not add them, because there is no place to put them.
 
 **40. It has no place for doubt. The design and the counts are proven; that one missing idea lies behind them is my reading.**
 Whatever Oracle meets must become a decision at once: this person or a new one, same or not, yes or no. "I am not sure, and this would settle it" has no place. So doubt disappears, and every later step sees only certainty.
@@ -421,10 +425,11 @@ A decision is stored as it stood in the passage where it was made. No step asks 
 
 - Of 50,606 stored decisions (copies of notices included), none is marked replaced or reverted. Only an administrator can set that, by hand ([decisions.py](apps/brain/brain/api/decisions.py)).
 - 6,200 (12%) hold a result, and that comes from the same passage.
+- *It does not notice when a decision is overturned.* No step was found that lays a new decision beside an earlier one on the same matter, so nothing says which one is in force. A mark set by hand stays with that copy of the text: a new reply stores the same decision again as active (shown by a test in [#3210](https://github.com/u2giants/theoracle/pull/3210)).
 - It does the same with its own advice: all 302 recommendations still stand as "proposed" (problem 9).
-- *It knows who decided and does not use it.* 63% of the decisions have a decider, but the step that writes answers is not given that field, so it cannot weigh whether the person had the authority, or say whom to ask ([#3259](https://github.com/u2giants/theoracle/issues/3259)). Whether names may appear in answers is a separate question, and the stored decider is itself not safe yet (problem 13).
+- *It knows who decided and does not use it.* 63% of the decisions have a decider, but the step that writes answers is not given that field, so it cannot weigh whether the person had the authority, or say whom to ask ([#3259](https://github.com/u2giants/theoracle/issues/3259)). Albert decided on December 31 that answers may name who said something, unless it blames somebody (Q246). The stored decider is not safe yet (problem 13).
 
-Without this, Oracle can offer a choice as an example although it failed, and cannot learn which choices work. *Against:* single decisions are switched off in answers today, so nobody has been misled yet, and for many decisions nobody ever writes down the result. (Chats "Task 10: late samples and the nightly sheet copy" and "Task 1: right speaker on decisions (#2764, #2042)", December 31.)
+Without this, Oracle can offer a choice as an example although it failed, and cannot learn which choices work. *Against:* single decisions are switched off in answers today, so nobody has been misled yet, and for many decisions nobody ever writes down the result. (Chats "Task 10: late samples and the nightly sheet copy", "Task 1: right speaker on decisions (#2764, #2042)" and "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 31.)
 
 **44. It adds statements up without checking that they are about the same thing. Proven for the order of steps; that it holds for other conclusions is my reading.**
 Three sentences can each be right and their sum still wrong, because they speak of different moments or different acts.
@@ -456,6 +461,14 @@ This joins the storage side of problems 15, 19, 21 and 27: there is a general wa
 - *It cannot tell tidying up from taking back.* When somebody deletes an email, what rests on it goes, whether they meant "this is wrong" or were only cleaning up. One deleted notice took 81 reports off view. Nobody has counted which is meant more often. Respecting a deletion is a deliberate privacy choice.
 
 *Against:* an administrator's "mark wrong" on a single fact does last. (Chats "Coordinate theoracle handoff tasks", "Task 9: process steps from documents (#520, #2263)", "Task 3: hidden emails come back (#2271, #2395)" and "Company brain architecture review", December 31.)
+
+**48. One reading is a sample, but it keeps it as the full truth. The variation is proven; that it distorts later steps is my reading.**
+An AI that reads the same text twice does not find the same things. Oracle reads once and treats the result as all there is.
+
+- 250 unchanged stretches of 51 conversations were read again on December 30, with the same model for each step. 5,363 of 24,544 names (22%) and 791 of 4,661 quotes behind facts (17%) did not come back.
+- When a new version of a conversation is read, the second reading takes the place of the first and nobody compares them. So facts leave the map although nothing changed at POP.
+
+Nothing marks a finding as seen once or seen every time, so this is also a doubt that gets lost (problem 40). Reusing an answer ([#3085](https://github.com/u2giants/theoracle/issues/3085)) stops the changing, but keeps whichever reading came first. *Against:* most does repeat, some names only changed their spelling or kind, and the step for facts was given different names the second time, so the 17% is not pure chance. Counted by one helper, not recounted. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 31.)
 
 ## 3. Known faults that are only symptoms
 
