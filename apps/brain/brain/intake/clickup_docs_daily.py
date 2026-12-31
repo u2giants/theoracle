@@ -103,17 +103,24 @@ def run(
         raise RuntimeError("no_clickup_workspace")
     workspace_id = str(teams[0]["id"])
     with get_pool(settings).connection() as conn:
-        report = clickup_docs.sync_workspace_docs(conn, client, workspace_id)
-        media = report.pop("media_links")
+        files_collected = 0
+
+        def collect_media(media: list[dict[str, Any]]) -> None:
+            nonlocal files_collected
+            for cand in clickup_files.candidates_from_doc_media(workspace_id, media):
+                clickup_files.ingest_attachment_candidate(
+                    conn, download_client or client, cand
+                )
+                conn.commit()
+                files_collected += 1
+
+        report = clickup_docs.sync_workspace_docs(
+            conn, client, workspace_id, collect_media=collect_media
+        )
+        report.pop("media_links")
         if report.pop("list_meta").get("error_details"):
             raise RuntimeError("ClickUp refused part of the list of Docs")
-        report["files"] = 0
-        for cand in clickup_files.candidates_from_doc_media(workspace_id, media):
-            clickup_files.ingest_attachment_candidate(
-                conn, download_client or client, cand
-            )
-            conn.commit()
-            report["files"] += 1
+        report["files"] = files_collected
         conn.execute(
             "UPDATE cmap.connector_state SET cursor = cursor || "
             "jsonb_build_object(%s::text, %s::text), updated_at = now() "

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -856,6 +857,8 @@ def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
     before = _page_scopes(conn, workspace_id, doc_id)
 
     tree = collect_doc_tree(client, workspace_id, doc)
+    if tree.listing_error == tree.pages_error == 404:
+        raise RuntimeError("ClickUp listed a Doc but neither page request found it")
     if (tree.listing_error == 403 and tree.pages_error in (403, None)) or (
         tree.pages_error == 403 and not tree.pages
     ):
@@ -1148,6 +1151,7 @@ def sync_workspace_docs(
     workspace_id: str,
     *,
     enqueue_reads: bool = True,
+    collect_media: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> dict[str, Any]:
     """Collect and persist all accessible ClickUp Docs and nested pages.
 
@@ -1180,6 +1184,7 @@ def sync_workspace_docs(
     failure: Exception | None = None
     for doc in docs:
         visibility = acl.resolve_doc_visibility(doc)
+        doc_media: list[dict[str, Any]] = []
         try:
             _sync_doc(
                 conn,
@@ -1188,7 +1193,7 @@ def sync_workspace_docs(
                 doc,
                 visibility,
                 stats=stats,
-                discovered_media=discovered_media,
+                discovered_media=doc_media,
                 enqueue_reads=enqueue_reads,
             )
         except Exception as exc:  # noqa: BLE001 - raised again after the last Doc
@@ -1198,12 +1203,17 @@ def sync_workspace_docs(
             if visibility[0] != "workspace":
                 _narrow_unread_doc(conn, workspace_id, str(doc["id"]), visibility)
                 conn.commit()
+        else:
+            discovered_media.extend(doc_media)
 
     if not list_meta.get("error_details"):
         stats["docs_withdrawn"] = _withdraw_missing_docs(
             conn, client, workspace_id, {str(d["id"]) for d in docs}
         )
 
+    # Only committed Docs contribute files, even when a sibling needs a retry.
+    if collect_media is not None:
+        collect_media(discovered_media)
     if failure is not None:
         raise failure
     return {
