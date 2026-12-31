@@ -201,6 +201,58 @@ def test_a_copy_that_opens_another_invoice_is_held(
 
 
 @pytest.mark.parametrize(
+    ("first", "second", "after"),
+    [
+        # Only Microsoft's cut of the reply changed: the stored whole text has it all.
+        (("zebra", "zebra and all"), ("zebra and", "zebra and all"), ("zebra", "zebra and all")),
+        (("", None), ("zebra", "zebra and all"), ("zebra", "zebra and all")),
+        (("zebra", None), ("zebra", "zebra and all"), ("zebra", "zebra and all")),
+        (("zebra", "zebra and"), ("zebra now", "zebra and all"), ("zebra now", "zebra and all")),
+        (("zebra", "zebra and all"), ("zebra now", "zebra and"), ("zebra", "zebra and all")),
+        (("zebra 1", "zebra 1 all"), ("zebra 2", "zebra 2 all"), ("zebra 1", "zebra 1 all")),
+        (
+            (f"use {mail_copies.PASSWORD_REMOVED} now", None),
+            ("use ab cd now please", None),
+            (f"use {mail_copies.PASSWORD_REMOVED} now", None),
+        ),
+    ],
+)
+def test_one_copy_read_twice_is_not_held_and_the_fuller_text_stays(
+    db: Any,
+    first: tuple[str, str | None],
+    second: tuple[str, str | None],
+    after: tuple[str, str | None],
+) -> None:
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread")
+    item = _copy(db, "m", "a", *first)
+    if not first[0]:
+        db.execute("UPDATE cmap.intake_item SET drop_reason = 'empty' WHERE id = %s", (item,))
+    assert _copy(db, "m", "a", *second) == item
+    assert db.execute(
+        "SELECT restricted_review, retracted_at, drop_reason, body_text, "
+        "raw->'uniqueBody'->>'content', raw->'body'->>'content', "
+        "content_hash = encode(sha256(convert_to(body_text, 'UTF8')), 'hex') "
+        "FROM cmap.intake_item WHERE id = %s",
+        (item,),
+    ).fetchone() == (False, None, None, after[0], *after, True)
+
+
+@pytest.mark.parametrize("why", ["secret", "sender", "removed", "other mailbox"])
+def test_a_second_reading_is_still_held_for_a_real_contradiction(db: Any, why: str) -> None:
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread")
+    item = _copy(db, "m", "a", "zebra")
+    if why == "sender":
+        db.execute("UPDATE cmap.intake_item SET author_ref = 'other@example.test'")
+    if why == "removed":
+        db.execute("UPDATE cmap.mail_occurrence SET removed_at = now()")
+    text = "password: Zebra-1234" if why == "secret" else "zebra and more"
+    assert _copy(db, "m", "b" if why == "other mailbox" else "a", text) == item
+    assert db.execute(
+        "SELECT restricted_review, body_text FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone() == (True, "zebra")
+
+
+@pytest.mark.parametrize(
     ("text", "history", "held"),
     [
         ("zebra https://t2.co/b", "all https://t2.co/b", False),
