@@ -711,7 +711,7 @@ def _settle_versions(
         "UPDATE cmap.source SET private_cut = true WHERE id = %s AND NOT private_cut",
         (source_id,),
     )
-    # The text with the private lines is replaced for every conversation using it.
+    # An uncut text is replaced for every conversation using it.
     settle_replaced(conn, thread_source_ids(conn, origin, key))
     _withdraw_uncut(conn, origin, key, source_id, removed)
 
@@ -897,7 +897,10 @@ def _link_version(
     may still need their links to the same text, and while one uses it, it is not
     replaced (``settle_replaced``): call this once the conversation points to its version.
     """
-    if old_source is None or str(old_source) == source_id:
+    if old_source is None:  # a new conversation can start on a text others left
+        settle_replaced(conn, [source_id])
+        return
+    if str(old_source) == source_id:
         return
     from brain.intake.private_reports import arrived  # noqa: PLC0415
 

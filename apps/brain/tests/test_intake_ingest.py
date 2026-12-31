@@ -375,6 +375,10 @@ def test_a_text_two_conversations_share_stays_shown_until_both_moved_on(
     ).fetchone()
     assert gone == (True,)
     assert _shown(db) == {"first": True, "twin": True}
+    # A new conversation with that text shows it again at once, not an hour later.
+    _seed(db, "third", said)
+    ingest.run(capped)
+    assert _shown(db) == {"first": True, "twin": True, "third": True}
 
 
 def test_a_shared_text_with_private_lines_is_not_shown_again(
@@ -391,6 +395,10 @@ def test_a_shared_text_with_private_lines_is_not_shown_again(
     db.execute("UPDATE cmap.source SET private_cut = true WHERE id = %s", new)
     ingest.settle_replaced(db)
     assert not _shown(db)["twin"]
+    # An earlier version that was cut itself holds no private lines: it stays.
+    db.execute("UPDATE cmap.source SET private_cut = true")
+    ingest.settle_replaced(db)
+    assert _shown(db)["twin"]
 
 
 def test_interrupted_run_keeps_the_finished_thread_and_its_read_job(

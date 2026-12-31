@@ -111,9 +111,9 @@ REPLACED_SQL = (
 )
 # Equal text is stored once, so another conversation can still use a version that one
 # replaced. It stays while any conversation with messages uses it (#3209), unless the
-# newer version is the same text without its private lines.
+# newer version is a cut of its private lines and it was never cut itself.
 _STILL_USED = (
-    "(NOT n.private_cut AND EXISTS (SELECT 1 FROM cmap.intake_thread t "
+    "((o.private_cut OR NOT n.private_cut) AND EXISTS (SELECT 1 FROM cmap.intake_thread t "
     "JOIN cmap.intake_item i ON i.origin = t.origin AND i.thread_key = t.thread_key "
     "WHERE t.source_id = v.supersedes_source_id "
     "AND i.retracted_at IS NULL AND i.drop_reason IS NULL))"
@@ -130,6 +130,7 @@ def settle_replaced(conn: Any, older: list[str] | None = None) -> None:
         "UPDATE cmap.source_version sv SET decided_at = CASE WHEN x.used THEN NULL ELSE now() END "
         f"FROM (SELECT v.source_id, v.supersedes_source_id, {_STILL_USED} AS used "
         "FROM cmap.source_version v JOIN cmap.source n ON n.id = v.source_id "
+        "JOIN cmap.source o ON o.id = v.supersedes_source_id "
         "WHERE v.origin = 'intake_update' "
         "AND (%(older)s::uuid[] IS NULL OR v.supersedes_source_id = ANY(%(older)s::uuid[]))) x "
         "WHERE sv.source_id = x.source_id AND sv.supersedes_source_id = x.supersedes_source_id "
