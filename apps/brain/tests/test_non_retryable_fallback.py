@@ -434,6 +434,8 @@ def test_backfill_continues_past_a_failed_source_and_retries(monkeypatch: pytest
 
     monkeypatch.setattr(decisions, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(Mock())))
     monkeypatch.setattr(decisions, "fill_names", lambda _conn: 0)
+    monkeypatch.setattr(decisions.standing_rules, "settle", lambda _conn: 0)
+    monkeypatch.setattr(decisions.standing_rules, "embed_missing", lambda *_: None)
     sources = ["refused", "outage", "fine"]
     monkeypatch.setattr(decisions, "function_sources", lambda *_: sources)
     monkeypatch.setattr(decisions, "extract_source", extract)

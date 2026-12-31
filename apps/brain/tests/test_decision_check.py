@@ -12,9 +12,7 @@ NOTICE = (
     "* Use a white background.\n"
     "* From now on every sample is signed by the quality team.\n"
 )
-NOTICES = check.standing(
-    [("From now on every sample is signed by the quality team.", f"Sender {n}", 5) for n in range(6)]
-)
+NOTICES = {check.wording("From now on every sample is signed by the quality team.")}
 BLUE = "We take the blue one from now on."
 CORNERS = "Send them without corners from now on."
 MAIL = (
@@ -55,15 +53,6 @@ def test_a_decider_must_be_the_one_who_speaks(
     decider: str, passage: str, quote: str, kept: bool
 ) -> None:
     assert check.decider_borne_out(decider, passage, quote, NOTICES) is kept
-
-
-def test_only_words_sent_under_many_names_are_a_standing_notice() -> None:
-    signed = "Every sample is signed by the quality team"
-    many = [(signed, f"Sender {n}", 5) for n in range(6)]
-    assert check.standing(many) == {check.wording(signed)}
-    # One mail quoted in ninety replies, and short everyday words, are no notice.
-    assert check.standing([(signed, "Pat", 90), (signed, "Pat Alpha", 90)]) == frozenset()
-    assert check.standing([("Yes, go ahead", f"S {n}", 90) for n in range(9)]) == frozenset()
 
 
 def test_an_item_number_before_a_colon_is_not_a_speaker() -> None:

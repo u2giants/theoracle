@@ -138,6 +138,45 @@ jobs:
           fi
           exit 0
 
+  # #768: a wording many people send in many conversations may be one standing rule.
+  # An AI chat decides; the issue holds ids and counts only, never the words.
+  standing-rules:
+    name: repeated notices to decide on
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask the brain and keep one issue
+        env:
+          BRAIN_SHARED_TOKEN: ${{ secrets.BRAIN_SHARED_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          status=$(curl -sS --max-time 120 -H "x-brain-token: $BRAIN_SHARED_TOKEN" -o found.json \
+            -w '%{http_code}' https://oracle-brain.designflow.app/decisions/rule-proposals)
+          if [ "$status" = 404 ]; then
+            echo "The brain now live does not have standing rules yet."
+            exit 0
+          fi
+          [ "$status" = 200 ] || { echo "::error::The brain answered $status."; exit 1; }
+          label=standing-rule-proposal
+          number=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
+          if [ "$(jq '.proposals | length' found.json)" -eq 0 ]; then
+            [ -z "$number" ] || gh issue close "$number" --comment "Every repeated notice is decided on."
+            exit 0
+          fi
+          {
+            echo "For an AI chat to decide, never staff: is each wording a standing rule? How: docs/agents/11-intentional-quirks.md, \"Standing rules\". Part of #768."
+            echo
+            jq -r '.proposals[] | "- record \(.example_record_id): \(.conversations) conversations, \(.speakers) speakers" + (if .near_rule then ", near rule \(.near_rule)" else "" end)' found.json
+          } > body.md
+          gh label create "$label" --description "A repeated notice may be one standing rule" --color 5319E7 >/dev/null 2>&1 || true
+          if [ -z "$number" ]; then
+            gh issue create --title "Decide on repeated notices" --label "$label" --body-file body.md
+          else
+            gh issue edit "$number" --body-file body.md
+          fi
+
   gate:
     name: live eval gate
     needs: measure

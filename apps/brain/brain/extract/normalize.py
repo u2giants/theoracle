@@ -19,6 +19,18 @@ _PUNCT_TABLE = str.maketrans(
     "", "", string.punctuation + "，。、；：？！（）【】「」『』“”‘’《》〈〉～…"
 )
 _WHITESPACE = re.compile(r"\s+")
+# What a mail program calls a picture inside an email: "cid:image054.png@01DD97BE.CE398740",
+# "image054.png", or such a code cut at a passage's edge ("054.png@01DD97BE.CE398740").
+# The same "image001.png" is another picture in the next email, so it names nothing (#3071).
+_PICTURE_ENDING = r"\.(?:png|jpe?g|gif|bmp|emz|wmz|tiff?|svg)"
+_PICTURE_CODE = re.compile(
+    r"[\[<(\s]*(?:"
+    r"cid:(?!\d+\W*$)\S+"  # digits alone may be a customer's number
+    rf"|image\d+{_PICTURE_ENDING}(?:@[0-9a-f.]+)?"
+    rf"|\d+{_PICTURE_ENDING}@[0-9a-f]{{8}}\.[0-9a-f]{{8}}"
+    r")[\]>)\s]*",
+    re.IGNORECASE,
+)
 
 
 def _singularise(word: str) -> str:
@@ -38,6 +50,11 @@ def _singularise(word: str) -> str:
     if word.endswith("s"):
         return word[:-1]
     return word
+
+
+def is_picture_code(surface: str) -> bool:
+    """True for the code of a picture inside an email; never for a real file name."""
+    return _PICTURE_CODE.fullmatch(surface) is not None
 
 
 def normalize_name(surface: str, entity_type: str) -> str:

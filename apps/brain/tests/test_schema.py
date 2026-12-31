@@ -134,6 +134,9 @@ EXPECTED_TABLES = {
     "removed_entity_alias",  # added by #2586 (sql/193_removed_names.sql)
     "removed_resolve_decision",  # added by #2586 (sql/193_removed_names.sql)
     "conversation_messages",  # added by #3159 (sql/191_conversation_messages.sql)
+    "standing_rule",  # added by #768 (sql/192_standing_rule.sql)
+    "standing_rule_text",  # added by #768 (sql/192_standing_rule.sql)
+    "decision_repeat",  # added by #768 (sql/192_standing_rule.sql)
 }
 
 
