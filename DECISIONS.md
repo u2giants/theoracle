@@ -20,6 +20,13 @@ The Vercel token shared during overnight setup is in the chat transcript. **Rota
 - **State on that day**: only files (private or not) and the business area of a passage used a decision model, and the area was chosen after the expensive reading. See `oracle_brain_broken.md`, "It does not sort before it reads".
 - **Limit known from the test**: a decision model alone cannot mark the exact private lines. It misses some or cuts a third or more of the business text ([record](evals/bakeoffs/2026-12-30-decision-models-private-talk.md)). So it answers yes or no, and a normal model marks the lines only where the answer is not a clear no.
 
+## D-no-generative-extraction-in-trial: the follow-the-work test extracts without a generative model (2026-12-31)
+
+- **Decision (Albert, Q227, 1:19 PM EST)**: "yes. but if anything has to do with extracting information you may not use a generative LLM. you must first test scaledown.ai's extract model and other decision models that have an extract function."
+- **Meaning for the test**: it may run for at most $25 in total. Dates and stages come from POP's records by code, fixed choices from decision models, and exact words from an extraction model that passes a bake-off first. If none passes, the test stops and Albert is asked again.
+- **ScaleDown**: retired from Oracle on December 1. Testing it here is Albert's order and does not bring it back into Oracle.
+- **Not decided**: whether the same rule holds for how the live Oracle reads. Details: [plan](plan_oracle_follow_the_work_trial.md), section 2a.
+
 ## D-follow-the-work-trial: test an Oracle that follows pieces of work (2026-12-30)
 
 - **Decision (Albert, Q223 "A")**: test on a small scale a version that follows pieces of work from start to finish instead of collecting names. He first sees the plan and the most it can cost. It runs beside the live Oracle and changes nothing staff use.

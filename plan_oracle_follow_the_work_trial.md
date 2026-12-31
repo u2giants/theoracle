@@ -7,20 +7,23 @@ read-when: building, running or judging the follow-the-work trial (#3109), or de
 
 # Test an Oracle that follows pieces of work
 
-Written December 30, 2026 (EST) for Albert Hazan. Issue [#3109](https://github.com/u2giants/theoracle/issues/3109). Decision: Albert, Q223 "A", [D-follow-the-work-trial](DECISIONS.md). Why: [oracle_brain_broken.md](oracle_brain_broken.md), problems 3, 4 and 8.
+Written December 30, 2026, changed December 31 (EST) for Albert Hazan. Issue [#3109](https://github.com/u2giants/theoracle/issues/3109). Decision: Albert, Q223 "A", [D-follow-the-work-trial](DECISIONS.md). Why: [oracle_brain_broken.md](oracle_brain_broken.md), problems 3, 4 and 8.
 
 ## STATUS
 
 | Step | State |
 | --- | --- |
 | Plan | Written |
-| Albert's OK to spend at most $25 | Waiting. **Nothing may be built or run before it** |
-| Build, practice on 12 pieces, seal | Not started |
+| Albert's OK to spend at most $25 | Yes, December 31, 1:19 PM EST (Q227), with a condition: **no generative model may extract anything** |
+| Extraction bake-off (section 2a) | Next. Models and pass mark fixed; needs the release owner's "clear" |
+| Build, practice on 12 pieces, seal | Not started. Only if a model passes the bake-off, and not before January 2 |
 | Run, judge, show Albert both sets of answers | Not started |
 
 ## In short
 
 We take 60 finished pieces of work. For each, the trial finds every message, task, file and system record that belongs to it and writes one record of what happened. Then 40 questions go to Oracle as it is today and to the trial. Judges who do not know which is which mark the answers. Albert sees both sets.
+
+**Albert's condition, December 31:** "yes. but if anything has to do with extracting information you may not use a generative LLM. you must first test scaledown.ai's extract model and other decision models that have an extract function." So the records are built by code, decision models and an extraction model. If no extraction model passes, the test stops and Albert is asked again. A generative model does not step in.
 
 It runs beside the live Oracle. It writes nothing to the live database, needs no release, changes nothing staff use, and contacts no staff.
 
@@ -30,12 +33,12 @@ It runs beside the live Oracle. It writes nothing to the live database, needs no
 
 | Part | What it really does | Use in the trial |
 | --- | --- | --- |
-| Learned job of each person (`cmap.party`, [parties.py](apps/brain/brain/resolve/parties.py)) | Role, side and responsibilities of about 4,600 senders and recipients, learned from their messages | Reuse as it is |
-| "Who is asking, and why" ([exchanges.py](apps/brain/brain/resolve/exchanges.py)) | Reads one conversation at a time, first 14,000 characters shared among its messages. Keeps goal, reason, outcome and what waits, with quotes. 155 rows from one run. It does not know which item or sample a request is about, or join two conversations | Reuse the questions and the sender rules. Change the unit from a conversation to a piece of work |
+| Learned job of each person (`cmap.party`, [parties.py](apps/brain/brain/resolve/parties.py)) | Role, side and responsibilities of about 4,600 senders and recipients, learned from their messages by a generative model | **Not used**, because of Albert's condition. POP staff: role from the DesignFlow directory. Others: code by address, then a fixed choice (licensor, customer, factory, other) |
+| "Who is asking, and why" ([exchanges.py](apps/brain/brain/resolve/exchanges.py)) | Reads one conversation at a time, first 14,000 characters shared among its messages. Keeps goal, reason, outcome and what waits, with quotes. 155 rows from one run. It does not know which item or sample a request is about, or join two conversations | Reuse the sender rules, not its results (a generative model made them). Change the unit from a conversation to a piece of work |
 | Planned against actual time ([understanding.py](apps/brain/brain/resolve/understanding.py), `stage_timing`) | Started by hand. Of its 27 findings one comes from DesignFlow's plan (PPS Approval), 8 from ClickUp due dates and 18 from waits in messages. **None is about sampling, so it does not hold the 15 against 21 days** | Do not reuse the findings |
 | Dated system events (`cmap.process_event`) | About 146,000 events from ClickUp, DesignFlow licensing and orders. An event has an object number but no request, reason or wait | Reuse as the backbone of dates |
 | Item trace ([item_trace.py](apps/brain/brain/item_trace.py)) | Joins tasks, licensing, order lines and shipments by the item number on the record. No model. Reads no messages | Reuse as the starting point |
-| Late samples ([late_samples.py](apps/brain/brain/late_samples.py)) | The nearest thing to this idea. Per sample it compares planned and real days per step and reads mail for missing dates and a reason | Reuse the dates and stage days. It is also the rival to beat (section 7) |
+| Late samples ([late_samples.py](apps/brain/brain/late_samples.py)) | The nearest thing to this idea. Per sample it compares planned and real days per step and reads mail for missing dates and a reason | Reuse the stage days and the dates that stand in system records. Dates and reasons it read from mail with a generative model are left out. It is also the rival to beat (section 7) |
 | Business areas and relevance | A decision model (D1.3 Ultra) picks up to 3 areas for each passage, after the expensive reading. New conversations get one of four groups from GPT-6 Luna | Same decision model, but **before** the reading |
 
 `item_journey.py` describes the usual path by matching words in stored processes. It does not follow a real item and is not used.
@@ -47,8 +50,8 @@ A **piece of work** is one job somebody needed done, from the first request to t
 | Field | Content |
 | --- | --- |
 | What it is | Kind, item numbers, licensor, customer, factory, order: taken from system records, never guessed from a name |
-| Requests, in order | Who asked whom, for what, and when. The asker is the writer of that message, not of the whole conversation |
-| Why | What the asker was trying to get done, and why their job needed it. Marked "worked out" unless written |
+| Requests, in order | Who asked whom, for what, and when. The asker is the writer of that message, not of the whole conversation. "For what" is the exact passage |
+| Why | The passage that gives the reason. If none is written: the kind of reason, picked from a fixed list by a decision model and marked "worked out" |
 | Who had to act | The person whose job it is, and whether that was the person asked |
 | Waits | What it waited for, on whom, from when until when |
 | Time | For each step: planned days, real days, and the source of both |
@@ -56,20 +59,57 @@ A **piece of work** is one job somebody needed done, from the first request to t
 | End | Approved, delivered, dropped or replaced: when, and decided by whom |
 | Not known | Every field with no evidence. "Not known" is a proper answer |
 
-Fixed choices in a record (how it ended, whether the right person was asked) are made by a decision model after the reading, from the text the reader pulled out. Every line has one of three labels: **said** (exact quote, writer, time, source), **recorded** (system, record number, date) or **worked out** (which lines it follows from). Code checks that each quote stands in its source and calculates all days. The model never does either. A line that fails is removed and counted.
+A record holds no text written by a model: only system data, exact passages, calculated days and fixed choices. The fixed choices (how it ended, whether the right person was asked) are made by a decision model after the extraction, from the passages found. Every line has one of three labels: **said** (exact quote, writer, time, source), **recorded** (system, record number, date) or **worked out** (which lines it follows from). Code checks that each quote stands in its source and calculates all days. No model does either. A line that fails is removed and counted.
 
 ## 2. Finding and joining what belongs together
 
 1. **Start from the system record.** Item number, licensing submission, ClickUp task and order line are joined by the numbers on them.
 2. **Collect candidates.** Messages and files that carry one of those numbers, then the rest of their conversations. Then messages without a number: same people, same licensor or customer, same product words, from 30 days before the first event to 30 days after the last. At most 100 conversations for a piece.
 3. **Sort first, with a decision model.** For each message: is it personal, health, time-off or pay content? Is it about POP's operations? Which business area? Does it belong to this piece? Private lines already cut stay cut, and anything not clearly free of private content is left out.
-4. **Read once, whole.** A normal model gets all that remains of one piece in time order, with the job of each person, and writes the record.
+4. **Extract, message by message.** Dates and stages come from system records by code wherever they exist; writer, receivers and time come from the message header. For the rest, a decision model says for each message whether it holds a request, a reason, a wait, a change, an end or a promised day. Only where it says yes does the extraction model mark the exact words. Code puts the passages in time order.
 
 One message may belong to several pieces. From a list or spreadsheet only the matching row and the headings are used. Repeated older mail inside a reply counts once, under its original writer.
 
 **Text that belongs to no piece** stays where it is and is counted under one label: a general rule or notice, another piece of work, private, or no use for the work. It never becomes a "thing". We read 50 such texts, drawn by chance, to see what this design would lose.
 
 **Known difficulty:** in 12 samples drawn by chance, one item number appeared in 27 to 101 different sources, mostly lists and long mail threads. Joining is the hardest part, so it has its own limit in section 5.
+
+## 2a. First: which model may extract
+
+Every maker's documentation was read on December 31, and each model with a test key was called with made-up text.
+
+| Model | Extract function | In the bake-off |
+| --- | --- | --- |
+| ScaleDown Extract | Yes, exact passages with positions | Yes. On December 31 its service answered the first calls with an internal error, on both routes; it is tried again until it answers |
+| Drex Max Locate (Nace) | Yes, one kind of passage per call, at most 12 calls a minute | Yes |
+| Liquid d1.2 | Yes | Yes |
+| Clairic (Cloudflare) | Yes | Yes |
+| Sage 2 (Levanto) | Yes | Yes |
+| Decider v1.3 and Decider Flash v1.3 (Perplexity) | Yes ("locate"), free of charge | Yes, both |
+| Mercury Decide (Inception) | Yes, exact passages | No route: OpenRouter has no working endpoint, and no POP key for Inception was found |
+| D1.3 Ultra (Liquid) | Yes at Liquid itself, not through OpenRouter | No route: no POP key for Liquid itself was found. Its sister d1.2 is tested |
+| LingDT Decision (Ant Digital) | Yes | No: not on OpenRouter's list of hosts that keep no text |
+| Schematron v2 (Inference.net) | Yes, but it writes the values out as text and gives no positions | No: it is a generative model |
+| Gemini Decision 2, SubQ Snap 1.3, Jev 1.16 | **No.** Yes/no, choice and score only (Jev also marks areas in pictures) | No |
+
+All OpenRouter calls go only to hosts that keep no text. ScaleDown was retired from Oracle on December 1; testing it here is Albert's own order.
+
+**What earlier tests of ScaleDown teach.** It found far fewer names and connections than the generative models (F1 0.644 against 0.748 on [names](evals/bakeoffs/company-map-2026-11/2026-11-03-stage-3-flat-extraction.md); about 60% of the known names in [messages](evals/bakeoffs/pm-intake-2026-11/2026-11-19-pm-intake-flat-extraction.md); F1 0.25 on [connections](evals/bakeoffs/2026-12-22-document-relations.md)). It was good at concrete things and weak at abstract ones. Short descriptions worked better than long ones. So each model gets short descriptions, a yes/no question first, and is judged on this job only.
+
+**Sample.** 120 messages from finished samples, licensor approvals and buyer changes, drawn by chance with a posted seed, at most two from one conversation, after the private-talk cut and without passwords. The pieces they come from are left out of the later draw of the 60. 40 messages are for practice, 80 are sealed.
+
+**Marks.** An AI session marks the exact words for six kinds before any model has run: request, reason, wait, change, end, promised day. A second one marks the 80 sealed messages without seeing the first marks. Where they differ, a third decides. A fingerprint of all marks is posted on #3109 before the first call with company text.
+
+**Counting, by code.** A passage is right when it shares at least half of its words with a marked passage of the same kind, counted on both together. For each model the wording, cutoff and the use of the yes/no question are chosen on the 40 practice messages. Then it runs once on the 80.
+
+**Pass mark, fixed on December 31 before any run.** On the 80 sealed messages a model must reach all four:
+
+1. at least **80%** of the passages it gives are right;
+2. it finds at least **70%** of the marked passages;
+3. for requests, waits and ends, each taken alone, the F1 score is at least **0.65**;
+4. where a message holds nothing of a kind, it gives a passage in at most **5%** of the cases.
+
+The best model that passes is used. Two models may share the kinds only if that split was chosen on the practice messages and the pair passes all four together. **If none passes, the test stops here and the numbers go to Albert.** The bake-off may cost at most $2.
 
 ## 3. The 60 pieces
 
@@ -137,20 +177,28 @@ If both pass, both judge. If one passes, it judges alone and 60 marks are read b
 
 ### Who does each step
 
-The rule: a fixed choice goes to a decision model, anything countable to code. A writing model is used only where text must be written or details pulled out.
+The rule: a fixed choice goes to a decision model, anything countable to code, extraction to a model that marks exact words. A generative model is used only where free text must be written, plus the sentence check that all versions share.
 
 | Step | Done by | Why |
 | --- | --- | --- |
 | Draw the pieces, join record numbers, collect candidates, drop repeated mail | Code | Exact matching and counting |
 | Private? About the work? Which area? Belongs to this piece? Which label for leftover text? | Decision model, D1.3 Ultra | Fixed choices |
-| Pull out requests, reasons and waits | **Writing model, Muse Ember 1.1** | Details must be found in free text and put into words |
+| Dates, stages, planned days, approval, item, licensor, customer, factory | Code, from DesignFlow, ClickUp and the order records | Already recorded |
+| Who wrote it, to whom, when | Code, from the message header. Several receivers: D1.3 Ultra picks who was asked | Recorded, or a fixed choice |
+| Side of a person outside POP | Code by address, then D1.3 Ultra | Fixed choice |
+| Does this message hold a request, reason, wait, change, end or promised day? | Decision model, D1.3 Ultra | Yes or no |
+| Mark the exact words of each | **Extraction model, the winner of section 2a** | Extraction: no generative model (Albert, December 31) |
+| Turn "Friday" or "10/9" into a date | Code, from the date of the message | Countable |
+| Kind of reason, if none is written | Decision model, D1.3 Ultra | Fixed choice |
 | Check quotes, calculate days, rank overruns | Code | Exact comparison and sums |
 | How it ended, right person asked | Decision model, D1.3 Ultra | Fixed choices |
 | Which pieces a question is about | Code by item number, otherwise D1.3 Ultra | Exact match, then a fixed choice |
-| Write the five findings and the answers | **Writing model, Claude Haiku 5.5** | Text for people |
-| Check each sentence before an answer goes out | **Writing model, Muse Ember 1.1, as in today's Oracle** | This is a fixed choice, but all versions must pass the same check as today's Oracle. Another check here would measure the check, not the idea |
+| Write the five findings and the answers | **Generative model, Claude Haiku 5.5** | Free text for people. Code picks and calculates the findings; the model only words them |
+| Check each sentence before an answer goes out | **Generative model, Muse Ember 1.1, as in today's Oracle** | This is a fixed choice, but all versions must pass the same check as today's Oracle. Another check here would measure the check, not the idea |
 | Judge the answers | Drex and Snap, with code | Fixed choices and counting |
-| Write the answer key, mark by hand, settle disagreements | AI session | It sets the truth the models are measured against, so it cannot be one of them |
+| Write the answer key, mark by hand, settle disagreements | AI session | It sets the truth the models are measured against, so it cannot be one of them. Nothing it writes goes into a record |
+
+Two places where a generative model still reads messages, so that nobody is surprised: today's Oracle (A) works as it does now, and in the control (C) the answering model gets the collected messages instead of records. Neither fills a record.
 
 ## 5. Go on or stop: fixed before the test
 
@@ -175,13 +223,15 @@ The limits do not move after the draw. The result is published on #3109 whatever
 
 ## 6. The most it can cost: $25, once
 
-Prices per million units of text (tokens) on December 30: D1.3 Ultra $0.042; Muse Ember 1.1 $0.07 in and $0.35 out; Claude Haiku 5.5 $0.10 in and $0.50 out; SubQ Snap 1.3 $0.02; Drex $0.06 (the listed price of version 2, taken for version 2.5).
+Prices per million units of text (tokens) on December 30: D1.3 Ultra $0.042; Claude Haiku 5.5 $0.10 in and $0.50 out; SubQ Snap 1.3 $0.02; Drex $0.06 (the listed price of version 2, taken for version 2.5).
 
 | Work | Calculation, at its largest | Dollars |
 | --- | --- | ---: |
+| Extraction bake-off | Its own limit, section 2a | 2.00 |
 | Sorting, D1.3 Ultra (decision model) | 60 pieces × 100 conversations × 4,000 tokens × 4 questions = 96 million | 4.03 |
-| Reading and writing records, Muse Ember 1.1 | 60 pieces × 2 runs × (200,000 in + 30,000 out) | 2.94 |
-| Practice on the 12 pieces | 5 more rounds, 60 readings | 1.47 |
+| Yes/no before the extraction, D1.3 Ultra | 9,000 messages × 1,500 tokens | 0.57 |
+| Extraction | 9,000 messages × 6 kinds × 20% with a yes × $0.00016, the dearest candidate in the first calls | 1.73 |
+| Practice on the 12 pieces | 2 more rounds of both, 40% of the two lines above | 0.92 |
 | Fixed choices in the records, D1.3 Ultra | 180 records × 20 choices × 4,000 | 0.60 |
 | Answers of B and C, Claude Haiku 5.5 | 160 answers × (100,000 in + 10,000 out) = $2.40, plus $0.01 each for the sentence check | 4.00 |
 | Practice answers of B and C | 24 answers × $0.025 | 0.60 |
@@ -189,13 +239,13 @@ Prices per million units of text (tokens) on December 30: D1.3 Ultra $0.042; Mus
 | Judging points, Drex and Snap | 240 answers × 6 points × 3,000 | 0.35 |
 | Judging sentences, Drex and Snap | 240 answers × 15 sentences × 4,000, plus 360 again × 20,000 | 1.73 |
 | Proving the judges | 44 answers, two rounds | 0.76 |
-| **Together** | | **20.48** |
-| Reserve for failed calls and longer texts | about 22% | 4.52 |
+| **Together** | | **21.29** |
+| Reserve for failed calls and longer texts | about 17% | 3.71 |
 | **Limit** | | **25.00** |
 
-The run keeps its own count and stops before the call that would pass $25. A stop is reported, never topped up. The $0.05 for today's Oracle is an allowance: on December 30 all answer writing, including 40 test answers, cost $1.00. Not included: the AI chats that build the test, write the key and settle disagreements, which are not billed to Oracle.
+At most 9,000 messages are extracted, 150 for a piece on average. Records are made once; five pieces are run twice to check that the same text gives the same record. The run keeps its own count and stops before the call that would pass $25. A stop is reported, never topped up. The $0.05 for today's Oracle is an allowance: on December 30 all answer writing, including 40 test answers, cost $1.00. Not included: the AI chats that build the test, write the key and settle disagreements, which are not billed to Oracle.
 
-The reading and answering models are those Oracle uses now, so the test compares the design and not the models.
+The answering model and the sentence check are those Oracle uses now. The records are not made by the model that reads for Oracle today, so B against A compares the design together with the extraction model. B against C still shows what the records add.
 
 **Release owner's view, December 30:** $25 fits beside the present limits if it is spread out. Conditions, all accepted:
 
@@ -205,7 +255,7 @@ The reading and answering models are those Oracle uses now, so the test compares
 - No live question during a release or the hour after it, a report build, a search test or a paid batch. Ask the release owner on the day.
 - The count checks the price **before** each call and includes failed and repeated calls.
 
-**When and how long:** January 2, 2027 at the earliest, and only when the release owner writes "clear". The private-talk change goes first, because its money runs out about January 10. From "clear" the test takes about four to five days, because of the daily limits. The machine time is about five hours: roughly 100 minutes for 80 questions to the live Oracle, one after another, 90 minutes of reading, an hour of sorting, and the judging.
+**When and how long:** January 2, 2027 at the earliest, and only when the release owner writes "clear". The private-talk change goes first, because its money runs out about January 10. From "clear" the test takes about four to five days, because of the daily limits. The machine time is about five hours: roughly 100 minutes for 80 questions to the live Oracle, one after another, 90 minutes of extraction, an hour of sorting, and the judging.
 
 ## 7. The strongest argument against this, and the smallest useful test
 
@@ -222,6 +272,7 @@ The test can show each of these: C and the pattern question for the first, point
 
 | Step | Done when |
 | --- | --- |
+| 0. Extraction bake-off (section 2a) | A model passes; result on #3109 and in `evals/bakeoffs/`. If none passes: stop |
 | 1. Write the draw rule, seed and lists on #3109, then draw | The seed is posted before the draw; pieces are kept privately |
 | 2. Write and check the questions and the answer key | Stored and sealed before anything is built |
 | 3. Build the collecting, sorting and record steps as a separate tool with its own local file | Tests pass for: quote not in source, wrong writer, one mail in two pieces, unknown field, money limit reached, version names hidden from the judges |
