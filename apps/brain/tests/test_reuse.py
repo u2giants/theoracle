@@ -593,6 +593,7 @@ def test_a_failed_new_passage_is_not_hidden_by_reused_ones(
     old = _version(db, [LATE])
     _read(old)
     new = _version(db, [REPLY, LATE], old)
+    flat.handle_classify_extract({"payload": {"source_id": new}})
 
     def down(*_: Any) -> Any:
         raise dec.DecisionsError("the provider is down")
@@ -601,6 +602,7 @@ def test_a_failed_new_passage_is_not_hidden_by_reused_ones(
         outage.setattr(dec, "_post_chat", down)
         with pytest.raises(dec.DecisionsError):
             dec.extract_source(new)
+    assert ("decision", old) in _reused(db, new)
     models.take()
     # Tried again, the job asks only for what is still missing.
     assert dec.extract_source(new)["asked"] == 1
