@@ -1936,24 +1936,29 @@ _RULE_PROMPTS = (
 _SCORE = re.compile(r"(?<= weight=)(\S+) score=\S+")
 
 
-def _input_key(lines: Sequence[str], settings: Settings) -> str:
-    """Fingerprint of all that decides one topic report (#3254).
-
-    The instructions, the models and rules that write and check it, and the
-    lines shown to the writer, in any order. A relation's score is left out: it
-    falls a little every day with the age of its sources and states nothing.
-    """
-    context = "\n".join(sorted(_SCORE.sub(r"\1", line) for line in lines))
+def _rules_key(settings: Settings) -> str:
+    """Fingerprint of the instructions, models and check rules behind a topic report."""
+    seats = ("reports", "flat", private_talk.SEAT)  # writes, rewords, checks
     parts = [
         str(REPORT_RULES),
         private_papers.VERSION,
         SCOPE_L0,
-        *(str(stage_model(settings, seat)) for seat in ("reports", private_talk.SEAT)),
+        *(str(stage_model(settings, seat)) for seat in seats),
         *(path.read_text(encoding="utf-8") for path in _RULE_PROMPTS),
-        pop_wording(context),
-        context,
     ]
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
+def _input_key(lines: Sequence[str], rules: str) -> str:
+    """Fingerprint of all that decides one topic report (#3254): ``rules``, then
+    the lines shown to the writer, in any order.
+
+    A relation's score is left out: it falls a little every day with the age of
+    its sources and states nothing.
+    """
+    context = "\n".join(sorted(_SCORE.sub(r"\1", line) for line in lines))
+    shown = f"{pop_wording(context)}\0{context}"
+    return f"{rules}:{hashlib.sha256(shown.encode('utf-8')).hexdigest()}"
 
 
 def _keep_unchanged(
@@ -3110,7 +3115,7 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     died.
     """
     rows = conn.execute(
-        f"SELECT {_ROW_COLUMNS}, function_id::text, read_record "
+        f"SELECT {_ROW_COLUMNS}, function_id::text, read_record, input_key "
         "FROM cmap.community WHERE level = 0"
     ).fetchall()
     out = []
@@ -3118,6 +3123,7 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
         parsed = _parse_row(row)
         parsed["function_id"] = str(row[10]) if row[10] is not None else None
         parsed["read_record"] = row[11]
+        parsed["input_key"] = row[12]
         out.append(parsed)
     return out
 
@@ -3756,6 +3762,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
     cfg = settings if settings is not None else get_settings()
     frontier = _Frontier(cfg, "reports")
     reserve = _top_level_reserve(frontier.calls_left())
+    rules_key = _rules_key(cfg)
     stats: dict[str, Any] = {
         "communities_l0": 0,
         "communities_l1": 0,
@@ -4037,6 +4044,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     and not previous["incomplete"]
                     and bool(previous["title"])
                     and previous["content_hash"] == cluster["content_hash"]
+                    # Changed instructions or checks: every topic is asked again.
+                    and (previous["input_key"] or "").startswith(rules_key)
                 )
                 if repair:
                     # A repair writes no stored text again. A topic it reads
@@ -4302,18 +4311,21 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cluster["read_record"] = _read_record(cluster, current, read)
             asking: list[tuple[dict[str, Any], list[str]]] = []
             for cluster, lines in zip(chunk, raw_lines_list, strict=True):
-                cluster["input_key"] = _input_key(lines, cfg)
+                cluster["input_key"] = _input_key(lines, rules_key)
                 earlier = cluster["previous"]
                 if (
                     not repair
                     and earlier is not None
                     # As above: never carry text on without all its sources.
+                    and earlier["input_key"] == cluster["input_key"]
                     and earlier["source_ids"] is not None
                     and earlier["source_ids"].issubset(cluster["source_ids"])
                     and not cluster["waiting"]
                     and awaiting.isdisjoint(cluster["member_ids"])
-                    and hold_inputs(cluster["source_ids"], row_id=cluster["row_id"])
                 ):
+                    # Withdrawn or locked: a new text could not be stored either.
+                    if not hold_inputs(cluster["source_ids"], row_id=cluster["row_id"]):
+                        continue
                     same = _keep_unchanged(conn, cluster, graph_version)
                     if same is not None and commit_report(
                         cluster["source_ids"], row_id=cluster["row_id"]

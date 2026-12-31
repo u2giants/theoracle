@@ -495,7 +495,8 @@ def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:
     monkeypatch.setattr(communities_mod, "_ask_with_retry", numbered)
     run_communities()
     built.append(1)
-    db.execute("UPDATE cmap.community SET content_hash = 'old', incomplete = false")
+    db.execute("UPDATE cmap.community SET content_hash = 'old', input_key = 'old', "
+               "incomplete = false")
     source = db.execute(
         "SELECT source_ids[1]::text FROM cmap.community c "
         "JOIN cmap.entity e ON e.id = ANY(c.entity_ids) "
@@ -698,6 +699,20 @@ def test_a_topic_whose_input_is_the_same_is_not_written_again(
         assert db.execute(query).fetchall() == before
 
 
+def test_changed_rules_alone_write_every_topic_again(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#3254: nothing on the map changed, only how a report is written."""
+    _seed_approval_map(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    run_communities()
+    asked = _topic_asks(fake)
+    monkeypatch.setattr(communities_mod, "REPORT_RULES", 0)
+    run_communities()
+    assert _topic_asks(fake) == 2 * asked
+
+
 def test_a_topic_with_a_withdrawn_source_is_not_kept(
     monkeypatch: pytest.MonkeyPatch, db: Any
 ) -> None:
@@ -713,13 +728,13 @@ def test_a_topic_with_a_withdrawn_source_is_not_kept(
 
 
 def test_the_input_key_ignores_order_and_the_daily_score() -> None:
-    settings = get_settings()
+    rules = communities_mod._rules_key(get_settings())
     lines = ["ENTITIES:", "- a -[PRECEDES]-> b weight=2 score=1.52 stances={} x"]
-    key = communities_mod._input_key(lines, settings)
+    key = communities_mod._input_key(lines, rules)
     aged = [lines[1].replace("1.52", "1.49"), lines[0]]
-    assert communities_mod._input_key(aged, settings) == key
+    assert communities_mod._input_key(aged, rules) == key
     more = [lines[0], lines[1].replace("weight=2", "weight=3")]
-    assert communities_mod._input_key(more, settings) != key
+    assert communities_mod._input_key(more, rules) != key
 
 
 def test_small_communities_merged(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:
