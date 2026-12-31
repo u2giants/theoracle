@@ -13,7 +13,7 @@
 // (bypasses RLS through the configured Postgres role). It must NEVER be
 // imported into browser code.
 
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { getPooledDb } from '@oracle/db/client';
 import { employees, employeeIdentities, type Employee } from '@oracle/db/schema';
 import type { AuthProvider } from '@oracle/shared';
@@ -23,11 +23,26 @@ export type LinkInput = {
   email: string; // verified provider email
   authProvider: AuthProvider;
   authProviderSubject?: string; // stable provider-side user id, if available
+  entraOid?: string; // direct Entra requires a prebound immutable object ID
 };
 
 export type LinkResult =
   | { ok: true; employee: Employee }
   | { ok: false; reason: 'not_approved' | 'disabled' | 'hijack_attempt' };
+
+/** Resolve only an explicitly bound Microsoft object ID for direct Entra. */
+export async function findEntraIdentity(oid: string) {
+  const rows = await getPooledDb()
+    .select({ employee: employees, identity: employeeIdentities })
+    .from(employeeIdentities)
+    .innerJoin(employees, eq(employeeIdentities.employeeId, employees.id))
+    .where(and(
+      eq(employeeIdentities.authProvider, 'microsoft'),
+      eq(employeeIdentities.authProviderSubject, oid),
+    ))
+    .limit(2);
+  return rows.length === 1 ? rows[0] : undefined;
+}
 
 /**
  * Resolve a Supabase auth user to the employees row that owns it, creating an
@@ -47,6 +62,20 @@ export async function linkOrRejectEmployee(input: LinkInput): Promise<LinkResult
   const db = getPooledDb();
   const normalizedEmail = input.email.trim().toLowerCase();
   const now = new Date();
+
+  if (input.entraOid !== undefined) {
+    const bound = await findEntraIdentity(input.entraOid);
+    if (!bound) return { ok: false, reason: 'not_approved' };
+    if (bound.employee.disabledAt) return { ok: false, reason: 'disabled' };
+
+    const [employee] = await db.update(employees).set({ lastLoginAt: now })
+      .where(and(eq(employees.id, bound.employee.id), isNull(employees.disabledAt)))
+      .returning();
+    if (!employee) return { ok: false, reason: 'disabled' };
+    await db.update(employeeIdentities).set({ lastLoginAt: now })
+      .where(eq(employeeIdentities.id, bound.identity.id));
+    return { ok: true, employee };
+  }
 
   // ---- Path 1: identity already exists for this provider + auth_user_id ----
   const existingIdentity = await db

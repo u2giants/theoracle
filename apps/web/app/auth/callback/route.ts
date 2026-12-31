@@ -13,12 +13,36 @@
 
 import { NextResponse, type NextRequest } from 'next/server';
 import { linkOrRejectEmployee } from '@oracle/auth/link';
-import { resolveAuthProvider } from '@oracle/auth/server';
+import {
+  authProvider, cookieOptions, finishEntraLogin, FLOW_COOKIE, getEntraConfig,
+  resolveAuthProvider, SESSION_COOKIE,
+} from '@oracle/auth/server';
+import { IMPERSONATION_COOKIE } from '@/lib/impersonation-core';
 import { getServerSupabase } from '@/lib/supabase/server';
 import { signInReturnPath } from '@/lib/sign-in-return';
 
 export async function GET(request: NextRequest) {
   const url = new URL(request.url);
+  if (authProvider() === 'entra') {
+    const config = getEntraConfig();
+    const result = await finishEntraLogin(
+      config, url.searchParams, request.cookies.get(FLOW_COOKIE)?.value,
+      ({ oid, email }) => linkOrRejectEmployee({
+        authUserId: oid, email, authProvider: 'microsoft', entraOid: oid,
+      }),
+    );
+    const response = result.ok
+      ? NextResponse.redirect(new URL(signInReturnPath(result.next) ?? '/map', config.redirectUri))
+      : new NextResponse('Microsoft sign-in failed.', { status: result.status });
+    response.headers.set('Cache-Control', 'no-store');
+    response.cookies.set(FLOW_COOKIE, '', cookieOptions(0, '/auth/callback'));
+    if (result.ok) {
+      response.cookies.set(SESSION_COOKIE, result.cookie, cookieOptions(result.maxAge));
+      response.cookies.set(IMPERSONATION_COOKIE, '', { path: '/', maxAge: 0 });
+    }
+    return response;
+  }
+
   const code = url.searchParams.get('code');
 
   // Diagnostics — when an OAuth provider denies/errors it usually sends ?error=…

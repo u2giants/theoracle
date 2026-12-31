@@ -17,6 +17,8 @@ export async function proxy(request: NextRequest): Promise<Response> {
   requestHeaders.set(SIGN_IN_RETURN_HEADER, pageUrl.pathname + pageUrl.search);
   const continueRequest = () => NextResponse.next({ request: { headers: requestHeaders } });
   let supabaseResponse = continueRequest();
+  // Protected routes resolve the signed Entra session through the same auth guard.
+  if (process.env.AUTH_PROVIDER === 'entra') return supabaseResponse;
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;

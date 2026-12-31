@@ -53,14 +53,18 @@ from brain.provider_registry import flush_observations, observation_stats
 from ops.api.routes import router as ops_router
 
 
+def flush_runtime_observations() -> None:
+    flush_observations()
+    # Not the jobs' connections: a stopping process gives them no new work.
+    with page_connections():
+        ai_cost.flush()
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
     # Not after uvicorn.run: uvicorn raises the stop signal again as it returns.
-    await asyncio.to_thread(flush_observations)
-    # Not the jobs' connections: a stopping process gives them no new work.
-    with page_connections():
-        await asyncio.to_thread(ai_cost.flush)
+    await asyncio.to_thread(flush_runtime_observations)
     _close_health_graph_clients()
 
 

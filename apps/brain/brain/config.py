@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     database_url: str | None = None
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
+    brain_storage_backend: Literal["supabase", "spaces"] = "supabase"
+    spaces_endpoint: str | None = None
+    spaces_region: str = "nyc3"
+    spaces_bucket: str | None = None
+    spaces_access_key_id: str | None = None
+    spaces_secret_access_key: str | None = None
+    brain_run_mode: Literal["all", "api", "worker"] = "all"
     shared_ai_database_url: str | None = None
     ai_key_encryption_secret: str | None = None
     falkordb_url: str = "redis://localhost:6379"
