@@ -31,33 +31,26 @@ BEGIN
   ELSE
     WITH moved AS MATERIALIZED (
       SELECT o.entity_id AS was, n.entity_id AS is_now,
-             o.chunk_id AS was_chunk, n.chunk_id
+             n.chunk_id
       FROM old_rows o JOIN new_rows n USING (id)
       WHERE o.entity_id IS DISTINCT FROM n.entity_id
          OR o.chunk_id IS DISTINCT FROM n.chunk_id
-    ), lost AS (
-      INSERT INTO cmap.rollup_change (kind, target, function_id, weight)
-      SELECT 'entity_lost', m.was, cf.function_id, max(cf.weight)
-      FROM moved m JOIN cmap.chunk_function cf ON cf.chunk_id = m.was_chunk
-      WHERE m.was IS NOT NULL
-      GROUP BY m.was, cf.function_id
     )
     INSERT INTO cmap.rollup_change (kind, target, chunk_id)
+    SELECT DISTINCT 'entity', was, NULL::uuid FROM moved WHERE was IS NOT NULL
+    UNION ALL
     SELECT DISTINCT 'entity_added', is_now, chunk_id FROM moved WHERE is_now IS NOT NULL;
   END IF;
   RETURN NULL;
 END
 $$;
 
--- Removals are noted row by row and before the row goes: when a whole chunk is
--- removed, whichever of its mentions and departments goes first still sees the
--- other.
+-- On a move or removal, mark the former name even if no department is
+-- visible yet. Another writer can add one and have it counted before we commit.
 CREATE OR REPLACE FUNCTION cmap.rollup_mark_mention_removed() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  INSERT INTO cmap.rollup_change (kind, target, function_id, weight)
-  SELECT 'entity_lost', OLD.entity_id, function_id, weight
-  FROM cmap.chunk_function WHERE chunk_id = OLD.chunk_id;
+  INSERT INTO cmap.rollup_change (kind, target) VALUES ('entity', OLD.entity_id);
   RETURN OLD;
 END
 $$;

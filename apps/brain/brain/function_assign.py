@@ -1138,21 +1138,25 @@ def _recount_names(conn: Any, names: list[str]) -> None:
     """Every auto row of these names again, from all their mentions."""
     for start in range(0, len(names), ENTITY_FUNCTION_BATCH_SIZE):
         ids = names[start : start + ENTITY_FUNCTION_BATCH_SIZE]
+        # Losing a weak mention must not rewrite still-supported assignments.
         conn.execute(
-            "DELETE FROM cmap.entity_function "
-            "WHERE origin = 'auto' AND entity_id = ANY(%s::uuid[])",
-            (ids,),
-        )
-        conn.execute(
-            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
-            "SELECT m.entity_id, cf.function_id, max(cf.weight), 'auto' "
-            "FROM cmap.mention m "
-            "JOIN cmap.chunk_function cf ON cf.chunk_id = m.chunk_id "
-            "JOIN cmap.entity e ON e.id = m.entity_id "
-            "WHERE m.entity_id = ANY(%s::uuid[]) "
-            "GROUP BY m.entity_id, cf.function_id "
-            "ON CONFLICT (entity_id, function_id) DO NOTHING",
-            (ids,),
+            "WITH desired AS MATERIALIZED ("
+            "  SELECT m.entity_id, cf.function_id, max(cf.weight) AS weight "
+            "  FROM cmap.mention m "
+            "  JOIN cmap.chunk_function cf ON cf.chunk_id = m.chunk_id "
+            "  JOIN cmap.entity e ON e.id = m.entity_id "
+            "  WHERE m.entity_id = ANY(%s::uuid[]) "
+            "  GROUP BY m.entity_id, cf.function_id"
+            "), removed AS ("
+            "  DELETE FROM cmap.entity_function ef "
+            "  WHERE ef.origin = 'auto' AND ef.entity_id = ANY(%s::uuid[]) "
+            "  AND NOT EXISTS (SELECT 1 FROM desired d "
+            "    WHERE d.entity_id = ef.entity_id AND d.function_id = ef.function_id)"
+            ") INSERT INTO cmap.entity_function AS held (entity_id, function_id, weight, origin) "
+            "SELECT entity_id, function_id, weight, 'auto' FROM desired "
+            "ON CONFLICT (entity_id, function_id) DO UPDATE SET weight = excluded.weight "
+            "WHERE held.origin = 'auto' AND held.weight IS DISTINCT FROM excluded.weight",
+            (ids, ids),
         )
 
 
