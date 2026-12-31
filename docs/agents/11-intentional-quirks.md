@@ -611,7 +611,7 @@ Code: `apps/brain/brain/resolve/repair_write.py`, `count_repairs`
   person and can be joined.
 - **Actually:** the first-name entry often holds several people. Names are linked over the whole company, while a first
   name means one person only inside a conversation or with one customer. The shared address proves one mention, not the
-  thousands beside it. On December 31, 2026, four of the eleven first-name entries sampled before a join failed, with 70 to 83% one person.
+  thousands beside it. On December 31, 2026, four of the ten first-name entries sampled before a join failed, with 70 to 83% one person.
 - **Rule:** before a `join` of a bare first name, draw random mentions of that name, at most one per document, over
   different customers: 60 for a very large entry, otherwise 20 to 30 or more. Join only when at least 95% are that person. Several texts of
   one mail thread are one proof. If it fails, leave the entry and use `move`, which goes by the document.
