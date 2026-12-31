@@ -71,7 +71,7 @@ from brain.contradictions import (
     gap_target,
     question_shown_sql,
 )
-from brain.db import get_pool, index_only_pass
+from brain.db import get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.graph.project import (
     EDGE_LOAD_TIMEOUT,
@@ -1314,8 +1314,7 @@ def _fold_leftovers(  # noqa: C901 - over the limit before the check existed
 def _entity_sources(conn: psycopg.Connection) -> dict[str, set[str]]:
     """Entity id -> ids of map-eligible sources that mention it."""
     out: dict[str, set[str]] = {}
-    # #1920: two small indexes hold every column of the two large tables read here.
-    with bulk_read(conn), index_only_pass(conn):
+    with bulk_read(conn):
         with conn.cursor(name="entity_sources") as cursor:
             cursor.itersize = 10_000
             cursor.execute(

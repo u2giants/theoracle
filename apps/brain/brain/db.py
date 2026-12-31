@@ -339,29 +339,6 @@ def bulk_read(conn: psycopg.Connection) -> Iterator[None]:
         conn.execute("SELECT set_config(%s, %s, true)", setting)
 
 
-@contextmanager
-def index_only_pass(conn: psycopg.Connection) -> Iterator[None]:
-    """Inside ``bulk_read``, for one statement: read a small index, not its table.
-
-    ``bulk_read`` forbids every index read, because a plain index scan by a
-    random key fetches the table a row at a time, which takes hours (#1921).
-    An index that already holds every column asked for is read without the
-    table, except for pages changed since the last vacuum, and the rows are the
-    same either way. Merge joins stay off here: with index reads allowed the
-    planner would walk a second index in key order and fetch its table row by
-    row. Use it only for a statement whose plan you have seen.
-    """
-    names = ("enable_indexscan", "enable_indexonlyscan", "enable_mergejoin")
-    previous = conn.execute(
-        "SELECT " + ", ".join(["current_setting(%s)"] * len(names)), names
-    ).fetchone()
-    for name, value in zip(names, ("on", "on", "off"), strict=True):
-        conn.execute("SELECT set_config(%s, %s, true)", (name, value))
-    yield
-    for name, value in zip(names, previous, strict=True):
-        conn.execute("SELECT set_config(%s, %s, true)", (name, value))
-
-
 def run_sql(
     path: str | Path,
     settings: Settings | None = None,

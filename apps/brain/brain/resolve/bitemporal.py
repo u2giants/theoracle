@@ -46,11 +46,9 @@ def _out_of_step(conn: Any) -> tuple[list[str], list[str]]:
     #1921: comparing every relation by index probe passes the 2-minute limit.
     Find the differing rows in one pass, then update them by key.
     """
-    from brain.db import index_only_pass
     from brain.graph.project import bulk_read  # project imports this module
 
-    # #1920: of the passages only the source is asked, which a small index holds.
-    with bulk_read(conn), index_only_pass(conn):
+    with bulk_read(conn):
         rows = conn.execute(
             f"SELECT r.id::text, {_RETRACTION_DIFFERS}, {_UNDATED} FROM cmap.relation r "
             "JOIN cmap.chunk c ON c.id = r.chunk_id "
