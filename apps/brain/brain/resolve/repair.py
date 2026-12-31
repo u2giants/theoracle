@@ -45,6 +45,12 @@ SAME_NAME_TYPES = (
 SOURCES_PER_READ = 200
 MAX_SECONDS = 15 * 60
 SAMPLE = 200
+# The documents that hold a linked person written in one of these ways.
+NAMED_IN = (
+    "SELECT c.source_id FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+    "WHERE m.entity_type = 'Person' AND m.normalized_name = ANY(%s) "
+    "AND m.entity_id IS NOT NULL"
+)
 
 
 BRACKETS = re.compile(r"\s*[(（][^)）]*[)）]")
@@ -273,17 +279,15 @@ def _admin_keeps_apart(conn: Any, corrections: Any, ids: list[str]) -> bool:
 
 
 def _moves_of(
-    conn: Any, name: str, owner: str, others: list[str], same: dict[str, str]
+    conn: Any, name: str, owner: str, spellings: list[str], same: dict[str, str]
 ) -> tuple[dict[str, list[tuple[str, str]]], int]:
     """One first name: (mention, document) per person they belong to, and the unclear ones."""
-    # The others are the rarer ones; the holder may have 90,000 mentions.
+    # Only a document with both the bare name and a full one can tell. Asked by spelling:
+    # one odd spelling on a busy person's entry would read all of their 245,000 mentions.
     sources = [
         str(row[0])
         for row in conn.execute(
-            "SELECT DISTINCT c.source_id FROM cmap.mention m "
-            "JOIN cmap.chunk c ON c.id = m.chunk_id "
-            "WHERE m.entity_id = ANY(%s::uuid[]) AND starts_with(m.normalized_name, %s)",
-            (others, name + " "),
+            f"{NAMED_IN} INTERSECT {NAMED_IN}", ([name], spellings)
         ).fetchall()
     ]
     conn.commit()
@@ -331,7 +335,7 @@ def first_name_moves(
     """
     corrections = load_corrections(conn)
     holder: dict[str, str] = {}
-    full: dict[str, set[str]] = defaultdict(set)
+    full: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for name, entity_id in conn.execute(
         "SELECT normalized_name, entity_id::text FROM cmap.entity_alias "
         "WHERE entity_type = 'Person'"
@@ -339,7 +343,7 @@ def first_name_moves(
         if _one_word(name):
             holder[name] = entity_id
         elif name.split() and not SEVERAL.search(name):
-            full[name.split()[0]].add(entity_id)
+            full[name.split()[0]].append((name, entity_id))
     conn.commit()
     stats: dict[str, Any] = {
         "names_checked": 0,
@@ -352,7 +356,7 @@ def first_name_moves(
     found: list[dict[str, Any]] = []
     for name, held_by in sorted(holder.items()):
         owner = same.get(held_by, held_by)
-        others = sorted(e for e in full.get(name, ()) if same.get(e, e) != owner)
+        others = sorted(n for n, e in full.get(name, ()) if same.get(e, e) != owner)
         if name <= after or not others or (only and name != only):
             continue
         if time.monotonic() > deadline:
