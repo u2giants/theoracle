@@ -236,3 +236,37 @@ def test_an_impact_answer_leaves_out_what_the_reader_may_not_read(db: Any) -> No
     assert _flow_rows(db, [person], READER)[0][0:4] == (
         "Inner process", 1, "Inner check", "inner words"
     )
+
+
+def test_names_and_steps_are_right_at_once_when_a_page_closes(db: Any) -> None:
+    """No job in between: its spelling, a process named after it, a role it gave."""
+    name, limited, other = _seed(db)
+    flow = db.execute(
+        "INSERT INTO cmap.process_flow (process_entity_id, title, sources) "
+        "VALUES (%s, %s, ARRAY[%s, %s]::uuid[]) RETURNING id",
+        (name, LIMITED, limited, other),
+    ).fetchone()[0]
+    person, role, page = _person_with_role(db)
+    lift_person_roles(db)
+    step = entity(db, "Order paper", "Step")
+    said = mention(db, other, step, "Order paper", "Step", "Order paper")
+    db.execute(
+        "INSERT INTO cmap.flow_step (flow_id, ordinal, step_entity_id, performer_entity_id, "
+        "performer_role_entity_id, evidence_relation_ids) VALUES (%s, 1, %s, %s, %s, %s::uuid[])",
+        (flow, step, person, role, [said]),
+    )
+    db.commit()
+    for closed in (limited, page):
+        _set_visibility(db, closed, "restricted", [READER], None, False)
+    assert visible_names(db, [name]) == {name: OPEN}
+    assert db.execute("SELECT title FROM cmap.process_flow").fetchall() == [(OPEN,)]
+    assert db.execute(
+        "SELECT performer_entity_id::text, performer_role_entity_id FROM cmap.flow_step"
+    ).fetchall() == [(person, None)]
+
+
+def test_a_name_left_by_a_deleted_document_is_not_shown(db: Any) -> None:
+    name, limited, other = _seed(db)
+    db.execute("DELETE FROM cmap.source WHERE id = ANY(%s::uuid[])", ([limited, other],))
+    db.commit()
+    assert visible_names(db, [name]) == {} and _spellings(db, name) == set()

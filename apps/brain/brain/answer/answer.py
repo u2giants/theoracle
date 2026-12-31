@@ -3333,7 +3333,8 @@ def _graph_context(
         shown = shown_descriptions(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
         # The graph keeps a name until it is rebuilt after its page closed (#2263).
         named = visible_names(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
-    nodes = [node for node in nodes if node["id"] in named]
+    # ... and an old spelling, so the name comes from the database.
+    nodes = [{**node, "name": named[node["id"]]} for node in nodes if node["id"] in named]
     for node in nodes:
         if node["id"] not in shown:
             node["description"] = ""
