@@ -123,7 +123,7 @@ from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
 from brain.own_words import Texts, codes, copies, folded, withheld_texts
 from brain.questions import answering
-from brain.read.writer import MAX_BEFORE, certain_locator
+from brain.read.writer import MAX_BEFORE, certain_locator, messages_of
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
@@ -2187,7 +2187,10 @@ def _shown_finding(finding: str, shown: list[str]) -> str:
 
 
 def _name_only_sure_writers(
-    conn: Any, citations: list[dict[str, Any]], chunks: dict[str, dict[str, Any]]
+    conn: Any,
+    citations: list[dict[str, Any]],
+    chunks: dict[str, dict[str, Any]],
+    employee_id: str | None,
 ) -> None:
     """Leave out of each citation a speaker or time that may not be the quote's (#2764)."""
     named = [
@@ -2206,10 +2209,15 @@ def _name_only_sure_writers(
         (MAX_BEFORE + 1, [cite["chunk_id"] for cite in named]),
     ).fetchall()
     before = {str(row[0]): row[1] for row in rows}
+    messages = messages_of(conn, [cite["source_id"] for cite in named], employee_id)
     for cite in named:
         key = cite["chunk_id"]
         cite["locator"] = certain_locator(
-            cite["locator"], chunks[key]["text"], cite["quote"], before.get(key, ())
+            cite["locator"],
+            chunks[key]["text"],
+            cite["quote"],
+            before.get(key, ()),
+            messages.get(cite["source_id"]),
         )
 
 
@@ -2344,7 +2352,9 @@ def _finalize_citations(
         for cite in kept
     ):
         with get_pool().connection() as conn:
-            _name_only_sure_writers(conn, kept, by_id)
+            _name_only_sure_writers(
+                conn, kept, by_id, employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+            )
     marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
     answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
     if bind_findings:
