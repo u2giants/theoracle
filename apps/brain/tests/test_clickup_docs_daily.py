@@ -226,12 +226,23 @@ def test_a_retry_reads_only_the_unread_docs(site: _Site, db: Any) -> None:
         site.run()
     assert asked == ["D1", "D2"]
 
+    def cursor(path: str) -> str:
+        db.rollback()
+        return db.execute(
+            f"SELECT cursor#>>'{path}' FROM cmap.connector_state WHERE origin = 'clickup'"
+        ).fetchone()[0]
+
+    # The success counts from the last whole reading, so the next is not put off.
+    whole = cursor("{clickup_docs_rest,at}")
     site.routes[f"{BASE}/D1/pages"] = answer("D1", good)
-    for expected in (["D1"], ["D1", "D2"]):  # the rest, then a normal day
-        asked.clear()
-        site.run()
-        assert asked == expected
-        assert _late(db) == []
+    asked.clear()
+    site.run()
+    assert asked == ["D1"]
+    assert cursor("{clickup_content_docs_at}") == whole
+    assert _late(db) == []
+    asked.clear()
+    site.run()
+    assert asked == ["D1", "D2"]
 
 
 def test_an_unread_doc_deleted_meanwhile_is_not_tried_again(site: _Site, db: Any) -> None:

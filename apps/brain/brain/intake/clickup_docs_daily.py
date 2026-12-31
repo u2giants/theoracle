@@ -146,7 +146,8 @@ def run(
             f"UPDATE cmap.connector_state SET cursor = (cursor - '{REST_KEY}') || "
             "jsonb_build_object(%s::text, %s::text), updated_at = now() "
             "WHERE origin = 'clickup'",
-            (SUCCESS_KEY, datetime.now(UTC).isoformat()),
+            # Not now: the next whole reading is due a day after the last whole one.
+            (SUCCESS_KEY, tried_at),
         )
         conn.commit()
     return {"mode": MODE, **report}
