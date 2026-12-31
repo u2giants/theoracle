@@ -152,8 +152,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          curl -sS --fail --max-time 120 -H "x-brain-token: $BRAIN_SHARED_TOKEN" \
-            https://oracle-brain.designflow.app/decisions/rule-proposals > found.json
+          status=$(curl -sS --max-time 120 -H "x-brain-token: $BRAIN_SHARED_TOKEN" -o found.json \
+            -w '%{http_code}' https://oracle-brain.designflow.app/decisions/rule-proposals)
+          if [ "$status" = 404 ]; then
+            echo "The brain now live does not have standing rules yet."
+            exit 0
+          fi
+          [ "$status" = 200 ] || { echo "::error::The brain answered $status."; exit 1; }
           label=standing-rule-proposal
           number=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
           if [ "$(jq '.proposals | length' found.json)" -eq 0 ]; then
