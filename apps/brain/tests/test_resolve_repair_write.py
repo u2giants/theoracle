@@ -651,6 +651,26 @@ def test_a_split_gives_each_sku_its_entry_and_can_be_put_back(
     assert _state(db) == before
 
 
+@pytest.mark.parametrize(
+    ("parts", "error"),
+    [
+        ([["B", ["missing"]]], "no matching mention"),
+        ([["B", ["mfw62nbck01", "missing"]]], "no matching mention"),
+        ([["B", ["mfw62nbck01"]], ["C", ["missing"]]], "no matching mention"),
+        ([["B", ["mfw62nbck01"]], ["B", ["mfw62nbck01 art"]]], "same name"),
+    ],
+)
+def test_invalid_split_changes_nothing(db: Any, parts: list[Any], error: str) -> None:
+    both = _two_products(db)
+    before = _state(db)
+    job_id = _job(db, step="split", splits=[[both, "A", parts]])
+    with pytest.raises(ValueError, match=error):
+        _run(db, job_id)
+    db.rollback()
+    assert _state(db) == before
+    assert not db.execute("SELECT 1 FROM cmap.entity_repair WHERE job_id = %s", (job_id,)).fetchone()
+
+
 @pytest.mark.parametrize("parts", [[["B", []]], [["B", ["x"]], ["C", ["x"]]]])
 def test_an_unclear_split_is_refused(db: Any, parts: list[Any]) -> None:
     both = _two_products(db)

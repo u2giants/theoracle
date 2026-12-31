@@ -242,6 +242,21 @@ def move_first_name(
     return done
 
 
+def _split_id(job_id: str, entry: str, name: str) -> str:
+    return str(uuid.uuid5(uuid.UUID(job_id), f"{entry} {name}"))
+
+
+def _check_spellings(conn: Any, entry: str, new: str, spellings: list[str]) -> None:
+    # A stopped job may already have moved some or all mentions to its own destination.
+    found = conn.execute(
+        "SELECT DISTINCT normalized_name FROM cmap.mention "
+        "WHERE entity_id IN (%s, %s) AND normalized_name = ANY(%s)",
+        (entry, new, spellings),
+    ).fetchall()
+    if len(found) != len(spellings):
+        raise ValueError("a requested spelling has no matching mention")
+
+
 def split(
     conn: Any, job_id: str, entry: str, keeps: str, parts: list[tuple[str, list[str]]]
 ) -> dict[str, int] | None:
@@ -258,7 +273,7 @@ def split(
 
     given: dict[str, int] = {}
     for name, spellings in parts:
-        new = str(uuid.uuid5(uuid.UUID(job_id), f"{entry} {name}"))
+        new = _split_id(job_id, entry, name)
         lock_entity_writes(conn)
         row = conn.execute(
             "SELECT entity_type, canonical_name FROM cmap.entity WHERE id = %s", (entry,)
@@ -266,6 +281,8 @@ def split(
         if row is None:
             conn.commit()
             return None
+        # Earlier batches released the lock, so check again before creating the entry.
+        _check_spellings(conn, entry, new, spellings)
         made = conn.execute(
             "INSERT INTO cmap.entity (id, entity_type, canonical_name, embedding) "
             "VALUES (%s, %s, %s, (SELECT embedding FROM cmap.mention WHERE entity_id = %s "
@@ -539,12 +556,19 @@ def _split_step(conn: Any, job_id: str, payload: dict[str, Any]) -> dict[str, An
     if len({entry for entry, _, _ in splits}) != len(splits):
         raise ValueError("an entry is named twice")
     for _, _, parts in splits:
+        if len({name for name, _ in parts}) != len(parts):
+            raise ValueError("two new entries have the same name")
         spellings = [spelling for _, group in parts for spelling in group]
         if not all(group for _, group in parts) or len(set(spellings)) != len(spellings):
             raise ValueError("a new entry has no spelling, or two have the same one")
     after = str(payload.get("after") or "")
     todo = [one for one in splits if str(one[0]) > after]
     limit = int(payload.get("limit") or DEFAULT_LIMIT)
+    # Check the whole page before the first batch commits. Missing entries stay in gone.
+    for entry, _, parts in todo[:limit]:
+        if conn.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (entry,)).fetchone():
+            for name, group in parts:
+                _check_spellings(conn, str(entry), _split_id(job_id, str(entry), name), group)
     moved: dict[str, dict[str, int]] = {}
     gone: list[str] = []
     for entry, keeps, parts in todo[:limit]:
