@@ -12,6 +12,7 @@ import pytest
 
 from brain import ai_cost, llm, llm_batch
 from brain.config import Settings
+from brain.extract import decisions
 
 LUNA = [
     {"tag": "openai/flex", "pricing": {"prompt": "0.00000005", "completion": "0.00000025"}},
@@ -48,10 +49,10 @@ def test_concurrent_muse_calls_share_the_first_spending_read(monkeypatch: pytest
     pool = MagicMock()
     fetch = pool.connection.return_value.__enter__.return_value.execute.return_value.fetchone
 
-    def read() -> tuple[float, float]:
+    def read() -> tuple[float, float, float]:
         reading.set()
         assert release.wait(5)
-        return (36.0, 80.0)
+        return (36.0, 80.0, 0.0)
 
     fetch.side_effect = read
     monkeypatch.setattr(ai_cost, "get_pool", lambda: pool)
@@ -180,6 +181,21 @@ def test_the_shared_call_log_records_answered_calls_only() -> None:
     )
     ((key, total),) = ai_cost._totals.items()
     assert (key.stage, key.provider, total.calls) == ("embed", "openai", 1)
+
+
+def test_decisions_are_counted_under_their_own_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """They use the model setting of the facts in messages, and hid in its costs."""
+    reply = {**_reply(), "choices": [{"message": {"content": '{"decisions": []}'}}]}
+    monkeypatch.setattr(
+        llm.httpx, "post",
+        lambda url, **_kw: httpx.Response(200, json=reply, request=httpx.Request("POST", url)),
+    )
+    settings = Settings(
+        openrouter_api_key="k", brain_message_relations_model="openrouter/openai/gpt-6-luna"
+    )
+    decisions.call_model("text", settings, "relations_messages")
+    _record(_reply())
+    assert {key.stage for key in ai_cost._totals} == {"decisions", "flat"}
 
 
 def test_embedding_total_only_is_priced_as_input() -> None:

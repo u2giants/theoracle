@@ -30,6 +30,9 @@ _MARK = re.compile(
     r"^[ \t]*(?:[-+*][ \t]+)?(?:#{1,6}[ \t]+)?(\*\*)?(?:\d{1,9}[.)][ \t]+)?"
 )
 _BLANK_LINE = re.compile(r"\n[ \t]*\r?\n")
+# Only a whole line of alignment cells divides labels from data.
+TABLE_DIVIDER = r"(?=[^\n]*\|)[ \t]*(?:\|[ \t]*)?:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*(?:\|[ \t]*)?"
+_TABLE_HEAD = re.compile(rf"[ \t]*\|[^\n]*\n{TABLE_DIVIDER}\r?\n(?=[ \t]*\|)")
 # A heading, a table row or a quote: a line that is no wrap of the one above.
 _NEW_BLOCK = re.compile(r"[ \t]*[#|>]")
 _SMALL_START = re.compile(
@@ -194,6 +197,33 @@ def _under(text: str, number: str, draft: re.Match[str]) -> str:
     return draft[1] + lead + number + draft[0][draft.end(2) :] + bare[len(lead) :]
 
 
+def _mend_bold(
+    slices: list[tuple[str, str]], shown: dict[int, str], handed: dict[int, str]
+) -> None:
+    """Bold that lost one end with its sentence gets it back on what is left."""
+    worded = dict(shown)
+
+    def marked(index: int) -> bool:
+        """Whether the sentence still has its draft's end of the bold."""
+        stars = worded.get(index, "").count("**")
+        return stars > 0 and stars % 2 == slices[index][0].count("**") % 2
+
+    for first, last in _split_bold(slices):
+        left = [
+            i
+            for i in range(first, last + 1)
+            if i in shown and not _STRAY_STOP.fullmatch(slices[i][0])
+        ]
+        opens, closes = marked(first), marked(last)
+        if not left or opens == closes:
+            continue
+        if opens:
+            shown[left[-1]] = shown[left[-1]].rstrip() + "**"
+        elif "**" not in handed.get(left[0], ""):
+            lead = _BEFORE_BOLD.match(shown[left[0]])[0]  # type: ignore[index]
+            shown[left[0]] = lead + "**" + shown[left[0]][len(lead) :]
+
+
 def assemble(
     slices: list[tuple[str, str]],
     shown: dict[int, str],
@@ -230,30 +260,10 @@ def assemble(
         if shown[taker].count("**") % 2 == 0:
             opening = _DRESSING.sub("", opening)
         handed[taker] = opening
-    # Bold that lost one end with its sentence gets it back on what is left.
-    worded = dict(shown)
-
-    def marked(index: int) -> bool:
-        """Whether the sentence still has its draft's end of the bold."""
-        stars = worded.get(index, "").count("**")
-        return stars > 0 and stars % 2 == slices[index][0].count("**") % 2
-
-    for first, last in _split_bold(slices):
-        left = [
-            i
-            for i in range(first, last + 1)
-            if i in shown and not _STRAY_STOP.fullmatch(slices[i][0])
-        ]
-        opens, closes = marked(first), marked(last)
-        if not left or opens == closes:
-            continue
-        if opens:
-            shown[left[-1]] = shown[left[-1]].rstrip() + "**"
-        elif "**" not in handed.get(left[0], ""):
-            lead = _BEFORE_BOLD.match(shown[left[0]])[0]  # type: ignore[index]
-            shown[left[0]] = lead + "**" + shown[left[0]][len(lead) :]
+    _mend_bold(slices, shown, handed)
     pieces: list[str] = []
     cut = False  # the sentence before this one was left out
+    pending_head = ""
     before = ""  # the separator before this sentence
     for index, (sentence, separator) in enumerate(slices):
         if _STRAY_STOP.fullmatch(sentence):
@@ -267,10 +277,23 @@ def assemble(
             cut, before = False, separator
             continue
         found = _ITEM.match(sentence)
-        if found or _BLANK_LINE.search(before):
+        if _BLANK_LINE.search(before):
+            pending_head = ""
+            cut = False
+        if found:
             cut = False
         text = shown.get(index)
+        if pending_head and sentence.strip() != "|":
+            if not sentence.lstrip().startswith("|") or _TABLE_HEAD.match(sentence):
+                pending_head = ""
+            elif text is not None:
+                text = pending_head + text
+                pending_head = ""
         if text is None:
+            # The first row was checked with its labels. Keep only the labels
+            # for the next surviving row, never an empty table.
+            if head := _TABLE_HEAD.match(sentence):
+                pending_head = head[0]
             if pieces and not cut and "\n" not in before:
                 pieces[-1] = _LAST_SEMICOLON.sub(".", pieces[-1])
             if pieces and "\n" in separator:

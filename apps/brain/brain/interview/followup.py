@@ -21,6 +21,7 @@ from brain.config import get_settings
 from brain.llm import has_provider_key, message_content
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
+from brain.visibility import alias_visible_sql, source_visible_sql, visible_names
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +186,9 @@ def invented_names(question: str, allowed_text: str) -> set[str]:
 def map_context(conn: Any, employee_text: str) -> list[str]:
     """Plain lines about Map entities whose names appear in the employee's words."""
     lowered = f" {' '.join(employee_text.casefold().split())} "
+    # A question can go to anybody: only what everyone may read (#2263).
+    vis_sql, _ = source_visible_sql("s")
+    alias_sql, _ = alias_visible_sql("a")
     rows = conn.execute(
         "SELECT e.id::text, e.entity_type, e.canonical_name FROM cmap.entity e "
         "WHERE length(e.canonical_name) >= 3 AND position(lower(e.canonical_name) in %s) > 0 "
@@ -192,9 +196,11 @@ def map_context(conn: Any, employee_text: str) -> list[str]:
         "SELECT e.id::text, e.entity_type, e.canonical_name FROM cmap.entity_alias a "
         "JOIN cmap.entity e ON e.id = a.entity_id "
         "WHERE length(a.normalized_name) >= 3 AND position(a.normalized_name in %s) > 0 "
-        "LIMIT %s",
-        (lowered, lowered, MAX_CONTEXT_ENTITIES),
+        f"AND {alias_sql}",
+        (lowered, lowered),
     ).fetchall()
+    shown = visible_names(conn, [row[0] for row in rows])
+    rows = [row for row in rows if row[0] in shown][:MAX_CONTEXT_ENTITIES]
     if not rows:
         return []
     ids = [str(row[0]) for row in rows]
@@ -206,7 +212,9 @@ def map_context(conn: Any, employee_text: str) -> list[str]:
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
         "JOIN cmap.entity fe ON fe.id = fm.entity_id "
         "JOIN cmap.entity te ON te.id = tm.entity_id "
-        "WHERE fe.id = ANY(%s::uuid[]) OR te.id = ANY(%s::uuid[]) "
+        "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE (fe.id = ANY(%s::uuid[]) OR te.id = ANY(%s::uuid[])) "
+        f"AND r.retracted_at IS NULL AND {vis_sql} "
         "LIMIT %s",
         (ids, ids, MAX_CONTEXT_RELATIONS),
     ).fetchall()

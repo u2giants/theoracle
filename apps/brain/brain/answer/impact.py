@@ -9,9 +9,10 @@ from typing import Any
 
 from brain.config import Settings
 from brain.db import get_pool
+from brain.flow_understanding import closed_steps, flow_named_by_open
 from brain.graph.query import impact_edges
 from brain.text_util import fold_key
-from brain.visibility import source_visible_sql
+from brain.visibility import alias_visible_sql, source_visible_sql, visible_names
 
 # Match a hypothetical consequence question or an explicit disruption.
 SCENARIO = re.compile(
@@ -52,6 +53,16 @@ def scenario_subject(question: str) -> str | None:
     return generic if DISRUPTION.search(generic) else None
 
 
+def _spellings(conn: Any, entity_id: str, employee_id: str | None) -> set[str]:
+    """The other spellings of a name that this employee may see."""
+    alias_sql, params = alias_visible_sql("a", employee_id)
+    rows = conn.execute(
+        f"SELECT a.normalized_name FROM cmap.entity_alias a WHERE a.entity_id = %s AND {alias_sql}",
+        [entity_id, *params],
+    ).fetchall()
+    return {str(row[0]) for row in rows}
+
+
 def _named_subject(
     conn: Any, subject: str, employee_id: str | None = None
 ) -> tuple[str, str] | None:
@@ -73,6 +84,8 @@ def _named_subject(
             if len(term) < 3 or not re.search(
                 r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", folded
             ):
+                continue
+            if term != fold_key(name) and term not in _spellings(conn, entity_id, employee_id):
                 continue
             candidates[entity_id] = (
                 name,
@@ -114,19 +127,20 @@ def _live_quotes(
     return citations
 
 
-def _flow_rows(conn: Any, ids: list[str]) -> list[tuple[Any, ...]]:
-    return conn.execute(
+def _flow_rows(
+    conn: Any, ids: list[str], employee_id: str | None = None
+) -> list[tuple[Any, ...]]:
+    """Steps touching ``ids``, with only the words and names this employee may read (#2263)."""
+    rows = conn.execute(
         """
-        SELECT f.title, s.ordinal, names.canonical_name, s.input, s.output,
-               s.branch_of, s.evidence_relation_ids, performer.canonical_name,
+        SELECT f.title, s.ordinal, s.step_entity_id::text, s.input, s.output,
+               s.branch_of, s.evidence_relation_ids::text[], s.performer_entity_id::text,
                s.step_entity_id::text,
                s.step_entity_id = ANY(%(ids)s::uuid[])
                  OR s.performer_entity_id = ANY(%(ids)s::uuid[])
                  OR s.system_entity_id = ANY(%(ids)s::uuid[]) AS direct,
                f.id
         FROM cmap.process_flow f JOIN cmap.flow_step s ON s.flow_id = f.id
-        LEFT JOIN cmap.entity names ON names.id = s.step_entity_id
-        LEFT JOIN cmap.entity performer ON performer.id = s.performer_entity_id
         WHERE EXISTS (
             SELECT 1 FROM cmap.flow_step seed WHERE seed.flow_id = f.id
             AND (seed.step_entity_id = ANY(%(ids)s::uuid[])
@@ -138,6 +152,17 @@ def _flow_rows(conn: Any, ids: list[str]) -> list[tuple[Any, ...]]:
         """,
         {"ids": ids},
     ).fetchall()
+    closed = closed_steps(conn, {(r[10], r[1]): r[6] for r in rows}, employee_id)
+    rows = [r for r in rows if (r[10], r[1]) not in closed]
+    names = visible_names(conn, {i for r in rows for i in (r[2], r[7])}, employee_id)
+    named = {f for f in {r[10] for r in rows} if flow_named_by_open(conn, f, employee_id)}
+    return [
+        (
+            r[0] if r[10] in named else "A process", r[1], names.get(r[2] or ""),
+            *r[3:7], names.get(r[7] or ""), *r[8:],
+        )
+        for r in rows
+    ]
 
 
 def _flow_evidence(conn: Any, ids: list[Any]) -> list[tuple[str, str]]:
@@ -182,11 +207,12 @@ def trace_impact(
             next_frontier = []
             # E2 can know a performer or system even where extraction did not
             # project a PERFORMS/USES edge. Its grounded step can seed a handoff.
-            for row in _flow_rows(conn, frontier):
+            for row in _flow_rows(conn, frontier, employee_id):
                 _, _, step, _, _, _, evidence_ids, _, step_id, direct, _ = row
                 if (
                     direct
                     and step_id
+                    and step
                     and step_id not in names
                     and _live_quotes(conn, _flow_evidence(conn, evidence_ids), employee_id=employee_id)
                 ):
@@ -223,7 +249,7 @@ def trace_impact(
             if not frontier:
                 break
 
-        flow_rows = _flow_rows(conn, list(names))
+        flow_rows = _flow_rows(conn, list(names), employee_id)
         affected_steps: dict[Any, dict[int, dict[str, Any]]] = defaultdict(dict)
         # Direct hits need current evidence even when flow order is available.
         for (

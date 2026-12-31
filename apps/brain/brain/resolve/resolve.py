@@ -85,6 +85,7 @@ from brain.resolve.index import (
     fetch_mention_vectors,
     get_entity_vector_cache,
 )
+from brain.resolve.match_decision import MatchQuestion, decide, is_match_decision_model
 from brain.resolve.waiting import (
     MENTION_DUE,
     MENTION_WAITS,
@@ -96,7 +97,7 @@ from brain.resolve.waiting import (
     unclear_numbers,
     waiting_count,
 )
-from brain.seats import stage_model
+from brain.seats import stage_fallback_model, stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import simplified_fold
 from brain.translate import upsert_translation
@@ -134,7 +135,7 @@ MAX_TOKENS = 4000
 # Community reports (L0/L1/L2) are the longest frontier outputs; the company
 # report with its Top-10 section ran past 4,000 tokens on most stage-6
 # candidates (#347), so the reports seat gets its own budget.
-STAGE_MAX_TOKENS: dict[str, int] = {"reports": 12000}
+STAGE_MAX_TOKENS: dict[str, int] = {"reports": 12000, "resolve_match": 16000}
 ASK_ATTEMPTS = 3
 
 _INITIALS = re.compile(r"^(?:[A-Za-z]\.\s*){1,3}$|^[A-Z]{1,3}$")
@@ -207,8 +208,18 @@ def _post_chat(
     """POST one frontier chat-completions request in JSON mode."""
     if settings.brain_frontier_model is None:
         raise ResolveError("no model is set for this stage on POP Admin AI Settings")
+    stage = _FRONTIER_STAGE.get()
+    options: dict[str, Any] = {}
+    if stage == "resolve_match" and "deepseek" in settings.brain_frontier_model.lower():
+        # Hosts that run a 4-bit copy matched worse than Ember in the test; the
+        # 8-bit ones matched better (evals/bakeoffs/2026-12-30-ember-deepseek-1214.md).
+        # Only hosts that keep none of our text (Q208): none free means Ember answers.
+        options = {
+            "reasoning": {"effort": "low"},
+            "extra": {"provider": {"quantizations": ["fp8"], "zdr": True}},
+        }
     return stage_chat(
-        _FRONTIER_STAGE.get(),
+        stage,
         messages,
         settings,
         model=settings.brain_frontier_model,
@@ -217,6 +228,7 @@ def _post_chat(
         timeout=120.0,
         error_cls=ResolveError,
         label="frontier resolve",
+        **options,
     )
 
 
@@ -313,12 +325,38 @@ class _Frontier:
         with self._lock:
             return max(cap - self.usage.get("frontier_calls", 0), 0)
 
-    def ask(self, prompt: str) -> dict[str, Any]:
+    def judge(self, question: MatchQuestion) -> dict[str, Any]:
+        """One "same name?" answer, from the model chosen for matching names."""
+        model = stage_model(self.settings, "resolve_match")
+        if not model or not is_match_decision_model(model):
+            return self.ask(build_judge_prompt(question), stage="resolve_match")
+        backup = stage_fallback_model(self.settings, "resolve_match", primary_model=model)
+        self._take_call()
+        try:
+            verdict, tokens = decide(
+                question, model, self.settings, error_cls=ResolveError, backup=backup
+            )
+        except (ResolveError, httpx.HTTPError) as exc:
+            self._count("frontier_calls", -1)  # it decided nothing; the backup is counted
+            if backup is None or is_match_decision_model(backup):
+                raise
+            logger.warning("matching: %s failed, asking %s: %s", model, backup, str(exc)[:200])
+            return self.ask(build_judge_prompt(question), stage="resolve_match", model=backup)
+        self._count("frontier_tokens", tokens)
+        return verdict
+
+    def _count(self, name: str, amount: int) -> None:
+        with self._lock:
+            self.usage[name] = self.usage.get(name, 0) + amount
+
+    def ask(
+        self, prompt: str, *, stage: str | None = None, model: str | None = None
+    ) -> dict[str, Any]:
         """One JSON answer, retrying transient provider failures."""
         last_error: Exception | None = None
         for attempt in range(ASK_ATTEMPTS):
             try:
-                return self._ask_once(prompt)
+                return self._ask_once(prompt, stage or self.stage, model)
             except FrontierCapReached:
                 raise
             except (ResolveError, httpx.HTTPError) as exc:
@@ -335,7 +373,8 @@ class _Frontier:
                     time.sleep(0.5 * (2**attempt) * (0.5 + random.random() / 2))
         raise last_error if last_error is not None else ResolveError("no attempt")
 
-    def _ask_once(self, prompt: str) -> dict[str, Any]:
+    def _take_call(self) -> None:
+        """Count one call, or raise once the per-job cap is reached."""
         cap = self.settings.brain_max_frontier_calls_per_job
         if cap is None:
             cap = DEFAULT_MAX_FRONTIER_CALLS
@@ -347,11 +386,18 @@ class _Frontier:
                     "rerun the resolve job to continue (resolved mentions are skipped)"
                 )
             self.usage["frontier_calls"] = used + 1
-        token = _FRONTIER_STAGE.set(self.stage)
-        try:
-            body = _post_chat(
-                [{"role": "user", "content": prompt}], self.settings, self.max_tokens
+
+    def _ask_once(self, prompt: str, stage: str, model: str | None = None) -> dict[str, Any]:
+        self._take_call()
+        settings, max_tokens = self.settings, self.max_tokens
+        if stage != self.stage:
+            settings = settings.model_copy(
+                update={"brain_frontier_model": model or stage_model(settings, stage)}
             )
+            max_tokens = STAGE_MAX_TOKENS.get(stage, MAX_TOKENS)
+        token = _FRONTIER_STAGE.set(stage)
+        try:
+            body = _post_chat([{"role": "user", "content": prompt}], settings, max_tokens)
         finally:
             _FRONTIER_STAGE.reset(token)
         tokens = (body.get("usage") or {}).get("total_tokens")
@@ -1098,24 +1144,21 @@ def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) 
 # ------------------------------------------------------------------------ judge
 
 
-def build_judge_prompt(
+def match_question(
     conn: psycopg.Connection | None,
     mention: Mention,
     candidates: list[Candidate],
     *,
     sample_quotes: dict[str, list[str]] | None = None,
-) -> str:
-    mention_json = json.dumps(
-        {
+) -> MatchQuestion:
+    return MatchQuestion(
+        mention={
             "name": mention.surface_name,
             "type": mention.entity_type,
             "quote": mention.quote,
             "source_title": mention.source_title,
         },
-        ensure_ascii=False,
-    )
-    candidates_json = json.dumps(
-        [
+        candidates=[
             {
                 "id": item.id,
                 "canonical_name": item.canonical_name,
@@ -1128,13 +1171,28 @@ def build_judge_prompt(
             }
             for item in candidates
         ],
-        ensure_ascii=False,
     )
+
+
+def build_judge_prompt(question: MatchQuestion) -> str:
+    """The question as the chat models read it."""
     return (
         _cached_prompt(JUDGE_PROMPT_PATH)
-        .replace("{{mention_json}}", mention_json)
-        .replace("{{candidates_json}}", candidates_json)
+        .replace("{{mention_json}}", json.dumps(question.mention, ensure_ascii=False))
+        .replace("{{candidates_json}}", json.dumps(question.candidates, ensure_ascii=False))
     )
+
+
+def _chosen(verdict: dict[str, Any], fresh: list[Candidate]) -> tuple[str | None, str]:
+    """The candidate a verdict joins the name to, or None, and its reason."""
+    try:
+        confidence = float(verdict.get("confidence") or 0)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    same_as = verdict.get("same_as")
+    sure = confidence >= verdict.get("cutoff", JUDGE_MIN_CONFIDENCE)
+    chosen = next((item.id for item in fresh if sure and item.id == same_as), None)
+    return chosen, str(verdict.get("reason") or "")
 
 
 def _judge(
@@ -1159,18 +1217,9 @@ def _judge(
     fresh = [item for item in candidates if item.id not in past][:JUDGE_MAX_CANDIDATES]
     if not fresh:
         return None
-    verdict = frontier.ask(build_judge_prompt(conn, mention, fresh))
-    same_as = verdict.get("same_as")
-    reason = str(verdict.get("reason") or "")
-    try:
-        confidence = float(verdict.get("confidence") or 0)
-    except (TypeError, ValueError):
-        confidence = 0.0
-    chosen: str | None = None
+    chosen, reason = _chosen(frontier.judge(match_question(conn, mention, fresh)), fresh)
     for candidate in fresh:
-        same = candidate.id == same_as and confidence >= JUDGE_MIN_CONFIDENCE
-        if same:
-            chosen = candidate.id
+        same = candidate.id == chosen
         conn.execute(
             "INSERT INTO cmap.resolve_decision (mention_id, candidate_entity_id, decided_same, reason) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT (mention_id, candidate_entity_id) DO NOTHING",
@@ -1270,8 +1319,9 @@ def resolve_mention(
     return "new", _create_entity(conn, mention)
 
 
-# Names recounted per transaction, so a stopped run loses little work (#1920).
-REFRESH_COUNTS_BATCH = 50
+# Names recounted per transaction. Small, so a stopped run loses little work and
+# a waiting question gets in between: fifty busy names took up to 46 s (#1920).
+REFRESH_COUNTS_BATCH = 10
 # One recount at a time: two could write an older count over a newer one.
 RECOUNT_LOCK = 1920_0001
 
@@ -1661,6 +1711,12 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                     elif detect_language(desc) == "zh":
                         upsert_translation(
                             "entity", eid_s, "description", "zh-CN", desc, conn=wconn
+                        )
+                    elif canon_desc:
+                        wconn.execute(
+                            "DELETE FROM cmap.translation WHERE kind = 'entity' "
+                            "AND ref_id = %s AND field = 'description' AND lang = 'zh-CN'",
+                            (eid_s,),
                         )
                 wconn.commit()
 
@@ -2434,7 +2490,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                         quotes_by_cid[str(cid)].append(str(qtext))
 
                     to_judge: list[
-                        tuple[Mention, list[Mention], list[Candidate], str]
+                        tuple[Mention, list[Mention], list[Candidate], MatchQuestion]
                     ] = []
                     for leader, followers, band in needs_judge:
                         past = past_by_mid.get(leader.id, {})
@@ -2452,13 +2508,13 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                         if not fresh:
                             wave_new.append((leader, followers))
                             continue
-                        prompt = build_judge_prompt(
+                        question = match_question(
                             None,
                             leader,
                             fresh,
                             sample_quotes=quotes_by_cid,
                         )
-                        to_judge.append((leader, followers, fresh, prompt))
+                        to_judge.append((leader, followers, fresh, question))
 
                     if to_judge:
                         left = frontier.calls_left()
@@ -2479,14 +2535,14 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                             ]
                         ] = []
                         if len(to_judge) == 1:
-                            leader, followers, fresh, prompt = to_judge[0]
+                            leader, followers, fresh, question = to_judge[0]
                             try:
                                 verdicts.append(
                                     (
                                         leader,
                                         followers,
                                         fresh,
-                                        frontier.ask(prompt),
+                                        frontier.judge(question),
                                     )
                                 )
                             except FrontierCapReached as exc:
@@ -2501,7 +2557,7 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                                         item,
                                         pool.submit(
                                             contextvars.copy_context().run,
-                                            frontier.ask,
+                                            frontier.judge,
                                             item[3],
                                         ),
                                     )
@@ -2518,22 +2574,10 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
                                             cap_exc = exc
 
                         for leader, followers, fresh, verdict in verdicts:
-                            same_as = verdict.get("same_as")
-                            reason = str(verdict.get("reason") or "")
-                            try:
-                                confidence = float(verdict.get("confidence") or 0)
-                            except (TypeError, ValueError):
-                                confidence = 0.0
-                            chosen: str | None = None
+                            chosen, reason = _chosen(verdict, fresh)
                             for candidate in fresh:
-                                same = (
-                                    candidate.id == same_as
-                                    and confidence >= JUDGE_MIN_CONFIDENCE
-                                )
-                                if same:
-                                    chosen = candidate.id
                                 wave_decisions.append(
-                                    (leader.id, candidate.id, same, reason)
+                                    (leader.id, candidate.id, candidate.id == chosen, reason)
                                 )
                             with frontier._lock:
                                 frontier.usage["judge_calls"] = (
@@ -2736,12 +2780,15 @@ def handle_resolve(job: dict[str, Any]) -> None:
     # other part: neither known nor new names can be cut off every time (#768).
     stats = run_resolve(walk_first=int(job.get("attempts") or 1) % 2 == 1)
     job_id = job.get("id")
+    reports_now = False
     if job_id is not None:
         with get_pool().connection() as conn:
-            conn.execute(
-                "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) WHERE id = %s",
+            row = conn.execute(
+                "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
+                "WHERE id = %s RETURNING payload ? 'reports_now'",
                 (json.dumps(stats), job_id),
-            )
+            ).fetchone()
+            reports_now = bool(row and row[0])
             conn.commit()
     logger.info("resolve stats=%s", stats)
     # A run that described nothing would only spend the same calls again (#2248).
@@ -2755,17 +2802,28 @@ def handle_resolve(job: dict[str, Any]) -> None:
                 "AND state = 'queued' AND payload->>'mode' IS DISTINCT FROM 'count_repairs')"
             )
             conn.commit()
-    _enqueue_project()
+    _enqueue_project(reports_now)
     _enqueue_function_assign()
 
 
-def _enqueue_project() -> None:
-    """Queue one whole-corpus ``project`` job (step 7) unless one is waiting."""
+def _enqueue_project(reports_now: bool = False) -> None:
+    """Queue one whole-corpus ``project`` job (step 7) unless one is waiting.
+
+    ``reports_now``: an admin asked, so its reports do not wait for the night.
+    """
+    payload = json.dumps({"reports_now": True} if reports_now else {})
     with get_pool().connection() as conn:
         conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'project', '{}'::jsonb "
-            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' AND state = 'queued')"
+            "INSERT INTO cmap.job (kind, payload) SELECT 'project', %s::jsonb "
+            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' AND state = 'queued')",
+            (payload,),
         )
+        if reports_now:
+            conn.execute(
+                "UPDATE cmap.job SET payload = payload || %s::jsonb "
+                "WHERE kind = 'project' AND state = 'queued'",
+                (payload,),
+            )
         conn.commit()
 
 

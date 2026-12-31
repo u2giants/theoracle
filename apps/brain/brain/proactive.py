@@ -29,10 +29,11 @@ from psycopg.types.json import Json
 from brain.config import Settings, get_settings
 from brain.constitution import sanitize
 from brain.db import get_pool
+from brain.intake import clickup_docs_daily
 from brain.llm import message_content, parse_json_reply
 from brain.recommend.follow_up import recent_results
 from brain.stage_chat import stage_chat
-from brain.visibility import source_visible_sql
+from brain.visibility import source_visible_sql, visible_names
 
 logger = logging.getLogger(__name__)
 
@@ -297,7 +298,10 @@ def role_change_gap_trigger(
         "WHERE m.role_changed_at > now() - interval '24 hours' "
         "AND m.previous_role_entity_id IS NOT NULL"
     ).fetchall()
+    shown = visible_names(conn, {row[i] for row in rows for i in (0, 2, 4)})
     for pid, person, new_id, new_role, old_id, old_role in rows:
+        if not {pid, new_id, old_id} <= shown.keys():
+            continue
         question = (
             f"{person} moved from {old_role} to {new_role}. Who now does the work "
             f"{old_role} used to own, and what changes for {new_role}?"
@@ -387,6 +391,15 @@ def doctor_remediate(conn: Any, budget: Budget, settings: Settings) -> dict[str,
                 "origin": origin,
                 "status": status,
                 "last_success_at": last.isoformat() if last else None,
+            }
+        )
+    for late in clickup_docs_daily.without_success(conn):
+        findings.append(
+            {
+                "type": "connector_stalled",
+                "origin": late["stage"],
+                "status": "late",
+                "last_success_at": late["last_success_at"],
             }
         )
     # 4. Person entities with no role mapping (flag only, count).

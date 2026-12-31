@@ -30,6 +30,8 @@ Test every piece of work against these, and say in the plan or PR how it passes:
 4. **Spend human time last.** Use the mail, chats, tasks and records already here before asking anyone. Never hand people a list to sort. Ask only what settles many future cases, and bring your best guess.
 5. **Step back.** Name the larger purpose a small task serves. If it serves none, stop and say so. If the purpose is unclear, ask Albert: he invites big-picture questions, not detail questions.
 
+**Oracle's core faults are collected in [oracle_brain_broken.md](oracle_brain_broken.md) (owner, 2026-12-30).** Read it before you repair or extend the brain, and add every core fault of design, structure or logic you find; its top says how.
+
 ## 1. Project summary
 
 The Oracle is the Company Map for POP Creations / Spruce Line. It reads company source documents and meeting transcripts into a map of how the business works, answers employee questions from that map, and interviews employees over Teams to fill gaps. Moving parts: the Next.js web app on Vercel (`apps/web`), the Python brain service on Coolify (`apps/brain`), and Supabase for database, auth and storage. The outcome that matters is explainable business knowledge: every fact keeps a verbatim quote and its source. The older claims system, Trigger.dev workers and Oracle 2 were removed in #398 (2026-11-04).
@@ -171,7 +173,7 @@ Everything else requires justification before touching.
 Specific boundaries:
 
 - Do not edit `node_modules/`.
-- Do not hand-edit generated Drizzle files under `packages/db/migrations/0*.sql`.
+- Do not hand-edit generated Drizzle files under `packages/db/migrations/0*.sql`. The one exception is trimming a new one before it is first applied or committed ([why](docs/agents/11-intentional-quirks.md#the-drizzle-snapshot-does-not-match-schemats--trim-every-generated-migration)).
 - Do not scatter project logic into `apps/web/components/ui/*`; extend behavior from app-owned files instead.
 - Do not change `oracle_master_spec.md` casually; if code and spec conflict, record the conflict in `DECISIONS.md`.
 

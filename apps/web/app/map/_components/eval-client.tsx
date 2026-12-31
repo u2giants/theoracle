@@ -642,7 +642,9 @@ type MixRow = {
   who_does_what: number;
   step_to_step: number;
 };
-type RelationQuality = {
+type RelationQuality = { counting: boolean } & ({ counted_at: null } | RelationCount);
+type RelationCount = {
+  counted_at: string;
   overall: MixRow;
   person_role_links: number;
   functions: (MixRow & { id: string; name: string })[];
@@ -657,15 +659,36 @@ function RelationQualityTable() {
       .then(setData)
       .catch((err: unknown) => setError(err instanceof Error ? err.message : 'could not load'));
   }, []);
+
+  async function countAgain() {
+    try {
+      await brainPost('relations/quality/count', {});
+      setData((old) => old && { ...old, counting: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'could not queue the count');
+    }
+  }
+
   if (error) return <p className="text-sm text-muted-foreground">Relation quality: {error}</p>;
   if (!data) return null;
-  const rows = [{ id: 'all', name: 'All functions', ...data.overall }, ...data.functions];
+  const rows = data.counted_at
+    ? [{ id: 'all', name: 'All functions', ...data.overall }, ...data.functions]
+    : [];
   return (
     <section className="space-y-2" data-testid="relation-quality">
-      <h2 className="text-lg font-semibold">Relation quality</h2>
+      <div className="flex flex-wrap items-center gap-3">
+        <h2 className="text-lg font-semibold">Relation quality</h2>
+        <Button variant="outline" onClick={countAgain} disabled={data.counting}>
+          Count again
+        </Button>
+        <span className="text-sm text-muted-foreground">
+          {data.counted_at ? `Counted ${when(data.counted_at)}.` : 'Not counted yet.'}
+          {data.counting && ' A new count is on its way; reload the page later to see it.'}
+        </span>
+      </div>
       <p className="text-sm text-muted-foreground">
         Catch-all share is the part of current relations typed only as APPLIES_TO (baseline 91%).
-        Person-to-role links: {data.person_role_links}.
+        {data.counted_at && ` Person-to-role links: ${data.person_role_links}.`}
       </p>
       <table className="w-full text-left text-sm">
         <thead>

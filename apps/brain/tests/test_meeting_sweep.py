@@ -531,22 +531,26 @@ def test_maybe_queue_meeting_sweep_single_enqueue_and_dedup(
     assert jobs[0][1] == "queued"
 
     # Running job still blocks queueing another sweep.
-    db.execute("UPDATE cmap.job SET state = 'running' WHERE id = %s", (jobs[0][0],))
-    db.commit()
-    assert sweep.maybe_queue_meeting_sweep(get_settings()) is False
-
-    # One that has just finished still blocks queueing.
     db.execute(
-        "UPDATE cmap.job SET state = 'done', finished_at = now() - interval '20 minutes' "
+        "UPDATE cmap.job SET state = 'running', started_at = now() - interval '26 minutes' "
         "WHERE id = %s",
         (jobs[0][0],),
     )
     db.commit()
     assert sweep.maybe_queue_meeting_sweep(get_settings()) is False
 
-    # No call waits longer than 30 minutes for its next try.
+    # One that has just finished still blocks queueing.
     db.execute(
-        "UPDATE cmap.job SET finished_at = now() - interval '26 minutes' WHERE id = %s",
+        "UPDATE cmap.job SET state = 'done', finished_at = now(), "
+        "started_at = now() - interval '20 minutes' WHERE id = %s",
+        (jobs[0][0],),
+    )
+    db.commit()
+    assert sweep.maybe_queue_meeting_sweep(get_settings()) is False
+
+    # A long sweep that just finished has already spent its interval processing.
+    db.execute(
+        "UPDATE cmap.job SET started_at = now() - interval '26 minutes' WHERE id = %s",
         (jobs[0][0],),
     )
     db.commit()

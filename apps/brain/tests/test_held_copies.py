@@ -159,6 +159,41 @@ def _copy(db: Any, name: str, box: str, text: str, history: str | None = None) -
 
 
 @pytest.mark.parametrize(
+    ("first", "second", "held"),
+    [
+        ("https://x.co/invoice/1?token=a", "https://x.co/invoice/1?token=b", False),
+        ("https://x.co/unsubscribe/a", "https://x.co/unsubscribe/b", False),
+        ("https://x.co/invoice/1", "https://x.co/invoice/2", True),
+        (
+            "https://x.co/invoice/1?return_url=https%3A%2F%2Fx.co%2Fhome",
+            "https://x.co/invoice/2?return_url=https%3A%2F%2Fx.co%2Fhome",
+            True,
+        ),
+        (
+            "https://x.co/view?invoice_id=1&return_url=https://x.co/docs/a",
+            "https://x.co/view?invoice_id=1&return_url=https://x.co/docs/b",
+            False,
+        ),
+        ("https://x.co/pay/a1", "https://x.co/pay/b2", True),
+    ],
+)
+@pytest.mark.parametrize("where", ["reply", "history"])
+def test_a_copy_that_opens_another_invoice_is_held(
+    db: Any, first: str, second: str, held: bool, where: str
+) -> None:
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread")
+    texts = [
+        ("zebra", f"all {link}") if where == "history" else (f"zebra {link}", "all")
+        for link in (first, second)
+    ]
+    item = _copy(db, "m", "a", *texts[0])
+    assert _copy(db, "m", "b", *texts[1]) == item
+    assert db.execute(
+        "SELECT restricted_review FROM cmap.intake_item WHERE id = %s", (item,)
+    ).fetchone() == (held,)
+
+
+@pytest.mark.parametrize(
     ("text", "history", "held"),
     [
         ("zebra https://t2.co/b", "all https://t2.co/b", False),

@@ -94,6 +94,7 @@ ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 _GLM_PREFIX = "z-ai/"
 SUBQ_BASE_URL = "https://api.subq.ai/v1"
+NACE_BASE_URL = "https://console.nace.ai/v1"  # decision models only (Q168)
 _SUBQ_PREFIX = "subq/"
 # SubQ allows 10 concurrent Savant calls per organization (docs.subq.ai rate
 # limits; measured 2026-12-07). The brain keeps 8 so AI sessions can still use
@@ -175,6 +176,7 @@ _PROVIDER_NAMES: dict[str, str] = {
     ANTHROPIC_BASE_URL: "anthropic",
     GLM_BASE_URL: "glm",
     SUBQ_BASE_URL: "subq",
+    NACE_BASE_URL: "nace",
 }
 
 # Body keys Meta's and OpenAI's direct APIs understand. OpenRouter accepts the
@@ -885,13 +887,18 @@ def log_openrouter_call(
 CREDIT_BREAKER_SECONDS = 300.0
 _credit_out_until: dict[str, float] = {}
 _credit_probing: set[str] = set()
+_not_billing: set[str] = set()  # tripped by a refused key or route, not by money
 _credit_out_model: dict[str, str] = {}  # what the idle probe asks for
 _credit_lock = threading.Lock()
 
 
-def trip_credit_breaker(base_url: str, model: str | None = None) -> None:
-    """Mark ``base_url`` out of credit for ``CREDIT_BREAKER_SECONDS``."""
+def trip_credit_breaker(base_url: str, model: str | None = None, *, billing: bool = True) -> None:
+    """Mark ``base_url`` out of credit for ``CREDIT_BREAKER_SECONDS``.
+
+    ``billing`` is False when it refused the key or the route instead.
+    """
     with _credit_lock:
+        (_not_billing.discard if billing else _not_billing.add)(base_url)
         first = _credit_out_until.get(base_url, 0.0) <= time.monotonic()
         _credit_probing.discard(base_url)
         if model:
@@ -999,7 +1006,7 @@ def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], dateti
             return (*OLD_WORK_KINDS, *NEW_MESSAGE_KINDS), reset
         return OLD_WORK_KINDS, reset
     limit = settings.brain_old_work_daily_limit_usd
-    if limit is not None and ai_cost.all_ai_today() >= limit:
+    if limit is not None and ai_cost.all_ai_today() >= max(limit, ai_cost.allowed_today()):
         kinds = DAILY_LIMIT_KINDS
     elif decisions_wait_for_midnight(settings):
         kinds = MUSE_OLD_WORK_KINDS
@@ -1226,6 +1233,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
         return fb
 
     fallback_target: tuple[str, str, str] | None = None
+    meta_billing_blocked = False
     for index, (base_url, api_key) in enumerate(chain):
         is_last = index == len(chain) - 1
         account = _account(base_url, api_key, settings)
@@ -1261,6 +1269,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
             break
         if credit_calls_blocked(account):
             if not is_last:
+                meta_billing_blocked |= base_url == META_BASE_URL and account not in _not_billing
                 continue
             if (fb := _resolve_second_best()) is not None:
                 fallback_target = (fb, "billing refusal", provider_name(base_url))
@@ -1348,12 +1357,27 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 send, label=label, model=model, base_url=base_url
             )
         except (httpx.HTTPError, error_cls) as exc:
+            if base_url == META_BASE_URL and is_billing_refusal(exc):
+                meta_billing_blocked = True
             if same_provider_next and (is_billing_refusal(exc) or is_account_or_route_error(exc)):
                 # Only this key is refused: the provider's other key goes next.
-                trip_credit_breaker(account, model)
+                trip_credit_breaker(account, model, billing=is_billing_refusal(exc))
                 logger.warning("%s: %s refuses the first key; trying its second", label, provider_name(base_url))
                 continue
             if not is_billing_refusal(exc):
+                # Q135: after both Meta keys fail, try the configured same-model route.
+                if (
+                    base_url == META_BASE_URL and account != base_url
+                    and not is_last and chain[index + 1][0] == OPENROUTER_BASE_URL
+                    and is_account_or_route_error(exc)
+                ):
+                    trip_credit_breaker(account, model, billing=False)
+                    if getattr(exc, "http_status", None) in (401, 403):
+                        route_guard.report_billing_refusal(
+                            provider_name(base_url), exc, settings,
+                            fallback_model="the same model through OpenRouter",
+                        )
+                    continue
                 _credit_probe_answered(account)
             if last_for_rate_limits and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly
@@ -1384,6 +1408,12 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                             getattr(exc, "provider", None) or provider_name(base_url),
                         )
                         break
+                    if meta_billing_blocked and muse_stand_in and getattr(exc, "http_status", None) == 404:
+                        # No eligible host. Preserve the billing wait while Meta is unavailable.
+                        wait = error_cls(f"{label}: Meta refused billing and OpenRouter has no eligible host")
+                        wait.http_status = 402  # type: ignore[attr-defined]
+                        wait.non_retryable = False  # type: ignore[attr-defined]
+                        raise wait from exc
                 raise
             if getattr(exc, "empty_reply", False) and last_for_rate_limits:
                 # Both replies were empty: another model may read it (#2324).
@@ -1435,6 +1465,9 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     )
     fb_payload = dict(payload, model=fb)
     fb_payload.pop("_anthropic_effort", None)
+    if isinstance(hosts := fb_payload.get("provider"), dict) and "quantizations" in hosts:
+        # It names the first model's tested copies; the backup may have none of that kind.
+        fb_payload["provider"] = {k: v for k, v in hosts.items() if k != "quantizations"}
     if stage == "workflow_vision":
         fb_payload.pop("reasoning", None)
         fb_payload.pop("provider", None)

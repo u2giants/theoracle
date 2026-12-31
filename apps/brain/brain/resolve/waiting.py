@@ -19,19 +19,45 @@ a pull request under one number.
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
 from brain.db import get_pool
 from brain.extract.tables import noted_as_order_or_item
+from brain.intake.clean import REMOVED_MARKER
+from brain.intake.email_files import SKIPPED
+from brain.intake.ingest import CREDENTIAL_REMOVED
+from brain.intake.passwords import PASSWORD_REMOVED
 
-# Conditions on ``cmap.mention m``; one of them holds for every unlinked mention.
-MENTION_DUE = "m.entity_id IS NULL AND m.waits_since IS NULL"
-MENTION_WAITS = "m.entity_id IS NULL AND m.waits_since IS NOT NULL"
+logger = logging.getLogger(__name__)
+
+# Our own marks for removed text are no names. Taken for one, "[password removed]"
+# made every blanked password the same person or thing (#520). Neither is a name that
+# holds one ("[password removed]@..."). A mark counts with or without its brackets,
+# because ``normalize_name`` takes them off.
+_MARKS = "|".join(
+    mark.strip("[]") for mark in (PASSWORD_REMOVED, CREDENTIAL_REMOVED, REMOVED_MARKER)
+)
+_IS_NAMED = " AND ".join(
+    f"m.{column} !~* '{_MARKS}'"
+    for column in ("surface_name", "normalized_name")
+)
+
+# Conditions on ``cmap.mention m``; one of them holds for every unlinked mention
+# that has a name. All linking asks them, so a mark is never linked or learned.
+MENTION_DUE = f"m.entity_id IS NULL AND m.waits_since IS NULL AND {_IS_NAMED}"
+MENTION_WAITS = f"m.entity_id IS NULL AND m.waits_since IS NOT NULL AND {_IS_NAMED}"
 
 # Entities are shown to all staff. Only shared sources may contribute names
 # or count toward frequency. Other mentions stay due if the source opens.
-SOURCE_OPEN = "s.retracted_at IS NULL AND s.visibility_scope = 'workspace'"
+SOURCE_SHARED = "s.retracted_at IS NULL AND s.visibility_scope = 'workspace'"
+# The names of a file its email did not allow are not matched either: one such customs
+# form took a third of the matching calls of 2026-12-29 (#520). Its mark goes when a
+# later message allows the file, whatever ``hide_refused_files`` says meanwhile.
+SOURCE_OPEN = f"{SOURCE_SHARED} AND s.read_error IS DISTINCT FROM '{SKIPPED}'"
+
+MANY_NAMES = 2000  # new names of one file worth a warning before they are matched
 
 RARE_BELOW = 3
 # A customer mentioned once still matters.
@@ -64,6 +90,23 @@ def names_are_due(conn: Any, source_id: str | None = None) -> bool:
     return row is not None
 
 
+def warn_of_many_names(source_id: str) -> int:
+    """Log it when one source brings very many new names, before they cost calls (#520)."""
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT count(DISTINCT (m.entity_type, m.normalized_name)) FROM cmap.source s "
+            "JOIN cmap.chunk c ON c.source_id = s.id JOIN cmap.mention m ON m.chunk_id = c.id "
+            f"WHERE s.id = %s::uuid AND {MENTION_DUE} AND {SOURCE_OPEN} "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.entity_alias a "
+            "WHERE a.entity_type = m.entity_type AND a.normalized_name = m.normalized_name)",
+            (source_id,),
+        ).fetchone()
+    names = int(row[0]) if row is not None else 0
+    if names > MANY_NAMES:
+        logger.warning("source %s brings %d new names to match", source_id, names)
+    return names
+
+
 def rare_names_may_wait() -> bool:
     """False until the indexes that find due and waiting mentions are built."""
     with get_pool().connection() as conn:
@@ -80,6 +123,9 @@ def set_rare_aside(mentions: list[tuple[str, str, str]]) -> set[str]:
     """Let the rare ones among (id, type, name) wait; return their ids.
 
     Email includes the files attached to it (``origin = 'email'``).
+    A file its email did not allow does not count, on purpose: a name in one open
+    message and in such a file is rare until the file is allowed. The file's own
+    names are matched then, and the waiting one is linked with them.
     """
     asked = [m for m in mentions if m[2] and m[1] not in NEVER_WAIT_TYPES]
     if not asked or not rare_names_may_wait():

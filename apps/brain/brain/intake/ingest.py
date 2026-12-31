@@ -38,7 +38,7 @@ from psycopg.types.json import Json
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings, intake_spend_cap, openai_api_key
 from brain.db import get_pool, insert_job
-from brain.intake.clean import _SECRET, thread_evidence
+from brain.intake.clean import _REPLY_PREFIX, _SECRET, thread_evidence
 from brain.intake.gate import gate_pending_threads, without_erased_quotes
 from brain.intake.passwords import (
     PASSWORD_REMOVED,
@@ -50,6 +50,7 @@ from brain.intake.private_talk import KIND as PRIVATE_CHECK_KIND
 from brain.intake.private_talk import ORIGINS as PRIVATE_TALK_ORIGINS
 from brain.intake.private_talk import (
     Cut,
+    _lines,
     applies,
     drop_private,
     money_stop,
@@ -66,6 +67,7 @@ from brain.intake.spend import RunBudget
 from brain.llm import is_billing_refusal
 from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
+from brain.read.fill_messages import messages_in, store_messages
 from brain.seats import message_relations_chosen, stage_model
 from brain.visibility import (
     PRIVATE_PAPER,
@@ -315,6 +317,11 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
             "UPDATE cmap.chunk SET text = %s WHERE id = %s",
             (_redact_text(text), cid),
         )
+    # Written again by the next fill; today's careful rule until then (#3159).
+    conn.execute(
+        "DELETE FROM cmap.conversation_messages WHERE source_id = ANY(%s::uuid[])",
+        (sorted(sources),),
+    )
     for eid, payload in extractions:
         conn.execute(
             "UPDATE cmap.extraction SET payload = %s WHERE id = %s",
@@ -407,6 +414,10 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
     ).fetchall():
         if clean(text) != text:
             conn.execute("UPDATE cmap.chunk SET text = %s WHERE id = %s", (clean(text), cid))
+    # A sender's name may be the secret; the rows are written again below.
+    conn.execute(
+        "DELETE FROM cmap.conversation_messages WHERE source_id = ANY(%s::uuid[])", (ids,)
+    )
     for eid, payload in conn.execute(
         "SELECT e.id, e.payload FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
         "WHERE c.source_id = ANY(%s::uuid[])",
@@ -416,9 +427,10 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
             conn.execute(
                 "UPDATE cmap.extraction SET payload = %s WHERE id = %s", (Json(clean(payload)), eid)
             )
+    _clean_names(conn, ids, clean)
     store = storage_mod.get_storage()
-    for (path,) in conn.execute(
-        "SELECT storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+    for source_id, path in conn.execute(
+        "SELECT id::text, storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
         "AND storage_path LIKE 'cmap/%%/thread.json'",
         (ids,),
     ).fetchall():
@@ -431,6 +443,65 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
         if clean(stored) != stored:
             data = json.dumps(clean(stored), ensure_ascii=False, indent=0).encode("utf-8")
             store.upload(path, data, "application/json")
+        store_messages(conn, source_id, messages_in(json.dumps(clean(stored)).encode()))
+
+
+def _clean_names(conn: Any, source_ids: list[str], clean: Callable[[Any], Any]) -> None:
+    """Take the same secrets out of what was read from those versions (#520).
+
+    A name that was the secret leaves its entry, and the entry loses that spelling.
+    The mark must not stand there as a name: it would join unrelated things.
+    """
+    from brain.extract.normalize import normalize_name
+    from brain.read.cleanup import drop_orphaned
+
+    for rid, *old in conn.execute(
+        "SELECT r.id, r.quote, r.description FROM cmap.relation r "
+        "JOIN cmap.chunk c ON c.id = r.chunk_id WHERE c.source_id = ANY(%s::uuid[])",
+        (source_ids,),
+    ).fetchall():
+        if clean(old) != old:
+            conn.execute(
+                "UPDATE cmap.relation SET quote = %s, description = %s WHERE id = %s",
+                (*clean(old), rid),
+            )
+    left: set[str] = set()
+    described: set[str] = set()  # an entry's description may repeat a quote
+    for mid, kind, name, entity, *old in conn.execute(
+        "SELECT m.id, m.entity_type, m.surface_name, m.entity_id::text, m.quote, m.description "
+        "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "WHERE c.source_id = ANY(%s::uuid[])",
+        (source_ids,),
+    ).fetchall():
+        new = clean(old)
+        if new != old:
+            conn.execute(
+                "UPDATE cmap.mention SET quote = %s, description = %s WHERE id = %s", (*new, mid)
+            )
+            if entity:
+                described.add(entity)
+        # A plain word can be a password on one line and an ordinary name on another.
+        if clean(name) != name and name not in new[0]:
+            conn.execute(
+                "UPDATE cmap.mention SET surface_name = %s, normalized_name = %s, "
+                "entity_id = NULL WHERE id = %s",
+                (clean(name), normalize_name(clean(name), kind), mid),
+            )
+            if entity:
+                left.add(entity)
+    for eid, name, text, other in conn.execute(
+        "SELECT e.id, e.canonical_name, e.description, (SELECT m.surface_name "
+        "FROM cmap.mention m WHERE m.entity_id = e.id GROUP BY 1 "
+        "ORDER BY count(*) DESC, 1 LIMIT 1) FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
+        (sorted(left | described),),
+    ).fetchall():
+        shown = (other or clean(name)) if str(eid) in left and clean(name) != name else name
+        if (shown, clean(text)) != (name, text):
+            conn.execute(
+                "UPDATE cmap.entity SET canonical_name = %s, description = %s WHERE id = %s",
+                (shown, clean(text), eid),
+            )
+    drop_orphaned(conn, left)
 
 
 def _apply_stripped(
@@ -535,20 +606,53 @@ def stored_turns(conn: Any, origin: str, key: str, now: datetime) -> list[dict[s
     return _turns(without_erased_quotes(conn, origin, key, rows), origin, now)
 
 
-def _withdraw_uncut(conn: Any, origin: str, key: str, keep: str | None) -> None:
-    """Withdraw the versions from before the check: they still hold the private lines.
+Sentence = tuple[str | None, str | None, str]
+
+
+def _sentences(turns: list[dict[str, Any]]) -> set[Sentence]:
+    """Identify a sentence in the message it came from, including the subject.
+
+    The subject counts without "RE:", which a reply adds.
+    """
+    found = set()
+    for t, _, text in _lines(turns):
+        said, speaker = text.strip(), turns[t].get("speaker")
+        if speaker == "Subject":
+            said = _REPLY_PREFIX.sub("", said).lower()
+        found.add((turns[t].get("timestamp"), speaker, said))
+    return found
+
+
+def _stored_sentences(conn: Any, source_id: str) -> set[Sentence]:
+    from brain.intake.private_reports import _turns as stored_version
+
+    title, turns = stored_version(conn, source_id)
+    return _sentences(with_title(turns, title))
+
+
+def _withdraw_uncut(
+    conn: Any, origin: str, key: str, keep: str | None, removed: set[Sentence] | None = None
+) -> None:
+    """Withdraw the versions that still hold private lines: uncut, or cut too little.
+
+    Every version goes when the whole conversation is left out (no ``keep``).
 
     No ``replaced_by``: descriptions written from those lines go now. Reports wait
     to be asked about them when there is a cut version to go on with (``keep``).
     """
     ids = [i for i in thread_source_ids(conn, origin, key) if i != keep]
     live = conn.execute(
-        "SELECT id::text FROM cmap.source WHERE id = ANY(%s::uuid[]) AND retracted_at IS NULL "
-        "AND NOT private_cut",
+        "SELECT id::text, private_cut FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+        "AND retracted_at IS NULL",
         (ids,),
     ).fetchall()
-    if live:
-        old = [row[0] for row in live]
+    # A previous cut may have missed a sentence. A wholly private thread loses
+    # every version, even those that passed an earlier line check.
+    old = [
+        sid for sid, cut in live
+        if not cut or keep is None or (removed and removed & _stored_sentences(conn, sid))
+    ]
+    if old:
         retract_or_delete_source_data(
             conn, old, cut_by={i: keep for i in old} if keep else None
         )
@@ -592,8 +696,10 @@ def _ask_ahead(
     return True, turns, drop_private(conn, turns, origin)
 
 
-def _settle_versions(conn: Any, origin: str, key: str, source_id: str, cut_lines: int) -> None:
-    """Record that this version was cut, and withdraw the ones that were not.
+def _settle_versions(
+    conn: Any, origin: str, key: str, source_id: str, cut_lines: int, removed: set[Sentence]
+) -> None:
+    """Record this cut and withdraw versions that still hold private text.
 
     One with nothing to cut is not recorded: a later wording of the rule may find
     something in it, and then it is withdrawn too.
@@ -604,10 +710,10 @@ def _settle_versions(conn: Any, origin: str, key: str, source_id: str, cut_lines
         "UPDATE cmap.source SET private_cut = true WHERE id = %s AND NOT private_cut",
         (source_id,),
     )
-    _withdraw_uncut(conn, origin, key, source_id)
+    _withdraw_uncut(conn, origin, key, source_id, removed)
 
 
-def _stays_closed(conn: Any, source_id: Any, cut_lines: int) -> bool:
+def _stays_closed(conn: Any, source_id: Any, removed: set[Sentence]) -> bool:
     """Whether a conversation closed as private stays closed in its next version.
 
     It opens only when the check cut something the closed version still held.
@@ -617,7 +723,10 @@ def _stays_closed(conn: Any, source_id: Any, cut_lines: int) -> bool:
         "AND quarantine_reason = %s AND retracted_at IS NULL",
         (source_id, PRIVATE_PAPER),
     ).fetchone()
-    return row is not None and (row[0] or not cut_lines)
+    if row is None:
+        return False
+    # One that was cut already is closed by hand for what is left of it.
+    return row[0] or not removed or removed.isdisjoint(_stored_sentences(conn, source_id))
 
 
 def _source_routing_for_tier(tier: str | None) -> tuple[str, bool]:
@@ -819,6 +928,7 @@ def _write_ingested(
     rows: list[dict[str, Any]],
     turns: list[dict[str, Any]],
     check_private: bool,
+    checked: list[dict[str, Any]],
     cut_lines: int,
     tier: str | None,
     can_afford: Callable[[int], bool] | None,
@@ -835,7 +945,8 @@ def _write_ingested(
         ).encode("utf-8")
     sha = hashlib.sha256(data).hexdigest()
     ingest_tier, raw_map_eligible = _source_routing_for_tier(tier)
-    closed = check_private and _stays_closed(conn, old_source, cut_lines)
+    removed = _sentences(checked) - _sentences(with_title(turns, title)) if cut_lines else set()
+    closed = check_private and _stays_closed(conn, old_source, removed)
     visibility_scope, allowed_employee_ids, quarantine_reason = _next_audience(
         conn, origin, key, old_source, closed,
         (visibility_scope, allowed_employee_ids, quarantine_reason),
@@ -947,7 +1058,7 @@ def _write_ingested(
         )
         _link_version(conn, existing_id, old_source, stored_before=True)
         if check_private:
-            _settle_versions(conn, origin, key, existing_id, cut_lines)
+            _settle_versions(conn, origin, key, existing_id, cut_lines, removed)
         return "unchanged", passages
     text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)
     passages = estimate_passages(text_tokens)
@@ -972,7 +1083,7 @@ def _write_ingested(
         (source_id, origin, key),
     )
     if check_private:
-        _settle_versions(conn, origin, key, source_id, cut_lines)
+        _settle_versions(conn, origin, key, source_id, cut_lines, removed)
     return outcome, passages
 
 
@@ -1064,6 +1175,7 @@ def _ingest_thread_pooled(
                 old_source=old_source,
                 rows=fresh_rows,
                 turns=out_turns,
+                checked=checked,
                 check_private=check_private,
                 cut_lines=cut_lines,
                 tier=tier,
@@ -1158,6 +1270,7 @@ def ingest_thread(
     if check_private:
         turns = with_title(turns, title)
         if turns != checked:  # it changed before the lock was taken
+            checked = turns
             private = drop_private(conn, turns, origin)
         if private is None:
             return "waiting", 0
@@ -1175,6 +1288,7 @@ def ingest_thread(
         old_source=old_source,
         rows=rows,
         turns=turns,
+        checked=checked,
         check_private=check_private,
         cut_lines=cut_lines,
         tier=tier,

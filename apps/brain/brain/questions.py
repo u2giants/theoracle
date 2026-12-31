@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 # Jobs never wait longer than this, however many questions overlap.
-MAX_HOLD_S = 180.0
+MAX_HOLD_S = 300.0
 # A gap this short does not restart the limit: workers look every two seconds
 # and would miss it, so back-to-back questions could hold them for good.
 REST_S = 10.0

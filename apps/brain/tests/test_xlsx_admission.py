@@ -20,11 +20,15 @@ def test_oversized_xlsx_validates_repeated_shared_strings(monkeypatch, case):
         entries = {name: source.read(name) for name in source.namelist()}
     entries["xl/sharedStrings.xml"] = (
         b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        b"<si><t>" + b"Long description " * 1024 + b"</t></si></sst>"
+        b"<si><t>" + b"Long description " * 1024 + b"</t></si>"
+        # Equal rows are stored once, so the output test needs rows that differ.
+        + (b"<si><t>" + b"Other description" * 1024 + b"</t></si>") * (case == "chunk output")
+        + b"</sst>"
     )
+    indexes = [0, 1] * 32 if case == "chunk output" else [0] * 63 + [last_index]
     shared_rows = b"".join(
         f'<row r="{row}"><c r="A{row}" t="s"><v>{index}</v></c></row>'.encode()
-        for row, index in enumerate([0] * 63 + [last_index], start=20)
+        for row, index in enumerate(indexes, start=20)
     )
     entries[sheet] = entries[sheet].replace(
         b"</sheetData>", shared_rows + b"</sheetData>"
@@ -33,7 +37,7 @@ def test_oversized_xlsx_validates_repeated_shared_strings(monkeypatch, case):
     monkeypatch.setattr(detect, "MAX_OFFICE_UNCOMPRESSED_BYTES", budget)
     monkeypatch.setattr(office, "MAX_EXPANDED_BYTES", budget)
 
-    empty_rows = b"".join(f'<row r="{row}"/>'.encode() for row in range(100, 2000))
+    empty_rows = b"".join(f'<row r="{row}"/>'.encode() for row in range(100, 4000))
     entries[sheet] = entries[sheet].replace(b"</sheetData>", empty_rows + b"</sheetData>")
     assert len(entries[sheet]) > budget
     stream = io.BytesIO()

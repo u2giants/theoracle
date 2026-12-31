@@ -26,6 +26,7 @@ from brain.config import Settings
 from brain.db import get_pool, insert_job
 from brain.intake.retract import retract_or_delete_source_data
 from brain.llm import message_content
+from brain.meetings.pending import pending_order
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import split_sentences
@@ -102,9 +103,10 @@ def drop_private(text: str, ask: Ask) -> tuple[str, float]:
         )
         marked: set[int] = set()
         for first, last in _stretches(reply):
-            if first < start or last >= end:
-                raise PrivateTalkError("private stretch outside the requested lines")
-            marked.update(range(first, last + 1))
+            if first < shown.start or last >= shown.stop:
+                raise PrivateTalkError("private stretch outside the lines shown")
+            # A stretch can run on into the context: another call judges those lines.
+            marked.update(range(max(first, start), min(last + 1, end)))
         return marked
 
     private: set[int] = set()
@@ -199,9 +201,8 @@ def read_pending(cfg: Settings) -> dict[str, int]:
         rows = conn.execute(
             "SELECT id, cleaned_text, meeting_at, source_id::text FROM cmap.transcript_candidate "
             "WHERE state = 'new' AND cleaned_text IS NOT NULL "
-            # One that failed is tried again at the next sweep, after the untried ones.
-            "ORDER BY private_tried_at NULLS FIRST, meeting_at DESC NULLS LAST LIMIT %s",
-            (MAX_READ_PER_RUN,),
+            + pending_order("private_tried_at"),
+            (MAX_READ_PER_RUN // 2, MAX_READ_PER_RUN),
         ).fetchall()
     ask = _asker(cfg)
     for row_id, cleaned, meeting_at, old_id in rows:

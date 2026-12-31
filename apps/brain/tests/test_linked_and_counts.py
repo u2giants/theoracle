@@ -71,9 +71,10 @@ def test_a_timeout_keeps_what_finished(
 
 
 def test_recount_batches_cover_every_name_once() -> None:
-    ids = {f"{n:04d}" for n in range(125)}
+    size = resolve.REFRESH_COUNTS_BATCH
+    ids = {f"{n:04d}" for n in range(2 * size + 3)}
     batches = resolve._count_batches(ids)
-    assert [len(batch) for batch in batches] == [50, 50, 25]
+    assert [len(batch) for batch in batches] == [size, size, 3]
     assert set().union(*batches) == ids
     assert resolve._count_batches(set()) == []
 

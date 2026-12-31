@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from brain.api.deps import User, current_user, require_admin
 from brain.corrections import CORRECTION_ACTIONS, flag_target, record_correction
 from brain.db import get_pool
+from brain.visibility import visible_names
 
 router = APIRouter()
 
@@ -101,8 +102,8 @@ def _row_to_dict(row: tuple) -> dict[str, Any]:
     }
 
 
-def _labels(conn: Any, rows: list[dict[str, Any]]) -> None:
-    """Attach a readable ``label`` to every flag row (names when they survive)."""
+def _labels(conn: Any, rows: list[dict[str, Any]], employee_id: str | None) -> None:
+    """Attach a readable ``label`` to every flag row (names this employee may see)."""
     entity_ids: set[str] = set()
     community_ids: set[str] = set()
     for row in rows:
@@ -114,13 +115,7 @@ def _labels(conn: Any, rows: list[dict[str, Any]]) -> None:
             from_id, to_id, _rel_type = row["item_id"].split(":", 2)
             entity_ids.add(from_id)
             entity_ids.add(to_id)
-    names: dict[str, str] = {}
-    if entity_ids:
-        for item in conn.execute(
-            "SELECT id::text, canonical_name FROM cmap.entity WHERE id = ANY(%s::uuid[])",
-            (sorted(entity_ids),),
-        ).fetchall():
-            names[str(item[0])] = str(item[1])
+    names = visible_names(conn, entity_ids, employee_id)
     if community_ids:
         for item in conn.execute(
             "SELECT id::text, title FROM cmap.community WHERE id = ANY(%s::uuid[])",
@@ -161,7 +156,7 @@ def create_flag(
             (body.item_type, item_id, note, user.auth_user_id),
         ).fetchone()
         flag = _row_to_dict(row)
-        _labels(conn, [flag])
+        _labels(conn, [flag], user.employee_id)
         conn.commit()
     return {"flag": flag}
 
@@ -177,7 +172,6 @@ def list_flags(
 
     ``item_type``/``item_id`` narrow the list to one flagged map item.
     """
-    del user
     where = "TRUE"
     params: list[Any] = []
     if item_type is not None:
@@ -200,7 +194,7 @@ def list_flags(
             params,
         ).fetchall()
         flags = [_row_to_dict(row) for row in rows]
-        _labels(conn, flags)
+        _labels(conn, flags, user.employee_id)
     return {"flags": flags}
 
 
@@ -255,6 +249,6 @@ def resolve_flag(
             ).fetchone()
             if row is not None:
                 flag = _row_to_dict(row)
-        _labels(conn, [flag])
+        _labels(conn, [flag], user.employee_id)
         conn.commit()
     return {"flag": flag, "correction": correction}

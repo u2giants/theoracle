@@ -312,6 +312,53 @@ def test_first_name_ambiguous_goes_to_judge(
     assert _entity_of(db, short) == _entity_of(db, wong)
 
 
+def test_a_removal_mark_is_never_a_name(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """#520: not linked, not learned as a spelling, no entry of its own."""
+    fake = _fake(monkeypatch)
+    source = _seed_text(db, "Jessica Smith uses [password removed].", "marks")
+    person = _mention(db, source, "Person", "Jessica Smith", _unit("smith"))
+    run_resolve()
+    # The state found live: the mark is already a spelling of that person.
+    db.execute(
+        "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+        "VALUES (%s, 'Person', '[password removed]', 'en', 'resolve')",
+        (_entity_of(db, person),),
+    )
+    overwritten = _mention(db, source, "Person", "Jessica", _unit("a"))
+    waiting_one = _mention(db, source, "Person", "Jess", _unit("b"))
+    db.execute(
+        "UPDATE cmap.mention SET normalized_name = '[password removed]' WHERE id = ANY(%s::uuid[])",
+        ([overwritten, waiting_one],),
+    )
+    db.execute("UPDATE cmap.mention SET waits_since = now() WHERE id = %s", (waiting_one,))
+    fresh = [
+        _mention(db, source, kind, mark, _unit(mark))
+        for kind in ("Person", "Customer")
+        for mark in (
+            "[password removed]", "[credential removed]", "[message removed]",
+            "[password removed]@popcre.com", "Login [credential removed] form",
+        )
+    ]
+    control = _mention(db, source, "Customer", "Password Reset Ltd", _unit("control"))
+    before = db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0]
+    db.commit()
+    run_resolve()
+    db.rollback()
+    linked = db.execute(
+        "SELECT id::text FROM cmap.mention WHERE entity_id IS NOT NULL AND id = ANY(%s::uuid[])",
+        ([overwritten, waiting_one, *fresh, control],),
+    ).fetchall()
+    assert linked == [(control,)]
+    assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == before + 1
+    assert db.execute(
+        "SELECT count(*) FROM cmap.entity_alias WHERE strpos(normalized_name, 'removed') > 0"
+    ).fetchone()[0] == 1
+    assert fake.judge_prompts == []
+    assert not waiting.names_are_due(db)
+
+
 def test_first_name_waits_for_fuller_names_in_the_same_batch(
     monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
 ) -> None:
@@ -1761,6 +1808,7 @@ CLOSED = [
     "visibility_scope = 'quarantined'",
     "visibility_scope = 'restricted', allowed_employee_ids = ARRAY[gen_random_uuid()]",
     "visibility_scope = 'restricted', quarantine_reason = 'private_paper'",
+    "read_state = 'skipped', read_error = 'skipped:email_text'",  # its email did not allow it
 ]
 
 
@@ -1795,7 +1843,7 @@ def test_names_in_a_closed_paper_are_not_linked(
 
     db.execute(
         "UPDATE cmap.source SET retracted_at = NULL, visibility_scope = 'workspace', "
-        "quarantine_reason = NULL WHERE id = %s",
+        "quarantine_reason = NULL, read_error = NULL WHERE id = %s",
         (paper,),
     )
     db.commit()
@@ -1804,6 +1852,23 @@ def test_names_in_a_closed_paper_are_not_linked(
     run_resolve()
     assert _entity_of(db, known) == _entity_of(db, shared)
     assert len({_entity_of(db, mention) for mention in new} - {"None"}) == 1
+
+
+def test_a_file_with_very_many_new_names_is_logged_before_matching(
+    monkeypatch: pytest.MonkeyPatch, db: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(waiting, "MANY_NAMES", 2)
+    sheet = _seed_text(db, "tariff list", "many-names")
+    entity = _admin_entity(db, "System", "ClickUp")
+    _alias(db, entity, "System", "clickup")
+    for name in ("clickup", "alpha", "alpha", "beta"):
+        _mention(db, sheet, "System", name, None)
+    assert waiting.warn_of_many_names(sheet) == 2 and not caplog.records
+    _mention(db, sheet, "System", "gamma", None)
+    assert waiting.warn_of_many_names(sheet) == 3
+    assert [r.getMessage() for r in caplog.records] == [
+        f"source {sheet} brings 3 new names to match"
+    ]
 
 
 def test_a_paper_closed_during_the_batch_is_not_linked(

@@ -180,7 +180,7 @@ REGISTER: dict[str, Rule] = {
             "Links a passage or document to a label.": (
                 "chunk_function", "chunk_kind", "chunk_passage", "source_function",
                 "source_version", "colab_lease_item", "passage_backfill", "passage_signature",
-                "passage_vector", "entity_vector", "entity_vector_backfill",
+                "passage_vector", "entity_vector", "entity_vector_backfill", "rollup_change",
                 "entity_signature", "entity_signature_backfill",
             ),
             "Names and links in the shared map; readers check their evidence.": (
@@ -195,11 +195,12 @@ REGISTER: dict[str, Rule] = {
             ),
             "Settings, positions and states of jobs and collectors.": (
                 "ai_cost_daily", "clickup_webhook", "colab_lease", "community_clustering", "connector_state",
-                "conversation", "email_conversation_alias", "employee_flags", "eval_approver",
-                "graph_version", "intake_roster", "interview_conversation", "interview_send",
+                "conversation", "conversation_messages", "email_conversation_alias", "employee_flags", "eval_approver",
+                "google_free_day", "graph_version", "intake_roster", "interview_conversation", "interview_send",
                 "interview_setting", "mail_folder_cursor", "mail_occurrence",
                 "mailbox_freshness", "mcp_usage", "model_route_guard", "model_seat",
                 "openai_batch_item", "private_check", "proactive_job", "rights_version", "schema_file",
+                "spending_report",
                 "teams_conversation", "worker_process", "worker_setting",
             ),
         }.items()

@@ -11,8 +11,8 @@ Albert asked for this test because DeepSeek 1214 is listed at about half Ember's
 
 ## Decision
 
-- **Name matching: DeepSeek 1214 on fp8 hosts is better and 39% cheaper.** Not adopted: Albert picks models.
-  Matching and descriptions share the `resolve` seat, so adopting it needs a separate seat for matching.
+- **Name matching: DeepSeek 1214 on fp8 hosts is better and 39% cheaper.** Adopted by Albert on
+  2026-12-30 (Q208 A), in its own seat, `resolve_match`. [Decision models](2026-12-30-decision-models-matching.md) came after.
 - **Descriptions: keep Ember.** DeepSeek left out the English or Chinese copy, or used the wrong language, in 9 of 40.
 - **Answer check: keep Ember.** It got 104 of 122 right, against 93 and 90.
 - **Do not use the half-price hosts (PrimaLabs, ModelRun; 4-bit).** They were worst or tied for worst on all three jobs.

@@ -19,8 +19,10 @@ from uuid import UUID
 
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
+from brain.flow_understanding import closed_steps, flow_named_by_open
 from brain.questions import answering
 from brain.relation_lookup import relation_ids_touching
+from brain.visibility import alias_visible_sql, shown_descriptions, visible_names
 
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
@@ -280,6 +282,9 @@ def get_function_overview(args: dict[str, Any]) -> dict[str, Any]:
         flows = conn.execute(
             "SELECT id::text, title, lifecycle_state FROM cmap.process_flow "
             "WHERE function_id = %s AND lifecycle_state IN ('active', 'provisional') "
+            # The title comes from the first document (``flow_named_by_open``).
+            "AND (sources[1] IS NULL OR EXISTS (SELECT 1 FROM cmap.source s "
+            f"WHERE s.id = sources[1] AND {LIVE_SOURCE_SQL})) "
             "ORDER BY title LIMIT %s",
             (fid, limit),
         ).fetchall()
@@ -287,6 +292,9 @@ def get_function_overview(args: dict[str, Any]) -> dict[str, Any]:
             "SELECT e.id::text, e.canonical_name, e.entity_type FROM cmap.entity e "
             "JOIN cmap.entity_function ef ON ef.entity_id = e.id "
             "WHERE ef.function_id = %s AND e.entity_type IN ('Person', 'Role') "
+            # As on the department page: no name that only a closed document mentions.
+            "AND EXISTS (SELECT 1 FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            f"JOIN cmap.source s ON s.id = ch.source_id WHERE m.entity_id = e.id AND {LIVE_SOURCE_SQL}) "
             "ORDER BY e.source_count DESC, e.canonical_name LIMIT %s",
             (fid, limit),
         ).fetchall()
@@ -327,16 +335,22 @@ def get_process_flow(args: dict[str, Any]) -> dict[str, Any]:
             ).fetchone()
         if flow is None:
             raise CapabilityError("no such process flow")
+        if not flow_named_by_open(conn, flow[0]):
+            flow = (flow[0], "(name not shown)", None, None, *flow[4:])
         steps = conn.execute(
-            "SELECT s.ordinal, st.canonical_name, pe.canonical_name, sy.canonical_name, "
+            "SELECT s.ordinal, s.step_entity_id::text, s.performer_entity_id::text, "
+            "s.system_entity_id::text, "
             "s.input, s.output, s.decision, s.branch_of, s.evidence_relation_ids::text[] "
             "FROM cmap.flow_step s "
-            "LEFT JOIN cmap.entity st ON st.id = s.step_entity_id "
-            "LEFT JOIN cmap.entity pe ON pe.id = s.performer_entity_id "
-            "LEFT JOIN cmap.entity sy ON sy.id = s.system_entity_id "
-            "WHERE s.flow_id = %s ORDER BY s.ordinal LIMIT %s",
-            (flow[0], MAX_LIMIT),
+            "WHERE s.flow_id = %s ORDER BY s.ordinal",
+            (flow[0],),
         ).fetchall()
+        # No employee is known here: only what everyone may read (#2263).
+        closed = closed_steps(conn, {s[0]: s[8] for s in steps})
+        steps = [s for s in steps if s[0] not in closed][:MAX_LIMIT]
+        # A step can have its name from a later document than its words.
+        names = visible_names(conn, {i for s in steps for i in s[1:4]})
+        steps = [(s[0], *(names.get(i or "") for i in s[1:4]), *s[4:]) for s in steps]
         evidence_ids = sorted({i for s in steps for i in (s[8] or [])})
         refs: list[tuple[str, Any, str]] = []
         if evidence_ids:
@@ -422,13 +436,17 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
                 "SELECT e.id::text, e.entity_type, e.canonical_name, e.description "
                 "FROM cmap.entity e WHERE lower(e.canonical_name) = lower(%s) OR EXISTS "
                 "(SELECT 1 FROM cmap.entity_alias a WHERE a.entity_id = e.id "
-                "AND a.normalized_name = lower(%s)) "
+                f"AND a.normalized_name = lower(%s) AND {alias_visible_sql('a')[0]}) "
                 "ORDER BY e.source_count DESC LIMIT 1",
                 (name, name),
             ).fetchone()
         if row is None:
             raise CapabilityError("no such entity")
         eid = row[0]
+        # As on the name's page: nothing of a name no open document mentions.
+        if not _entity_refs(conn, eid, 1):
+            raise CapabilityError("no such entity")
+        about = row[3] if shown_descriptions(conn, [eid]) else ""
         rel_sql, rel_params = relation_ids_touching(eid)
         relations = conn.execute(
             f"WITH touched AS ({rel_sql}) "
@@ -448,7 +466,7 @@ def get_entity_context(args: dict[str, Any]) -> dict[str, Any]:
         refs = _entity_refs(conn, eid, 5) + [(r[4], r[3], str(r[5])) for r in relations]
         sources = provenance(conn, refs, cv, cap=limit)
     return {
-        "entity": {"id": eid, "type": row[1], "name": row[2], "description": untrusted(row[3])},
+        "entity": {"id": eid, "type": row[1], "name": row[2], "description": untrusted(about)},
         "relations": [
             {"type": r[0], "from": r[1], "to": r[2], "quote": untrusted(r[3]), "source_id": r[4]}
             for r in relations
@@ -518,7 +536,7 @@ def get_company_constitution_and_glossary(args: dict[str, Any]) -> dict[str, Any
         cv = int(row[0]) if row else None
         terms = conn.execute(
             "SELECT t.term, t.definition, t.aliases, t.status, t.version, f.name, "
-            "t.evidence_source_ids::text[] FROM cmap.business_term t "
+            "t.evidence_source_ids::text[], t.avoid FROM cmap.business_term t "
             "LEFT JOIN cmap.function f ON f.id = t.owning_function_id "
             "WHERE t.status = 'canonical' ORDER BY t.normalized_term LIMIT %s",
             (limit,),
@@ -536,6 +554,7 @@ def get_company_constitution_and_glossary(args: dict[str, Any]) -> dict[str, Any
                 "term": t[0],
                 "definition": untrusted(t[1]),
                 "aliases": list(t[2] or [])[:10],
+                "do_not_use": t[7],
                 "status": t[3],
                 "version": t[4],
                 "owning_function": t[5],
