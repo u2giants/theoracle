@@ -182,18 +182,23 @@ def question(model: str, sent: Any) -> str:
     return hashlib.sha256(json.dumps([model, sent], ensure_ascii=False).encode()).hexdigest()
 
 
+def _same_model(one: str, other: str) -> bool:
+    """Whether two names mean one model; OpenRouter calls Meta's own models ``meta/...``."""
+    return _norm_model(one).removeprefix("meta/") == _norm_model(other).removeprefix("meta/")
+
+
 def answered_by(body: dict[str, Any], seat: str) -> str:
     """The model that gave this chat reply: ``seat`` under its own name, or its stand-in."""
     model = str(body.get("model") or seat)
-    return seat if _norm_model(model) == _norm_model(seat) else model
+    return seat if _same_model(model, seat) else model
 
 
 def is_whole(body: dict[str, Any], seat: str, now: str) -> bool:
     """Whether ``now`` gave this reply to a call for ``seat``, and finished it."""
     choices = body.get("choices") or [{}]
-    return choices[0].get("finish_reason") in ("stop", "end_turn") and _norm_model(
-        answered_by(body, seat)
-    ) == _norm_model(now)
+    return choices[0].get("finish_reason") in ("stop", "end_turn") and _same_model(
+        answered_by(body, seat), now
+    )
 
 
 def find(
@@ -230,7 +235,7 @@ def find(
         # Every copy back to the fresh answer is there, and nothing was taken from any.
         if (
             copied <= {None, *line}
-            and _norm_model(newest.model) == _norm_model(model)
+            and _same_model(newest.model, model)
             and all(results(newest) <= left for _, left in line.values())
         ):
             found[chunk_id] = newest

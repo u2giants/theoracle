@@ -12,7 +12,7 @@ import psycopg
 import pytest
 from conftest import fake_embeddings
 from test_relations_job_paths import _round_of
-from test_reuse import CLOSED, _reused, _version, guard
+from test_reuse import CLOSED, EMBER, OTHERS, OVER_OPENROUTER, _reused, _version, guard
 
 from brain import reuse
 from brain.config import get_settings
@@ -250,6 +250,42 @@ def test_a_pass_by_a_passing_stand_in_spoils_the_window(db: Any, model: Model, n
     db.commit()
     both = ["test/messages", "test/stand-in"]
     assert set(stored) == {(" + ".join(both[::-1] if number == 1 else both), False)}
+    model.by = {}
+    model.take()
+    _read(_talk(db, [A, B], old))
+    assert model.take() == ["AB"]
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [(OVER_OPENROUTER, "muse-ember-1.1"), ("muse-ember-1.1", OVER_OPENROUTER)],
+    ids=["OpenRouter first", "direct first"],
+)
+def test_the_same_model_over_another_route_is_reused(
+    db: Any, model: Model, monkeypatch: pytest.MonkeyPatch, first: str, later: str
+) -> None:
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", EMBER)
+    get_settings.cache_clear()
+    old = _talk(db, [A, B])
+    model.by = dict.fromkeys((1, 2, 3), first)
+    _read(old)
+    assert model.take() == ["AB"]
+    model.by = dict.fromkeys((1, 2, 3), later)
+    new = _talk(db, [A, B, C, D], old)
+    _read(new)
+    assert model.take() == ["CD"]
+    assert {row[1] for row in _made(db, new)["answers"]} == {EMBER}
+
+
+@pytest.mark.parametrize("other", OTHERS)
+def test_another_model_over_openrouter_is_not_reused(
+    db: Any, model: Model, monkeypatch: pytest.MonkeyPatch, other: str
+) -> None:
+    monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", EMBER)
+    get_settings.cache_clear()
+    old = _talk(db, [A, B])
+    model.by = {2: other}
+    _read(old)
     model.by = {}
     model.take()
     _read(_talk(db, [A, B], old))
