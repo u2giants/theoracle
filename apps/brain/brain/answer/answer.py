@@ -1826,6 +1826,14 @@ def _build_calculation_references(
     for item in calculations:
         item_sources = item.source_ids()
         if item_sources and not (item_sources <= visible_ids and item_sources <= titles.keys()):
+            # The sentence goes without a failed check to show why. Numbers only.
+            logger.warning(
+                "calculation left out: kind=%s sources=%d not_visible=%d no_title=%d",
+                item.kind,
+                len(item_sources),
+                len(item_sources - visible_ids),
+                len((item_sources & visible_ids) - titles.keys()),
+            )
             continue
         permitted = sorted(
             (

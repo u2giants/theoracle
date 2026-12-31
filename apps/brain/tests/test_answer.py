@@ -2050,6 +2050,48 @@ def test_ranked_first_action_is_verified_and_references_revoke_with_any_input(
     assert answer_mod._build_calculation_references([action.id], "2026-12-17T00:00:00Z", lambda ids: set(ids)) == []
 
 
+def test_a_source_hidden_during_the_check_drops_only_what_rests_on_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#520: the first action rests on every record, so one source can take it alone."""
+    areas = {"Sampling": "src-0", "Licensing": "src-1", "Quality": "src-2", "Sales": "src-3"}
+    inputs = [calc_mod.Input(f"r-{name}", 1.0, (src,)) for name, src in areas.items()]
+    counts = [
+        calc_mod.Calculation("count", "records", f"recorded in {item.record_id[2:]}", [item])
+        for item in inputs[:3]
+    ]
+    first = calc_mod.Calculation(
+        "first_action", "actions", "exception roll-up", inputs,
+        label="Recommended first action by evidenced count",
+        action_groups=tuple((i.record_id[2:], (i.record_id,)) for i in inputs),
+    )
+    answer = "\n\n".join(
+        [f"Count 1 {c.population} [calc:{c.id}]." for c in counts]
+        + [f"{first.label}: {first.expected_action} [calc:{first.id}]."]
+    )
+    # The checks see every source; the last one is hidden before the references are built.
+    seen = iter([_all_visible, lambda ids: _all_visible(ids) - {"src-3"}])
+
+    def visible_for(_emp: str | None = None) -> Any:
+        return next(seen)
+
+    calc_mod.reset()
+    for item in [*counts, first]:
+        calc_mod.register(item)
+    monkeypatch.setattr(calc_mod, "visible_source_ids", visible_for)
+    monkeypatch.setattr(answer_mod, "get_pool", _TitlePool)
+    out = answer_mod._verify_support(
+        {"answer_md": answer, "citations": [], "unknowns": []}, get_settings(), {}
+    )
+    assert [c["kind"] for c in out["calculations"]] == ["count"] * 3
+    assert first.label not in out["answer_md"]
+    assert out["unknowns"] == ["Could not verify a calculation."]
+    assert "calculation left out: kind=first_action sources=4 not_visible=1 no_title=0" in (
+        caplog.text
+    )
+    assert "src-" not in caplog.text
+
+
 def test_calculation_left_out_when_titles_cannot_be_read(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
