@@ -44,20 +44,24 @@ def _passage(db: Any, tag: str, theta: float = 0.0, text: str = "", **source: An
 
 
 def _search(
-    db: Any, functions: list[str] | None = None, employee: str | None = None
+    db: Any,
+    functions: list[str] | None = None,
+    employee: str | None = None,
+    origins: tuple[str, ...] = (),
+    question: str = QUESTION,
 ) -> tuple[set[str], set[str]]:
     """Records found by meaning and by words, through the small index."""
     strategies: list[str] = []
     token = A._EMPLOYEE_ID.set(employee)
     try:
         vectors, words = A._select_operational(
-            QUESTION,
+            question,
             vector_literal(_direction(0.0)),
             functions,
             False,
-            [],
+            list(origins),
             db,
-            include_general=True,
+            include_general=not origins,
             strategies=strategies,
             by_text=_direction(0.0),
         )
@@ -88,6 +92,15 @@ def test_records_are_found_and_ordinary_passages_are_not(
     assert meaning == {record}
     assert words == {record}
     assert ordinary not in meaning | words
+
+
+def test_a_named_systems_records_are_searched_for_a_rare_code(db: Any) -> None:
+    """The origin filter has a value of its own; counting the code must get it too."""
+    record = _passage(db, "named", 0.1, origin="coldlion")
+    _passage(db, "elsewhere", 0.0, origin="clickup")
+
+    two_codes = "Which MG06 does order PO-7001 have?"
+    assert _search(db, origins=("coldlion",), question=two_codes) == ({record}, {record})
 
 
 def test_a_record_someone_may_not_see_is_never_returned(db: Any) -> None:
