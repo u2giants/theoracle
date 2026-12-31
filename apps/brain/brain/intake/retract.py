@@ -788,6 +788,38 @@ def _clear_orphan_entities(
         )
 
 
+def _name_as_open_documents_do(conn: Any, ids: list[str]) -> None:
+    """Give a name the spelling of an open document when only closed ones use its own (#2263).
+
+    The next description names it properly; until then everyone sees this name. A
+    spelling from the staff list or an administrator stays.
+    """
+    used = (
+        "SELECT 1 FROM cmap.entity_alias a JOIN cmap.mention m ON m.entity_type = a.entity_type "
+        "AND m.normalized_name = a.normalized_name AND m.entity_id = a.entity_id "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE a.entity_id = e.id AND m.surface_name = e.canonical_name"
+    )
+    conn.execute(
+        # In this order: a common spelling has very many mentions, and the first
+        # open one settles it.
+        "WITH unsaid AS MATERIALIZED (SELECT e.id FROM cmap.entity e "
+        f"  WHERE e.id = ANY(%s::uuid[]) AND NOT EXISTS ({used} AND {SHARED_SOURCE_SQL})), "
+        "closed AS MATERIALIZED (SELECT e.id FROM unsaid JOIN cmap.entity e ON e.id = unsaid.id "
+        f"  WHERE EXISTS ({used}) AND NOT EXISTS ({used} "
+        "  AND a.source IS NOT NULL AND a.source <> 'resolve')) "
+        "UPDATE cmap.entity e SET canonical_name = open.name, updated_at = now() "
+        "FROM closed CROSS JOIN LATERAL ("
+        "  SELECT mode() WITHIN GROUP (ORDER BY said.surface_name) AS name FROM ("
+        "    SELECT m.surface_name FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "    JOIN cmap.source s ON s.id = c.source_id "
+        f"    WHERE m.entity_id = closed.id AND m.surface_name <> '' AND {SHARED_SOURCE_SQL} "
+        "    LIMIT 200) said) open "
+        "WHERE e.id = closed.id AND open.name IS NOT NULL",
+        (ids,),
+    )
+
+
 def handle_entity_orphans(job: dict[str, Any]) -> None:
     """Job ``entity_orphans``: the deferred live-mention check, outside the withdrawal."""
     from brain.db import get_pool
@@ -822,4 +854,5 @@ def handle_entity_orphans(job: dict[str, Any]) -> None:
             """,
             {"ids": ids},
         )
+        _name_as_open_documents_do(conn, ids)
         conn.commit()

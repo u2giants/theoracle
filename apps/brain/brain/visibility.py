@@ -118,6 +118,57 @@ def shown_descriptions(
     return {str(row[0]) for row in rows}
 
 
+def visible_names(
+    conn: Any,
+    entity_ids: Iterable[str | None],
+    employee_id: str | None = None,
+    *,
+    unchecked_files: bool = False,
+) -> dict[str, str]:
+    """Id and name of those this employee may see: an open document or the staff list has it.
+
+    A name that no document mentions holds no document's words, so it is shown too.
+    Every reader that shows a name by its id asks this (#2263), unless it comes
+    straight from a document it has just checked. ``unchecked_files`` as in
+    ``source_visible_sql``.
+    """
+    ids = sorted({str(i) for i in entity_ids if i})
+    if not ids:
+        return {}
+    vis_sql, vis_params = source_visible_sql("src", employee_id, unchecked_files=unchecked_files)
+    rows = conn.execute(
+        "SELECT e.id::text, e.canonical_name FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
+        "AND (EXISTS (SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        f"JOIN cmap.source src ON src.id = c.source_id WHERE m.entity_id = e.id AND {vis_sql}) "
+        "OR EXISTS (SELECT 1 FROM cmap.entity_alias a WHERE a.entity_id = e.id "
+        "AND a.source IN ('directory', 'directory_employee_identity')) "
+        "OR NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id))",
+        [ids, *vis_params],
+    ).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def alias_visible_sql(alias: str, employee_id: str | None = None) -> tuple[str, list[Any]]:
+    """True for another spelling of a name that this employee may see (#2263).
+
+    When documents use it, this employee must be able to open one of them. One that
+    no document uses came from the staff list, an administrator or a merge.
+    """
+    vis_sql, vis_params = source_visible_sql("said", employee_id)
+    used = (
+        "SELECT 1 FROM cmap.mention spelled JOIN cmap.chunk said_in ON said_in.id = spelled.chunk_id "
+        "JOIN cmap.source said ON said.id = said_in.source_id "
+        f"WHERE spelled.entity_type = {alias}.entity_type "
+        f"AND spelled.normalized_name = {alias}.normalized_name "
+        # Not "=": PostgreSQL would read every mention of the name for each spelling.
+        f"AND spelled.entity_id IS NOT DISTINCT FROM {alias}.entity_id"
+    )
+    return (
+        f"(EXISTS ({used} AND {vis_sql}) OR NOT EXISTS ({used}))",
+        vis_params,
+    )
+
+
 def replaced_visible_sql(
     id_sql: str, employee_id: str | None = None
 ) -> tuple[str, list[Any]]:
@@ -343,6 +394,14 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     forget_replacements(conn, [str(source_id)])
     drop_reports_for_sources(conn, [source_id])
     _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
+    # The next lift gives the person a role again if open documents state one.
+    conn.execute(
+        "DELETE FROM cmap.person_role_map WHERE origin = 'extracted' AND person_entity_id IN ("
+        "SELECT m.entity_id FROM cmap.chunk c JOIN cmap.relation r ON r.chunk_id = c.id "
+        "JOIN cmap.mention m ON m.id = r.from_mention_id "
+        "WHERE c.source_id = %s::uuid AND r.rel_type IN ('PERFORMS', 'OWNS'))",
+        (source_id,),
+    )
     _forget_shared_text(conn, source_id)
     _queue_project(conn, {"retracted_source_ids": [source_id]})
 

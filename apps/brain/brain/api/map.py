@@ -35,7 +35,12 @@ from brain.mail_privacy import TITLE_SHOWN_SQL
 from brain.read.writer import certain_locators
 from brain.relation_lookup import relation_ids_touching
 from brain.translate import translations_for
-from brain.visibility import shown_descriptions, source_visible_sql
+from brain.visibility import (
+    alias_visible_sql,
+    shown_descriptions,
+    source_visible_sql,
+    visible_names,
+)
 
 router = APIRouter()
 
@@ -160,7 +165,21 @@ def graph_payload(
     }
 
 
-def _community_graph(conn: Any, entity_ids: list[str]) -> dict[str, Any]:
+def _shown_nodes(
+    conn: Any, payload: dict[str, Any], employee_id: str | None
+) -> dict[str, Any]:
+    """The map without names this employee may not see; a page can close after it was built."""
+    shown = visible_names(conn, [node["id"] for node in payload["nodes"]], employee_id)
+    payload["nodes"] = [node for node in payload["nodes"] if node["id"] in shown]
+    payload["edges"] = [
+        edge for edge in payload["edges"] if edge["source"] in shown and edge["target"] in shown
+    ]
+    return payload
+
+
+def _community_graph(
+    conn: Any, entity_ids: list[str], employee_id: str | None = None
+) -> dict[str, Any]:
     """Nodes and aggregated edges for one community's entities."""
     rows = conn.execute(
         "SELECT id, entity_type, canonical_name, mention_count, source_count "
@@ -186,7 +205,7 @@ def _community_graph(conn: Any, entity_ids: list[str]) -> dict[str, Any]:
             )
             loaded = _load_edges(conn, entity_ids)
     except psycopg.errors.QueryCanceled:
-        payload = graph_payload(nodes, [])
+        payload = _shown_nodes(conn, graph_payload(nodes, []), employee_id)
         payload["truncated"] = True
         payload["notice"] = LINKS_TIMED_OUT
         return payload
@@ -199,7 +218,7 @@ def _community_graph(conn: Any, entity_ids: list[str]) -> dict[str, Any]:
         }
         for edge in loaded
     ]
-    return graph_payload(nodes, edges)
+    return _shown_nodes(conn, graph_payload(nodes, edges), employee_id)
 
 
 @router.get("/map/company")
@@ -610,7 +629,7 @@ def get_community(
         _, summary = _split_report_md(str(row[4] or ""))
         findings = _with_sources(conn, _findings(row[5]), user.employee_id)
         entity_ids = [str(item) for item in (row[6] or [])]
-        graph = _community_graph(conn, entity_ids)
+        graph = _community_graph(conn, entity_ids, user.employee_id)
         children = conn.execute(
             "SELECT id, title FROM cmap.community WHERE parent_id = %s "
             "AND report_md IS NOT NULL ORDER BY title",
@@ -721,6 +740,7 @@ def get_entity(
     """One entity: name, type, aliases, sources and quoted neighbours."""
     key = _uuid(entity_id, "entity")
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
+    alias_sql, alias_params = alias_visible_sql("a", user.employee_id)
     rel_sql, rel_params = _entity_relations_query(key, user.employee_id)
     with get_pool().connection() as conn:
         row = conn.execute(
@@ -743,10 +763,10 @@ def get_entity(
         aliases = [
             str(item[0])
             for item in conn.execute(
-                "SELECT DISTINCT normalized_name FROM cmap.entity_alias "
-                "WHERE entity_id = %s AND source IS DISTINCT FROM 'directory_employee_identity' "
-                "ORDER BY normalized_name",
-                (key,),
+                "SELECT DISTINCT a.normalized_name FROM cmap.entity_alias a "
+                "WHERE a.entity_id = %s AND a.source IS DISTINCT FROM 'directory_employee_identity' "
+                f"AND {alias_sql} ORDER BY a.normalized_name",
+                [key, *alias_params],
             ).fetchall()
         ]
         sources = conn.execute(
@@ -915,13 +935,15 @@ def get_source_chunks(
     }
 
 
-def _entity_search_sql(vis_sql: str) -> str:
+def _entity_search_sql(vis_sql: str, alias_sql: str) -> str:
     """Entities whose name or alias contains a text; best 20 the user may see.
 
     #1920: names are matched first, then visibility is checked entity by entity
     in rank order. Asked the other way round, Postgres read every mention and
     timed out. The two name branches repeat the predicates of the partial
-    indexes (sql/097, sql/098) so a one or two letter search can use them.
+    indexes (sql/097, sql/098) so a one or two letter search can use them. A
+    name found by an alias alone counts only when the user may see that alias
+    (``alias_visible_sql`` for ``a``), also checked in rank order.
     """
     return (
         "WITH hit AS MATERIALIZED ("
@@ -940,6 +962,8 @@ def _entity_search_sql(vis_sql: str) -> str:
         "WHERE (SELECT true FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
         f"  JOIN cmap.source s ON s.id = ch.source_id WHERE m.entity_id = r.id AND {vis_sql} "
         "  LIMIT 1) "
+        "AND (r.canonical_name ILIKE %s OR (SELECT true FROM cmap.entity_alias a "
+        f"  WHERE a.entity_id = r.id AND a.normalized_name ILIKE %s AND {alias_sql} LIMIT 1)) "
         "ORDER BY r.source_count DESC, r.canonical_name LIMIT 20"
     )
 
@@ -955,10 +979,12 @@ def search(
     if not text:
         return {"entities": [], "sources": [], "communities": []}
     contains = f"%{text}%"
+    alias_sql, alias_params = alias_visible_sql("a", user.employee_id)
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
     with get_pool().connection() as conn:
         entities = conn.execute(
-            _entity_search_sql(vis_sql), [contains, contains, contains, *vis_params]
+            _entity_search_sql(vis_sql, alias_sql),
+            [*[contains] * 3, *vis_params, *[contains] * 2, *alias_params],
         ).fetchall()
         sources: list[tuple[Any, ...]] = []
         communities: list[tuple[Any, ...]] = []

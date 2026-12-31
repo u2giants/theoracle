@@ -50,4 +50,5 @@ def list_meetings(
 def open_commitments(user: Annotated[User, Depends(require_admin)]) -> list[dict[str, Any]]:
     """To-dos people took on in a call that no later call reported finished."""
     with get_pool().connection() as conn:
-        return list_commitments(conn, datetime.now(ZoneInfo("America/New_York")).date())
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        return list_commitments(conn, today, user.employee_id)

@@ -18,7 +18,7 @@ from brain.gaps import load_gaps
 from brain.graph.project import ProjectionError
 from brain.graph.query import linked_things
 from brain.insights import _step_before, load_insights
-from brain.visibility import shown_descriptions, source_visible_sql
+from brain.visibility import shown_descriptions, source_visible_sql, visible_names
 
 logger = logging.getLogger(__name__)
 
@@ -33,21 +33,6 @@ SECTIONS = {
 }
 LINKS = ("OWNS", "USES", "APPLIES_TO", "EXCEPT_WHEN", "BLOCKED_BY", "CAUSES", "DEPENDS_ON")
 MAX_ITEMS = 25
-
-
-def _visible_ids(conn: Any, ids: set[str], employee_id: str | None) -> set[str]:
-    """As on the entity page, require at least one readable mention."""
-    if not ids:
-        return set()
-    vis_sql, params = source_visible_sql("src", employee_id)
-    return {
-        row[0] for row in conn.execute(
-            "SELECT e.id::text FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) AND EXISTS ("
-            "SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
-            f"JOIN cmap.source src ON src.id = c.source_id WHERE m.entity_id = e.id AND {vis_sql})",
-            [sorted(ids), *params],
-        ).fetchall()
-    }
 
 
 def _job(conn: Any, entity_id: str, employee_id: str | None) -> dict[str, Any] | None:
@@ -69,7 +54,7 @@ def _job(conn: Any, entity_id: str, employee_id: str | None) -> dict[str, Any] |
         f"JOIN cmap.entity e ON e.id = m.{other} WHERE m.{mine} = %s ORDER BY 2",
         (entity_id,),
     ).fetchall()
-    visible = _visible_ids(conn, {row[0], *(r[0] for r in linked)}, employee_id)
+    visible = visible_names(conn, {row[0], *(r[0] for r in linked)}, employee_id)
     if row[0] not in visible:
         return None
     shown = shown_descriptions(conn, [row[0]], employee_id)
@@ -169,6 +154,7 @@ def _linked_things(
         thing["sources"].update(
             {sources[c]["id"]: sources[c] for c in link["chunk_ids"] if c in sources}
         )
+    shown = shown_descriptions(conn, things, employee_id)
     out: dict[str, list[dict[str, Any]]] = {section: [] for section in SECTIONS.values()}
     for thing in sorted(things.values(), key=lambda t: (-len(t["sources"]), t["name"])):
         section = out[SECTIONS[thing["type"]]]
@@ -176,7 +162,7 @@ def _linked_things(
             section.append(
                 {
                     "id": thing["id"], "name": thing["name"],
-                    "description": thing["description"],
+                    "description": thing["description"] if thing["id"] in shown else "",
                     "sources": list(thing["sources"].values()),
                 }
             )
@@ -194,7 +180,7 @@ def build_playbook(
     me = {job["id"], *([r["id"] for r in job["linked"]] if job["type"] == "Person" else [])}
     flows = load_main_flows(conn, employee_id, performers=sorted(me))
     performers = {s["performer"]["id"] for f in flows for s in f["steps"] if s["performer"]}
-    visible = _visible_ids(conn, performers - me, employee_id) | me
+    visible = visible_names(conn, performers - me, employee_id).keys() | me
     for flow in flows:
         for step in flow["steps"]:
             if step["performer"] and step["performer"]["id"] not in visible:
@@ -236,5 +222,5 @@ def list_jobs(conn: Any, employee_id: str | None = None) -> list[dict[str, Any]]
         }.values():
             if performer["type"] in JOB_TYPES:
                 jobs.setdefault(performer["id"], {**performer, "processes": 0})["processes"] += 1
-    visible = _visible_ids(conn, set(jobs), employee_id)
+    visible = visible_names(conn, set(jobs), employee_id)
     return sorted((jobs[key] for key in visible), key=lambda j: (-j["processes"], j["name"]))
