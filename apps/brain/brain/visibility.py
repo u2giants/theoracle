@@ -395,6 +395,7 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     sources, so narrowing one source clears them exactly as retraction does.
     ``keep_known`` leaves descriptions alone that record other sources only.
     """
+    from brain.extract.standing_rules import settle as settle_rules
     from brain.flow_words import forget_flow_words, replaced_copies
     from brain.intake.mail_copies import drop_reports_for_sources
 
@@ -404,6 +405,8 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
         _finish_later(conn, "roles_of_source", source_id)
     if not named:
         _finish_later(conn, "names_of_source", source_id)
+    # Every decisions job settles too; till then the rule is only not shown.
+    within_limit(conn, AT_ONCE_MS, lambda: settle_rules(conn))
     forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
     forget_replacements(conn, [str(source_id)])
     drop_reports_for_sources(conn, [source_id])
