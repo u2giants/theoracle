@@ -417,10 +417,16 @@ def _forget_read_roles(conn: Any, source_id: str) -> None:
         "AND person_entity_id IN (SELECT m.entity_id FROM cmap.chunk c "
         "JOIN cmap.relation r ON r.chunk_id = c.id JOIN cmap.mention m ON m.id = r.from_mention_id "
         "WHERE c.source_id = %s::uuid AND r.rel_type IN ('PERFORMS', 'OWNS')) "
-        "RETURNING person_entity_id AS person, role_entity_id AS role) "
-        "UPDATE cmap.flow_step s SET performer_role_entity_id = NULL FROM gone "
+        "RETURNING person_entity_id AS person, role_entity_id AS role), "
+        "changed AS (UPDATE cmap.flow_step s SET performer_role_entity_id = NULL FROM gone "
         "WHERE s.performer_role_entity_id = gone.role AND (s.performer_entity_id = gone.person "
-        "OR gone.person = ANY(s.observed_person_entity_ids))",
+        # A step whose text names the role itself keeps it.
+        "OR gone.person = ANY(s.observed_person_entity_ids) "
+        "AND s.performer_entity_id IS DISTINCT FROM gone.role) RETURNING s.flow_id) "
+        # The summary was written with the role in view.
+        "UPDATE cmap.process_flow SET version = version + 1, scope = NULL, scope_reason = NULL, "
+        "main_steps = NULL, main_trigger = NULL, main_outcome = NULL, understood_hash = NULL, "
+        "understood_version = NULL, understood_at = NULL WHERE id IN (SELECT flow_id FROM changed)",
         (source_id,),
     )
 
