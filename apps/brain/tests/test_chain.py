@@ -300,7 +300,8 @@ def _job(db: Any, kind: str, hours_ago: float, state: str = "done", payload: str
         ("done", '{"reports": 9}', 31, False, True),  # a night was missed
         ("failed", "{}", 1, False, True),
         ("done", '{"reports": 9, "l0_deferred": 4}', 1, False, True),  # unfinished
-        ("done", '{"reports": 3, "reports_failed": 3}', 1, False, True),  # no texts
+        ("done", '{"reports": 0, "reports_failed": 3}', 1, False, True),  # no texts
+        ("done", '{"reports": 3, "reports_failed": 3}', 1, True, False),  # some texts
     ],
 )
 def test_a_full_build_runs_once_a_day(
@@ -423,4 +424,27 @@ def test_a_repair_run_is_no_build(db: Any) -> None:
     _job(db, "communities", 31, payload='{"usage": {"reports": 9}}')
     _job(db, "communities", 1, payload='{"repair": true}')
     assert chain.build_due(db)
+    db.commit()
+
+
+def test_an_unfinished_build_goes_on_without_new_changes(db: Any) -> None:
+    _job(db, "project", 3)
+    _job(db, "communities", 2, payload='{"usage": {"reports": 9, "l0_deferred": 4}}')
+    assert run_ensure_chain()["communities"] == 1
+    db.commit()
+
+
+@pytest.mark.parametrize(("hours", "queued"), [(1, 0), (31, 1)])
+def test_the_roll_up_waits_for_the_daily_build_too(
+    monkeypatch: pytest.MonkeyPatch, db: Any, hours: int, queued: int
+) -> None:
+    """#3070: a many-batch roll-up asked for a build each time it finished."""
+    from brain import function_assign
+
+    monkeypatch.setattr(function_assign, "run_function_assign", lambda full: {"more": False})
+    _job(db, "communities", hours, payload='{"usage": {"reports": 9}}')
+    function_assign.handle_function_assign({"payload": {"refresh_communities": True}})
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'communities' AND state = 'queued'"
+    ).fetchone()[0] == queued
     db.commit()

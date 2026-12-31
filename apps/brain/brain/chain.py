@@ -276,6 +276,13 @@ def _scanned_lately(conn: Any) -> bool:
     )
 
 
+# A build that finished and wrote texts; an older job row carries no counts.
+_WROTE = (
+    "state = 'done' AND COALESCE((payload#>>'{usage,l0_deferred}')::int, 0) = 0 "
+    "AND COALESCE((payload#>>'{usage,reports}')::int, 1) > 0"
+)
+
+
 def build_due(conn: Any) -> bool:
     """Whether a new full report build may start now.
 
@@ -283,10 +290,7 @@ def build_due(conn: Any) -> bool:
     After one that finished with texts, the next waits for the following night.
     """
     row = conn.execute(
-        "SELECT state = 'done' "
-        "AND COALESCE((payload#>>'{usage,l0_deferred}')::int, 0) = 0 "
-        "AND COALESCE((payload#>>'{usage,reports}')::int, 1) "
-        "> COALESCE((payload#>>'{usage,reports_failed}')::int, 0), "
+        f"SELECT {_WROTE}, "
         "extract(epoch FROM now() - finished_at) / 3600, "
         "extract(hour FROM now() AT TIME ZONE 'America/New_York') "
         "FROM cmap.job WHERE kind = 'communities' AND state IN ('done', 'failed') "
@@ -310,7 +314,7 @@ def _queue_build(conn: Any, stats: dict[str, int]) -> None:
         "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = 'project' "
         f"AND state = 'done' AND {_GRAPH_CHANGE}) "
         "> COALESCE((SELECT max(started_at) FROM cmap.job "
-        "            WHERE kind = 'communities' AND state = 'done' "
+        f"            WHERE kind = 'communities' AND {_WROTE} "
         f"            AND NOT {_REPAIR}), '-infinity'::timestamptz)"
     ).fetchone()[0]
     if (
