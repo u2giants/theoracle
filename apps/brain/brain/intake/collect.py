@@ -144,7 +144,7 @@ def _people(person: Person) -> list[tuple[str, str]]:
     return [(person.email, person.display_name)]
 
 
-def _queue_task_files(conn: Any, task_ids: list[str]) -> None:
+def _queue_task_files(conn: Any, workspace_id: str, task_ids: list[str]) -> None:
     """Fetch the files of tasks just stored; one waiting pass per task (#2555).
 
     Caller commits, together with the tasks.
@@ -154,7 +154,9 @@ def _queue_task_files(conn: Any, task_ids: list[str]) -> None:
         for r in conn.execute(
             "SELECT jsonb_array_elements_text(payload->'task_ids') FROM cmap.job "
             "WHERE kind = 'intake_collect' AND state = 'queued' "
-            "AND payload->>'mode' = 'clickup_content' AND payload->>'pass' = 'new_tasks'"
+            "AND payload->>'mode' = 'clickup_content' AND payload->>'pass' = 'new_tasks' "
+            "AND payload->>'workspace_id' = %s",
+            (workspace_id,),
         ).fetchall()
     }
     ids = [t for t in task_ids if t not in waiting]
@@ -162,6 +164,7 @@ def _queue_task_files(conn: Any, task_ids: list[str]) -> None:
         payload = {
             "mode": "clickup_content",
             "pass": "new_tasks",
+            "workspace_id": workspace_id,
             "include_docs": False,
             "include_fields_refresh": False,
             "task_ids": ids[start : start + TASK_FILES_PER_JOB],
@@ -185,7 +188,7 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
         clickup_docs.refresh_spaces(conn, c)
         conn.commit()  # hold no lock across the task requests
         counts = clickup.Counts()
-        changed: list[str] = []
+        changed: dict[str, list[str]] = {}
         for task, items in clickup.collect(
             c, _people(person), since, counts, skip_unmatched=True
         ):
@@ -195,13 +198,14 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
                 (f"task:{task['id']}:header",),
             ).fetchone()
             if known is None or known[0] != str(task.get("date_updated") or ""):
-                changed.append(str(task["id"]))
+                changed.setdefault(str(task["team_id"]), []).append(str(task["id"]))
             clickup.store_task(conn, task, items)
             out.deleted += clickup.gone_comments(conn, str(task["id"]), items, counts)
             out.seen.add(str(task["id"]))
             out.threads_written += 1
     # In the transaction that stores the tasks, so none loses its files.
-    _queue_task_files(conn, changed)
+    for workspace_id, task_ids in changed.items():
+        _queue_task_files(conn, workspace_id, task_ids)
     return out
 
 
@@ -2219,6 +2223,7 @@ def handle_intake_collect(job: dict[str, Any]) -> None:
     if payload.get("mode") == "clickup_content":
         kw: dict[str, Any] = {}
         for k in (
+            "workspace_id",
             "include_docs",
             "include_files",
             "include_fields_refresh",

@@ -255,6 +255,8 @@ def collect(
             if not involves(task, wanted, comments):
                 continue
             seen.add(tid)
+            if not task.get("team_id"):
+                task = {**task, "team_id": team["id"]}
             yield task, task_items(task, comments)
 
 
