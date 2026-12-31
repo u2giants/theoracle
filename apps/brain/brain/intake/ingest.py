@@ -69,6 +69,7 @@ from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
 from brain.read.fill_messages import messages_in, store_messages
 from brain.seats import message_relations_chosen, stage_model
+from brain.versions import settle_replaced
 from brain.visibility import (
     PRIVATE_PAPER,
     _set_visibility,
@@ -713,6 +714,8 @@ def _settle_versions(
         "UPDATE cmap.source SET private_cut = true WHERE id = %s AND NOT private_cut",
         (source_id,),
     )
+    # An uncut text is replaced for every conversation using it.
+    settle_replaced(conn, thread_source_ids(conn, origin, key))
     _withdraw_uncut(conn, origin, key, source_id, removed)
 
 
@@ -894,9 +897,13 @@ def _link_version(
     Also when it was stored earlier: without the link nothing leads to the version
     before it any more, and it stays open (#520). On a return to an earlier version,
     break only the paths back to it from the outgoing version. Other conversations
-    may still need their links to the same text.
+    may still need their links to the same text, and while one uses it, it is not
+    replaced (``settle_replaced``): call this once the conversation points to its version.
     """
-    if old_source is None or str(old_source) == source_id:
+    if old_source is None:  # a new conversation can start on a text others left
+        settle_replaced(conn, [source_id])
+        return
+    if str(old_source) == source_id:
         return
     from brain.intake.private_reports import arrived  # noqa: PLC0415
 
@@ -918,6 +925,7 @@ def _link_version(
         "VALUES (%s, %s, 'intake_update', now()) ON CONFLICT DO NOTHING",
         (source_id, str(old_source)),
     )
+    settle_replaced(conn, [str(old_source), source_id])
 
 
 def _write_ingested(
@@ -1078,13 +1086,13 @@ def _write_ingested(
         routing=(ingest_tier, map_eligible),
         audience=(scope, allowed, qreason),
     )
-    _link_version(conn, source_id, old_source)
     outcome = "created" if old_source is None else "versioned"
     conn.execute(
         "UPDATE cmap.intake_thread SET verdict = 'kept', source_id = %s, updated_at = now() "
         "WHERE origin = %s AND thread_key = %s",
         (source_id, origin, key),
     )
+    _link_version(conn, source_id, old_source)
     if check_private:
         _settle_versions(conn, origin, key, source_id, cut_lines, removed)
     return outcome, passages

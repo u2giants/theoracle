@@ -419,6 +419,8 @@ def list_sources(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]
             "FROM cmap.source_version sv "
             f"JOIN cmap.source newer ON newer.id = sv.source_id AND {vis_new_sql} "
             f"JOIN cmap.source older ON older.id = sv.supersedes_source_id AND {vis_old_sql} "
+            # Not a proposal: another conversation still uses the older text (#3209).
+            "WHERE sv.decided_at IS NOT NULL OR sv.origin <> 'intake_update' "
             "ORDER BY sv.decided_at NULLS FIRST, newer.created_at DESC",
             vis_new_params + vis_old_params,
         ).fetchall()

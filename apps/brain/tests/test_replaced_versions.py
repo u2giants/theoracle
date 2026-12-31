@@ -8,7 +8,7 @@ import pytest
 from test_flat import _seed_text
 
 from brain.chain import run_ensure_chain
-from brain.versions import REPLACED, skip_if_replaced
+from brain.versions import REPLACED, settle_replaced, skip_if_replaced
 from tests.test_held_copies import _run, _saved
 from tests.test_held_copies import boxes as boxes
 from tests.test_held_copies import privacy_checks as privacy_checks
@@ -111,6 +111,7 @@ def _used_by(db: Any, key: str, source_id: str, *, messages: bool = True) -> Non
             "VALUES ('email', %s, %s, 'Jessica manages licensing proofs.')",
             (key, f"replaced-{key}"),
         )
+    settle_replaced(db)
     db.commit()
 
 
@@ -136,6 +137,7 @@ def test_an_emptied_conversation_keeps_no_text(db: Any) -> None:
     assert skip_if_replaced(old)
     _used_by(db, "gone", old)
     db.execute("UPDATE cmap.intake_item SET retracted_at = now() WHERE thread_key = 'gone'")
+    settle_replaced(db)
     db.commit()
     assert skip_if_replaced(old)
 
