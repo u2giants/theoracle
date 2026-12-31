@@ -324,7 +324,8 @@ def test_doctor_remediate_and_offboarding_handover(on, db, monkeypatch) -> None:
     findings = pro.doctor_remediate(db, pro.Budget(1), get_settings())["findings"]
     assert [f["source_id"] for f in findings if f["type"] == "retry_queued"] == [sid]
     assert [f["origin"] for f in findings if f["type"] == "connector_stalled"] == [
-        "clickup"
+        "clickup",
+        "clickup_docs",
     ]
     db.rollback()
     assert _chunk_no_vec

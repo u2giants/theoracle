@@ -41,6 +41,7 @@ from brain.api.deps import User, admin_or_service, current_user, require_admin
 from brain.chain import steps_without_success
 from brain.config import ENTITY_VECTOR_DIR, get_settings
 from brain.db import MAIN_LANE, enqueue_job, get_pool, insert_job, lock_entity_writes
+from brain.intake import clickup_docs_daily
 from brain.intake.retract import retract_or_delete_source_data
 from brain.llm import kinds_waiting_for_money
 from brain.meetings.sweep import stage_recall_transcript
@@ -1180,7 +1181,8 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
       kind) with the oldest queued job's age in minutes (evidence plan C3);
       ``waits_until`` is set on one that waits for AI money on purpose (#520).
     - ``steps_without_success`` names the whole-company steps that did not finish
-      once in the last day (``brain.chain.steps_without_success``).
+      once in the last day (``brain.chain.steps_without_success``), and the
+      ClickUp Docs reading when a day passed without a full success.
     - ``names_waiting`` is how many rare names from email wait to be linked, as
       the last finished linking run counted them (``brain.resolve.waiting``).
     - ``spend_today`` sums the model usage counters each job records in
@@ -1285,7 +1287,9 @@ def sources_health(user: Annotated[User, Depends(require_admin)]) -> dict[str, A
             ).fetchall()
         ]
 
-        late_steps = steps_without_success(conn)
+        late_steps = steps_without_success(conn) + clickup_docs_daily.without_success(
+            conn
+        )
 
         connector_rows = conn.execute(
             "SELECT origin, status, watermark_at, last_success_at, last_error, "

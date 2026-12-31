@@ -379,6 +379,20 @@ def refresh_linked_visibility(conn: Any, source_id: str) -> None:
     _set_visibility(conn, source_id, scope, allowed, reason, scope == "workspace")
 
 
+def narrow_source(
+    conn: Any, source_id: str, visibility: tuple[str, list[str], str | None]
+) -> tuple[str, list[str], str | None]:
+    """Limit one source to what both its present and the given audience allow."""
+    scope, allowed, reason, may_map = conn.execute(
+        "SELECT visibility_scope, allowed_employee_ids::text[], quarantine_reason, "
+        "map_eligible FROM cmap.source WHERE id = %s::uuid",
+        (source_id,),
+    ).fetchone()
+    narrowed = _narrow_visibility(str(scope), list(allowed or []), reason, *visibility)
+    _set_visibility(conn, source_id, *narrowed, bool(may_map))
+    return narrowed
+
+
 def restrict_skipped_provider(
     conn: Any,
     *,
