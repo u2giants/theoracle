@@ -291,49 +291,6 @@ def _job(db: Any, kind: str, hours_ago: float, state: str = "done", payload: str
     db.commit()
 
 
-@pytest.mark.parametrize(
-    ("state", "usage", "hours", "night", "due"),
-    [
-        ("done", '{"reports": 9}', 1, True, False),
-        ("done", '{"reports": 9}', 21, True, True),
-        ("done", '{"reports": 9}', 21, False, False),  # not by day
-        ("done", '{"reports": 9}', 31, False, True),  # a night was missed
-        ("failed", "{}", 1, False, True),
-        ("done", '{"reports": 9, "l0_deferred": 4}', 1, False, True),  # unfinished
-        ("done", '{"reports": 3, "reports_failed": 3}', 1, False, True),  # no texts
-    ],
-)
-def test_a_full_build_runs_once_a_day(
-    monkeypatch: pytest.MonkeyPatch,
-    db: Any,
-    state: str,
-    usage: str,
-    hours: int,
-    night: bool,
-    due: bool,
-) -> None:
-    """#3070: five builds a day wrote nearly every report again."""
-    from brain import chain
-
-    assert chain.build_due(db)  # never built
-    monkeypatch.setattr(chain, "NIGHT_STARTS", 0 if night else 24)
-    monkeypatch.setattr(chain, "NIGHT_ENDS", 0)
-    _job(db, "communities", hours, state, f'{{"usage": {usage}}}')
-    assert chain.build_due(db) is due
-    db.commit()
-
-
-def test_the_healer_queues_the_daily_build(db: Any) -> None:
-    _job(db, "communities", 2, payload='{"usage": {"reports": 9}}')
-    _job(db, "project", 1)
-    assert run_ensure_chain()["communities"] == 0
-    db.execute("UPDATE cmap.job SET finished_at = now() - interval '31 hours', "
-               "started_at = now() - interval '31 hours' WHERE kind = 'communities'")
-    db.commit()
-    assert run_ensure_chain()["communities"] == 1
-    assert run_ensure_chain()["communities"] == 0  # one is waiting
-
-
 def test_a_report_that_stays_blank_gets_three_repair_runs(db: Any) -> None:
     """#3070: then it waits for the next full build."""
     _job(db, "communities", 20, payload='{"usage": {"reports": 9}}')
@@ -383,9 +340,9 @@ def test_a_repair_that_gives_up_names_the_report(
 
 
 def test_a_repair_run_is_no_build(db: Any) -> None:
-    from brain import chain
-
-    _job(db, "communities", 31, payload='{"usage": {"reports": 9}}')
+    """The map changed after the last build: a repair since then does not count."""
+    _job(db, "communities", 5, payload='{"usage": {"reports": 9}}')
+    _job(db, "project", 2)
     _job(db, "communities", 1, payload='{"repair": true}')
-    assert chain.build_due(db)
+    assert run_ensure_chain()["communities"] == 1
     db.commit()

@@ -13,8 +13,7 @@ step:
 * a finished ``resolve`` newer than the last function assignment (repair C2);
 * a finished ``resolve`` newer than the last process pass (repair E2);
 * a finished ``resolve`` newer than the last contradiction scan (repair D3);
-* a finished projection newer than the last summary build, once a full build
-  is due again (one a day, at night, #3070).
+* a finished projection newer than the last summary build.
 
 A step whose job failed for good in the last few hours is left alone, so a
 permanent fault is retried a few times a day, not every hour.
@@ -64,13 +63,6 @@ OVERDUE_HOURS = 24
 # A full scan takes about an hour and read the map nine times a day for 0 to 6
 # conflicts a run (#3004).
 SCAN_EVERY_HOURS = 12
-# One full report build a day: five a day wrote 350 of 355 reports again (#3070).
-# A night (New York) takes it; after ``BUILD_LATE_HOURS`` any hour does.
-BUILD_EVERY_HOURS = 20
-BUILD_LATE_HOURS = 30
-NIGHT_STARTS, NIGHT_ENDS = 22, 4
-# A build and the advice that follows it run once a day, so a day is not late.
-DAILY_LATE_HOURS = 36
 # A repair reads the whole map again, so blank reports wait for one another.
 REPAIR_EVERY_HOURS = 3
 # A repair run is a ``communities`` job that is no build.
@@ -260,7 +252,8 @@ def _overdue(conn: Any, kind: str, before: str) -> bool:
             f"WHERE b.kind = %s AND b.state = 'done' AND {_GRAPH_CHANGE} "
             "AND b.finished_at > COALESCE(("
             "  SELECT max(started_at) FROM cmap.job "
-            f"  WHERE kind = %s AND state = 'done' AND {_WHOLE}), '-infinity'::timestamptz)",
+            f"  WHERE kind = %s AND state = 'done' AND {_WHOLE} "
+            f"  AND NOT {_REPAIR}), '-infinity'::timestamptz)",
             (OVERDUE_HOURS, before, kind),
         ).fetchone()[0]
     )
@@ -276,55 +269,6 @@ def _scanned_lately(conn: Any) -> bool:
         ).fetchone()
         is not None
     )
-
-
-def build_due(conn: Any) -> bool:
-    """Whether a new full report build may start now.
-
-    A build that failed, was left unfinished or wrote nothing goes on at once.
-    After one that finished with texts, the next waits for the following night.
-    """
-    row = conn.execute(
-        "SELECT state = 'done' "
-        "AND COALESCE((payload#>>'{usage,l0_deferred}')::int, 0) = 0 "
-        "AND COALESCE((payload#>>'{usage,reports}')::int, 1) "
-        "> COALESCE((payload#>>'{usage,reports_failed}')::int, 0), "
-        "extract(epoch FROM now() - finished_at) / 3600, "
-        "extract(hour FROM now() AT TIME ZONE 'America/New_York') "
-        "FROM cmap.job WHERE kind = 'communities' AND state IN ('done', 'failed') "
-        f"AND NOT {_REPAIR} ORDER BY finished_at DESC NULLS LAST LIMIT 1"
-    ).fetchone()
-    if row is None or not row[0] or row[1] is None:
-        return True
-    age, hour = float(row[1]), int(row[2])
-    if age >= BUILD_LATE_HOURS:
-        return True
-    return age >= BUILD_EVERY_HOURS and (hour >= NIGHT_STARTS or hour < NIGHT_ENDS)
-
-
-def _queue_build(conn: Any, stats: dict[str, int]) -> None:
-    """Queue the daily build, on its own so the other steps cannot crowd it out.
-
-    It waits for the roll-up of functions and the contradiction scan.
-    """
-    behind = conn.execute(
-        "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = 'project' "
-        f"AND state = 'done' AND {_GRAPH_CHANGE}) "
-        "> COALESCE((SELECT max(started_at) FROM cmap.job "
-        "            WHERE kind = 'communities' AND state = 'done' "
-        f"            AND NOT {_REPAIR}), '-infinity'::timestamptz)"
-    ).fetchone()[0]
-    if (
-        behind
-        and not _active(conn, "communities")
-        and not _active(conn, "function_assign", whole=True)
-        and not _active(conn, "contradictions", whole=True)
-        and not _recently_failed(conn, "communities")
-        and build_due(conn)
-    ):
-        _queue(conn, "communities")
-        stats["communities"] += 1
-        conn.commit()
 
 
 def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
@@ -362,10 +306,9 @@ def steps_without_success(conn: Any) -> list[dict[str, Any]]:
         "SELECT k.kind, max(j.finished_at) FROM unnest(%s::text[]) WITH ORDINALITY k(kind, n) "
         f"LEFT JOIN cmap.job j ON j.kind = k.kind AND j.state = 'done' AND {_WHOLE} "
         f"AND {_LINKING} AND NOT COALESCE(j.payload ? 'repair', false) GROUP BY k.kind, k.n "
-        "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => "
-        "CASE WHEN k.kind IN ('communities', 'recommend') THEN %s ELSE %s END) "
+        "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => %s) "
         "ORDER BY k.n",
-        (kinds, DAILY_LATE_HOURS, OVERDUE_HOURS),
+        (kinds, OVERDUE_HOURS),
     ).fetchall()
     return [
         {"stage": str(kind), "last_success_at": at.isoformat() if at else None}
@@ -377,8 +320,7 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
     # A step normally waits until the one before it is idle. Linking hardly ever
     # is, so no process pass started for three days (#520): after a day a step
     # goes ahead with what is there.
-    steps = [step for step in GRAPH_STEPS if step[0] != "communities"]
-    for kind, before in steps:
+    for kind, before in GRAPH_STEPS:
         if (
             _overdue(conn, kind, before)
             and not _active(conn, kind, whole=True)
@@ -405,12 +347,13 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         stats["resolve"] += 1
         conn.commit()
         return
-    for kind, before in steps:
+    for kind, before in GRAPH_STEPS:
         behind = conn.execute(
             "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = %s AND state = 'done' "
             f"AND {_GRAPH_CHANGE}) "
             "> COALESCE((SELECT max(started_at) FROM cmap.job "
-            "            WHERE kind = %s AND state = 'done'), '-infinity'::timestamptz)",
+            "            WHERE kind = %s AND state = 'done' "
+            f"            AND NOT {_REPAIR}), '-infinity'::timestamptz)",
             (before, kind),
         ).fetchone()[0]
         if not behind:
@@ -474,7 +417,6 @@ def run_ensure_chain() -> dict[str, int]:
     with get_pool().connection() as conn:
         _heal_sources(conn, stats)
         _heal_graph(conn, stats)
-        _queue_build(conn, stats)
         _queue_repair(conn, stats)
         _heal_decisions(conn, stats)
         conn.commit()
@@ -484,8 +426,8 @@ def run_ensure_chain() -> dict[str, int]:
 def _drop_dead_report_text() -> None:
     """Hourly, what each build also does first: no report keeps a retracted source.
 
-    A withdrawal blanks its reports itself. This is the backstop, which ran five
-    times a day while builds did (#3070).
+    A withdrawal blanks its reports itself. This is the backstop, also between
+    builds (#3070).
     """
     from brain.graph.communities import _repair_reports  # noqa: PLC0415
 
