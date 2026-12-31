@@ -11,10 +11,9 @@ import psycopg
 import pytest
 from test_answer import _direction, _seed_functions, _seed_text
 
-from brain import migrate, passage_index, worker
+from brain import passage_index, worker
 from brain.answer import answer as A
 from brain.config import get_settings
-from brain.db import run_sql
 from brain.embed import vector_literal
 from brain.intake.retract import retract_or_delete_source_data
 
@@ -717,8 +716,8 @@ def test_reaching_linked_passages_from_their_documents_finds_the_same(
     by_document = "FROM cmap.chunk_passage WHERE source_id = ANY"
     assert by_document in few_ran[1] and by_document not in many_ran[1]
     assert (few_rows, few_also) == (many_rows, many_also)
-    # The long list asks for the department's tagged passages once, as a set.
-    assert all(("c.id IN (SELECT cf.chunk_id" in sql) is False for sql in few_ran)
+    # Either list asks for the department's tagged passages once, as a set.
+    assert ("c.id IN (SELECT cf.chunk_id" in few_ran[1]) == department
     assert ("c.id IN (SELECT cf.chunk_id" in many_ran[1]) == department
     assert rule in few_rows and (faint in few_rows) == (not department)
     assert open_ in few_rows or copy in few_rows
@@ -772,17 +771,20 @@ def test_listing_by_document_gives_the_copies_of_the_listing_by_passage(
     _, where, params = A._retrieval_filters(False, scope, employee)
     named = [open_, other, private, moved, emptied]
 
-    def copies(listing: str) -> list[tuple[str, ...]]:
+    def copies(listing: str, test: str) -> list[tuple[str, ...]]:
         return sorted(
             tuple(str(v) for v in row)
             for row in db.execute(
                 f"SELECT c.id, c.source_id, c.key FROM {listing} WHERE "
-                f"{passage_index._OPEN_TIER}{where}",
+                f"{passage_index._OPEN_TIER}{test}",
                 [named, *params],
             ).fetchall()
         )
 
-    new, old = copies(passage_index._COPIES_OF), copies(OLD_COPIES_OF)
+    set_wording = where.replace(A._FUNCTION_EXISTS, A._FUNCTION_SET)
+    assert (set_wording != where) == department
+    new = copies(passage_index._COPIES_OF, set_wording)
+    old = copies(OLD_COPIES_OF, where)
     db.rollback()
     assert new == old
     assert {row[1] for row in new} == (
@@ -792,11 +794,12 @@ def test_listing_by_document_gives_the_copies_of_the_listing_by_passage(
     )
 
 
-@pytest.mark.parametrize("misled", [(), ("enable_nestloop",), ("enable_seqscan",)])
-def test_named_documents_are_read_by_document(db: Any, misled: tuple[str, ...]) -> None:
-    """#1920: index 196 holds every column, so a document's passages come together."""
+@pytest.mark.parametrize("misled", [(), ("enable_nestloop",)])
+def test_named_documents_are_read_straight_from_the_copy_table(
+    db: Any, misled: tuple[str, ...]
+) -> None:
+    """#1920: never passage by passage, and never the key index walked whole."""
     source = _passage(db, SHARED, "by-document")
-    # Enough passages of other documents that the choice of index matters.
     db.execute(
         "INSERT INTO cmap.chunk (source_id, ordinal, text, locator, token_count) "
         "SELECT %s, 100 + n, 'filler', '{}'::jsonb, 1 FROM generate_series(1, 20000) n",
@@ -808,8 +811,6 @@ def test_named_documents_are_read_by_document(db: Any, misled: tuple[str, ...]) 
         "FROM cmap.chunk WHERE ordinal > 100"
     )
     db.commit()
-    # Tests build only the schema files start-up runs itself.
-    run_sql(migrate.SQL_DIR / "196_chunk_passage_source_idx.sql")
     db.autocommit = True
     db.execute("VACUUM ANALYZE cmap.chunk_passage")
     db.autocommit = False
@@ -825,5 +826,7 @@ def test_named_documents_are_read_by_document(db: Any, misled: tuple[str, ...]) 
 
     reads = nodes(plan)
     db.rollback()
-    assert "chunk_passage_source_idx" in [n.get("Index Name") for n in reads]
+    assert [n["Node Type"] for n in reads if n.get("Relation Name") == "chunk_passage"] == [
+        "Seq Scan"
+    ]
     assert "chunk" not in [n.get("Relation Name") for n in reads]

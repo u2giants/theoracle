@@ -160,17 +160,14 @@ _COPIES = (
 )
 
 
-# The same copies, reached from the named documents (one parameter). The list
-# above, with the department test, reads about 500 MB however few documents are
-# asked about; from the documents it reads their passages only (#1920). Up to
-# FEW_PASSAGES passages that is also the faster way once both are in memory
-# (0.1-0.6 s against 0.5-0.9 s). Above it the two cost the same.
-#
-# A document's passages are read together (index 196). Reached passage by
-# passage, through cmap.chunk, it was one disk read a passage: 11,561 of them
-# took 16 s of the 8 s a search has. cmap.sync_passage keeps source_id here
-# equal to the passage's. OFFSET 0 keeps the wording: flattened, DISTINCT key
-# tempted the planner to walk the whole key index instead.
+# The same copies of the named documents only (one parameter), read straight
+# through the copy table (100 MB). Those pages are the same for every question,
+# so they stay in memory. Reached passage by passage, through cmap.chunk, it was
+# one disk read a passage: 11,561 of them took 16 s of the 8 s a search has
+# (#1920). An index by document would not help: the table is seldom marked
+# all-visible and one document's rows are spread over it.
+# OFFSET 0 keeps the wording: flattened, DISTINCT key tempted the planner to
+# walk the whole key index instead, one row at a time.
 _COPIES_OF = (
     "(SELECT chunk_id AS id, source_id, key FROM cmap.chunk_passage "
     "WHERE source_id = ANY(%s::uuid[]) OFFSET 0) c "
@@ -305,8 +302,9 @@ def search(
     ``within`` names the documents ``where`` already holds a scoped search to.
     It only changes how they are reached, never what is found.
 
-    ``long_listing_where`` replaces ``listing_where`` when those documents hold
-    more than ``FEW_PASSAGES``: the same test, worded for a long list.
+    ``long_listing_where`` replaces ``listing_where`` for those documents: the
+    same test, worded so the department's tags are asked for once, as a set,
+    not passage by passage (a disk read each).
 
     ``records`` searches the system records instead of the ordinary passages.
     Pass ``scoped`` with it: the records are a small part of all texts, so the
@@ -327,7 +325,7 @@ def search(
                 [within, FEW_PASSAGES + 1],
             )
             few = bool(counted) and counted[0][0] <= FEW_PASSAGES
-            if not few and long_listing_where is not None:
+            if long_listing_where is not None:
                 listing = long_listing_where
         copies, held_text, of = _COPIES + " WHERE " + tier, "(g.key IN (SELECT key FROM held)) IS TRUE", []
         if few:
