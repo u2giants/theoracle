@@ -18,8 +18,8 @@ the four wrong joins found by hand in the first reads.
 
 ## Sample and truth
 
-- 163 live joins of December 31, 12:52 to about 1:31 AM EST, and 150 random names Gemini did not join in the first two
-  hours. Same candidates as live; their descriptions are of the time of the test, so after the joins.
+- 163 live joins of December 31, 12:52 to about 1:31 AM EST, and 150 random names Gemini did not join by 2:00 AM
+  EST. Same candidates as live; their descriptions are of the time of the test, so after the joins.
 - Both models through the live code, one pass: Gemini joins at 0.9, DeepSeek at 0.7, as live. Gemini is scored on its
   live answers. Asked again it gave the same answer for 292 of 313.
 - The models differ on 40 names. Two AI readers judged these and 20 controls blind. *Right* or *wrong*: both readers say
