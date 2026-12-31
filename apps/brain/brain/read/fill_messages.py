@@ -3,17 +3,20 @@
 Free: no model and no new reading. A stored conversation keeps the file its
 passages were cut from. Its messages are stored only when every passage still
 follows from them; otherwise an empty row says so, and the careful guess of
-``read/writer.py`` stays. A run that stops goes on where it was.
+``read/writer.py`` stays. A run that stops goes on where it was. A file that could
+not be fetched just now gets no row, so a later run takes it.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
 from typing import Any
 
+import httpx
 from psycopg.types.json import Json
 
 from brain import storage as storage_mod
@@ -25,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 AT_ONCE = 100
 DOWNLOADS = 4
+WAITS = (1, 4, 15)  # seconds before a failed download is tried again
 
 _NEXT_SQL = (
     "SELECT s.id::text, s.storage_path FROM cmap.source s "
@@ -86,18 +90,25 @@ def messages_in(data: bytes) -> list[Turn] | None:
         return None
 
 
-def _turns(path: str) -> list[Turn] | None:
-    try:
-        return messages_in(storage_mod.get_storage().download(path))
-    except storage_mod.StorageError:  # a missing file must not stop the rest
-        logger.warning("the file of a stored conversation could not be read", exc_info=True)
-        return None
+def _turns(path: str) -> tuple[bool, list[Turn] | None]:
+    """Whether the answer is final, and the messages; a missing file has none."""
+    for wait in (*WAITS, None):
+        try:
+            return True, messages_in(storage_mod.get_storage().download(path))
+        except (storage_mod.StorageError, httpx.HTTPError) as exc:
+            if getattr(exc, "status", None) == 404:
+                return True, None
+            if wait is None:
+                logger.warning("a stored conversation could not be fetched now", exc_info=True)
+            else:
+                time.sleep(wait)
+    return False, None
 
 
 def handle_fill_messages(job: dict[str, Any]) -> None:
     """Store the messages of old conversations; ``{"limit": n}`` stops after n of them."""
     left = (job.get("payload") or {}).get("limit")
-    after, stored, unknown = "00000000-0000-0000-0000-000000000000", 0, 0
+    after, stored, unknown, later = "00000000-0000-0000-0000-000000000000", 0, 0, 0
     with ThreadPoolExecutor(DOWNLOADS) as pool:
         while left is None or left > 0:
             with get_pool().connection() as conn:
@@ -107,8 +118,13 @@ def handle_fill_messages(job: dict[str, Any]) -> None:
             if not rows:
                 break
             files = list(pool.map(_turns, [path for _, path in rows]))
+            if len(files) == AT_ONCE and not any(final for final, _ in files):
+                raise storage_mod.StorageError("no stored conversation can be fetched")
             with get_pool().connection() as conn:
-                for (source_id, _), turns in zip(rows, files, strict=True):
+                for (source_id, _), (final, turns) in zip(rows, files, strict=True):
+                    if not final:
+                        later += 1
+                        continue
                     # A reading of the same conversation at this moment writes its own row.
                     if not conn.execute(
                         "SELECT 1 FROM cmap.source WHERE id = %s FOR NO KEY UPDATE SKIP LOCKED",
@@ -120,4 +136,9 @@ def handle_fill_messages(job: dict[str, Any]) -> None:
                 conn.commit()
             after = rows[-1][0]
             left = None if left is None else left - len(rows)
-    logger.info("messages stored for %d old conversations, %d left alone", stored, unknown)
+    logger.info(
+        "messages stored for %d old conversations, %d left alone, %d for a later run",
+        stored,
+        unknown,
+        later,
+    )

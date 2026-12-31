@@ -108,7 +108,7 @@ class FakeStorage:
 
     def download(self, key: str) -> bytes:
         if key not in self.objects:
-            raise storage_mod.StorageError(f"no such key: {key}")
+            raise storage_mod.StorageError(f"no such key: {key}", 404)
         return self.objects[key]
 
     def delete(self, key: str) -> None:

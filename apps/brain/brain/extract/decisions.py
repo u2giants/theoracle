@@ -995,34 +995,48 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
                     conn.commit()
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
-        result = validate(chunk.chunk_id, chunk.text, items, notices)
-        kept: list[Candidate] = []
-        copies: list[tuple[str, Candidate]] = []
-        for cand in result.kept:
-            rule_id = standing_rules.rule_of(cand.kind, cand.quote, chunk.text, rules)
-            if rule_id is None:
-                kept.append(cand)
-            else:
-                copies.append((rule_id, cand))
-        vectors: list[list[float]] = []
-        if kept:
+        gone = False
+        while True:
+            notices = frozenset(map(decision_check.wording, rules))
+            failed_vectors = 0
+            result = validate(chunk.chunk_id, chunk.text, items, notices)
+            kept: list[Candidate] = []
+            copies: list[tuple[str, Candidate]] = []
+            for cand in result.kept:
+                rule_id = standing_rules.rule_of(cand.kind, cand.quote, chunk.text, rules)
+                if rule_id is None:
+                    kept.append(cand)
+                else:
+                    copies.append((rule_id, cand))
+            vectors: list[list[float]] = []
+            if kept:
+                try:
+                    vectors = embed_texts([embed_text(c) for c in kept], cfg)
+                except (EmbedError, ValueError) as exc:
+                    # Keep the quoted record without a vector: it is still listed
+                    # and audited; vector retrieval simply skips it.
+                    logger.warning("decisions embed failed for %s: %s", chunk.chunk_id, exc)
+                    failed_vectors = len(kept)
+                    vectors = [[] for _ in kept]
             try:
-                vectors = embed_texts([embed_text(c) for c in kept], cfg)
-            except (EmbedError, ValueError) as exc:
-                # Keep the quoted record without a vector: it is still listed
-                # and audited; vector retrieval simply skips it.
-                logger.warning("decisions embed failed for %s: %s", chunk.chunk_id, exc)
-                embed_failed += len(kept)
-                vectors = [[] for _ in kept]
-        try:
-            with pool.connection() as conn:
-                saved = write_chunk(
-                    conn, src, chunk, kept, vectors, p_hash, model, copies, reply
-                )
-                if donor is not None:
-                    reuse.confirm(conn, "decision", p_hash, chunk.chunk_id, donor, made)
-                conn.commit()
-        except reuse.DonorGoneError:
+                with pool.connection() as conn:
+                    # Approvals take the exclusive lock. Recheck after slow model calls,
+                    # then keep the shared lock through the write, never across a call.
+                    conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext('cmap.standing_rule'))")
+                    current = standing_rules.load(conn)
+                    if current != rules:
+                        rules = current
+                        continue
+                    saved = write_chunk(
+                        conn, src, chunk, kept, vectors, p_hash, model, copies, reply=reply
+                    )
+                    if donor is not None:
+                        reuse.confirm(conn, "decision", p_hash, chunk.chunk_id, donor, made)
+                    conn.commit()
+            except reuse.DonorGoneError:
+                gone = True
+            break
+        if gone:
             del donors[chunk.chunk_id]
             chunks.append(chunk)  # asked afresh at the end of this loop
             continue
@@ -1031,6 +1045,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         reused += donor is not None
         for reason, count in result.drops.items():
             drops[reason] += count
+        embed_failed += failed_vectors
         repeated += len(copies)
     with pool.connection() as conn:
         _record_drops(conn, source_id, drops, written)

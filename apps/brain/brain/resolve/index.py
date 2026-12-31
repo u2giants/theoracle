@@ -182,6 +182,7 @@ class ResolveIndex:
         self.entity_counts: dict[str, int] = defaultdict(int)
         self.person_entities: list[tuple[str, str]] = []
         self.entity_keys: dict[str, set[str]] = defaultdict(set)
+        self.item_codes: frozenset[str] = frozenset()  # see ``item_code``
         self.lexical_by_type: dict[str, LexicalTypeIndex] = defaultdict(LexicalTypeIndex)
 
     @classmethod

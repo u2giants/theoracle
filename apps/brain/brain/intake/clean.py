@@ -612,6 +612,8 @@ def _apply_page(
     keys: list[str] | None,
     counts: dict[str, int],
 ) -> None:
+    from brain.resolve.parties import forget_samples  # noqa: PLC0415
+
     with conn.cursor() as cur:
         scope = "" if keys is None else " AND thread_key = ANY(%s)"
         cur.execute(
@@ -633,6 +635,7 @@ def _apply_page(
             (th,) = assemble(group, signatures, chain)
             for m in th.messages:
                 if m.drop_reason == "secret":
+                    forget_samples(conn, [m.item["id"]])  # before raw is blanked
                     cur.execute(
                         "UPDATE cmap.intake_item SET drop_reason = 'secret', body_text = '', "
                         "raw = '{}'::jsonb WHERE id = %s",

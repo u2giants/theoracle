@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import nullcontext
 from typing import Any
 from unittest.mock import Mock
 
@@ -154,6 +155,124 @@ def test_the_same_job_twice_makes_one_rule(models, db) -> None:
     dec.handle_decisions({"payload": {"standing_rule": {"records": [record]}}})
     assert db.execute("SELECT id::text FROM cmap.standing_rule").fetchall() == [(rule_id,)]
     assert db.execute("SELECT count(*) FROM cmap.decision_record WHERE kind = 'rule'").fetchone()[0] == 1
+
+
+SHORT = "A sample without the label is sent back to the factory"
+LONG = f"{LINE}. {SHORT}"
+
+
+def _held(db: Any) -> dict[str, list[str]]:
+    held: dict[str, list[str]] = {}
+    for words, quote in db.execute(
+        "SELECT d.quote, p.quote FROM cmap.decision_repeat p JOIN cmap.decision_record d "
+        "ON d.standing_rule_id = p.rule_id AND d.kind = 'rule' ORDER BY 1, 2"
+    ).fetchall():
+        held.setdefault(words, []).append(quote)
+    db.commit()
+    return held
+
+
+@pytest.mark.parametrize("booked_twice", [False, True])
+def test_a_notice_inside_the_wording_of_another_rule_gets_its_copies_back(models, db, booked_twice) -> None:
+    """Live 2026-12-31: 1,767 copies stood under two rules, one showing the other's words."""
+    text = f"Please note: {LONG}."
+    short = _copy(db, *_message(db, 1, text), 1, SHORT)
+    both = _message(db, 2, text)
+    _copy(db, *both, 2, LINE)
+    _copy(db, *both, 2, SHORT)
+    long = _copy(db, *_message(db, 3, text), 3, LONG)
+
+    dec.handle_decisions({"payload": {"standing_rule": {"records": [long]}}})
+    assert list(_held(db)) == [SHORT]  # the only rule so far: it holds every copy
+    if booked_twice:
+        db.execute("INSERT INTO cmap.standing_rule DEFAULT VALUES")
+        db.execute(
+            "INSERT INTO cmap.standing_rule_text (words, rule_id) SELECT %s, id FROM cmap.standing_rule "
+            "WHERE id NOT IN (SELECT rule_id FROM cmap.standing_rule_text)",
+            (_folded(SHORT),),
+        )
+        db.commit()
+    for _ in range(2):
+        dec.handle_decisions({"payload": {"standing_rule": {"records": [short]}}})
+        assert _held(db) == {LINE: [LINE, LONG], SHORT: [SHORT, SHORT]}
+    assert db.execute("SELECT count(*) FROM cmap.standing_rule").fetchone()[0] == 2
+    assert db.execute(
+        "SELECT count(*) FROM cmap.decision_record WHERE kind = 'rule' AND embedding IS NOT NULL"
+    ).fetchone()[0] == 2
+
+
+def _items(*quotes: str) -> list[dict[str, Any]]:
+    return [
+        {"kind": "decision", "title": q, "summary": q, "quote": q, "confidence": 0.9}
+        for q in quotes
+    ]
+
+
+@pytest.mark.parametrize("quotes", [(LINE, SHORT), (SHORT, LINE)])
+def test_approval_splits_fresh_copies_without_stored_decisions(db, models, monkeypatch, quotes) -> None:
+    long = _copy(db, *_message(db, 1, LONG), 1, LONG)
+    short = _copy(db, *_message(db, 2, SHORT), 2, SHORT)
+    first = rules.decide(db, [long])
+    source, chunk = _message(db, 3, LONG)
+    db.commit()
+    monkeypatch.setattr(dec, "call_model", lambda *_: (_items(*quotes), "mock"))
+    assert dec.extract_source(source)["repeated"] == 2
+    assert db.execute(
+        "SELECT quote FROM cmap.decision_record WHERE chunk_id = %s", (chunk,)
+    ).fetchall() == []
+    second = rules.decide(db, [short])
+    assert dict(db.execute(
+        "SELECT rule_id::text, quote FROM cmap.decision_repeat WHERE chunk_id = %s", (chunk,)
+    ).fetchall()) == {first: LINE, second: SHORT}
+
+
+@pytest.mark.parametrize("held, missing", [("first", SHORT), ("second", LINE)])
+def test_offline_restore_other_notice(monkeypatch, held, missing) -> None:
+    conn = Mock()
+    texts = {_folded(LONG): "first", _folded(SHORT): "second"}
+    monkeypatch.setattr(rules, "load", lambda _: texts)
+    conn.execute.return_value.fetchall.side_effect = [
+        [("chunk", LONG, {}, "source", None, None, None, [held], _items(LINE, SHORT))],
+        [],
+    ]
+    save = Mock()
+    monkeypatch.setattr(rules, "record_repeat", save)
+    rules._restore_other_notices(conn)
+    save.assert_called_once_with(conn, rules.rule_of("decision", missing, LONG, texts),
+                                 "chunk", "source", missing, None, "date_only")
+
+
+def test_offline_approval_during_extraction_updates_the_assignment(monkeypatch) -> None:
+    conn = Mock()
+    monkeypatch.setattr(dec, "get_pool", lambda: Mock(connection=lambda: nullcontext(conn)))
+    src = dec.SourceInfo("source", None, None, None, "standard", False)
+    monkeypatch.setattr(dec, "_load_source", lambda *_: src)
+    chunk = dec.ChunkRow("chunk", LONG, {}, "rule")
+    monkeypatch.setattr(dec, "eligible_chunks", lambda *_: [chunk])
+    texts = {_folded(LONG): "first"}
+    monkeypatch.setattr(rules, "load", lambda _: texts.copy())
+
+    def answer(*args):
+        texts[_folded(SHORT)] = "second"
+        return _items(SHORT), "mock"
+
+    monkeypatch.setattr(dec, "call_model", answer)
+    save = Mock(return_value=0)
+    monkeypatch.setattr(dec, "write_chunk", save)
+    monkeypatch.setattr(dec, "_record_drops", Mock())
+    assert dec.extract_source("source")["repeated"] == 1
+    assert save.call_args.args[-1][0][0] == "second"
+    conn.execute.assert_called_with("SELECT pg_advisory_xact_lock_shared(hashtext('cmap.standing_rule'))")
+
+
+def test_two_approvals_wait_for_each_other(models, db) -> None:
+    record = _copy(db, *_message(db, 1), 1)
+    with psycopg.connect(get_settings().database_url) as other:
+        rules.decide(other, [record])
+        db.execute("SET LOCAL lock_timeout = '200ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            rules.decide(db, [record])
+        db.rollback()
 
 
 def test_a_new_copy_is_a_repeat_and_a_change_is_a_decision(models, db, monkeypatch) -> None:

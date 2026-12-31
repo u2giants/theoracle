@@ -319,6 +319,88 @@ def test_thread_becomes_one_dated_source_and_reingest_versions(
     assert (str(eff2), origin2) == ("2026-11-10", "message_record") and not called
 
 
+def _shown(db: Any) -> dict[str, bool]:
+    """Whether search and reports show the text each conversation uses now."""
+    from brain.answer.answer import _retrieval_filters
+    from brain.db import LIVE_SOURCE_SQL
+    from brain.intake.retract import SHARED_SOURCE_SQL
+
+    replaced, _where, _params = _retrieval_filters(False, None)
+    rows = db.execute(
+        f"SELECT t.thread_key, NOT {replaced.replace('c.source_id', 's.id')}, {LIVE_SOURCE_SQL}, "
+        f"{SHARED_SOURCE_SQL} FROM cmap.intake_thread t JOIN cmap.source s ON s.id = t.source_id"
+    ).fetchall()
+    db.commit()
+    return {key: searched and live and shared for key, searched, live, shared in rows}
+
+
+def test_a_text_two_conversations_share_stays_shown_until_both_moved_on(
+    db: Any, storage: Any, capped: Any
+) -> None:
+    """96 live conversations were hidden: another one had replaced their text (#3209)."""
+    from brain.chain import run_ensure_chain
+
+    said = ["The art proof goes to the licensor first.", "Then the factory."]
+    _seed(db, "first", said)
+    _seed(db, "twin", said)
+    ingest.run(capped)
+    old = db.execute("SELECT DISTINCT source_id FROM cmap.intake_thread").fetchall()
+    assert len(old) == 1
+    _seed(db, "first", [*said, "Then QA."])
+    assert ingest.run(capped).get("versioned") == 1
+    assert _shown(db) == {"first": True, "twin": True}
+    # A link from before this rule, and what was already read stays read.
+    db.execute("UPDATE cmap.source_version SET decided_at = now()")
+    db.execute("UPDATE cmap.source SET read_state = 'read'")
+    db.commit()
+    assert _shown(db) == {"first": True, "twin": False}
+    run_ensure_chain()
+    assert _shown(db) == {"first": True, "twin": True}
+    assert db.execute("SELECT DISTINCT read_state FROM cmap.source").fetchall() == [("read",)]
+    # Closed or withdrawn, it is hidden whatever its link says.
+    for column in ("visibility_scope = 'restricted', map_eligible = false", "retracted_at = now()"):
+        db.execute(f"UPDATE cmap.source SET {column} WHERE id = %s", old[0])
+        run_ensure_chain()
+        assert _shown(db) == {"first": True, "twin": False}
+        db.execute(
+            "UPDATE cmap.source SET visibility_scope = 'workspace', map_eligible = true, "
+            "retracted_at = NULL WHERE id = %s", old[0],
+        )
+        db.commit()
+    _seed(db, "twin", [*said, "Then shipping."])
+    assert ingest.run(capped).get("versioned") == 1
+    gone = db.execute(
+        "SELECT bool_and(decided_at IS NOT NULL) FROM cmap.source_version "
+        "WHERE supersedes_source_id = %s", old[0],
+    ).fetchone()
+    assert gone == (True,)
+    assert _shown(db) == {"first": True, "twin": True}
+    # A new conversation with that text shows it again at once, not an hour later.
+    _seed(db, "third", said)
+    ingest.run(capped)
+    assert _shown(db) == {"first": True, "twin": True, "third": True}
+
+
+def test_a_shared_text_with_private_lines_is_not_shown_again(
+    db: Any, storage: Any, capped: Any
+) -> None:
+    said = ["The art proof goes to the licensor first.", "Then the factory."]
+    _seed(db, "first", said)
+    _seed(db, "twin", said)
+    ingest.run(capped)
+    _seed(db, "first", [*said, "Then QA."])
+    ingest.run(capped)
+    new = db.execute("SELECT source_id FROM cmap.intake_thread WHERE thread_key = 'first'").fetchone()
+    assert _shown(db)["twin"]
+    db.execute("UPDATE cmap.source SET private_cut = true WHERE id = %s", new)
+    ingest.settle_replaced(db)
+    assert not _shown(db)["twin"]
+    # An earlier version that was cut itself holds no private lines: it stays.
+    db.execute("UPDATE cmap.source SET private_cut = true")
+    ingest.settle_replaced(db)
+    assert _shown(db)["twin"]
+
+
 def test_interrupted_run_keeps_the_finished_thread_and_its_read_job(
     db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

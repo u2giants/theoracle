@@ -710,6 +710,33 @@ def test_a_notice_that_became_a_rule_is_a_repeat_when_reused(db: Any, models: Mo
     assert _read(third)["repeated"] == 1 and models.take() == set()
 
 
+def test_a_rule_approved_before_a_reused_answer_is_written_makes_it_a_repeat(
+    db: Any, models: Models, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3236: the rules are read again under the lock, for stored answers too."""
+    old = _version(db, [LATE])
+    _read(old)
+    [record] = db.execute("SELECT id::text FROM cmap.decision_record").fetchone()
+    new = _version(db, [LATE], old, day=5)
+    models.take()
+    find = dec.reuse.find
+    approved: list[str] = []
+
+    def approved_after(*args: Any) -> Any:
+        found = find(*args)
+        if args[1] == "decision" and not approved:
+            approved.append(record)
+            dec.handle_decisions({"payload": {"standing_rule": {"records": [record]}}})
+        return found
+
+    monkeypatch.setattr(dec.reuse, "find", approved_after)
+    stats = _read(new)
+    assert models.take() == set()
+    assert (stats["reused"], stats["asked"], stats["written"], stats["repeated"]) == (1, 0, 0, 1)
+    made = _made(db, new)
+    assert made["decisions"] == [] and len(made["repeats"]) == 1
+
+
 # ------------------------------------------------------------ read again on request
 
 

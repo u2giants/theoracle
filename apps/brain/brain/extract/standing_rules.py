@@ -107,6 +107,8 @@ def settle(conn: Any) -> int:
         "LEFT JOIN cmap.decision_record d ON d.standing_rule_id = r.id AND d.kind = 'rule' "
         "LEFT JOIN cmap.source s ON s.id = d.source_id "
         f"WHERE d.id IS NULL OR d.retracted_at IS NOT NULL OR ({open_sql}) IS NOT TRUE "
+        "OR NOT EXISTS (SELECT 1 FROM cmap.decision_repeat p WHERE p.rule_id = r.id "
+        "AND p.chunk_id = d.chunk_id AND p.quote = d.quote) "
         "ORDER BY r.id FOR UPDATE OF r SKIP LOCKED"
     ).fetchall():
         carrier = conn.execute(
@@ -246,6 +248,8 @@ def decide(
 
     Old copies are only noted as repeats; the records stay as they are. Returns the rule.
     """
+    # One approval at a time: each must see the wordings of the one before.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.standing_rule'))")
     open_sql, _ = source_visible_sql("s", None)
     rows = conn.execute(
         "SELECT d.quote FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
@@ -279,9 +283,73 @@ def decide(
             (words, rule_id),
         )
     if rule_id is not None:
-        _note_old_copies(conn, rule_id)
+        for changed in sorted({rule_id, *_move_repeats(conn)}):
+            _note_old_copies(conn, changed)
+        _restore_other_notices(conn)
         settle(conn)
     return rule_id
+
+
+def _move_repeats(conn: Any) -> set[str]:
+    """Give each repeat to the rule its words belong to now; the rules that lost some.
+
+    A new wording can stand inside a longer one of another rule, which until now
+    held its copies.
+    """
+    texts = load(conn)
+    lost = set()
+    for held_by, quote in conn.execute(
+        "SELECT DISTINCT rule_id::text, quote FROM cmap.decision_repeat"
+    ).fetchall():
+        owner = _rule_of_words(_folded(quote), texts)
+        if owner is None or owner == held_by:
+            continue
+        conn.execute(
+            "INSERT INTO cmap.decision_repeat (rule_id, chunk_id, source_id, quote, seen_at, "
+            "seen_at_precision) SELECT %s, chunk_id, source_id, quote, seen_at, seen_at_precision "
+            "FROM cmap.decision_repeat WHERE rule_id = %s AND quote = %s "
+            "ON CONFLICT (rule_id, chunk_id) DO NOTHING",
+            (owner, held_by, quote),
+        )
+        conn.execute(
+            "DELETE FROM cmap.decision_repeat WHERE rule_id = %s AND quote = %s", (held_by, quote)
+        )
+        lost.add(held_by)
+    return lost
+
+
+def _restore_other_notices(conn: Any) -> None:
+    """A fresh extraction keeps every quote, even when two shared one repeat row.
+
+    Either quote may have been stored last. Check both after moves, and date
+    each missing notice from its own message just as the extractor does.
+    """
+    from brain.extract.decisions import ChunkRow, SourceInfo, said_when
+    from brain.read.writer import earlier_passages
+
+    texts = load(conn)
+    rows = conn.execute(
+        "SELECT c.id::text, c.text, c.locator, s.id::text, s.origin, s.external_ref, "
+        "s.effective_date, p.held, e.payload->'decisions' "
+        "FROM (SELECT chunk_id, array_agg(rule_id::text) AS held FROM cmap.decision_repeat "
+        "GROUP BY chunk_id) p JOIN cmap.chunk c ON c.id = p.chunk_id "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        "JOIN cmap.extraction e ON e.chunk_id = c.id AND e.stage = 'decision' "
+        "WHERE e.error IS NULL AND e.payload->'decisions'->1 IS NOT NULL "
+        "AND s.retracted_at IS NULL"
+    ).fetchall()
+    for chunk_id, text, locator, source, origin, ref, day, held, items in rows:
+        for item in items:
+            quote = item.get("quote") or ""
+            owner = rule_of(item.get("kind"), quote, text, texts)
+            if owner is None or owner in held:
+                continue
+            chunk = ChunkRow(chunk_id, text, locator or {}, None)
+            src = SourceInfo(source, origin, ref, day, "", False)
+            before = earlier_passages(conn, [chunk_id]).get(chunk_id, [])
+            _, at, precision = said_when(conn, src, chunk, before, quote)
+            record_repeat(conn, owner, chunk_id, source, quote, at, precision)
+            held.append(owner)
 
 
 def _note_old_copies(conn: Any, rule_id: str) -> None:

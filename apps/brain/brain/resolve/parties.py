@@ -542,6 +542,16 @@ def collect_parties(conn: Any) -> dict[str, Any]:
     )
     # Serialize alias replacement with correction writes, after the long scan.
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.party_alias'))")
+    # Withdrawals from here on wait for that lock, then empty what is written below.
+    _drop_withdrawn_samples(conn, merged, aliases)
+    # Nobody without an open message keeps a sample: the upsert below skips them.
+    conn.execute(
+        "UPDATE cmap.party SET profile = profile || "
+        "'{\"sent_samples\": [], \"received_samples\": []}'::jsonb "
+        "WHERE identity_key <> ALL(%s::text[]) AND (profile->'sent_samples' <> '[]'::jsonb "
+        "OR profile->'received_samples' <> '[]'::jsonb)",
+        (list(merged),),
+    )
     existing_rows = conn.execute(
         "SELECT identity_key, side, organization, org_kind, role, job_context, role_basis, "
         "confidence, open_question, profile, profiled_at, messages_sent + messages_received FROM cmap.party"
@@ -926,6 +936,55 @@ def resolve_keys(conn: Any, keys: list[str]) -> dict[str, str]:
     return {key: aliases.get(key, key) for key in keys}
 
 
+def forget_samples(conn: Any, item_ids: list[str]) -> None:
+    """A withdrawn or secret message's words may not stay in a profile, nor reach a prompt.
+
+    A sample does not say which message it is from, so everyone the message could
+    be in loses theirs; the next sync fills them again from what is open. Call it
+    while the message's ``raw`` is still there.
+    """
+    senders: set[str] = set()
+    recipients: set[str] = set()
+    for origin, raw in conn.execute(
+        "SELECT origin, raw FROM cmap.intake_item WHERE id = ANY(%s::uuid[])", (item_ids,)
+    ).fetchall():
+        if isinstance(raw, dict):
+            (skey, _), recips = item_parties(origin, raw)
+            if skey:
+                senders.add(skey)
+            recipients.update(key for key, _ in recips)
+    if not senders and not recipients:
+        return
+    # Not while a sync is writing: it would put them back.
+    conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext('cmap.party_alias'))")
+    s = list(resolve_keys(conn, list(senders)).values())
+    r = list(resolve_keys(conn, list(recipients)).values())
+    conn.execute(
+        "UPDATE cmap.party SET profile = profile "
+        "|| CASE WHEN identity_key = ANY(%(s)s::text[]) THEN '{\"sent_samples\": []}'::jsonb ELSE '{}' END "
+        "|| CASE WHEN identity_key = ANY(%(r)s::text[]) THEN '{\"received_samples\": []}'::jsonb ELSE '{}' END "
+        "WHERE identity_key = ANY(%(s)s::text[] || %(r)s::text[])",
+        {"s": s, "r": r},
+    )
+
+
+def _drop_withdrawn_samples(
+    conn: Any, merged: dict[str, PartyFacts], aliases: dict[str, tuple[str, str]]
+) -> None:
+    """Take out of this run's samples what was withdrawn while it was reading."""
+    kept = {
+        row[0]
+        for row in conn.execute(f"SELECT id::text FROM cmap.intake_item WHERE {_KEPT}").fetchall()
+    }
+    for item_id, (_, packed) in list(_SCANNED.items()):
+        if item_id in kept or packed is None:
+            continue
+        _origin, skey, _name, recips, _sample_, _sent = pickle.loads(zlib.decompress(packed))
+        for key, samples in [(skey, "sent_samples"), *((r, "received_samples") for r, _ in recips)]:
+            if facts := merged.get(aliases[key][0] if key in aliases else key):
+                getattr(facts, samples).clear()
+
+
 def people_context(conn: Any, origin: str, thread_key: str, max_lines: int = 25) -> str:
     """Sender, recipients, their jobs and side for one thread (R1.1)."""
     items = conn.execute(
@@ -933,17 +992,22 @@ def people_context(conn: Any, origin: str, thread_key: str, max_lines: int = 25)
         "AND retracted_at IS NULL ORDER BY sent_at", (origin, thread_key)
     ).fetchall()
     order: list[str] = []
+    names: dict[str, str] = {}  # for a sender not synced yet
     for (raw,) in items:
         if not isinstance(raw, dict):
             continue
-        (s, _), recips = item_parties(origin, raw)
-        for k in [s] + [r[0] for r in recips]:
+        sender, recips = item_parties(origin, raw)
+        for k, name in [sender, *recips]:
+            if k and name:
+                names.setdefault(k, name)
             if k and k not in order:
                 order.append(k)
     resolved = resolve_keys(conn, order)
     canonical_order = list(dict.fromkeys(resolved.get(key, key) for key in order))[:max_lines]
     desc = describe(conn, canonical_order)
-    return "\n".join(f"- {desc.get(k, k)}" for k in canonical_order)
+    return "\n".join(
+        f"- {desc.get(k) or (f'{names[k]} — {k}' if k in names else k)}" for k in canonical_order
+    )
 
 
 def people_context_for_source(conn: Any, source_id: str) -> str:

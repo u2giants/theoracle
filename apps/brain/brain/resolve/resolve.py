@@ -41,8 +41,8 @@ import re
 import threading
 import time
 from bisect import bisect_right
-from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterator, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -86,6 +86,7 @@ from brain.resolve.index import (
     fetch_mention_vectors,
     get_entity_vector_cache,
 )
+from brain.resolve.item_code import another_item, item_codes
 from brain.resolve.match_decision import MatchQuestion, decide, is_match_decision_model
 from brain.resolve.waiting import (
     MENTION_DUE,
@@ -1167,8 +1168,18 @@ def _names_another_customer(
     )
 
 
+def _names_another_item(name_key: str, entity_keys: set[str], codes: Set[str]) -> bool:
+    """Whether a name and an entry carry the codes of different items (#3235)."""
+    name, _, etype = name_key.rpartition("|")
+    return etype == "Product" and another_item(
+        name, (key.rpartition("|")[0] for key in entity_keys), codes
+    )
+
+
 def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) -> Any:
-    """``blocked(entity_id)`` honours never-merge / split pairs (G1) and customer numbers."""
+    """``blocked(entity_id)`` honours never-merge / split pairs (G1), customer
+    numbers and item codes."""
+    codes = item_codes() if name_key.endswith("|Product") else frozenset()
 
     def known(number: str) -> bool:
         return conn.execute(
@@ -1189,7 +1200,9 @@ def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) 
             keys = entity_key_sets(conn, [entity_id]).get(entity_id, set())
             cache[entity_id] = corrections.blocks_join(
                 name_key, canonical, keys
-            ) or _names_another_customer(name_key, keys, known)
+            ) or _names_another_customer(name_key, keys, known) or _names_another_item(
+                name_key, keys, codes
+            )
         return cache[entity_id]
 
     return blocked
@@ -1621,7 +1634,10 @@ def _describe(  # noqa: C901 - over the limit before the check existed
             mentions = by_eid.get(eid_s, [])
             if not mentions:
                 continue
-            names = sorted({s for s, _ in mentions})
+            # With how often each is used: from a bare list the model took "the best
+            # full name", also one that a single document gave to one kind of it (#520).
+            used = Counter(s for s, _ in mentions)
+            names = dict(sorted(used.items(), key=lambda n: (-n[1], n[0])))
             quotes = "\n".join(f"- {q}" for _, q in mentions[:DESCRIBE_MAX_QUOTES])
             prompt = (
                 template.replace("{{entity_type}}", str(etype))
@@ -1811,7 +1827,9 @@ def _blocker_for(
 
     name, _, etype = name_key.rpartition("|")
     numbered = etype == "Customer" and bool(customer_numbers([name], known))
-    if not numbered and not corrections.has_blocking_pair(name_key):
+    codes = index.item_codes
+    coded = etype == "Product" and not codes.isdisjoint(name.split())
+    if not (numbered or coded) and not corrections.has_blocking_pair(name_key):
         return lambda _eid: False
     cache: dict[str, bool] = {}
 
@@ -1822,7 +1840,9 @@ def _blocker_for(
             keys = index.entity_keys.get(entity_id, set())
             cache[entity_id] = corrections.blocks_join(
                 name_key, canonical, keys
-            ) or _names_another_customer(name_key, keys, known)
+            ) or _names_another_customer(name_key, keys, known) or _names_another_item(
+                name_key, keys, codes
+            )
         return cache[entity_id]
 
     return blocked
@@ -2195,8 +2215,10 @@ def _resolve_batch(  # noqa: C901 - over the limit before the check existed
     if not mentions:
         return 0
     mentions = _without_unclear_numbers(mentions, corrections, stats)
+    codes = item_codes()
     with get_pool().connection() as conn:
         index = ResolveIndex.load(conn)
+        index.item_codes = codes
 
         # Phase 2: deterministic fast-path (Rule 0 correction, Rule 1 alias, batched Rule 2 exact).
         phase2_pairs = list(
