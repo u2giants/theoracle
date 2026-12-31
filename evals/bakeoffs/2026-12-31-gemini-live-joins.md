@@ -39,8 +39,9 @@ on 8-bit hosts that keep no text, low reasoning).
 
 ## Limits
 
-- Names that both models treat alike were not judged here, apart from the controls. One of the 14 controls with a join
-  was wrong for both.
+- What both models get wrong alike was not judged here, apart from the controls. The four wrong joins found by hand are
+  of that kind, and one of the 14 controls with a join was wrong for both. So this shows which model is better, not how
+  many joins are wrong.
 - The readers are AI models, not staff.
 
 ## Evidence archive
