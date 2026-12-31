@@ -7,6 +7,7 @@ approval: a source either becomes chunks or fails with its error recorded.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from contextlib import nullcontext
@@ -156,6 +157,24 @@ def read_chunks(
     if kind == KIND_TEXT:
         return window_chunks(_decode_text(data), {})
     raise ValueError(f"unsupported source kind {kind!r}")
+
+
+def _cut_passwords_in_file(storage_path: str, data: bytes) -> bytes:
+    """A stored ClickUp conversation without its passwords, in the store as well.
+
+    Its passages are cut from this file at every reading, so a password left in the
+    file could come back with the next one (#520). Email and Teams lose theirs before
+    the file is made.
+    """
+    messages = json.loads(data)
+    texts = clean_passages([message["text"] for message in messages])
+    if texts == [message["text"] for message in messages]:
+        return data
+    for message, text in zip(messages, texts, strict=True):
+        message["text"] = text
+    data = json.dumps(messages, ensure_ascii=False, indent=0).encode("utf-8")
+    storage_mod.get_storage().upload(storage_path, data, "application/json")
+    return data
 
 
 def _store_chunks(
@@ -316,6 +335,8 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             data = storage_mod.get_storage().download(storage_path)
             if is_message_source and kind == KIND_TRANSCRIPT:
                 # Message threads are packed into full passages (intake plan 1.6).
+                if origin == "clickup":
+                    data = _cut_passwords_in_file(storage_path, data)
                 chunks, turns = read_message_thread(_decode_text(data))
             elif origin == "clickup" and storage_path.endswith(EXTRACTED_PDF_SUFFIX):
                 chunks = read_extracted_pdf(_decode_text(data))
@@ -341,7 +362,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 raise PictureSecretError("the file shows a credential")
             if is_checked_file and kind == KIND_XLSX:
                 chunks = held_files.only_chosen_sheets(source_id, chunks)
-            if origin == "clickup":
+            if origin == "clickup" and turns is None:
                 # Pages, tasks and files: only the value goes, the rest is read.
                 texts = clean_passages([c.text for c in chunks])
                 chunks = [
