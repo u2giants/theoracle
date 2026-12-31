@@ -458,3 +458,18 @@ def test_the_roll_up_waits_for_the_daily_build_too(
         "SELECT count(*) FROM cmap.job WHERE kind = 'communities' AND state = 'queued'"
     ).fetchone()[0] == queued
     db.commit()
+
+
+@pytest.mark.parametrize(("hours", "queued"), [(11, 0), (13, 1)])
+def test_a_scan_comes_every_12_hours_while_linking_is_busy(
+    db: Any, hours: float, queued: int
+) -> None:
+    """#3207: linking was busy at all 23 hourly checks of a day."""
+    for kind in ("contradictions", "function_assign"):
+        _job(db, kind, hours)
+    _job(db, "resolve", hours - 0.5)
+    _job(db, "resolve", 0, state="running")
+    stats = run_ensure_chain()
+    assert stats["contradictions"] == queued
+    assert stats["function_assign"] == 0  # the other steps still wait a day
+    assert run_ensure_chain()["contradictions"] == 0  # one is waiting
