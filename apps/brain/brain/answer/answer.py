@@ -2738,14 +2738,12 @@ def _select_entities(
             candidate_sql = [
                 "SELECT unnest(%s::uuid[]) AS id",
                 "SELECT id FROM cmap.entity WHERE embedding IS NULL",
-                "SELECT entity_id FROM cmap.entity_alias WHERE source = %s",
+                # #1920: the source is written out, so the planner may always use
+                # entity_alias_correction_idx instead of reading every spelling.
+                f"SELECT entity_id FROM cmap.entity_alias WHERE source = '{_RENAME_ALIAS_SOURCE}'",
                 *named_sql,
             ]
-            candidate_params: list[Any] = [
-                pool_ids,
-                _RENAME_ALIAS_SOURCE,
-                *[question] * len(named_sql),
-            ]
+            candidate_params: list[Any] = [pool_ids, *[question] * len(named_sql)]
             for query_sql, query_params in lexical.simple_queries(question):
                 candidate_sql.append(
                     "SELECT id FROM cmap.entity WHERE fts_simple @@ " + query_sql
@@ -2767,10 +2765,14 @@ def _select_entities(
                     + entity_query[0]
                     + " AS query) q WHERE c.fts_simple @@ q.query "
                     "AND ts_rank_cd(c.fts_simple, q.query) > 0"
-                    + scope.replace("e.id", "c.id")
-                    # OFFSET 0 keeps the sort inside, so the evidence check
-                    # below walks best first and stops at the eighth it accepts.
-                    + " ORDER BY lex_rank DESC, c.id OFFSET 0) e WHERE true"
+                    # OFFSET 0 keeps the sort inside, so the department and
+                    # evidence checks below walk best first and stop at the
+                    # eighth name both accept.
+                    " ORDER BY lex_rank DESC, c.id OFFSET 0) e WHERE true"
+                    # #1920: one name at a time here too (OFFSET 0). Asked of
+                    # every match before ranking, the planner read all 420,000
+                    # department tags (125 MB) for each question.
+                    + (scope[:-1] + " OFFSET 0)" if scope else "")
                     + live
                     + " ORDER BY e.lex_rank DESC, e.id LIMIT %s",
                     [
