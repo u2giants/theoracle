@@ -336,9 +336,12 @@ def test_a_removal_mark_is_never_a_name(
     fresh = [
         _mention(db, source, kind, mark, _unit(mark))
         for kind in ("Person", "Customer")
-        for mark in ("[password removed]", "[credential removed]", "[message removed]")
+        for mark in (
+            "[password removed]", "[credential removed]", "[message removed]",
+            "[password removed]@popcre.com", "Login [credential removed] form",
+        )
     ]
-    control = _mention(db, source, "Customer", "Password Removed Ltd", _unit("control"))
+    control = _mention(db, source, "Customer", "Password Reset Ltd", _unit("control"))
     before = db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0]
     db.commit()
     run_resolve()
@@ -350,8 +353,7 @@ def test_a_removal_mark_is_never_a_name(
     assert linked == [(control,)]
     assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == before + 1
     assert db.execute(
-        "SELECT count(*) FROM cmap.entity_alias WHERE normalized_name LIKE '%%removed'"
-        " OR normalized_name LIKE '%%removed]'"
+        "SELECT count(*) FROM cmap.entity_alias WHERE strpos(normalized_name, 'removed') > 0"
     ).fetchone()[0] == 1
     assert fake.judge_prompts == []
     assert not waiting.names_are_due(db)

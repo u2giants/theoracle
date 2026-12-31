@@ -33,13 +33,14 @@ from brain.intake.passwords import PASSWORD_REMOVED
 logger = logging.getLogger(__name__)
 
 # Our own marks for removed text are no names. Taken for one, "[password removed]"
-# made every blanked password the same person or thing (#520). A mark counts with or
-# without its brackets, because ``normalize_name`` takes them off.
-_MARKS = ", ".join(
-    f"'{mark.strip('[]')}'" for mark in (PASSWORD_REMOVED, CREDENTIAL_REMOVED, REMOVED_MARKER)
+# made every blanked password the same person or thing (#520). Neither is a name that
+# holds one ("[password removed]@..."). A mark counts with or without its brackets,
+# because ``normalize_name`` takes them off.
+_MARKS = "|".join(
+    mark.strip("[]") for mark in (PASSWORD_REMOVED, CREDENTIAL_REMOVED, REMOVED_MARKER)
 )
 _IS_NAMED = " AND ".join(
-    f"btrim(lower(m.{column}), '[] ') NOT IN ({_MARKS})"
+    f"m.{column} !~* '{_MARKS}'"
     for column in ("surface_name", "normalized_name")
 )
 
