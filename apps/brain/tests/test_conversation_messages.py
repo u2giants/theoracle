@@ -6,12 +6,14 @@ import json
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from brain.answer.answer import _finalize_citations
 from brain.function_assign import _with_speakers
 from brain.intake import ingest
 from brain.intake.passwords import PASSWORD_REMOVED, Removed
+from brain.read import fill_messages
 from brain.read.fill_messages import _follows, handle_fill_messages
 from brain.read.pipeline import _store_chunks
 from brain.read.transcript import Turn, read_message_thread
@@ -22,6 +24,7 @@ from brain.read.writer import (
     fingerprint,
     messages_of,
 )
+from brain.storage import StorageError
 
 FIRST, SECOND, THIRD = (f"2026-09-0{day}T10:00:00+00:00" for day in (7, 8, 9))
 READY, CHANGED = "The first carton is ready.", "The second carton changed its size."
@@ -293,6 +296,66 @@ def test_old_conversations_are_filled_once_and_only_when_they_fit(db: Any, stora
     storage.objects.clear()
     handle_fill_messages({"id": None, "payload": {}})
     assert _rows(db) == rows
+
+
+LOST = [httpx.ReadError("cut"), httpx.ReadTimeout("slow"), StorageError("busy", 503)]
+
+
+def _faulty(
+    storage: Any, monkeypatch: pytest.MonkeyPatch, path: str, faults: list[Exception]
+) -> None:
+    """The next downloads of ``path`` end with ``faults``; nothing really waits."""
+    whole = storage.download
+
+    def download(key: str) -> bytes:
+        if key == path and faults:
+            raise faults.pop(0)
+        return whole(key)
+
+    monkeypatch.setattr(storage, "download", download)
+    monkeypatch.setattr(fill_messages, "WAITS", (0, 0, 0))
+
+
+def _forget(db: Any) -> None:
+    db.execute("DELETE FROM cmap.conversation_messages")
+    db.commit()
+
+
+def test_a_passing_fault_is_tried_again_in_the_same_run(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, *_ = _stored(db, storage)
+    rows = _rows(db)
+    _forget(db)
+    _faulty(storage, monkeypatch, _path(db, source), [*LOST])
+    handle_fill_messages({"id": None, "payload": {}})
+    assert _rows(db) == rows
+    assert rows[source]
+
+
+def test_a_fault_that_stays_leaves_the_conversation_for_a_later_run(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lost, good = (_stored(db, storage)[0] for _ in range(2))
+    rows = _rows(db)
+    _forget(db)
+    _faulty(storage, monkeypatch, _path(db, lost), [*LOST, StorageError("no address")])
+    handle_fill_messages({"id": None, "payload": {}})
+    assert _rows(db) == {good: rows[good]}
+    handle_fill_messages({"id": None, "payload": {}})
+    assert _rows(db) == rows
+
+
+def test_a_storage_that_gives_nothing_stops_the_run(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, *_ = _stored(db, storage)
+    _forget(db)
+    monkeypatch.setattr(fill_messages, "AT_ONCE", 1)
+    _faulty(storage, monkeypatch, _path(db, source), [*LOST, *LOST])
+    with pytest.raises(StorageError):
+        handle_fill_messages({"id": None, "payload": {}})
+    assert _rows(db) == {}
 
 
 def test_passages_follow_only_from_their_own_messages() -> None:
