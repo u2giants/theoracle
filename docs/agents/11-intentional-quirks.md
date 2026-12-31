@@ -580,7 +580,7 @@ Code: `_same_rows_once`, `apps/brain/brain/read/office.py`; `SAME_ROW_NOTE`, `ap
 
 ## A new reading never puts back what was taken out (#520, 2026-12-31)
 
-Code: `apps/brain/brain/read/kept_marks.py`, called by `handle_read_source`
+Code: `apps/brain/brain/read/kept_marks.py`, `handle_read_source`
 
 - Looks like: a source stands as `read` and still has a `read_error`, "the old passages stay".
 - Actually: an old passage has a mark such as `[password removed]`, and the stored file shows something else at that place. The reading stops before it replaces the passages. They are good, so the source stays `read` for decisions, order facts and versions; only an extraction that had not finished goes on.
