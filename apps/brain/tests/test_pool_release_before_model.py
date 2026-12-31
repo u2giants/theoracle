@@ -326,8 +326,8 @@ def test_private_talk_releases_connection_before_model(monkeypatch: pytest.Monke
     page = private_talk.business_of_page(None, ["Out for knee surgery.", "Steps: pack box"])
     assert page == {1: "Steps: pack box"}
 
-    # The email, whether it is private as a whole, and the page.
-    assert seen == [(0, False)] * 3
+    # The email, three times whether it is private as a whole, and the page.
+    assert seen == [(0, False)] * 5
     assert pool.open == 0
     inserts = [q for q in pool.queries if q[0].startswith("INSERT INTO cmap.private_check")]
     assert len(inserts) == 3

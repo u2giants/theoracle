@@ -111,11 +111,62 @@ def test_a_conversation_about_a_private_matter_is_left_out_whole(
         assert calls == []
     else:
         assert f"Subject: Next week\nNext week\n[private] {PRIVATE}\nSee you" in calls[0]
-        asks = 2 if said == "no answer" else 1  # an unusable reply is tried twice, not kept
+        asks = 2 if said == "no answer" else 3  # an unusable reply is tried twice, not kept
         assert len(calls) == asks
         assert drop_private(db, turns, origin) == result
-        assert len(calls) == (4 if said == "no answer" else 1)
+        assert len(calls) == (4 if said == "no answer" else 3)
     db.rollback()
+
+
+@pytest.mark.parametrize(
+    ("said", "stays"),
+    [
+        ("lines whole lines", True),
+        ("unsure lines lines", True),
+        ("whole lines whole", False),
+        ("lines unsure unsure", False),
+        ("lines whole unsure", False),
+    ],
+)
+def test_most_of_three_answers_decide_and_a_split_is_listed(
+    db: Any,
+    asked: list[str],
+    chat: tuple[str, list[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+    said: str,
+    stays: bool,
+) -> None:
+    line_check = private_talk.stage_chat
+    left = said.split()
+
+    def replies(stage: str, messages: list[dict[str, Any]], *a: Any, **k: Any) -> dict[str, Any]:
+        if WHOLE not in messages[0]["content"]:
+            return line_check(stage, messages, *a, **k)
+        return {"choices": [{"message": {"content": json.dumps({"answer": left.pop(0)})}}]}
+
+    key, _ = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    title = "UPDATE cmap.intake_thread SET title = %s WHERE thread_key = %s RETURNING id::text"
+    thread = db.execute(title, (f"Week {uuid4()}", key)).fetchone()[0]
+    db.commit()
+    monkeypatch.setattr(private_talk, "stage_chat", replies)
+    cfg = ingest.get_settings()
+    try:
+        for _ in range(2):  # the second run asks nothing and lists it again
+            report = private_talk.check_stored(
+                cfg,
+                {"max_usd": 1, "threads": [thread]},
+                lambda conn, origin, k: ingest.stored_turns(conn, origin, k, T0),
+                lambda turns, tier: ingest.reread_price(cfg, turns, tier),
+            )
+            assert left == []
+            assert report["split_threads"] == report["cut_threads"] == [thread]
+            assert report["counts"]["left_out"] == (0 if stays else 1)
+    finally:
+        db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
+        db.commit()
 
 
 def test_a_conversation_without_a_private_line_is_not_asked_about(
@@ -263,6 +314,12 @@ def test_a_private_telephone_number_goes_in_every_copy() -> None:
     marks = {"5 Invented": "legal", "13800001234": "legal"}
     # The name alone stays.
     assert _marked(mail, *replies, marks=marks) == ["Kim", "Ship it here:\nKim", "PO 4471"]
+    # Chinese stands right against the number, before and after it.
+    chinese = "PO 4471\n请联系13800001234收"
+    assert _marked(mail, chinese, marks=marks) == ["Kim", "PO 4471"]
+    assert _marked("At home: 请联系13800001234收", replies[0], marks={"At home": "health"}) == [
+        "Ship it here:\nKim"
+    ]
 
 
 def test_a_number_that_is_no_private_telephone_number_stays(caplog: Any) -> None:
@@ -278,6 +335,16 @@ def test_a_number_that_is_no_private_telephone_number_stays(caplog: Any) -> None
     marked = f"At home: {others.replace(chr(10), ' ')} {LINK}?policy=2013945158"
     marked = marked.replace("Policy 2013945158 ", "")
     assert _marked(marked, others, marks={"At home": "health"}) == [others]
+
+
+@pytest.mark.parametrize(
+    "order",
+    ["PO 12345678", "P.O #12345678", "Order number 1234567890", "Invoice: 1234567890", "订单号12345678"],
+)
+def test_an_order_number_in_a_marked_line_is_no_telephone_number(order: str) -> None:
+    call = f"Kim is ill at home, call 212-555-0123 about {order}."
+    texts = (call, f"{order} ships Friday.", "Order lunch, 212 555 0123")
+    assert _marked(*texts, marks={"at home": "health"}) == [texts[1]]
 
 
 def test_the_word_design_is_no_signature() -> None:
@@ -499,7 +566,7 @@ def test_the_stored_job_counts_and_changes_no_source(
 
     report = private_talk.check_stored(cfg, {"max_usd": 1, "limit": 1}, render, price)
     assert report["counts"]["reread_passages"] == 1 and report["reread_usd"] >= 0
-    assert report["stopped"] == "limit" and report["usd"] == 0.0011
+    assert report["stopped"] == "limit" and report["usd"] == 0.0013  # three answers
     assert report["kinds"] == {"health": 1} and len(report["cut_threads"]) == 1
     assert report["counts"]["cut_conversations"] == 1 and report["counts"]["left_out"] == 0
     assert len(saved) == 1
@@ -546,6 +613,7 @@ def test_the_stored_job_lists_the_conversations_it_would_leave_out(
         )
         listed = "whole" if answered else "unsure"
         assert report[f"{listed}_threads"] == report["cut_threads"] == [thread]
+        assert report["split_threads"] == []
         assert report["counts"][listed] == report["counts"]["left_out"] == 1
         assert report["counts"]["reread_passages"] == 0
     finally:
@@ -1216,7 +1284,7 @@ def test_ingest_releases_lock_before_rechecking_changed_turns(
     outcome, _ = ingest.ingest_thread(None, "teams_chat", "k1", "t", T0)
     assert outcome == "created"
     assert pool.rollbacks == 1
-    assert len(seen) == 3  # both versions, then the whole conversation
+    assert len(seen) == 5  # both versions, then three times the whole conversation
     assert all(op == 0 and not held for op, held, _ in seen)
     assert "Monday" in seen[1][2]
     assert uploaded and PRIVATE.encode() not in uploaded[-1] and b"Monday" in uploaded[-1]

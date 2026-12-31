@@ -4,8 +4,8 @@ Albert, 2026-12-25 (Q126): what is private about a person is cut out and the
 business around it stays. Whole lines are deleted from the rendered conversation;
 the stored messages do not change, so a cut can be undone. A conversation with
 nothing else left gives no source, and neither does one that as a whole is about
-somebody's private matter: one more question decides that, for each email or Teams
-conversation that had a private line. Every answer is kept by the hash of its
+somebody's private matter: one more question, asked three times, decides that for
+each email or Teams conversation that had a private line. Every answer is kept by the hash of its
 question, so nothing is paid twice and an unchanged conversation keeps its
 version. A decision model looks at a conversation's lines first (``first_look``). The rule was tested on real mail: evals/bakeoffs/2026-12-25-private-messages.md.
 
@@ -67,6 +67,7 @@ WHOLE_PROMPT_PATH = PROMPT_PATH.with_name("private_whole.md")
 WHOLE_ORIGINS = frozenset({"email", "teams_chat"})
 WHOLE_LINES = 40  # shown from the start, of the private lines, and of the others
 WHOLE_LINE_CHARS = 240
+WHOLE_ASKS = 3  # one answer near the line is partly chance
 
 # A link beside one of these can open the private paper itself.
 PAPER_KINDS = frozenset("health pay tax retirement bank job legal".split())
@@ -113,10 +114,17 @@ _BANK_LABEL = re.compile(
     r"\b(?:account|acct|routing|aba|iban)\b[^\d\n]{0,30}(\d[\d -]{5,}\d)?", re.IGNORECASE
 )
 _LONG_NUMBER = re.compile(r"\d[\d -]{5,}\d")
-# A telephone number: no amount, date, or part of a link or a code.
+# A telephone number: no amount, date, or part of a link or a code. Chinese is written
+# right against a number, so only Latin letters make it part of a code.
 _PHONE = re.compile(
-    r"(?<![\w$€£¥.,/=-])(?!\d{1,4}[.-]\d{1,2}[.-]\d{2,4}(?!\d))"
-    r"\+?\(?\d(?:[ .()-]{0,3}\d){6,14}(?![\w/]|[.,]\d)"
+    r"(?<![A-Za-z0-9_$€£¥.,/=-])(?!\d{1,4}[.-]\d{1,2}[.-]\d{2,4}(?!\d))"
+    r"\+?\(?\d(?:[ .()-]{0,3}\d){6,14}(?![A-Za-z0-9_/]|[.,]\d)"
+)
+# Right before a number: it names an order, an article or a parcel, no telephone.
+_WORK_NUMBER = re.compile(
+    r"(?:\b(?:p\.?o|purchase order|order|invoice|inv|style|sku|upc|item|rfq|awb|tracking)\b|"
+    r"订单|单号|款号|发票)[\s.:：#]*(?:(?:no|nr|num|number)\b|号码?)?[\s.:：#]*$",
+    re.IGNORECASE,
 )
 _PHONE_LABEL = re.compile(
     r"(?:\b(?:tel|telephone|phone|ph|cell|mobile|mob|fax|direct|office|main|[tfmocpdw])\b|"
@@ -275,11 +283,26 @@ def whole_question(
         .replace("{{title}}", split_title(turns)[0] or "-")
         .replace("{{lines}}", data)
     )
-    return Question(hashlib.sha256(prompt.encode("utf-8")).hexdigest(), prompt, 0, 0)
+    # The number of answers is part of the hash: one kept from a single ask is asked again.
+    asked = f"{prompt}\n{WHOLE_ASKS} answers"
+    return Question(hashlib.sha256(asked.encode("utf-8")).hexdigest(), prompt, 0, 0)
+
+
+def _ask_whole(cfg: Settings, question: Question) -> tuple[Marks, float]:
+    """What most of the answers say, as line 0, and each answer after it.
+
+    Only a majority of "lines" lets the conversation stay; without any majority it
+    is "unsure". One unusable answer raises, and then nothing is kept.
+    """
+    replies = [_ask(cfg, question, _whole_answer) for _ in range(WHOLE_ASKS)]
+    said = [marks[0] for marks, _ in replies]
+    most, times = Counter(said).most_common(1)[0]
+    result = most if times * 2 > WHOLE_ASKS else "unsure"
+    return dict(enumerate([result, *said])), sum(usd for _, usd in replies)
 
 
 def _whole_answer(reply: str, _question: Question) -> Marks:
-    """Kept like the other answers, as line 0."""
+    """One answer, as line 0."""
     try:
         answer = parse_json_reply(reply)["answer"]
         if answer in ("whole", "lines", "unsure"):
@@ -427,6 +450,7 @@ def _phones(text: str) -> dict[str, bool]:
     return {
         re.sub(r"\D", "", m[0])[-10:]: bool(_PHONE_LABEL.search(text[: m.start()]))
         for m in _PHONE.finditer(text)
+        if not _WORK_NUMBER.search(text[: m.start()])
     }
 
 
@@ -689,7 +713,7 @@ def _leave_out(
     answer = state[0].get(question.sha)
     if answer is None:
         try:
-            answer, usd = _ask(cfg, question, _whole_answer)
+            answer, usd = _ask_whole(cfg, question)
         except UnusableReplyError:
             logger.warning("private-talk check: no usable reply; left the conversation out")
             return Cut([], result.lines)
@@ -726,6 +750,8 @@ _COUNTS = (
 Price = Callable[[list[Turn], str | None], tuple[int, float]]
 # Takes a connection, the origin and the thread key; returns the turns Oracle would read.
 Render = Callable[[Any, str, str], list[Turn]]
+# Takes the settings and a question; returns the answer and its dollars.
+Ask = Callable[[Settings, Question], tuple[Marks, float]]
 
 
 def _words(turns: list[Turn]) -> int:
@@ -753,31 +779,29 @@ def check_stored(
         "cut_threads": list(state.get("cut_threads") or []),
         "whole_threads": list(state.get("whole_threads") or []),
         "unsure_threads": list(state.get("unsure_threads") or []),
+        # The answers about the whole conversation were not all the same: read these by hand.
+        "split_threads": list(state.get("split_threads") or []),
     }
     refused: list[BaseException] = []
 
     def finish(why: str) -> dict[str, Any]:
         return {**report, "counts": counts, "kinds": dict(kinds), "stopped": why}
 
-    def one(
-        question: Question, read: Callable[[str, Question], Marks]
-    ) -> tuple[Marks, float] | None:
+    def one(question: Question, ask: Ask) -> tuple[Marks, float] | None:
         try:
-            return _ask(cfg, question, read)
+            return ask(cfg, question)
         except Exception as exc:  # one bad question must not stop the rest
             if is_billing_refusal(exc):
                 refused.append(exc)
             logger.warning("%s: a question was not answered: %s", KIND, type(exc).__name__)
             return None
 
-    def answer(
-        every: dict[str, Question], read: Callable[[str, Question], Marks]
-    ) -> dict[str, Marks]:
+    def answer(every: dict[str, Question], ask: Ask) -> dict[str, Marks]:
         """The answers by question; one that got none is absent."""
         with get_pool(cfg).connection() as conn:
             answers = kept_answers(conn, list(every.values()))
         missing = [q for sha, q in every.items() if sha not in answers]
-        replies = list(zip(missing, pool.map(lambda q: one(q, read), missing), strict=True))
+        replies = list(zip(missing, pool.map(lambda q: one(q, ask), missing), strict=True))
         to_keep: list[tuple[str, Marks, float]] = []
         for question, reply in replies:
             if reply is not None:
@@ -816,7 +840,7 @@ def check_stored(
                     lines = _lines(turns)
                     read.append((t, turns, lines))
                     asked[t[0]] = questions(turns, t[1], lines=lines)
-            answers = answer({q.sha: q for found in asked.values() for q in found}, _marks)
+            answers = answer({q.sha: q for found in asked.values() for q in found}, _ask)
             complete = [r for r in read if all(q.sha in answers for q in asked[r[0][0]])]
             counts["failed"] += len(read) - len(complete)
             cuts = {
@@ -828,11 +852,14 @@ def check_stored(
                 for t, turns, ls in complete
                 if cuts[t[0]].lines and cuts[t[0]].turns and t[1] in WHOLE_ORIGINS
             }
-            said = answer({q.sha: q for q in wholes.values()}, _whole_answer)
+            said = answer({q.sha: q for q in wholes.values()}, _ask_whole)
             for thread, turns, lines in complete:
                 found, result = asked[thread[0]], cuts[thread[0]]
                 if thread[0] in wholes:
-                    about = said.get(wholes[thread[0]].sha, {0: "unsure"})[0]
+                    replies = said.get(wholes[thread[0]].sha, {0: "unsure"})
+                    about = replies[0]
+                    if len(set(replies.values())) > 1:
+                        report["split_threads"].append(thread[0])
                     if about != "lines":
                         counts[about] += 1
                         report[f"{about}_threads"].append(thread[0])
