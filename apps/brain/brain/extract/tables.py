@@ -31,6 +31,9 @@ SPREAD_PASSAGES = 15
 # The longest list of unique facts found on 2026-12-24 had 628 passages; the
 # lookup tabs that filled the job limit had 850 to 11,725.
 LOOKUP_SHEET = 800
+# Without order or item columns nothing is taken from the rows left out, and such a
+# sheet may begin with a real form: one customs form filled passages 5 to 40 (#2586).
+LOOKUP_FIRST_PASSAGES = 40
 HEADER_SEARCH_ROWS = 10
 
 KEY_COLUMNS = "auto:key-columns"
@@ -174,11 +177,11 @@ def without_blank_columns(text: str, source_positions: list[int] | None = None) 
     return "\n".join(lines)
 
 
-def _spread(count: int) -> set[int]:
+def _spread(count: int, first: int) -> set[int]:
     """The first passages of a long sheet and an even spread over the rest."""
-    rest = count - FIRST_PASSAGES
-    return set(range(FIRST_PASSAGES)) | {
-        FIRST_PASSAGES + (2 * step + 1) * rest // (2 * SPREAD_PASSAGES)
+    rest = count - first
+    return set(range(first)) | {
+        first + (2 * step + 1) * rest // (2 * SPREAD_PASSAGES)
         for step in range(SPREAD_PASSAGES)
     }
 
@@ -243,7 +246,7 @@ def plan_table(passages: Sequence[tuple[str, str, dict[str, Any] | None]]) -> Ta
             plan.keys += _key_values(sheet, labels, columns)
         if not sampled:
             continue
-        kept = _spread(len(worded))
+        kept = _spread(len(worded), FIRST_PASSAGES if columns else LOOKUP_FIRST_PASSAGES)
         plan.skip.update(cid for at, (cid, _t) in enumerate(worded) if at not in kept)
         plan.sampled_sheets.append(
             {"sheet": name, "passages": len(sheet), "read": len(kept),
