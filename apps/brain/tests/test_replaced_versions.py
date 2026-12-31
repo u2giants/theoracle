@@ -107,6 +107,56 @@ def test_the_version_a_conversation_uses_is_always_read(db: Any) -> None:
     assert not skip_if_replaced(old)
 
 
+def test_another_conversation_still_uses_the_same_text(db: Any) -> None:
+    old, new = _two_versions(db)
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "VALUES ('email', 'other', 'kept', 1, %s)",
+        (old,),
+    )
+    db.commit()
+    assert not skip_if_replaced(old)
+    db.execute("UPDATE cmap.intake_thread SET source_id = %s WHERE thread_key = 'other'", (new,))
+    db.commit()
+    assert skip_if_replaced(old)
+
+
+def test_replaced_mentions_do_not_make_a_rare_name_common(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_resolve import _mention
+
+    from brain.resolve import waiting
+
+    monkeypatch.setattr(waiting, "rare_names_may_wait", lambda: True)
+    old, new = _two_versions(db)
+    for _ in range(waiting.RARE_BELOW - 1):
+        _mention(db, old, "System", "ClickUp", None)
+    current = _mention(db, new, "System", "ClickUp", None)
+    assert waiting.set_rare_aside([(current, "System", "clickup")]) == {current}
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_known_names_still_link_for_free_on_replaced_versions(
+    db: Any, monkeypatch: pytest.MonkeyPatch, waiting: bool
+) -> None:
+    from test_resolve import _admin_entity, _alias, _entity_of, _mention
+
+    from brain.resolve import resolve
+
+    monkeypatch.setattr(resolve, "_known_after", [])
+    old, _new = _two_versions(db)
+    entity = _admin_entity(db, "System", "ClickUp")
+    _alias(db, entity, "System", "clickup")
+    mention = _mention(db, old, "System", "ClickUp", None)
+    if waiting:
+        db.execute("UPDATE cmap.mention SET waits_since = now() WHERE id = %s", (mention,))
+        db.commit()
+    link = resolve._link_waiting_names if waiting else resolve._link_known_names
+    link(resolve.load_corrections(db), resolve.EntityVectorCache(), {})
+    assert _entity_of(db, mention) == entity
+
+
 def test_names_of_a_replaced_version_are_not_matched(db: Any) -> None:
     """About 13 of 100 matching decisions of 2026-12-30 were for such names."""
     from brain.resolve.resolve import _load_unresolved

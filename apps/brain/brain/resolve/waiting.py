@@ -123,6 +123,8 @@ def rare_names_may_wait() -> bool:
 def set_rare_aside(mentions: list[tuple[str, str, str]]) -> set[str]:
     """Let the rare ones among (id, type, name) wait; return their ids.
 
+    Replaced versions can still link to known names for free, but do not
+    count toward sending a new name for matching.
     Email includes the files attached to it (``origin = 'email'``).
     A file its email did not allow does not count, on purpose: a name in one open
     message and in such a file is rare until the file is allowed. The file's own
@@ -145,7 +147,8 @@ def set_rare_aside(mentions: list[tuple[str, str, str]]) -> set[str]:
                 "    JOIN cmap.chunk c ON c.id = m.chunk_id "
                 "    JOIN cmap.source s ON s.id = c.source_id "
                 "    WHERE m.entity_type = q.entity_type "
-                f"    AND m.normalized_name = q.name AND {SOURCE_OPEN} LIMIT %s) x"
+                f"    AND m.normalized_name = q.name AND {SOURCE_OPEN} "
+                f"    AND NOT {REPLACED_SQL} LIMIT %s) x"
                 ") seen WHERE seen.n < %s AND NOT COALESCE(seen.elsewhere, false)",
                 ([t for t, _ in names], [n for _, n in names], RARE_BELOW, RARE_BELOW),
             ).fetchall()

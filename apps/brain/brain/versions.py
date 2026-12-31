@@ -101,7 +101,8 @@ def superseded_source_ids(conn: Any) -> set[str]:
 REPLACED = "skipped:replaced"
 # A newer version of the same conversation (``s``) holds its text and is, or will be,
 # read. One that is closed, withdrawn, failed or kept off the Map does not count, and
-# the version its conversation uses now is never left out.
+# a version still used by any conversation is never left out. Identical text
+# can be shared, but external_ref identifies only the original conversation.
 REPLACED_SQL = (
     "(EXISTS (SELECT 1 FROM cmap.source_version sv JOIN cmap.source n ON n.id = sv.source_id "
     "WHERE sv.supersedes_source_id = s.id AND sv.origin = 'intake_update' "
@@ -109,8 +110,7 @@ REPLACED_SQL = (
     "AND n.visibility_scope = 'workspace' AND (n.map_eligible OR NOT s.map_eligible) "
     "AND n.read_state <> 'failed' "
     f"AND (n.read_state <> 'skipped' OR n.read_error = '{REPLACED}')) "
-    "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t WHERE t.origin = s.origin "
-    "AND t.thread_key = s.external_ref AND t.source_id = s.id))"
+    "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t WHERE t.source_id = s.id))"
 )
 
 
