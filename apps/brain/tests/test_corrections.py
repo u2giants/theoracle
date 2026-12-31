@@ -9,6 +9,8 @@ replaces the fact in answers. No test calls a real model.
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -20,12 +22,14 @@ from test_resolve import _fake, _unit
 from test_resolve import _mention as _unresolved_mention
 
 from brain.answer.answer import answer_question
+from brain.api import entities
 from brain.config import get_settings
 from brain.corrections import (
     entity_key,
     record_correction,
     relation_key,
 )
+from brain.db import get_pool, release_entity_write_lock, try_entity_write_lock
 from brain.embed import vector_literal
 from brain.graph import project as project_mod
 from brain.graph.project import run_project
@@ -573,3 +577,65 @@ def test_feedback_needs_three_independent_or_owner(
         sync_disputes(db)
         db.commit()
         assert _disputes(db, complain.chunk)[0] is (n == 1)
+
+
+def test_edits_never_run_beside_a_name_runs_write(
+    db: Any,
+    client: Any,
+    admin_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An entry edit waits a few seconds for a name run's write, then says so."""
+    source = _seed_text(db, "Variety Stores sent the order.", "edit-lock")
+    old = _entity(db, "Customer", "Variety Stores")
+    new = _entity(db, "Customer", "Variety Wholesalers")
+    mention = _mention(db, source, "Customer", "Variety Stores", old)
+    edits = [
+        ("merge", {"into": new}),
+        ("split", {"mention_ids": [mention], "into": {"entity_id": new}}),
+        ("alias", {"alias": "Variety", "mode": "remove"}),
+        ("rename", {"name": "Variety"}),
+        ("type", {"entity_type": "Vendor"}),
+    ]
+    before = db.execute("SELECT count(*) FROM cmap.correction").fetchone()
+    db.commit()
+    with get_pool().connection() as name_run:
+        assert try_entity_write_lock(name_run, wait_seconds=0)
+        try:
+            start = time.monotonic()
+            answer = client.post(
+                f"/entities/{old}/merge", headers=admin_headers, json={"into": new}
+            )
+            assert answer.status_code == 409
+            assert 4.5 < time.monotonic() - start < 8
+            monkeypatch.setattr(entities, "LOCK_WAIT_SECONDS", 0)
+            for action, body in edits:
+                answer = client.post(
+                    f"/entities/{old}/{action}", headers=admin_headers, json=body
+                )
+                assert answer.status_code == 409, action
+                assert "try again in a few minutes" in answer.json()["detail"]
+        finally:
+            release_entity_write_lock(name_run)
+    assert db.execute("SELECT count(*) FROM cmap.correction").fetchone() == before
+    db.commit()
+
+    # A batch that ends within the wait does not refuse the person.
+    monkeypatch.setattr(entities, "LOCK_WAIT_SECONDS", 5.0)
+    with get_pool().connection() as name_run:
+        assert try_entity_write_lock(name_run, wait_seconds=0)
+        batch = threading.Timer(1, release_entity_write_lock, (name_run,))
+        batch.start()
+        answer = client.post(
+            f"/entities/{old}/merge", headers=admin_headers, json={"into": new}
+        )
+        batch.join()
+    assert answer.status_code == 200
+    assert db.execute(
+        "SELECT entity_id::text FROM cmap.mention WHERE id = %s", (mention,)
+    ).fetchone() == (new,)
+    db.commit()
+    # The lock ends with the request.
+    with get_pool().connection() as conn:
+        assert try_entity_write_lock(conn, wait_seconds=0)
+        release_entity_write_lock(conn)

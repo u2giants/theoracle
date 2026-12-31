@@ -34,7 +34,7 @@ from brain.config import Settings, get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.decisions import decision_model, decisions_available, post_decision
 from brain.embed import embed_texts, vector_literal
-from brain.extract.normalize import is_picture_code, normalize_name
+from brain.extract.normalize import is_picture_code, normalize_mention
 from brain.extract.structured import (
     extract_clickup_header,
     map_tabular_source,
@@ -61,6 +61,7 @@ from brain.resolve.waiting import warn_of_many_names
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import sentence_spans
+from brain.versions import skip_if_replaced
 
 logger = logging.getLogger(__name__)
 
@@ -365,7 +366,7 @@ def mentions_from_entities(
             Mention(
                 entity_type=entity_type,
                 surface_name=surface,
-                normalized_name=normalize_name(surface, entity_type),
+                normalized_name=normalize_mention(surface, entity_type, quote),
                 quote=quote,
                 embed_text=f"{surface} — {quote}",
             )
@@ -747,6 +748,8 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         or held_files.hold(source_id)
     ):
         return FlatProgress({}) if sliced else None
+    if skip_if_replaced(source_id):
+        return FlatProgress({}, skipped=True) if sliced else None
     checkpoint = (payload.get("flat_checkpoint") or {}) if sliced else {}
     generation = _source_generation(source_id) if sliced else None
     if sliced and (

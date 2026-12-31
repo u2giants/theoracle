@@ -96,6 +96,42 @@ def superseded_source_ids(conn: Any) -> set[str]:
     return {str(row[0]) for row in rows}
 
 
+# Why a conversation's version was left unread. ``chain._heal_sources`` reads it after
+# all once nothing newer stands in its place any more.
+REPLACED = "skipped:replaced"
+# A newer version of the same conversation (``s``) holds its text and is, or will be,
+# read. One that is closed, withdrawn, failed or kept off the Map does not count, and
+# the version its conversation uses now is never left out.
+REPLACED_SQL = (
+    "(EXISTS (SELECT 1 FROM cmap.source_version sv JOIN cmap.source n ON n.id = sv.source_id "
+    "WHERE sv.supersedes_source_id = s.id AND sv.origin = 'intake_update' "
+    "AND sv.decided_at IS NOT NULL AND n.retracted_at IS NULL "
+    "AND n.visibility_scope = 'workspace' AND (n.map_eligible OR NOT s.map_eligible) "
+    "AND n.read_state <> 'failed' "
+    f"AND (n.read_state <> 'skipped' OR n.read_error = '{REPLACED}')) "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.intake_thread t WHERE t.origin = s.origin "
+    "AND t.thread_key = s.external_ref AND t.source_id = s.id))"
+)
+
+
+def skip_if_replaced(source_id: str) -> bool:
+    """Whether to spend nothing on this version, because a newer one took its place."""
+    from brain.db import get_pool  # noqa: PLC0415
+
+    with get_pool().connection() as conn:
+        if not conn.execute(
+            f"SELECT 1 FROM cmap.source s WHERE s.id = %s AND {REPLACED_SQL}", (source_id,)
+        ).fetchone():
+            return False
+        conn.execute(
+            "UPDATE cmap.source SET read_state = 'skipped', read_error = %s "
+            "WHERE id = %s AND read_state IN ('queued', 'reading', 'extracting')",
+            (REPLACED, source_id),
+        )
+        conn.commit()
+    return True
+
+
 def _vector(text: str) -> list[float]:
     """Parse a pgvector ``::text`` value back into floats."""
     return [float(part) for part in text.strip("[]").split(",") if part]

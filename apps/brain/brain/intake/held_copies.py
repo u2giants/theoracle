@@ -334,6 +334,8 @@ def _batch(
         report["stopped_early"] = True
     finally:
         http_log.removeFilter(hide)
+        if act and proved:
+            _start_rebuilds(pool, proved)
     report["totals"] = dict(
         Counter([outcome] * len(proved) + [kind for kinds in held.values() for kind in kinds])
     )
@@ -416,14 +418,33 @@ def _release(pool: Any, item_id: str, proved: list[tuple[Any, ...]], copies_sql:
 
 
 def _rebuild_soon(conn: Any, key: str) -> None:
-    """Move the conversation's waiting rebuild out of the main line, where thousands wait."""
+    """Move the conversation's waiting rebuild out of the main line, where thousands wait.
+
+    It starts when the whole list is done (``_start_rebuilds``): one that ran between two
+    emails of a conversation built a version that was replaced at once, and paid to have
+    it read. Should the job die first, it starts by itself once its time is up.
+    """
     if not get_settings().brain_intake_collect_enabled:
         return  # nothing works the backfill lane then
     conn.execute(
-        "UPDATE cmap.job SET lane = %s WHERE kind = 'intake_ingest' AND state = 'queued' "
+        "UPDATE cmap.job SET lane = %s, run_after = now() + make_interval(secs => %s) "
+        "WHERE kind = 'intake_ingest' AND state = 'queued' "
         "AND payload->>'thread_prefix' = %s AND payload->>'origin' = 'email'",
-        (INTAKE_BACKFILL_LANE, key),
+        (INTAKE_BACKFILL_LANE, RELEASE_SECONDS, key),
     )
+
+
+def _start_rebuilds(pool: Any, ids: list[str]) -> None:
+    """Let the rebuilds start that ``_rebuild_soon`` held back for these emails."""
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE cmap.job SET run_after = now() WHERE kind = 'intake_ingest' "
+            "AND state = 'queued' AND run_after > now() AND payload->>'origin' = 'email' "
+            "AND payload->>'thread_prefix' IN "
+            "(SELECT thread_key FROM cmap.intake_item WHERE id = ANY(%s::uuid[]))",
+            (ids,),
+        )
+        conn.commit()
 
 
 def undo_release(

@@ -48,7 +48,7 @@ from brain.contradictions import after_source_relations
 from brain.db import PASSAGE_KIND_SQL, current_lane, get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
-from brain.extract.normalize import is_picture_code, normalize_name
+from brain.extract.normalize import is_picture_code, normalize_mention
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
 from brain.intake import email_files
@@ -92,6 +92,7 @@ from brain.read.state import (
 )
 from brain.seats import message_relations_chosen, stage_model
 from brain.stage_chat import stage_chat
+from brain.versions import skip_if_replaced
 
 logger = logging.getLogger(__name__)
 
@@ -651,7 +652,7 @@ def validate_response(
                 key=key,
                 entity_type=entity_type,
                 surface_name=name,
-                normalized_name=normalize_name(name, entity_type),
+                normalized_name=normalize_mention(name, entity_type, quote),
                 quote=quote,
                 quote_chunk_id=quote_chunk,
             )
@@ -2253,6 +2254,10 @@ def _add_siblings(
         if email_files.skip_unless_allowed(source_id):
             _settle_sibling(unsettled, job_id, requeue=False)
             continue
+        if skip_if_replaced(source_id):
+            note_skipped(job_id, SKIPPED_SUPERSEDED)
+            _settle_sibling(unsettled, job_id, requeue=False)
+            continue
         reopen_failed_source(source_id, first_chunk)
         mentions = _load_mentions(source_id)
         done = _load_done(source_id, this.prompt_hash)
@@ -2568,6 +2573,9 @@ def handle_relations(job: dict[str, Any]) -> None:
     if origin == "email" and email_files.skip_unless_allowed(source_id):
         return
     if origin in CHECKED_ORIGINS and closed_as_private(source_id):
+        return
+    if skip_if_replaced(source_id):
+        note_skipped(job.get("id"), SKIPPED_SUPERSEDED)
         return
     if "skipped" in payload:
         note_skipped(job.get("id"), None)
