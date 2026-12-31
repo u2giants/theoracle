@@ -260,9 +260,18 @@ def decide(
     if decline:
         rule_id = None
     elif rule_id is None:
-        rule_id = conn.execute(
-            "INSERT INTO cmap.standing_rule DEFAULT VALUES RETURNING id::text"
-        ).fetchone()[0]
+        # The same job run twice must not make the rule twice.
+        known = conn.execute(
+            "SELECT rule_id::text FROM cmap.standing_rule_text "
+            "WHERE words = ANY(%s) AND rule_id IS NOT NULL ORDER BY created_at, words LIMIT 1",
+            (list(wordings),),
+        ).fetchone()
+        rule_id = (
+            known
+            or conn.execute(
+                "INSERT INTO cmap.standing_rule DEFAULT VALUES RETURNING id::text"
+            ).fetchone()
+        )[0]
     for words in sorted(wordings):
         conn.execute(
             "INSERT INTO cmap.standing_rule_text (words, rule_id) VALUES (%s, %s) "

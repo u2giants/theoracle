@@ -147,6 +147,15 @@ def test_approving_makes_one_rule_and_leaves_the_copies(models, db) -> None:
     ).fetchone()[0] == 3
 
 
+def test_the_same_job_twice_makes_one_rule(models, db) -> None:
+    rule_id, _ = _rule(db)
+    record = db.execute("SELECT id::text FROM cmap.decision_record WHERE kind = 'decision'").fetchone()[0]
+    db.commit()
+    dec.handle_decisions({"payload": {"standing_rule": {"records": [record]}}})
+    assert db.execute("SELECT id::text FROM cmap.standing_rule").fetchall() == [(rule_id,)]
+    assert db.execute("SELECT count(*) FROM cmap.decision_record WHERE kind = 'rule'").fetchone()[0] == 1
+
+
 def test_a_new_copy_is_a_repeat_and_a_change_is_a_decision(models, db, monkeypatch) -> None:
     rule_id, _ = _rule(db)
     change = "Garden samples carry a blue label from May"
