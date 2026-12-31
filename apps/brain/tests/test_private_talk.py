@@ -232,6 +232,29 @@ def test_what_a_freelancer_charges_goes_in_every_copy() -> None:
     assert _marked(text, *[text] * 12, marks=marks) == [text] * 12
 
 
+def test_a_private_telephone_number_goes_in_every_copy() -> None:
+    mail = "5 Invented Street\nKim\n13800001234"
+    replies = ["Ship it here:\nKim\n13800001234", "PO 4471\nKim, +86 138-0000-1234 is new"]
+    marks = {"5 Invented": "legal", "13800001234": "legal"}
+    # The name alone stays.
+    assert _marked(mail, *replies, marks=marks) == ["Kim", "Ship it here:\nKim", "PO 4471"]
+
+
+def test_a_number_that_is_no_private_telephone_number_stays(caplog: Any) -> None:
+    marks = {"at home": "health"}
+    call = "Kim is ill at home, call 212-555-0123."
+    signature = "Lee Example\nInvented Frames Inc\nTel: 212.555.0123"
+    assert _marked(call, "Call 212 555 0123.", signature, marks=marks) == ["Call 212 555 0123.", signature]
+    assert "1 marked number(s) also stand in a signature" in caplog.text
+    # Below a marked line a label makes no signature.
+    assert _marked(f"{call}\nMobile: 2125550123\nOk", marks=marks) == ["Ok"]
+    # Amounts, dates, short numbers, and numbers of a link or a code are none.
+    others = "$1,234,567.00\n12-31-2026\nPO 123456\nMQZ481234567\nPolicy 2013945158"
+    marked = f"At home: {others.replace(chr(10), ' ')} {LINK}?policy=2013945158"
+    marked = marked.replace("Policy 2013945158 ", "")
+    assert _marked(marked, others, marks={"At home": "health"}) == [others]
+
+
 def test_the_word_design_is_no_signature() -> None:
     address = "Send the samples to my flat, 5 Invented Street."
     art = f"The design files are here {LINK}/art"

@@ -105,6 +105,16 @@ _BANK_LABEL = re.compile(
     r"\b(?:account|acct|routing|aba|iban)\b[^\d\n]{0,30}(\d[\d -]{5,}\d)?", re.IGNORECASE
 )
 _LONG_NUMBER = re.compile(r"\d[\d -]{5,}\d")
+# A telephone number: no amount, date, or part of a link or a code.
+_PHONE = re.compile(
+    r"(?<![\w$€£¥.,/=-])(?!\d{1,4}[.-]\d{1,2}[.-]\d{2,4}(?!\d))"
+    r"\+?\(?\d(?:[ .()-]{0,3}\d){6,14}(?![\w/]|[.,]\d)"
+)
+_PHONE_LABEL = re.compile(
+    r"(?:\b(?:tel|telephone|phone|ph|cell|mobile|mob|fax|direct|office|main|[tfmocpdw])\b|"
+    r"电话|手机|传真)[\s.:：|#(+]*$",
+    re.IGNORECASE,
+)
 _FILE_NOTE = re.compile(r"\[[^\[\]\n]*attached file[^\[\]\n]*\]")
 
 Turn = dict[str, Any]
@@ -401,6 +411,51 @@ def _says_something(key: str, text: str) -> bool:
     )
 
 
+def _phones(text: str) -> dict[str, bool]:
+    """The telephone numbers in a line and whether a label stands before each.
+
+    Only the last ten digits: "+86" or "1" before a number makes no other number.
+    """
+    return {
+        re.sub(r"\D", "", m[0])[-10:]: bool(_PHONE_LABEL.search(text[: m.start()]))
+        for m in _PHONE.finditer(text)
+    }
+
+
+def _phone_copies(lines: list[tuple[int, int, str]], marks: Marks) -> Marks:
+    """Every line with a telephone number that stands in a marked line.
+
+    A number that a business signature shows too stays, and the log counts it. The label
+    alone makes no signature: right below a marked line it is the private one again.
+    """
+    # An account number has as many digits, and an order may have the same ones.
+    known = {
+        phone: kind
+        for i, kind in marks.items()
+        if kind != "bank"
+        for phone in _phones(lines[i][2])
+    }
+    if not known:
+        return {}
+    found: dict[str, list[int]] = {}
+    business: set[str] = set()
+    for i, (t, _, text) in enumerate(lines):
+        if i in marks:
+            continue
+        for phone, label in _phones(text).items():
+            if phone not in known:
+                continue
+            found.setdefault(phone, []).append(i)
+            if label and not any(n in marks and lines[n][0] == t for n in range(i - 3, i)):
+                business.add(phone)
+    if business:
+        logger.warning(
+            "private-talk check: %d marked number(s) also stand in a signature and stay there",
+            len(business),
+        )
+    return {i: known[p] for p, places in found.items() if p not in business for i in places}
+
+
 def _copies(lines: list[tuple[int, int, str]], marks: Marks) -> Marks:
     """The other copies of marked lines and their kinds, as a reply repeats what it answers.
 
@@ -468,6 +523,7 @@ def cut(
         return Cut(turns, 0)
     if copies:
         marks = marks | _copies(lines, marks)
+        marks = marks | _phone_copies(lines, marks)
     gone = set(marks) | _links_to_papers(lines, marks)
     touched = {lines[i][0] for i in gone}
     left: dict[int, dict[int, list[str]]] = {t: {} for t in touched}
