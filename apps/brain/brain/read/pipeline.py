@@ -80,7 +80,7 @@ from brain.read.detect import (
 )
 from brain.read.fill_messages import store_messages
 from brain.read.image import read_image
-from brain.read.kept_marks import keep, keeps_old_passages
+from brain.read.kept_marks import keep, old_passages, puts_back
 from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
 from brain.read.picture_secrets import PictureSecretError, screen_pictures
@@ -183,9 +183,16 @@ def _cut_passwords_in_file(storage_path: str, data: bytes) -> bytes:
 
 
 def _store_chunks(
-    source_id: str, chunks: list[Chunk], turns: list[Turn] | None = None
-) -> list[tuple[str, str]]:
-    """Replace the source's chunks and return ``(chunk_id, text)`` pairs."""
+    source_id: str,
+    chunks: list[Chunk],
+    turns: list[Turn] | None = None,
+    compared: list[str] | None = None,
+) -> list[tuple[str, str]] | None:
+    """Replace the source's chunks and return ``(chunk_id, text)`` pairs.
+
+    ``compared``: the old passages the caller looked through for marks. None, and no
+    change, when something was taken out of them since that the new ones put back.
+    """
     pool = get_pool()
     pairs: list[tuple[str, str]] = []
     with pool.connection() as conn:
@@ -198,6 +205,11 @@ def _store_chunks(
         conn.execute(
             "SELECT id FROM cmap.source WHERE id = %s FOR NO KEY UPDATE", (source_id,)
         )
+        if compared is not None:
+            now = old_passages(conn, source_id, lock=True)
+            if now != compared and puts_back(now, [c.text for c in chunks]):
+                conn.rollback()
+                return None
         conn.execute("DELETE FROM cmap.chunk WHERE source_id = %s", (source_id,))
         drop_orphaned(conn, touched)
         for ordinal, chunk in enumerate(chunks):
@@ -395,7 +407,12 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)
             _record_read_notes(source_id, notes)
-            if keeps_old_passages(source_id, [c.text for c in chunks]):
+            with pool.connection() as conn:
+                old = old_passages(conn, source_id)
+            pairs = None
+            if not puts_back(old, (c.text for c in chunks)):
+                pairs = _store_chunks(source_id, chunks, turns, old)
+            if pairs is None:
                 unfinished, bare = keep(source_id)
                 embed_and_store(bare, usage=usage)
                 record_job_usage(job.get("id"), usage)
@@ -404,7 +421,6 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 else:
                     source_chain_ended(source_id, failed=False)
                 return
-            pairs = _store_chunks(source_id, chunks, turns)
             if is_checked_file:
                 record_check(source_id, checked)
             with pool.connection() as conn:

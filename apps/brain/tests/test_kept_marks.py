@@ -20,6 +20,7 @@ from brain.versions import skip_if_replaced
 
 PW = "Garden2041x"
 LINE = "The login for the sample portal is {} so keep it safe"
+TWO = f"{PASSWORD_REMOVED} [withheld: private]"
 MARKED, WHOLE = LINE.format(PASSWORD_REMOVED), LINE.format(PW)
 
 
@@ -39,7 +40,17 @@ MARKED, WHOLE = LINE.format(PASSWORD_REMOVED), LINE.format(PW)
         ([MARKED], ["The portal closes on Friday"], False),
         ([WHOLE], [WHOLE], False),  # no mark: nothing was taken out
         ([MARKED, WHOLE], [MARKED, WHOLE], False),  # stood there without a mark before
-        ([PASSWORD_REMOVED], [PW], False),  # nothing around it to know the place by
+        # Too few words to know the place by: the short text must still stand there.
+        ([PASSWORD_REMOVED], [PW], True),
+        ([f"Kim: {PASSWORD_REMOVED}"], [f"Kim: {PW}"], True),
+        ([f"Kim: {PASSWORD_REMOVED}"], [f"Lee: hello\nKim: {PASSWORD_REMOVED}"], False),
+        # Marks side by side: both come back, or one of them.
+        ([f"Kim: {TWO}"], [f"Kim: {PW} {PW}"], True),
+        ([f"the sample portal opens with {TWO}"], [f"the sample portal opens with {PW} {PW}"], True),
+        ([f"the sample portal opens with {TWO}"], [f"the sample portal opens with {PASSWORD_REMOVED} {PW}"], True),
+        ([f"{TWO} opens the sample portal"], [f"{PW} {PASSWORD_REMOVED} opens the sample portal"], True),
+        ([f"the sample portal {PASSWORD_REMOVED}: [withheld: private]"], [f"the sample portal {PW}: {PW}"], True),
+        ([f"the sample portal opens with {TWO}"], [f"the sample portal opens with {TWO}"], False),
     ],
 )
 def test_a_mark_that_would_go_is_seen(old: list[str], new: list[str], back: bool) -> None:
@@ -121,6 +132,27 @@ def test_a_reading_that_would_put_a_password_back_changes_nothing(
     _change(storage, path, PW, PASSWORD_REMOVED)
     [(_, text)], state, _ = _read(db, source_id)
     assert text == f"Kim: {MARKED}" and state != "failed" and kept() == others
+
+
+def test_a_cut_made_during_a_reading_stays(
+    db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_id, _ = _source(db, storage, WHOLE, str(uuid4()))
+    _read(db, source_id)
+    compare = pipeline.puts_back
+
+    def cut_after_the_first_look(old: Any, new: Any) -> bool:
+        monkeypatch.setattr(pipeline, "puts_back", compare)
+        seen = compare(old, new)
+        db.execute(
+            "UPDATE cmap.chunk SET text = %s WHERE source_id = %s", (f"Kim: {MARKED}", source_id)
+        )
+        db.commit()
+        return seen
+
+    monkeypatch.setattr(pipeline, "puts_back", cut_after_the_first_look)
+    [(_, text)], _, error = _read(db, source_id)
+    assert text == f"Kim: {MARKED}" and error == KEPT_MARKS_ERROR
 
 
 def _jobs(db: Any, source_id: str) -> int:

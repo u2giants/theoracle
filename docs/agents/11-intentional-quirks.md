@@ -584,6 +584,7 @@ Code: `apps/brain/brain/read/kept_marks.py`, called by `handle_read_source`
 
 - Looks like: a source stands as `read` and still has a `read_error`, "the old passages stay".
 - Actually: an old passage has a mark such as `[password removed]`, and the stored file shows something else at that place. The reading stops before it replaces the passages. They are good, so the source stays `read` for decisions, order facts and versions; only an extraction that had not finished goes on.
+- Where too few words stand around the mark ("Kim:" and a mark), the short text must stand in the new text as often as before, so such a reading can also be stopped without need. The comparison is made again under the lock that replaces the passages, for a cut made in between.
 - Why: passwords were once cut from the passages only, and a reading makes the passages from the file.
 - Do not change: do not remove the check to get such a source read. Clean its stored file first (open issue labelled `reading-stopped`, count only; the ids are the `cmap.source` rows with that `read_error`), then read it again.
 - A number put back on purpose is not stopped: it comes as a new version, which is a source of its own without old passages. Corrections by staff do not touch passages.
