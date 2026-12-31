@@ -96,13 +96,13 @@ All OpenRouter calls go only to hosts that keep no text. ScaleDown was retired f
 
 **What earlier tests of ScaleDown teach.** It found far fewer names and connections than the generative models (F1 0.644 against 0.748 on [names](evals/bakeoffs/company-map-2026-11/2026-11-03-stage-3-flat-extraction.md); about 60% of the known names in [messages](evals/bakeoffs/pm-intake-2026-11/2026-11-19-pm-intake-flat-extraction.md); F1 0.25 on [connections](evals/bakeoffs/2026-12-22-document-relations.md)). It was good at concrete things and weak at abstract ones. Short descriptions worked better than long ones. So each model gets short descriptions, a yes/no question first, and is judged on this job only.
 
-**Sample.** 120 messages from finished samples, licensor approvals and buyer changes, drawn by chance with a posted seed, at most two from one conversation, after the private-talk cut and without passwords. The pieces they come from are left out of the later draw of the 60. 40 messages are for practice, 80 are sealed.
+**Sample.** 160 messages, drawn by chance with a posted seed, at most two from one conversation: 136 from emails that name an item with sample photos or a pre-production approval since September 1, and 24 from ClickUp notes, where the buyer changes stand. Only conversations collected since the private-talk cut was switched on (December 25) are used, so their private lines and passwords are already out. Items named in them are left out of the later draw of the 60. 40 messages are for practice, 120 are sealed.
 
-**Marks.** An AI session marks the exact words for six kinds before any model has run: request, reason, wait, change, end, promised day. A second one marks the 80 sealed messages without seeing the first marks. Where they differ, a third decides. A fingerprint of all marks is posted on #3109 before the first call with company text.
+**Marks.** An AI session marks the exact words for six kinds before any model has run: request, reason, wait, change, end, promised day. A second one marks the 120 sealed messages without seeing the first marks. Where they differ, a third decides. A fingerprint of all marks is posted on #3109 before the first call with company text.
 
-**Counting, by code.** A passage is right when it shares at least half of its words with a marked passage of the same kind, counted on both together. For each model the wording, cutoff and the use of the yes/no question are chosen on the 40 practice messages. Then it runs once on the 80.
+**Counting, by code.** A passage is right when it shares at least half of its words with a marked passage of the same kind, counted on both together. For each model the wording, cutoff and the use of the yes/no question are chosen on the 40 practice messages. Then it runs once on the 120.
 
-**Pass mark, fixed on December 31 before any run.** On the 80 sealed messages a model must reach all four:
+**Pass mark, fixed on December 31 before any run.** On the 120 sealed messages a model must reach all four:
 
 1. at least **80%** of the passages it gives are right;
 2. it finds at least **70%** of the marked passages;
