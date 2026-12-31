@@ -34,7 +34,7 @@ from brain.config import Settings, get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.decisions import decision_model, decisions_available, post_decision
 from brain.embed import embed_texts, vector_literal
-from brain.extract.normalize import is_picture_code, normalize_name
+from brain.extract.normalize import is_picture_code, normalize_mention
 from brain.extract.structured import (
     extract_clickup_header,
     map_tabular_source,
@@ -365,7 +365,7 @@ def mentions_from_entities(
             Mention(
                 entity_type=entity_type,
                 surface_name=surface,
-                normalized_name=normalize_name(surface, entity_type),
+                normalized_name=normalize_mention(surface, entity_type, quote),
                 quote=quote,
                 embed_text=f"{surface} — {quote}",
             )

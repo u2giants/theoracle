@@ -42,7 +42,7 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -79,6 +79,7 @@ from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.lang import detect_language
 from brain.llm import is_non_retryable_exception
 from brain.questions import pause_job_thread
+from brain.resolve.customer_number import another_customer, customer_numbers
 from brain.resolve.index import (
     EntityVectorCache,
     ResolveIndex,
@@ -86,7 +87,6 @@ from brain.resolve.index import (
     get_entity_vector_cache,
 )
 from brain.resolve.match_decision import MatchQuestion, decide, is_match_decision_model
-from brain.resolve.sales_channel import other_channel, walmart_channel
 from brain.resolve.waiting import (
     MENTION_DUE,
     MENTION_WAITS,
@@ -594,31 +594,6 @@ def _merged_elsewhere(corrections: Corrections, linked: dict[str, str]) -> set[s
     }
 
 
-def _on_another_channel(rows: list[Any]) -> set[tuple[str, str, str]]:
-    """The (type, name, entity) whose entry is another of Walmart's customers."""
-    named = {
-        (etype, name, eid)
-        for _, etype, _, name, eid in rows
-        if etype == "Customer" and name and walmart_channel(name)
-    }
-    if not named:
-        return set()
-    with get_pool().connection() as conn:
-        canonical = {
-            str(eid): str(cname)
-            for eid, cname in conn.execute(
-                "SELECT id::text, canonical_name FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[])",
-                (sorted({eid for _, _, eid in named}),),
-            ).fetchall()
-        }
-    return {
-        item
-        for item in named
-        if other_channel(item[0], item[1], canonical.get(item[2], ""))
-    }
-
-
 def _commit_known(
     rows: list[Any],
     corrections: Corrections,
@@ -635,12 +610,10 @@ def _commit_known(
         corrections,
         {mention_key(name, etype): eid for _, etype, _, name, eid in rows if name},
     )
-    misplaced = _on_another_channel(rows)
     known = [
         (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
         for mid, etype, surface, name, eid in rows
         if name
-        and (etype, name, eid) not in misplaced
         and (key := mention_key(name, etype)) not in elsewhere
         and not corrections.has_blocking_pair(key)
     ]
@@ -1151,9 +1124,26 @@ def _entity_by_key(conn: psycopg.Connection, key: str) -> str | None:
     return None
 
 
-def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) -> Any:
-    """``blocked(entity_id)`` honours never-merge / split pairs (G1) and channels."""
+def _names_another_customer(
+    name_key: str, entity_keys: set[str], known: Callable[[str], bool]
+) -> bool:
+    """Whether a name and an entry carry different customer numbers."""
     name, _, etype = name_key.rpartition("|")
+    return etype == "Customer" and another_customer(
+        name, (key.rpartition("|")[0] for key in entity_keys), known
+    )
+
+
+def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) -> Any:
+    """``blocked(entity_id)`` honours never-merge / split pairs (G1) and customer numbers."""
+
+    def known(number: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM cmap.entity_alias "
+            "WHERE entity_type = 'Customer' AND normalized_name = %s",
+            (number,),
+        ).fetchone() is not None
+
     cache: dict[str, bool] = {}
 
     def blocked(entity_id: str) -> bool:
@@ -1166,7 +1156,7 @@ def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) 
             keys = entity_key_sets(conn, [entity_id]).get(entity_id, set())
             cache[entity_id] = corrections.blocks_join(
                 name_key, canonical, keys
-            ) or (row is not None and other_channel(etype, name, str(row[0])))
+            ) or _names_another_customer(name_key, keys, known)
         return cache[entity_id]
 
     return blocked
@@ -1782,9 +1772,13 @@ def _blocker_for(
     corrections: Corrections, name_key: str, index: ResolveIndex
 ) -> Any:
     """Zero-DB blocking predicate backed by ``ResolveIndex``."""
+
+    def known(number: str) -> bool:
+        return index.by_alias("Customer", number) is not None
+
     name, _, etype = name_key.rpartition("|")
-    has_channel = etype == "Customer" and walmart_channel(name) is not None
-    if not has_channel and not corrections.has_blocking_pair(name_key):
+    numbered = etype == "Customer" and bool(customer_numbers([name], known))
+    if not numbered and not corrections.has_blocking_pair(name_key):
         return lambda _eid: False
     cache: dict[str, bool] = {}
 
@@ -1795,7 +1789,7 @@ def _blocker_for(
             keys = index.entity_keys.get(entity_id, set())
             cache[entity_id] = corrections.blocks_join(
                 name_key, canonical, keys
-            ) or (meta is not None and other_channel(etype, name, meta[1]))
+            ) or _names_another_customer(name_key, keys, known)
         return cache[entity_id]
 
     return blocked

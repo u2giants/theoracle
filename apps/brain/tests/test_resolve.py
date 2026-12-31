@@ -2720,22 +2720,22 @@ def test_a_number_a_person_decided_about_is_linked(
     assert _entity_of(db, mention) == order
 
 
-def test_walmart_online_leaves_the_stores_that_learned_its_name(
+def test_a_customer_number_keeps_a_name_from_the_entry_of_another(
     monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
 ) -> None:
-    """The stores had learned "walmart.com" and drew in 3,190 mentions of it (#3071)."""
-    _fake(monkeypatch, same={"Walmart.com": "WAL-MART"})
+    """Even when the model takes Walmart.com for the Wal-Mart stores (#3071)."""
+    _fake(monkeypatch, same={"WAL060 WAL-MART": "WAL-MART STORES"})
     fake_embeddings(monkeypatch)
     stores = _admin_entity(db, "Customer", "WAL-MART STORES INC")
-    for name in ("walmart", "walmartcom"):
-        _alias(db, stores, "Customer", name)
-    mail = _mail(db, "Walmart and Walmart.com", "walmart-channels")
-    shop = _mention(db, mail, "Customer", "Walmart", None)
-    online = _mention(db, mail, "Customer", "Walmart.com", None)
-    resolve_mod._link_known_names(
-        resolve_mod.load_corrections(db), resolve_mod.get_entity_vector_cache(), {}
+    online = _admin_entity(db, "Customer", "WAL-MART.COM")
+    _alias(db, stores, "Customer", "wal010")
+    _alias(db, online, "Customer", "wal060")
+    name = "WAL060 WAL-MART"
+    mail = _mail(db, name, "customer-number")
+    mention = _mention(db, mail, "Customer", name, None)
+    blocked = resolve_mod._blocker(
+        db, resolve_mod.load_corrections(db), "wal060 walmart|Customer"
     )
-    assert _entity_of(db, shop) == stores
-    assert _entity_of(db, online) == "None"
+    assert blocked(stores) and not blocked(online)
     run_resolve()
-    assert _entity_of(db, online) not in {"None", stores}
+    assert _entity_of(db, mention) not in {"None", stores}
