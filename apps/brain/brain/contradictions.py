@@ -726,6 +726,12 @@ def _write_gap(
 
 REPEATED = "the same two sentences are already a disagreement"
 _SHORT_QUOTE_WORDS = 5
+# With one of these in the rest of the sentence, a part of it may say something
+# else than the whole. "t" is what is left of "don't".
+_TURNING_WORDS = frozenset(
+    "not no never nor neither none t dont doesnt cant wont cannot without except unless if "
+    "only until till but however instead rather stop avoid before after otherwise".split()
+)
 
 
 def _side(rel: dict[str, Any]) -> dict[str, Any]:
@@ -738,11 +744,13 @@ def _side(rel: dict[str, Any]) -> dict[str, Any]:
 def _said_the_same(one: dict[str, Any], other: dict[str, Any]) -> bool:
     """Whether two quotes are one sentence, or a sentence and a part of it.
 
-    A few words ("9/22/2026") say something only about the same two things."""
+    A few words ("9/22/2026") say something only about the same two things, and
+    "do not ship on Friday" is not "ship on Friday"."""
     short, long = sorted((one["text"], other["text"]), key=len)
     if len(short.split()) < _SHORT_QUOTE_WORDS:
         return bool(short) and short == long and one["things"] == other["things"]
-    return f" {short} " in f" {long} "
+    head, part, tail = f" {long} ".partition(f" {short} ")
+    return bool(part) and _TURNING_WORDS.isdisjoint(f"{head} {tail}".split())
 
 
 def _known_as(
@@ -767,6 +775,7 @@ def _findings(conn: Any) -> list[dict[str, Any]]:
         "ct.resolution IS NOT DISTINCT FROM %s, "
         "ra.quote, fa.entity_id::text, ta.entity_id::text, "
         "rb.quote, fb.entity_id::text, tb.entity_id::text, "
+        "ra.description, rb.description, sa.id::text, sb.id::text, "
         f"({_LIVE_CONFLICT_EVIDENCE} AND ra.status = 'current' AND rb.status = 'current' "
         "AND sa.visibility_scope = 'workspace' AND sb.visibility_scope = 'workspace') "
         "FROM cmap.contradiction ct "
@@ -796,7 +805,9 @@ def _findings(conn: Any) -> list[dict[str, Any]]:
             "marked": bool(row[5]),
             "a": _side({"quote": str(row[6]), "from_entity": row[7], "to_entity": row[8]}),
             "b": _side({"quote": str(row[9]), "from_entity": row[10], "to_entity": row[11]}),
-            "live": bool(row[12]),
+            "descriptions": (str(row[12]), str(row[13])),
+            "sources": [row[14], row[15]],
+            "live": bool(row[16]),
         }
         for row in rows
     ]
@@ -807,15 +818,71 @@ def _heads(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [f for f in findings if f["status"] == "resolved" or f["status"] == "open" and f["live"]]
 
 
+_REPEAT_NOTE = f" [{REPEATED}]"
+
+
+def _why(finding: dict[str, Any]) -> str:
+    return GAP_WHY_PREFIX + say_in_pop_words(finding["summary"])
+
+
+def _close_question(conn: Any, finding: dict[str, Any], known: dict[str, Any]) -> int:
+    """Close the waiting question of a repeat, if the first finding has its own.
+
+    A question is a finding's by its reason and its two documents: two findings
+    can have the same summary."""
+    return int(
+        conn.execute(
+            "UPDATE cmap.open_question q SET state = 'dismissed', why = q.why || %s "
+            "WHERE q.why = %s AND q.source_ids @> %s::uuid[] AND q.state = 'open' "
+            "AND (%s OR EXISTS (SELECT 1 FROM cmap.open_question k WHERE k.id <> q.id "
+            "AND k.why = %s AND k.source_ids @> %s::uuid[] "
+            "AND k.state IN ('open', 'asked', 'answered')))",
+            (
+                _REPEAT_NOTE,
+                _why(finding),
+                finding["sources"],
+                known["status"] == "resolved",
+                _why(known),
+                known["sources"],
+            ),
+        ).rowcount
+    )
+
+
+def _ask_again(conn: Any, finding: dict[str, Any]) -> None:
+    """Give a repeat that stands alone again its question: its old one, or a new one."""
+    why = _why(finding)
+    back = conn.execute(
+        "UPDATE cmap.open_question SET state = 'open', why = %s "
+        "WHERE state = 'dismissed' AND why = %s AND source_ids @> %s::uuid[]",
+        (why, why + _REPEAT_NOTE, finding["sources"]),
+    ).rowcount
+    if back:
+        return
+    settled = conn.execute(
+        "SELECT 1 FROM cmap.open_question WHERE why = %s AND source_ids @> %s::uuid[] LIMIT 1",
+        (why, finding["sources"]),
+    ).fetchone()
+    if settled is None:
+        rel_a, rel_b = ({"description": text} for text in finding["descriptions"])
+        things = {thing for side in "ab" for thing in finding[side]["things"] if thing}
+        _write_gap(
+            conn,
+            _gap_question(finding["kind"], rel_a, rel_b),
+            finding["summary"],
+            sorted(things),
+            finding["sources"],
+        )
+
+
 def _settle_repeats(conn: Any) -> dict[str, int]:
     """Point each stored disagreement to the first one with the same sentences.
 
     A repeat is marked, never deleted, and opens again when the first one goes.
     Its waiting question closes only if the first one has its own."""
     heads: list[dict[str, Any]] = []
-    mark: list[tuple[str, str]] = []
-    reopen: list[tuple[str, str]] = []
-    asked: list[tuple[str, str, bool]] = []
+    mark: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    reopen: list[dict[str, Any]] = []
     for finding in _findings(conn):
         if finding["status"] == "resolved":
             heads.append(finding)
@@ -825,43 +892,26 @@ def _settle_repeats(conn: Any) -> dict[str, int]:
         known = _known_as(heads, finding["a"], finding["b"])
         if known is None:
             if finding["marked"]:
-                reopen.append((finding["id"], finding["summary"]))
+                reopen.append(finding)
             if finding["live"]:
                 heads.append(finding)
         elif finding["status"] == "open" or finding["repeats"] != known["id"]:
-            mark.append((finding["id"], known["id"]))
-            asked.append((finding["summary"], known["summary"], known["status"] == "resolved"))
-    for finding_id, known_id in mark:
+            mark.append((finding, known))
+    for finding, known in mark:
         conn.execute(
             "UPDATE cmap.contradiction SET status = 'explained', resolution = %s, "
             "repeats = %s::uuid WHERE id = %s::uuid AND (status = 'open' OR resolution = %s)",
-            (REPEATED, known_id, finding_id, REPEATED),
+            (REPEATED, known["id"], finding["id"], REPEATED),
         )
     conn.execute(
         "UPDATE cmap.contradiction SET status = 'open', resolution = NULL, repeats = NULL "
         "WHERE id = ANY(%s::uuid[]) AND resolution = %s",
-        ([finding_id for finding_id, _ in reopen], REPEATED),
+        ([finding["id"] for finding in reopen], REPEATED),
     )
-    note = f" [{REPEATED}]"
-    closed = 0
-    for summary, known_summary, settled in asked:
-        why, known_why = (
-            GAP_WHY_PREFIX + say_in_pop_words(text) for text in (summary, known_summary)
-        )
-        if why != known_why:
-            closed += conn.execute(
-                "UPDATE cmap.open_question SET state = 'dismissed', why = why || %s "
-                "WHERE why = %s AND state = 'open' AND (%s OR EXISTS (SELECT 1 "
-                "FROM cmap.open_question k WHERE k.why = %s "
-                "AND k.state IN ('open', 'asked', 'answered')))",
-                (note, why, settled, known_why),
-            ).rowcount
-    whys = [GAP_WHY_PREFIX + say_in_pop_words(summary) + note for _, summary in reopen]
-    conn.execute(
-        "UPDATE cmap.open_question SET state = 'open', why = left(why, %s) "
-        "WHERE state = 'dismissed' AND why = ANY(%s::text[])",
-        (-len(note), whys),
-    )
+    closed = sum(_close_question(conn, finding, known) for finding, known in mark)
+    for finding in reopen:
+        if finding["live"]:
+            _ask_again(conn, finding)
     conn.commit()
     return {
         "repeats_marked": len(mark),

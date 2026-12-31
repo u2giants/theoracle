@@ -1683,6 +1683,9 @@ DELETE = "If possible just delete the dots on her face altogether."
         ("Shipped 9/22/2026", "9/22/2026", True, False),
         ("we ship in 5 days or so", "we ship in 55 days or so", True, False),
         ("?", "!", True, False),
+        ("Ship the order on this Friday.", "Do not ship the order on this Friday.", True, False),
+        ("Ship the order on this Friday.", "Don't ship the order on this Friday.", True, False),
+        (KEEP, KEEP + " Unless the licensor says otherwise.", True, False),
     ],
 )
 def test_one_sentence_is_known_by_its_words(
@@ -1692,6 +1695,72 @@ def test_one_sentence_is_known_by_its_words(
     right = cx._side({"quote": other, "from_entity": "a", "to_entity": "b" if same_things else "c"})
     assert cx._said_the_same(left, right) is expected
     assert cx._said_the_same(right, left) is expected
+
+
+def _sources_of(db: Any, *relations: str) -> list[str]:
+    return [
+        str(row[0])
+        for row in db.execute(
+            "SELECT c.source_id FROM cmap.relation r JOIN cmap.chunk c ON c.id = r.chunk_id "
+            "WHERE r.id = ANY(%s::uuid[])",
+            (list(relations),),
+        ).fetchall()
+    ]
+
+
+def test_a_question_of_another_finding_with_the_same_summary_stays(
+    db: Any, frontier_env: None
+) -> None:
+    face, dots = _seed_entity(db, "Face"), _seed_entity(db, "Dots")
+    texts = [(KEEP, DELETE), (KEEP, DELETE), ("The lid must be blue on all of them.", "Make the lid red.")]
+    for n, quotes in enumerate(texts):
+        pair = [
+            _seed_relation(db, _seed_source(db, f"{q} {n}", "2026-03-01"), face, dots, q, q)
+            for q in quotes
+        ]
+        db.execute(
+            "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary, detected_at) "
+            "VALUES (%s::uuid, %s::uuid, 'true_contradiction', 'they disagree', "
+            "'2026-03-01'::timestamptz + %s * interval '1 day')",
+            (*pair, n),
+        )
+        db.execute(
+            "INSERT INTO cmap.open_question (question, why, entity_ids, state, source_ids) "
+            "VALUES (%s, %s, '{}', 'open', %s::uuid[])",
+            (f"question {n}", f"{cx.GAP_WHY_PREFIX}they disagree", _sources_of(db, *pair)),
+        )
+    db.commit()
+    assert cx._settle_repeats(db)["repeat_questions_closed"] == 1
+    assert db.execute(
+        "SELECT question, state FROM cmap.open_question ORDER BY question"
+    ).fetchall() == [("question 0", "open"), ("question 1", "dismissed"), ("question 2", "open")]
+
+
+def test_a_copy_that_never_had_a_question_gets_one_when_it_stands_alone(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    face, dots = _seed_entity(db, "Face"), _seed_entity(db, "Dots")
+    keep = _seed_relation(db, _seed_source(db, "Mail 1", "2026-03-01"), face, dots, "k1", KEEP)
+    _seed_relation(db, _seed_source(db, "Mail 2", "2026-03-01"), face, dots, "d", DELETE)
+    _fake_classifier(monkeypatch, "true contradiction")
+    assert cx.run_contradictions()["gaps"] == 1
+    _seed_relation(db, _seed_source(db, "Mail 3", "2026-03-01"), face, dots, "k3", KEEP)
+    # Its own twin is no disagreement.
+    _fake_classifier(monkeypatch, "same")
+    assert cx.run_contradictions()["repeats"] == 1
+    db.execute("DELETE FROM cmap.contradiction WHERE %s::uuid IN (relation_a, relation_b)", (keep,))
+    db.execute("UPDATE cmap.relation SET retracted_at = now() WHERE id = %s::uuid", (keep,))
+    db.commit()
+    stats = cx.run_contradictions()
+    assert stats["repeats_reopened"] == 1
+    asked = [
+        str(row[0])
+        for row in db.execute(
+            "SELECT question FROM cmap.open_question WHERE state = 'open'"
+        ).fetchall()
+    ]
+    assert len([q for q in asked if "k3" in q and "k1" not in q]) == 1
+    assert cx.run_contradictions()["repeats_reopened"] == 0
 
 
 def test_a_sentence_said_again_is_one_disagreement(
@@ -1741,9 +1810,9 @@ def test_stored_copies_point_to_the_first_finding_and_come_back(
             (*((keep, gone) if n else (gone, keep)), f"finding {n}", n),
         )
         db.execute(
-            "INSERT INTO cmap.open_question (question, why, entity_ids, state) "
-            "VALUES (%s, %s, '{}', 'open')",
-            (f"question {n}", f"{cx.GAP_WHY_PREFIX}finding {n}"),
+            "INSERT INTO cmap.open_question (question, why, entity_ids, state, source_ids) "
+            "VALUES (%s, %s, '{}', 'open', %s::uuid[])",
+            (f"question {n}", f"{cx.GAP_WHY_PREFIX}finding {n}", _sources_of(db, keep, gone)),
         )
     db.commit()
 
@@ -1784,9 +1853,9 @@ def test_a_copy_keeps_its_question_when_the_first_finding_has_none(
             (*pair, f"finding {n}", n),
         )
     db.execute(
-        "INSERT INTO cmap.open_question (question, why, entity_ids, state) "
-        "VALUES ('which?', %s, '{}', 'open')",
-        (f"{cx.GAP_WHY_PREFIX}finding 1",),
+        "INSERT INTO cmap.open_question (question, why, entity_ids, state, source_ids) "
+        "VALUES ('which?', %s, '{}', 'open', %s::uuid[])",
+        (f"{cx.GAP_WHY_PREFIX}finding 1", _sources_of(db, *pair)),
     )
     db.commit()
     stats = cx._settle_repeats(db)
