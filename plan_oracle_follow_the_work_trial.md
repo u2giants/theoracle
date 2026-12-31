@@ -14,8 +14,8 @@ Written December 30, 2026, changed December 31 (EST) for Albert Hazan. Issue [#3
 | Step | State |
 | --- | --- |
 | Plan | Written |
-| Albert's OK to spend at most $25 | Yes, December 31, 1:19 PM EST (Q227), with a condition: **no generative model may extract anything** |
-| Extraction bake-off (section 2a) | Next. Models and pass mark fixed; needs the release owner's "clear" |
+| Albert's OK to spend at most $25 | Yes, December 31, 1:19 PM EST (Q227), with a condition, made clearer at 1:23 PM EST: **a generative model may extract only if it wins a fair comparison with the models that have an extract function** |
+| Extraction bake-off (section 2a) | Next. Sample, marks, models and pass mark fixed. The release owner cleared it from 5:00 PM EST on December 31 |
 | Build, practice on 12 pieces, seal | Not started. Only if a model passes the bake-off, and not before January 2 |
 | Run, judge, show Albert both sets of answers | Not started |
 
@@ -23,7 +23,7 @@ Written December 30, 2026, changed December 31 (EST) for Albert Hazan. Issue [#3
 
 We take 60 finished pieces of work. For each, the trial finds every message, task, file and system record that belongs to it and writes one record of what happened. Then 40 questions go to Oracle as it is today and to the trial. Judges who do not know which is which mark the answers. Albert sees both sets.
 
-**Albert's condition, December 31:** "yes. but if anything has to do with extracting information you may not use a generative LLM. you must first test scaledown.ai's extract model and other decision models that have an extract function." So the records are built by code, decision models and an extraction model. If no extraction model passes, the test stops and Albert is asked again. A generative model does not step in.
+**Albert's condition, December 31.** 1:19 PM EST: "yes. but if anything has to do with extracting information you may not use a generative LLM. you must first test scaledown.ai's extract model and other decision models that have an extract function." 1:23 PM EST: "Extraction: i didn't say no generative model does any. They have to be benchmarked against decision models. add ember 1.1, glm 5.3 flash, deepseek 1214, savant 1.5, hy4-flash, gpt-6 luna, and haiku 5.5, mistral 5 flash, and mistral 4 nano to the bake-off and /bake-off-log" So the records are built by code, decision models and the winner of the bake-off in section 2a. Until a model has won there, no generative model extracts anything in this test. If none passes, the numbers go to the coordinator before the test goes on.
 
 It runs beside the live Oracle. It writes nothing to the live database, needs no release, changes nothing staff use, and contacts no staff.
 
@@ -85,31 +85,49 @@ Every maker's documentation was read on December 31, and each model with a test 
 | Liquid d1.2 | Yes | Yes |
 | Clairic (Cloudflare) | Yes | Yes |
 | Sage 2 (Levanto) | Yes | Yes |
-| Decider v1.3 and Decider Flash v1.3 (Perplexity) | Yes ("locate"), free of charge | Yes, both |
+| Decider v1.3 and Decider Flash v1.3 (Perplexity) | Yes ("locate"), free of charge | No: tried on made-up text only. The release owner allows no company text on free endpoints |
 | Mercury Decide (Inception) | Yes, exact passages | No route: OpenRouter has no working endpoint, and no POP key for Inception was found |
 | D1.3 Ultra (Liquid) | Yes at Liquid itself, not through OpenRouter | No route: no POP key for Liquid itself was found. Its sister d1.2 is tested |
 | LingDT Decision (Ant Digital) | Yes | No: not on OpenRouter's list of hosts that keep no text |
-| Schematron v2 (Inference.net) | Yes, but it writes the values out as text and gives no positions | No: it is a generative model |
+| Schematron v2 (Inference.net) | Yes, but it writes the values out as text and gives no positions | No: a generative model that Albert did not name |
 | Gemini Decision 2, SubQ Snap 1.3, Jev 1.16 | **No.** Yes/no, choice and score only (Jev also marks areas in pictures) | No |
 
-All OpenRouter calls go only to hosts that keep no text. ScaleDown was retired from Oracle on December 1; testing it here is Albert's own order.
+**The nine generative models Albert named**, each on one fixed host:
 
-**What earlier tests of ScaleDown teach.** It found far fewer names and connections than the generative models (F1 0.644 against 0.748 on [names](evals/bakeoffs/company-map-2026-11/2026-11-03-stage-3-flat-extraction.md); about 60% of the known names in [messages](evals/bakeoffs/pm-intake-2026-11/2026-11-19-pm-intake-flat-extraction.md); F1 0.25 on [connections](evals/bakeoffs/2026-12-22-document-relations.md)). It was good at concrete things and weak at abstract ones. Short descriptions worked better than long ones. So each model gets short descriptions, a yes/no question first, and is judged on this job only.
+| Model | Host | Thinking |
+| --- | --- | --- |
+| Muse Ember 1.1 | Google Vertex, through OpenRouter | low |
+| GLM 5.3 Flash | Together, through OpenRouter | its default; low is ruled out for it (PR 2526) |
+| DeepSeek V4.1 Flash 1214 | Together, through OpenRouter | low |
+| SubQ Savant 1.5 | SubQ itself, POP's own key | low |
+| Hy4-Flash | Featherless, through OpenRouter | off, as in earlier tests |
+| GPT-6 Luna | OpenAI, through OpenRouter | low |
+| Claude Haiku 5.5 | Google Vertex, through OpenRouter | low |
+| Mistral 5 Flash | Mistral, through OpenRouter | low |
+| "Mistral 4 Nano" | No model of this name was found in OpenRouter's list or by a web search. Albert is asked which one he means; none is put in its place | |
+
+**Who may receive company text.** Every OpenRouter call sets the no-retention route. Its [rules](https://openrouter.ai/docs/guides/features/zdr) say: "Providers that do not retain your data are also unable to train on your data." Nace says in its API reference for these calls: "Nace keeps no request content". ScaleDown was named by Albert; SubQ may read real POP text since December 2 by his OK.
+
+ScaleDown was retired from Oracle on December 1; testing it here is Albert's own order.
+
+**What earlier tests of ScaleDown teach.** It found far fewer names and connections than the generative models (F1 0.644 against 0.748 on [names](evals/bakeoffs/company-map-2026-11/2026-11-03-stage-3-flat-extraction.md); about 60% of the known names in [messages](evals/bakeoffs/pm-intake-2026-11/2026-11-19-pm-intake-flat-extraction.md); F1 0.25 on [connections](evals/bakeoffs/2026-12-22-document-relations.md)). It was good at concrete things and weak at abstract ones. Short descriptions worked better than long ones. So the wording is chosen on the practice messages, a yes/no question first is one of the choices, and each model is judged on this job only.
 
 **Sample.** 160 messages, drawn by chance with a posted seed, at most two with one subject: 136 from email conversations that name an item number, and 24 notes from ClickUp, where the buyer changes stand. Code first cuts quoted older mail and repeated lines, and ClickUp's own cards are left out. Only conversations collected since the private-talk cut was switched on (December 25) are used, so their private lines and passwords are already out. Items named in these messages are left out of the later draw of the 60. 40 messages are for practice, 120 are sealed.
 
-**Marks.** An AI session marks the exact words for six kinds before any model has run: request, reason, wait, change, end, promised day. A second one marks the 120 sealed messages without seeing the first marks. Where they differ, a third decides. A fingerprint of all marks is posted on #3109 before the first call with company text.
+**Marks.** Two AI sessions each marked the exact words for six kinds in all 160 messages, by reading, before any model had run and without seeing each other's marks: request, reason, wait, change, end, promised day. They agreed on 250 passages (F1 0.95 on the 120 sealed ones). A third decided the other 24. No candidate marks itself or another. A fingerprint of the marks is posted on #3109 before the first call with company text.
 
-**Counting, by code.** A passage is right when it shares at least half of its words with a marked passage of the same kind, counted on both together. For each model the wording, cutoff and the use of the yes/no question are chosen on the 40 practice messages. Then it runs once on the 120.
+**The run.** Every model gets the same messages, the same six kinds and the same descriptions, in two wordings. For each model the wording, the cutoff (where it gives scores) and the use of the yes/no question are chosen on the 40 practice messages. Then everything is fixed and each model reads the 120 sealed messages twice.
 
-**Pass mark, fixed on December 31 before any run.** On the 120 sealed messages a model must reach all four:
+**Counting, by code.** A passage is right when it shares at least half of its words with a marked passage of the same kind, counted on both together. A passage that does not stand word for word in the message is an unusable quote and counts as wrong. Reported for each model: right, wrong, missed, unusable quotes, passages given where nothing was marked, errors, time, and cost for 1,000 messages.
+
+**Pass mark, fixed on December 31 before any run.** In both passes over the 120 sealed messages a model must reach all four:
 
 1. at least **80%** of the passages it gives are right;
 2. it finds at least **70%** of the marked passages;
 3. for requests, waits and ends, each taken alone, the F1 score is at least **0.65**;
 4. where a message holds nothing of a kind, it gives a passage in at most **5%** of the cases.
 
-The best model that passes is used. Two models may share the kinds only if that split was chosen on the practice messages and the pair passes all four together. **If none passes, the test stops here and the numbers go to Albert.** The bake-off may cost at most $2.
+**Choice, fixed before any run.** A wrong passage counts twice as heavily as a missed one: points = right passages minus 2 × wrong ones, divided by the marked passages, averaged over the two passes. The passing model with the most points wins. If a cheaper passing model is within 0.03 points, the cheaper one wins. The practice choices use the same points. **If none passes, the test stops here and the numbers go to the coordinator.** The bake-off may cost at most $4, inside the $25.
 
 ## 3. The 60 pieces
 
@@ -187,7 +205,7 @@ The rule: a fixed choice goes to a decision model, anything countable to code, e
 | Who wrote it, to whom, when | Code, from the message header. Several receivers: D1.3 Ultra picks who was asked | Recorded, or a fixed choice |
 | Side of a person outside POP | Code by address, then D1.3 Ultra | Fixed choice |
 | Does this message hold a request, reason, wait, change, end or promised day? | Decision model, D1.3 Ultra | Yes or no |
-| Mark the exact words of each | **Extraction model, the winner of section 2a** | Extraction: no generative model (Albert, December 31) |
+| Mark the exact words of each | **The winner of section 2a** | Extraction: a generative model only if it wins there (Albert, December 31) |
 | Turn "Friday" or "10/9" into a date | Code, from the date of the message | Countable |
 | Kind of reason, if none is written | Decision model, D1.3 Ultra | Fixed choice |
 | Check quotes, calculate days, rank overruns | Code | Exact comparison and sums |
@@ -227,7 +245,7 @@ Prices per million units of text (tokens) on December 30: D1.3 Ultra $0.042; Cla
 
 | Work | Calculation, at its largest | Dollars |
 | --- | --- | ---: |
-| Extraction bake-off | Its own limit, section 2a | 2.00 |
+| Extraction bake-off | Its own limit, section 2a. Most of it will not be needed | 4.00 |
 | Sorting, D1.3 Ultra (decision model) | 60 pieces × 100 conversations × 4,000 tokens × 4 questions = 96 million | 4.03 |
 | Yes/no before the extraction, D1.3 Ultra | 9,000 messages × 1,500 tokens | 0.57 |
 | Extraction | 9,000 messages × 6 kinds × 20% with a yes × $0.00016, the dearest candidate in the first calls | 1.73 |
@@ -239,8 +257,8 @@ Prices per million units of text (tokens) on December 30: D1.3 Ultra $0.042; Cla
 | Judging points, Drex and Snap | 240 answers × 6 points × 3,000 | 0.35 |
 | Judging sentences, Drex and Snap | 240 answers × 15 sentences × 4,000, plus 360 again × 20,000 | 1.73 |
 | Proving the judges | 44 answers, two rounds | 0.76 |
-| **Together** | | **21.29** |
-| Reserve for failed calls and longer texts | about 17% | 3.71 |
+| **Together** | | **23.29** |
+| Reserve for failed calls and longer texts | about 7% | 1.71 |
 | **Limit** | | **25.00** |
 
 At most 9,000 messages are extracted, 150 for a piece on average. Records are made once; five pieces are run twice to check that the same text gives the same record. The run keeps its own count and stops before the call that would pass $25. A stop is reported, never topped up. The $0.05 for today's Oracle is an allowance: on December 30 all answer writing, including 40 test answers, cost $1.00. Not included: the AI chats that build the test, write the key and settle disagreements, which are not billed to Oracle.
@@ -272,7 +290,7 @@ The test can show each of these: C and the pattern question for the first, point
 
 | Step | Done when |
 | --- | --- |
-| 0. Extraction bake-off (section 2a) | A model passes; result on #3109 and in `evals/bakeoffs/`. If none passes: stop |
+| 0. Extraction bake-off (section 2a) | A model passes; result on #3109 and in `evals/bakeoffs/`. If none passes: stop and report the numbers |
 | 1. Write the draw rule, seed and lists on #3109, then draw | The seed is posted before the draw; pieces are kept privately |
 | 2. Write and check the questions and the answer key | Stored and sealed before anything is built |
 | 3. Build the collecting, sorting and record steps as a separate tool with its own local file | Tests pass for: quote not in source, wrong writer, one mail in two pieces, unknown field, money limit reached, version names hidden from the judges |
