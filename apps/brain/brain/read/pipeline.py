@@ -22,6 +22,7 @@ from brain import versions as versions_mod
 from brain.config import get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.embed import embed_and_store
+from brain.extract.structured import extract_clickup_header_events
 from brain.intake import email_files, held_files
 from brain.intake.message_files import (
     secret_in_chunks,
@@ -38,6 +39,7 @@ from brain.intake.private_papers import (
     split_papers,
 )
 from brain.intake.private_talk import PrivateTalkError, business_of_page
+from brain.intake.retract import lock_intake_source_changes
 from brain.interview.conversation import source_chain_ended
 from brain.job_usage import record_job_usage
 from brain.read.archive import (
@@ -84,7 +86,7 @@ from brain.read.kept_marks import keep, old_passages, puts_back
 from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
 from brain.read.picture_secrets import PictureSecretError, screen_pictures
-from brain.read.state import NO_CONTENT_ERROR, set_read_state
+from brain.read.state import KEPT_MARKS_ERROR, NO_CONTENT_ERROR, set_read_state
 from brain.read.transcript import Turn, read_message_thread, read_transcript
 from brain.read.vision import note_unreadable, parse_visual_json, start_read_notes
 
@@ -232,6 +234,33 @@ def _store_chunks(
     return pairs
 
 
+def _assign_source_functions(source_id: str) -> None:
+    try:
+        function_assign_mod.assign_sources_functions([source_id], settings=get_settings())
+    except Exception as exc:  # noqa: BLE001 - function tagging must never block a read
+        logger.warning("per-source function assignment failed for %s: %s", source_id, exc)
+
+
+def _finish_frozen_read(
+    source_id: str, origin: str | None, pairs: list[tuple[str, str]], *, error: str | None = None
+) -> None:
+    """Publish an indexed source and its deterministic header events together."""
+    with get_pool().connection() as conn:
+        if origin == "clickup":
+            lock_intake_source_changes(conn)
+        if conn.execute(
+            "UPDATE cmap.source SET read_state = 'read', read_error = %s, "
+            "ingest_tier = CASE WHEN ingest_tier = 'rag_only' THEN ingest_tier "
+            "ELSE 'indexed_unextracted' END "
+            "WHERE id = %s AND retracted_at IS NULL AND visibility_scope <> 'quarantined' "
+            "AND EXISTS (SELECT 1 FROM cmap.chunk WHERE source_id = %s AND id = %s) "
+            "RETURNING id",
+            (error, source_id, source_id, pairs[0][0]),
+        ).fetchone() and origin == "clickup":
+            extract_clickup_header_events(conn, source_id, *pairs[0])
+        conn.commit()
+
+
 def _record_read_notes(source_id: str, notes: list[dict[str, Any]]) -> None:
     """Store what the readers could not read on the source (repair plan A6)."""
     pool = get_pool()
@@ -267,6 +296,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
     origin, source_tier, provider_item_type, retracted_at = row[7:]
     is_message_source = bool(origin)
     ingest_tier = str(source_tier or "full")
+    frozen = get_settings().brain_legacy_graphrag_frozen
     usage: dict[str, int] = {}
     with pool.connection() as conn:
         # D1: a source is never left undated, even when reading fails later.
@@ -416,7 +446,15 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 unfinished, bare = keep(source_id)
                 embed_and_store(bare, usage=usage)
                 record_job_usage(job.get("id"), usage)
-                if unfinished:
+                if unfinished and frozen:
+                    with pool.connection() as conn:
+                        kept = conn.execute(
+                            "SELECT id::text, text FROM cmap.chunk WHERE source_id = %s "
+                            "ORDER BY ordinal LIMIT 1", (source_id,),
+                        ).fetchall()
+                    if kept:
+                        _finish_frozen_read(source_id, origin, kept, error=KEPT_MARKS_ERROR)
+                elif unfinished:
                     enqueue_job("classify_extract", {"source_id": source_id})
                 else:
                     source_chain_ended(source_id, failed=False)
@@ -440,18 +478,11 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             source_chain_ended(source_id, failed=True)
             return
         embed_and_store(pairs, usage=usage)
-        try:
-            function_assign_mod.assign_sources_functions(
-                [source_id], settings=get_settings()
-            )
-        except Exception as exc:  # noqa: BLE001 - function tagging must never block a read
-            logger.warning(
-                "per-source function assignment failed for %s: %s", source_id, exc
-            )
-        # D2: the first 3 chunks are embedded now, so similarity detection can
-        # compare uploaded documents against the corpus. Message-intake sources
-        # (origin IS NOT NULL) version deterministically by thread_key in
-        # intake/ingest.py and must not trigger O(N) full-corpus chunk scans.
+        if frozen:
+            _finish_frozen_read(source_id, origin, pairs)
+        else:
+            _assign_source_functions(source_id)
+        # Message-intake sources version deterministically by thread_key.
         if not is_message_source:
             try:
                 with get_pool().connection() as conn:
@@ -461,6 +492,16 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 logger.warning(
                     "supersession similarity detection failed for %s: %s", source_id, exc
                 )
+        if frozen:
+            record_job_usage(job.get("id"), usage)
+            return
+        if ingest_tier == "indexed_unextracted":
+            with pool.connection() as conn:
+                conn.execute(
+                    "UPDATE cmap.source SET ingest_tier = 'full' WHERE id = %s",
+                    (source_id,),
+                )
+                conn.commit()
         if ingest_tier == "rag_only":
             # Routine searchable threads skip entity/relation extraction (#607 phase 1),
             # staying embedded and function-tagged for /answer retrieval only.

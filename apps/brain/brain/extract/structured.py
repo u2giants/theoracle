@@ -349,7 +349,7 @@ def extract_clickup_header(
             (ids, rel_ids),
         ).fetchone()
         if "mention_ids" in payload and tuple(still) == (len(ids), len(rel_ids)):
-            _clickup_events(conn, source_id, chunk_id, chunk_text)
+            extract_clickup_header_events(conn, source_id, chunk_id, chunk_text)
             conn.execute(
                 "UPDATE cmap.extraction SET payload = (payload - 'failed') || %s::jsonb "
                 "WHERE chunk_id = %s "
@@ -396,7 +396,7 @@ def extract_clickup_header(
         relation_ids.append(str(row[0]))
         rel_counts[r.rel_type] = rel_counts.get(r.rel_type, 0) + 1
     counts = {"mentions": len(mention_ids), "relations": rel_counts}
-    counts["events"] = _clickup_events(conn, source_id, chunk_id, chunk_text)
+    counts["events"] = extract_clickup_header_events(conn, source_id, chunk_id, chunk_text)
     conn.execute(
         "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
         "VALUES (%s, 'flat', %s, %s, %s)",
@@ -418,10 +418,12 @@ def extract_clickup_header(
     return counts
 
 
-def _clickup_events(conn: Any, source_id: str, chunk_id: str, text: str) -> int:
-    """Step 2.3 OCEL events for this header; a bad event never blocks the mapping."""
+def extract_clickup_header_events(conn: Any, source_id: str, chunk_id: str, text: str) -> int:
+    """Record deterministic OCEL events from a header without writing mentions or relations."""
     from brain.extract.events import EventError, clickup_events  # noqa: PLC0415
 
+    if parse_clickup_header(text) is None:
+        return 0
     try:
         with conn.transaction():
             result = clickup_events(conn, source_id, chunk_id, text)

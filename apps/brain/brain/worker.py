@@ -16,7 +16,7 @@ from psycopg_pool import PoolTimeout
 
 from brain import heartbeat
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
-from brain.config import get_settings
+from brain.config import FROZEN_GRAPHRAG_JOB_KINDS, get_settings
 from brain.consultant import handle_consultant_refresh, maybe_queue_consultant_refresh
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
@@ -348,6 +348,10 @@ def claim_next_job(
     Pass ``kinds`` to claim only those job kinds (used by the extra reader
     workers, which take per-source work only).
     """
+    if get_settings().brain_legacy_graphrag_frozen:
+        if kinds and all(kind in FROZEN_GRAPHRAG_JOB_KINDS for kind in kinds):
+            return None
+        exclude_kinds += FROZEN_GRAPHRAG_JOB_KINDS
     if kinds == READER_KINDS:
         priority_kinds: tuple[str, ...] = ("read_source",)
     elif kinds == CLASSIFY_READER_KINDS:
@@ -446,6 +450,11 @@ LIVE_KINDS = frozenset({"interview_reply"})
 
 def run_handler(job: dict[str, Any]) -> FlatProgress | AttachmentReadDeferred | None:
     """Run the handler registered for this job kind."""
+    if (
+        job["kind"] in FROZEN_GRAPHRAG_JOB_KINDS
+        and get_settings().brain_legacy_graphrag_frozen
+    ):
+        return None
     handler = HANDLERS.get(job["kind"])
     if handler is None:
         raise ValueError(f"no handler for job kind {job['kind']!r}")
@@ -923,7 +932,8 @@ def _queue_structured_backfill_when_due() -> None:
     if last is not None and now - last < STRUCTURED_BACKFILL_CHECK_SECONDS:
         return
     _last_backfill_check = now
-    maybe_queue_structured_backfill()
+    if not get_settings().brain_legacy_graphrag_frozen:
+        maybe_queue_structured_backfill()
 
 
 def _run_main_schedules(stop: threading.Event | None = None) -> None:
