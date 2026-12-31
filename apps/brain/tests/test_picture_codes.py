@@ -53,11 +53,12 @@ def test_the_first_reading_stores_only_real_names(name: str, kept: int) -> None:
     assert len(found) == kept
 
 
+@pytest.mark.parametrize("already_stored", [False, True])
 @pytest.mark.parametrize(
     ("name", "kept"), [(CODES[0], 0), (CODES[4], 0), (NAMES[0], 1)]
 )
 def test_the_link_reading_stores_no_code_and_no_link_to_one(
-    name: str, kept: int
+    name: str, kept: int, already_stored: bool
 ) -> None:
     text = f"Emma sent {name} to the factory."
     known = {
@@ -69,14 +70,22 @@ def test_the_link_reading_stores_no_code_and_no_link_to_one(
             normalized_name="emma",
         )
     }
+    if already_stored:
+        known["m2"] = KnownMention(
+            key="m2",
+            mention_id="2",
+            entity_type="Artifact",
+            name=name,
+            normalized_name=name.casefold(),
+        )
     payload = {
-        "new_mentions": [
-            {"key": "n1", "type": "Artifact", "name": name, "quote": text}
-        ],
+        "new_mentions": []
+        if already_stored
+        else [{"key": "n1", "type": "Artifact", "name": name, "quote": text}],
         "relations": [
             {
                 "from": "m1",
-                "to": "n1",
+                "to": "m2" if already_stored else "n1",
                 "type": "PRODUCES",
                 "stance": "practice",
                 "quote": text,
@@ -86,5 +95,6 @@ def test_the_link_reading_stores_no_code_and_no_link_to_one(
         ],
     }
     relations, mentions, drops = validate_response([("c1", text)], known, payload)
-    assert (len(mentions), len(relations)) == (kept, kept)
+    assert len(mentions) == (0 if already_stored else kept)
+    assert len(relations) == kept
     assert not any(drops.values())
