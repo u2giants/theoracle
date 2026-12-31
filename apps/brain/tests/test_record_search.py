@@ -1,0 +1,204 @@
+"""Records searched through the small passage index, and common codes (#1920)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from test_answer import _direction, _seed_functions, _seed_text
+
+from brain import passage_index
+from brain.answer import answer as A
+from brain.embed import vector_literal
+
+ALICE = "11111111-1111-4111-8111-111111111111"
+QUESTION = "Which shipment rule applies to order PO-7001?"
+
+
+@pytest.fixture(autouse=True)
+def _tables(db: Any) -> Iterator[None]:
+    """Empty search tables with the one-time fill marked done."""
+    db.execute("TRUNCATE cmap.passage_signature, cmap.passage_vector, cmap.chunk_passage")
+    db.execute("UPDATE cmap.passage_backfill SET done_at = now()")
+    db.commit()
+    yield
+    db.rollback()
+    db.execute("UPDATE cmap.passage_backfill SET done_at = NULL")
+    db.commit()
+
+
+def _passage(db: Any, tag: str, theta: float = 0.0, text: str = "", **source: Any) -> str:
+    """One embedded search-only record; returns its passage id."""
+    source_id = _seed_text(db, text or f"Shipment rule for order PO-7001, {tag}.", tag)
+    db.execute(
+        "UPDATE cmap.chunk SET embedding = %s::vector WHERE source_id = %s",
+        (vector_literal(_direction(theta)), source_id),
+    )
+    for column, value in {"ingest_tier": "rag_only", **source}.items():
+        db.execute(f"UPDATE cmap.source SET {column} = %s WHERE id = %s", (value, source_id))
+    db.commit()
+    return str(
+        db.execute("SELECT id FROM cmap.chunk WHERE source_id = %s", (source_id,)).fetchone()[0]
+    )
+
+
+def _search(
+    db: Any, functions: list[str] | None = None, employee: str | None = None
+) -> tuple[set[str], set[str]]:
+    """Records found by meaning and by words, through the small index."""
+    strategies: list[str] = []
+    token = A._EMPLOYEE_ID.set(employee)
+    try:
+        vectors, words = A._select_operational(
+            QUESTION,
+            vector_literal(_direction(0.0)),
+            functions,
+            False,
+            [],
+            db,
+            include_general=True,
+            strategies=strategies,
+            by_text=_direction(0.0),
+        )
+    finally:
+        A._EMPLOYEE_ID.reset(token)
+        db.rollback()
+    assert not [note for note in strategies if note.startswith("skipped_")]
+    return {item["id"] for item, _ in vectors}, {item["id"] for item in words}
+
+
+def test_records_are_found_and_ordinary_passages_are_not(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _passage(db, "record", 0.1)
+    ordinary = _passage(db, "ordinary", 0.0, ingest_tier="full")
+    used: list[bool] = []
+    real = passage_index.search
+    monkeypatch.setattr(
+        passage_index,
+        "search",
+        lambda *args, **kwargs: used.append(kwargs["records"]) or real(*args, **kwargs),
+    )
+
+    meaning, words = _search(db)
+
+    assert used == [True]  # through the small index, not the vector walk
+
+    assert meaning == {record}
+    assert words == {record}
+    assert ordinary not in meaning | words
+
+
+def test_a_record_someone_may_not_see_is_never_returned(db: Any) -> None:
+    public = _passage(db, "public", 0.1)
+    private = _passage(
+        db, "private", 0.0, visibility_scope="restricted", allowed_employee_ids=[ALICE]
+    )
+
+    assert _search(db) == ({public}, {public})
+    assert _search(db, employee=ALICE) == ({public, private}, {public, private})
+
+
+def test_another_departments_record_is_never_returned(db: Any) -> None:
+    functions = _seed_functions(db)
+    mine = _passage(db, "mine", 0.1)
+    theirs = _passage(db, "theirs", 0.0)
+    for chunk, key in ((mine, "licensing"), (theirs, "logistics")):
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+            "VALUES (%s, %s, 0.9, 'auto')",
+            (chunk, functions[key]),
+        )
+    db.commit()
+
+    assert _search(db, [functions["licensing"]]) == ({mine}, {mine})
+
+
+def test_a_superseded_or_retracted_record_is_never_returned(db: Any) -> None:
+    current = _passage(db, "current", 0.2)
+    old = _passage(db, "old", 0.0)
+    gone = _passage(db, "gone", 0.05)
+    source = "SELECT source_id FROM cmap.chunk WHERE id = %s"
+    db.execute(
+        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
+        f"VALUES (({source}), ({source}), 'admin', now())",
+        (current, old),
+    )
+    db.execute(f"UPDATE cmap.source SET retracted_at = now() WHERE id = ({source})", (gone,))
+    db.commit()
+
+    assert _search(db) == ({current}, {current})
+
+
+def test_a_copy_someone_may_not_see_does_not_lend_its_text(db: Any) -> None:
+    """The same words in a private and a public record: only the public one returns."""
+    text = "Shipment rule for order PO-7001."
+    public = _passage(db, "copy-public", 0.0, text=text)
+    _passage(
+        db,
+        "copy-private",
+        0.0,
+        text=text,
+        visibility_scope="restricted",
+        allowed_employee_ids=[ALICE],
+    )
+
+    assert _search(db) == ({public}, {public})
+
+
+def _codes_searched(db: Any, question: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The codes that got a search of their own."""
+    searched: list[str] = []
+    real = A._bounded_rows
+
+    def watch(conn: Any, name: str, sql: str, params: Any, **kwargs: Any) -> list[Any]:
+        if name == "lexical_simple":
+            searched.extend(p for p in params if isinstance(p, str) and p[-1:].isdigit())
+        return real(conn, name, sql, params, **kwargs)
+
+    monkeypatch.setattr(A, "_bounded_rows", watch)
+    monkeypatch.setattr(A, "LEXICAL_COMMON_CODE", 2)
+    superseded, where, params = A._retrieval_filters(False, None, None)
+    A._lexical_arms(db, question, superseded, where, params, vec=vector_literal(_direction(0.0)))
+    db.rollback()
+    return sorted(set(searched))
+
+
+def test_a_common_code_is_dropped_only_beside_a_rarer_one(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for number in range(4):
+        _passage(db, f"label{number}", text=f"MG06 field, row {number}.", ingest_tier="full")
+    _passage(db, "item", text="Item ZZ9ITEM01 carries MG06.", ingest_tier="full")
+
+    both = "Which MG06 does ZZ9ITEM01 have?"
+    assert _codes_searched(db, both, monkeypatch) == ["zz9item01"]
+    assert _codes_searched(db, "What is MG06?", monkeypatch) == ["mg06"]
+    # A number nothing holds is not a rarer record to lead with.
+    unknown = "Which MG06 does QQ1NONE99 have?"
+    assert _codes_searched(db, unknown, monkeypatch) == ["mg06", "qq1none99"]
+
+
+def test_a_common_code_alone_is_found_through_the_small_index(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = {_passage(db, f"label{n}", text=f"MG06 field, row {n}.") for n in range(4)}
+    monkeypatch.setattr(A, "LEXICAL_COMMON_CODE", 2)
+    superseded, where, params = A._retrieval_filters(False, None, None)
+
+    hits, _ = A._lexical_arms(
+        db,
+        "What is MG06?",
+        superseded,
+        where,
+        params,
+        extra_where=" AND s.ingest_tier = 'rag_only'",
+        vec=vector_literal(_direction(0.0)),
+        by_text=_direction(0.0),
+        scoped=True,
+        records="",
+    )
+    db.rollback()
+
+    assert {hit["id"] for hit in hits} == held

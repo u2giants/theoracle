@@ -3459,6 +3459,10 @@ OPERATIONAL_CAP = 5
 # passages are read by key and each one is compared. It equals pgvector's default
 # hnsw.max_scan_tuples, so this never reads more than the walk could.
 OPERATIONAL_EXACT_MAX_PASSAGES = 20_000
+# #1920: a code held by more passages than this is a label or a date, not one
+# record's number. Ranking all its passages reads them all from disk (22,000
+# took 5 s, 146,000 over 45 s).
+LEXICAL_COMMON_CODE = 5_000
 THREAD_ORIGINS = frozenset({"clickup", "teams_chat", "email"})
 EXPAND_TOP_HITS = 5
 EVIDENCE_RESERVE_SHARE = 0.50
@@ -3577,6 +3581,33 @@ def _retrieval_filters(
     return superseded_sql, where, params
 
 
+def _code_spread(
+    conn: Any, codes: list[str], *, deadline: float | None = None
+) -> tuple[set[str], set[str]]:
+    """Which of the question's codes are very common, and which are rare.
+
+    A code no passage holds is neither. A count that does not finish leaves the
+    code out of both, so it is searched as before.
+    """
+    common: set[str] = set()
+    rare: set[str] = set()
+    for code in codes:
+        rows = _bounded_rows(
+            conn,
+            "code_count",
+            "SELECT count(*) FROM (SELECT 1 FROM cmap.chunk WHERE fts_simple @@ "
+            "plainto_tsquery('simple', %s) LIMIT %s) n",
+            [code, LEXICAL_COMMON_CODE + 1],
+            deadline=deadline,
+        )
+        held = int(rows[0][0]) if rows else 0
+        if held > LEXICAL_COMMON_CODE:
+            common.add(code)
+        elif held:
+            rare.add(code)
+    return common, rare
+
+
 def _lexical_arms(
     conn: Any,
     question: str,
@@ -3593,6 +3624,7 @@ def _lexical_arms(
     by_text: list[float] | None = None,
     scoped: bool = False,
     held: list[str] | None = None,
+    records: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ranked lexical hits: OR-query on ``fts_en`` and codes/CJK on ``fts_simple``.
 
@@ -3609,7 +3641,13 @@ def _lexical_arms(
     (the question's vector), English words are looked for among the closest
     passage texts instead of by walking the vector index (#1920); ``scoped``
     says ``where`` limits them to some functions, and ``held`` is the closest
-    permitted texts if the passage search already built them.
+    permitted texts if the passage search already built them. ``records`` is
+    given when system records are searched: the filter ``extra_where`` adds
+    besides their tier (their origin, or none).
+
+    A code in more than ``LEXICAL_COMMON_CODE`` passages is not searched on its
+    own when the question also names a rarer one; alone, it is looked for among
+    the closest texts like a word (#1920).
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -3620,7 +3658,13 @@ def _lexical_arms(
     english = lexical.english_query(question)
     if english:
         arms.append(("lexical_en", "c.fts_en", "to_tsquery('english', %s)", [english]))
+    codes = lexical.code_tokens(question)
+    # One code with no small index to turn to is searched as it stands.
+    weigh = len(codes) > 1 or (bool(codes) and by_text is not None)
+    common, rare = _code_spread(conn, codes if weigh else [], deadline=deadline)
     for query_sql, query_params in lexical.simple_queries(question):
+        if rare and query_params[0] in common:
+            continue
         arms.append(("lexical_simple", "c.fts_simple", query_sql, query_params))
     tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
     for name, column, query_sql, query_params in arms:
@@ -3662,10 +3706,12 @@ def _lexical_arms(
             limit,
         ]
         try:
+            frequent = name == "lexical_simple" and query_params[0] in common
             if (
                 by_text is not None
-                and name == "lexical_en"
-                and not (extra_where or by_key)
+                and (name == "lexical_en" or frequent)
+                and not by_key
+                and (records is not None or not extra_where)
             ):
                 ids = _ids_by_text(
                     conn,
@@ -3675,12 +3721,15 @@ def _lexical_arms(
                     query_sql=query_sql,
                     query_params=query_params,
                     matched=matched,
-                    where=where,
+                    where=where + (records or ""),
                     params=params,
                     scoped=scoped,
                     held=held,
                     deadline=deadline,
                     strategies=strategies,
+                    name=name,
+                    every=not frequent,
+                    records=records is not None,
                 )
                 sql = (
                     f"SELECT {rank_sql} AS lex_rank, {select_rest}"
@@ -3736,13 +3785,17 @@ def _ids_by_text(
     held: list[str] | None,
     deadline: float | None,
     strategies: list[str] | None,
+    name: str = "lexical_en",
+    every: bool = True,
+    records: bool = False,
 ) -> list[str]:
     """The word matches nearest the question, from the passage signatures.
 
     Words too rare to fill the pool among the closest texts are matched across
     all passages and compared exactly, which is cheap for a rare word. Both
     statements share one statement's time, so a search never takes longer
-    than the single one it replaced.
+    than the single one it replaced. Without ``every`` the closest texts are
+    all that is read: a word in very many passages costs too much to compare.
     """
     end = time.monotonic() + SEARCH_QUERY_TIMEOUT_MS / 1000
     deadline = end if deadline is None else min(deadline, end)
@@ -3758,21 +3811,22 @@ def _ids_by_text(
         limit=LEXICAL_CANDIDATE_POOL,
         held=held,
         listing_where=where.replace(_CURRENT_CHUNK, ""),
+        records=records,
     )
     found = _bounded_rows(
         conn,
-        "lexical_en",
+        name,
         sql,
         sql_params,
         deadline=deadline,
         strategies=strategies,
         setup=("SET LOCAL work_mem = '64MB'",),
     )
-    if len(found) < LEXICAL_CANDIDATE_POOL:
+    if every and len(found) < LEXICAL_CANDIDATE_POOL:
         # Keep one permitted copy per text before limiting the exact matches.
         exact = _bounded_rows(
             conn,
-            "lexical_en",
+            name,
             "SELECT m.near_id::text FROM (SELECT DISTINCT ON (cmap.passage_key(c.text)) "
             "c.id AS near_id, "
             "c.embedding <=> %s::vector AS distance "
@@ -4574,6 +4628,7 @@ def _select_chunks(
                 include_general=is_op_lookup,
                 deadline=deadline(),
                 strategies=strategies,
+                by_text=vector if by_text else None,
             )
             if operational_vectors or operational_lexical:
                 if strategies is not None:
@@ -4705,8 +4760,14 @@ def _select_operational(
     include_general: bool = True,
     deadline: float | None = None,
     strategies: list[str] | None = None,
+    by_text: list[float] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], float]], list[dict[str, Any]]]:
-    """Retrieve bounded operational candidates for fusion with primary hits."""
+    """Retrieve bounded operational candidates for fusion with primary hits.
+
+    With ``by_text`` (the question's vector) records too many to read by key are
+    found through the small passage index, the permitted ones listed first, and
+    not by walking the vector index past everything else (#1920).
+    """
     superseded_sql, where, function_params = _retrieval_filters(
         include_history, function_ids
     )
@@ -4731,7 +4792,26 @@ def _select_operational(
             if origin
             else None
         )
-        if own is None:
+        near_texts = by_text if own is None else None
+        held: list[str] = []
+        if near_texts is not None:
+            rows, _ = passage_index.search(
+                _open_statements(
+                    conn, lambda: deadline, strategies, "passages_operational"
+                ),
+                near_texts,
+                vec=vec,
+                columns=columns,
+                where=where + origin_filter,
+                where_params=params,
+                scoped=True,
+                floor=SIMILARITY_FLOOR,
+                limit=OPERATIONAL_CAP,
+                held=held,
+                listing_where=where.replace(_CURRENT_CHUNK, "") + origin_filter,
+                records=True,
+            )
+        elif own is None:
             sql = (
                 columns
                 + "WHERE c.embedding IS NOT NULL"
@@ -4758,14 +4838,15 @@ def _select_operational(
             sql_params = [vec, *params, SIMILARITY_FLOOR, OPERATIONAL_CAP]
         else:
             continue
-        rows = _bounded_rows(
-            conn,
-            "passages_operational",
-            sql,
-            sql_params,
-            deadline=deadline,
-            strategies=strategies,
-        )
+        if near_texts is None:
+            rows = _bounded_rows(
+                conn,
+                "passages_operational",
+                sql,
+                sql_params,
+                deadline=deadline,
+                strategies=strategies,
+            )
         for row in rows:
             item = _chunk_row(row)
             item["operational"] = True
@@ -4782,6 +4863,10 @@ def _select_operational(
             deadline=deadline,
             strategies=strategies,
             by_key=own is not None,
+            by_text=near_texts,
+            scoped=True,
+            held=held,
+            records=origin_filter if near_texts is not None else None,
         )
         for item in hits:
             item["operational"] = True
