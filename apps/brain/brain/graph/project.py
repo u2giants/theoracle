@@ -802,6 +802,7 @@ def _enqueue_communities(payload: dict[str, Any] | None = None) -> None:
         conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'communities', %s::jsonb "
             "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'communities' "
+            "AND NOT COALESCE(payload ? 'repair', false) "
             "AND (state = 'queued' OR payload->>'continuation_of' = %s))",
             (json.dumps(payload or {}), (payload or {}).get("continuation_of")),
         )

@@ -22,6 +22,7 @@ permanent fault is retried a few times a day, not every hour.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -331,7 +332,11 @@ def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
 
     A withdrawal or a failed check must not leave a gap until the night.
     """
-    from brain.graph.communities import blank_reports  # noqa: PLC0415
+    from brain.graph.communities import (  # noqa: PLC0415
+        REPAIR_TRIES,
+        blank_reports,
+        repair_tries,
+    )
 
     recent = conn.execute(
         f"SELECT 1 FROM cmap.job WHERE kind = 'communities' AND {_REPAIR} "
@@ -342,15 +347,10 @@ def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
     ).fetchone()
     if recent or _active(conn, "communities"):
         return
-    # What a repair since the last build tried and could not write.
-    tried = conn.execute(
-        "SELECT payload#>'{usage,left_blank}' FROM cmap.job WHERE kind = 'communities' "
-        f"AND {_REPAIR} AND state = 'done' AND finished_at > COALESCE((SELECT max(finished_at) "
-        "FROM cmap.job WHERE kind = 'communities' AND state = 'done' "
-        f"AND NOT {_REPAIR}), '-infinity') ORDER BY finished_at DESC LIMIT 1"
-    ).fetchone()
-    if set(blank_reports(conn)) - set((tried and tried[0]) or ()):
-        _queue(conn, "communities", '{"repair": true}')
+    tries = repair_tries(conn)
+    targets = [rid for rid in blank_reports(conn) if tries[rid] < REPAIR_TRIES]
+    if targets:
+        _queue(conn, "communities", json.dumps({"repair": True, "targets": targets}))
         stats["report_repair"] += 1
         conn.commit()
 

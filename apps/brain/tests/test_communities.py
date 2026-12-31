@@ -3198,7 +3198,7 @@ def test_a_repair_writes_only_what_has_no_text(
     run_project()
     asked = len(fake.prompts)
 
-    stats = run_communities(repair=True)
+    stats = run_communities(only=frozenset({blanked}))
 
     after = _texts(db)
     assert after[blanked][1] and blank_reports(db) == []
@@ -3208,7 +3208,7 @@ def test_a_repair_writes_only_what_has_no_text(
     assert after[blanked][2] == built[blanked][2]  # the same map version
     assert stats["l0_completed"] == 1 and len(fake.prompts) == asked + 1
     db.commit()
-    assert run_communities(repair=True)["l0_completed"] == 0
+    assert run_communities(only=frozenset({blanked}))["l0_completed"] == 0
     assert len(fake.prompts) == asked + 1
 
 
@@ -3238,5 +3238,124 @@ def test_a_new_topic_that_failed_is_left_for_the_repair(
     (blank,) = [k for k in blank_reports(db) if _texts(db)[k][0] == 0]
     assert blank == _community_of(db, "Acme Factory")
     db.commit()
-    run_communities(repair=True)
+    run_communities(only=frozenset({blank}))
     assert _texts(db)[blank][1]
+
+
+def _blanked_vendor_topic(monkeypatch: pytest.MonkeyPatch, db: Any) -> tuple[str, Any]:
+    from brain.intake.mail_copies import _clear_reports
+
+    _seed_approval_map(db)
+    _seed_second_cluster(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    run_communities()
+    topic = _community_of(db, "Acme Factory")
+    _clear_reports(db, " AND id = %s::uuid", (topic,))
+    db.commit()
+    return topic, fake
+
+
+def _members(db: Any, topic: str) -> set[str]:
+    return {
+        row[0]
+        for row in db.execute(
+            "SELECT e.canonical_name FROM cmap.community c "
+            "JOIN cmap.entity e ON e.id = ANY(c.entity_ids) WHERE c.id = %s",
+            (topic,),
+        ).fetchall()
+    }
+
+
+def test_a_repair_follows_names_joined_or_deleted_since_the_build(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#3070: a stored topic's names may be gone by the time it is written."""
+    topic, _fake_model = _blanked_vendor_topic(monkeypatch, db)
+    factory, line, box = (_entity_id(db, n) for n in ("Acme Factory", "Line 7", "Big Box"))
+    successor = _entity(db, "Vendor", "Acme Works", mentions=2, sources=1)
+    db.execute("UPDATE cmap.mention SET entity_id = %s WHERE entity_id = %s", (successor, factory))
+    job = db.execute(
+        "INSERT INTO cmap.job (kind, payload, state) VALUES ('resolve', '{}', 'done') RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.entity_repair (job_id, table_name, from_id, to_id) "
+        "VALUES (%s, 'entity', %s, %s)",
+        (job, factory, successor),
+    )
+    db.execute("UPDATE cmap.mention SET entity_id = NULL WHERE entity_id = %s", (line,))
+    db.execute("DELETE FROM cmap.entity WHERE id = ANY(%s::uuid[])", ([factory, line],))
+    db.commit()
+
+    run_communities(only=frozenset({topic}))
+
+    assert _texts(db)[topic][1]
+    assert _members(db, topic) == {"Acme Works", "Big Box"}
+    assert box
+
+
+def test_a_repair_shows_no_description_from_a_closed_source(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#3070: only what everyone may read when it is written."""
+    topic, fake = _blanked_vendor_topic(monkeypatch, db)
+    closed = _seed_text(db, "A private note.", "closed-note")
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (closed,)
+    )
+    db.execute(
+        "UPDATE cmap.entity SET description = 'SECRETWORD from the note', "
+        "description_sources = ARRAY[%s]::uuid[] WHERE canonical_name = 'Big Box'",
+        (closed,),
+    )
+    db.commit()
+    asked = len(fake.prompts)
+
+    run_communities(only=frozenset({topic}))
+
+    assert _texts(db)[topic][1]
+    assert fake.prompts[asked:] and not any("SECRETWORD" in p for p in fake.prompts[asked:])
+
+
+def test_a_repaired_department_rests_on_no_closed_source(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#3070: a topic cleared for a closed source is not read by a repair."""
+    source = _locked_source_map(monkeypatch, db)
+    other = _seed_text(db, "The line feeds Acme, which ships to Big Box.", "still-open")
+    acme, box, line = (
+        _mention(db, other, kind, name, _entity_id(db, name))
+        for kind, name in (
+            ("Vendor", "Acme Factory"),
+            ("Customer", "Big Box"),
+            ("System", "Line 7"),
+        )
+    )
+    _relation(db, other, acme, box, "PRODUCES", "the factory ships", confidence=0.9)
+    _relation(db, other, line, acme, "DEPENDS_ON", "the line feeds", confidence=0.9)
+    db.commit()
+    run_project()
+    run_communities()
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', map_eligible = false "
+        "WHERE id = %s",
+        (source,),
+    )
+    db.execute(
+        "UPDATE cmap.community SET cleared_ids = ARRAY[%s::uuid] "
+        "WHERE level = 0 AND %s = ANY(source_ids::text[])",
+        (source, source),
+    )
+    parents = [
+        row[0]
+        for row in db.execute(
+            "UPDATE cmap.community SET content_hash = NULL, report_md = NULL "
+            "WHERE level IN (1, 2) AND graph_version = "
+            "(SELECT max(graph_version) FROM cmap.community) RETURNING id::text"
+        ).fetchall()
+    ]
+    db.commit()
+
+    run_communities(only=frozenset(parents))
+
+    _written_departments(db, source)

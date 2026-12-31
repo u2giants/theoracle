@@ -334,27 +334,52 @@ def test_the_healer_queues_the_daily_build(db: Any) -> None:
     assert run_ensure_chain()["communities"] == 0  # one is waiting
 
 
-def test_blank_reports_get_one_repair_run_not_a_loop(db: Any) -> None:
-    """#3070: a topic the repair could not write waits for the night."""
-    _job(db, "communities", 10, payload='{"usage": {"reports": 9}}')
+def test_a_report_that_stays_blank_gets_three_repair_runs(db: Any) -> None:
+    """#3070: then it waits for the next full build."""
+    _job(db, "communities", 20, payload='{"usage": {"reports": 9}}')
     blank = db.execute(
         "INSERT INTO cmap.community (id, level, entity_ids, graph_version, incomplete) "
         "VALUES (gen_random_uuid(), 0, '{}', 1, true) RETURNING id::text"
     ).fetchone()[0]
     db.commit()
-    assert run_ensure_chain()["report_repair"] == 1
-    assert run_ensure_chain()["report_repair"] == 0  # one is waiting
+    for _attempt in range(3):
+        assert run_ensure_chain()["report_repair"] == 1
+        assert run_ensure_chain()["report_repair"] == 0  # one is waiting
+        db.execute(
+            "UPDATE cmap.job SET state = 'done', finished_at = now() - interval '4 hours' "
+            "WHERE payload ? 'repair'"
+        )
+        db.commit()
+    assert run_ensure_chain()["report_repair"] == 0
+    targets = db.execute(
+        "SELECT payload->'targets' FROM cmap.job WHERE payload ? 'repair' LIMIT 1"
+    ).fetchone()[0]
+    assert targets == [blank]
     db.execute(
-        "UPDATE cmap.job SET state = 'done', finished_at = now() - interval '4 hours', "
-        "payload = jsonb_set(payload, '{usage}', jsonb_build_object('left_blank', "
-        "jsonb_build_array(%s::text))) WHERE payload ? 'repair'",
-        (blank,),
+        "INSERT INTO cmap.job (kind, payload, state, finished_at) "
+        "VALUES ('communities', '{}', 'done', clock_timestamp())"
     )
     db.commit()
-    assert run_ensure_chain()["report_repair"] == 0  # tried since the last build
-    _job(db, "communities", 1, payload='{"usage": {"reports": 9}}')
     assert run_ensure_chain()["report_repair"] == 1
     db.commit()
+
+
+def test_a_repair_that_gives_up_names_the_report(
+    monkeypatch: pytest.MonkeyPatch, db: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    from brain.graph import communities
+
+    blank = db.execute(
+        "INSERT INTO cmap.community (id, level, entity_ids, graph_version, incomplete) "
+        "VALUES (gen_random_uuid(), 0, '{}', 1, true) RETURNING id::text"
+    ).fetchone()[0]
+    for _attempt in range(3):
+        _job(db, "communities", 1, payload=f'{{"repair": true, "targets": ["{blank}"]}}')
+    monkeypatch.setattr(communities, "run_communities", lambda **_: {})
+    communities.handle_communities(
+        {"id": None, "payload": {"repair": True, "targets": [blank]}}
+    )
+    assert f"report {blank} still has no text after 3 repair runs" in caplog.text
 
 
 def test_a_repair_run_is_no_build(db: Any) -> None:

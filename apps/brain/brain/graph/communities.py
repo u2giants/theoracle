@@ -47,6 +47,7 @@ import re
 import time
 import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
@@ -89,6 +90,7 @@ from brain.questions import pause_job_thread
 from brain.resolve.index import get_entity_vector_cache
 from brain.resolve.resolve import FrontierCapReached, _Frontier
 from brain.translate import ensure_english_question, upsert_translation
+from brain.visibility import shown_descriptions
 
 logger = logging.getLogger(__name__)
 
@@ -3497,6 +3499,11 @@ def _keep_returning_topics(
     }
 
 
+def _closed_ok(row: Mapping[str, Any], repair: bool) -> frozenset[str]:
+    """The closed sources a stored text may still rest on: none in a repair (#3070)."""
+    return frozenset() if repair else row["cleared"]
+
+
 def blank_reports(conn: psycopg.Connection) -> list[str]:
     """Reports of the shown version with no text of their own (#3070).
 
@@ -3514,6 +3521,47 @@ def blank_reports(conn: psycopg.Connection) -> list[str]:
             "ORDER BY 1"
         ).fetchall()
     ]
+
+
+# A report a repair still could not write after this many runs waits for a full build.
+REPAIR_TRIES = 3
+
+
+def repair_tries(conn: psycopg.Connection) -> Counter[str]:
+    """How often each report was given to a repair since the last full build."""
+    return Counter(
+        str(row[0])
+        for row in conn.execute(
+            "SELECT jsonb_array_elements_text(payload->'targets') FROM cmap.job "
+            "WHERE kind = 'communities' AND payload ? 'repair' "
+            "AND created_at > COALESCE((SELECT max(finished_at) FROM cmap.job "
+            "WHERE kind = 'communities' AND state = 'done' "
+            "AND NOT COALESCE(payload ? 'repair', false)), '-infinity')"
+        ).fetchall()
+    )
+
+
+def _joined_into(conn: psycopg.Connection, gone: set[str]) -> dict[str, str]:
+    """Where each of these names went when a repair job joined it into another."""
+    found: dict[str, str] = {}
+    ask = set(gone)
+    while ask:  # the name it went into may itself have been joined since
+        rows = conn.execute(
+            "SELECT from_id::text, to_id::text FROM cmap.entity_repair "
+            "WHERE table_name = 'entity' AND from_id = ANY(%s::uuid[])",
+            (sorted(ask),),
+        ).fetchall()
+        found.update((str(old), str(new)) for old, new in rows)
+        ask = {str(new) for _old, new in rows} - set(found)
+
+    def last(entity_id: str) -> str:
+        seen: set[str] = set()
+        while entity_id in found and entity_id not in seen:
+            seen.add(entity_id)
+            entity_id = found[entity_id]
+        return entity_id
+
+    return {entity_id: last(entity_id) for entity_id in gone if entity_id in found}
 
 
 def _topics_as_grouping(
@@ -3534,10 +3582,15 @@ def _topics_as_grouping(
         str(row[0])
         for row in conn.execute("SELECT community_id::text FROM cmap.held_report").fetchall()
     }
+    rows = [row for row in _previous_l0_rows(conn) if row["row_id"] in shown]
+    # A name joined into another since the build takes the topic with it.
+    joined = _joined_into(
+        conn, {eid for row in rows for eid in row["entity_ids"] if eid not in nodes}
+    )
     clusters: list[dict[str, Any]] = []
-    for row in _previous_l0_rows(conn):
-        members = sorted(eid for eid in row["entity_ids"] if eid in nodes)
-        if row["row_id"] not in shown or not members or row["function_id"] not in names:
+    for row in rows:
+        members = sorted({joined.get(eid, eid) for eid in row["entity_ids"]} & set(nodes))
+        if not members or row["function_id"] not in names:
             continue
         clusters.append(
             {
@@ -3592,7 +3645,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
     settings: Settings | None = None,
     *,
     build_since: str | None = None,
-    repair: bool = False,
+    only: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Detect communities and write their reports at levels 0, 1 and 2.
 
@@ -3601,10 +3654,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
     reused only while its content hash is unchanged and every child report is
     present; otherwise it is regenerated in place under its stable id.
 
-    ``repair`` writes only what has no text of its own (``blank_reports``): the
-    topics stay as they are grouped, no stored text is written again, nothing
-    moves to a new version and nothing is pruned (#3070).
+    ``only`` makes this a repair run of those reports (#3070): each with no text
+    of its own is written from sources everyone may read now. The topics stay as
+    they are grouped, no stored text is written again, nothing moves to a new
+    version and nothing is pruned.
     """
+    repair = only is not None
     from brain.intake.mail_copies import (
         ReportInputsWithdrawn,
         current_map_rights_versions,
@@ -3896,11 +3951,10 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     and previous["content_hash"] == cluster["content_hash"]
                 )
                 if repair:
-                    # A repair writes no stored text again, and its lineage stays.
+                    # A repair writes no stored text again. A topic it reads
+                    # adds its own lineage below; one it does not adds nothing.
                     cluster["reuse"] = previous["has_text"]
                     cluster["title_override"] = previous["title"] or None
-                    if previous["has_text"]:
-                        cluster["source_ids"] = sorted(previous["source_ids"] or ())
                 stats["cluster_ids_reused"] += 1
 
         # Ask level 0 only where the content hash changed or the row is new,
@@ -3964,8 +4018,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cluster["rank"] = rank
                 cluster["marked"] = bool(previous and previous["rewrite"])
                 cluster["selected"] = (
-                    not (cluster["held"] or cluster["reuse"])
-                    if repair
+                    not (cluster["held"] or cluster["reuse"]) and cluster["row_id"] in only
+                    if only is not None
                     else rank < L0_TOPICS_PER_AREA or cluster["marked"]
                 )
                 cluster["stored"] = bool(
@@ -4114,6 +4168,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 ).fetchall()
             }
             awaiting = {eid for eid, row in current.items() if row[1] == 0}
+            open_to_all = shown_descriptions(conn, chunk_eids) if repair else None
             for cluster in chunk:
                 cluster["waiting"] = {
                     source_id
@@ -4134,7 +4189,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 for member in cluster["members"]:
                     if member["id"] in current:
-                        member["description"] = current[member["id"]][0]
+                        member["description"] = (
+                            current[member["id"]][0]
+                            if open_to_all is None or member["id"] in open_to_all
+                            else ""
+                        )
             read_by_kind: list[dict[str, set[str]]] = [{} for _ in chunk]
             raw_lines_list = [
                 _context_l0_lines(
@@ -4324,7 +4383,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             topic = topics.get(cluster["row_id"])
             if (
                 topic is None
-                or not topic["source_ids"] <= tracked_sources | topic["cleared"]
+                or not topic["source_ids"] <= tracked_sources | _closed_ok(topic, repair)
             ):
                 cluster["summary"] = None
                 cluster["kept"] = False
@@ -4359,14 +4418,17 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             group = function_groups[function_id]
             function_name = group[0]["function_name"]
             existing = _stored_row(conn, function_id) if repair else None
-            if existing and existing["content_hash"]:
-                # A repair keeps a written department as it is.
-                level1_rows[function_id] = function_id
-                kept_summary = {**_summary_of(existing), "title": function_name}
-                kept_summary["row_id"] = function_id
-                level1_summaries.append(
-                    (sum(len(c["member_ids"]) for c in group), kept_summary)
-                )
+            if only is not None and (
+                function_id not in only or (existing and existing["content_hash"])
+            ):
+                # A repair keeps every other department as it is.
+                if existing and existing["has_text"]:
+                    level1_rows[function_id] = function_id
+                    kept_summary = {**_summary_of(existing), "title": function_name}
+                    kept_summary["row_id"] = function_id
+                    level1_summaries.append(
+                        (sum(len(c["member_ids"]) for c in group), kept_summary)
+                    )
                 continue
             member_ids = sorted(
                 {member for cluster in group for member in cluster["member_ids"]}
@@ -4602,7 +4664,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     stored is None
                     or not stored["has_text"]
                     or not set(stored["source_ids"] or ())
-                    <= tracked_sources | stored["cleared"]
+                    <= tracked_sources | _closed_ok(stored, repair)
                 ):
                     partial_function = True
                     continue
@@ -4633,9 +4695,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 company_inputs = []
                 for topic_id in topic_ids:
                     topic = topics.get(topic_id)
-                    if (
-                        topic is None
-                        or not topic["source_ids"] <= tracked_sources | topic["cleared"]
+                    if topic is None or not topic["source_ids"] <= (
+                        tracked_sources | _closed_ok(topic, repair)
                     ):
                         missing_inputs = True
                         continue
@@ -4664,8 +4725,12 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             # the flow-step hand-offs too, so a flow change regenerates it.
             company_hash = _content_hash(conn, entity_ids, flows=flows, index=hash_index)
             existing_company = _company_row(conn)
-            if repair and existing_company and existing_company["content_hash"]:
-                company_row = existing_company["row_id"]
+            if only is not None and (
+                not existing_company
+                or existing_company["row_id"] not in only
+                or existing_company["content_hash"]
+            ):
+                company_row = existing_company["row_id"] if existing_company else None
             elif (
                 existing_company
                 and not existing_company["incomplete"]
@@ -4986,14 +5051,22 @@ def _enqueue_recommend() -> None:
 def handle_communities(job: dict[str, Any]) -> None:
     """Job ``communities``: Leiden levels 0-2 and one report per community.
 
-    With ``repair`` in its payload, only the reports without text are written.
+    With ``repair`` in its payload, only its ``targets`` without text are written.
     """
     job_id = job.get("id")
     if (job.get("payload") or {}).get("repair"):
-        stats = run_communities(repair=True)
+        targets = frozenset((job.get("payload") or {}).get("targets") or ())
+        stats = run_communities(only=targets)
         with get_pool().connection() as conn:
-            # Tried and still blank: left for the night, not asked every hour.
-            stats["left_blank"] = blank_reports(conn)
+            tries = repair_tries(conn)
+            for report_id in sorted(targets.intersection(blank_reports(conn))):
+                if tries[report_id] >= REPAIR_TRIES:
+                    logger.warning(
+                        "communities: report %s still has no text after %d repair runs; "
+                        "left for the next full build",
+                        report_id,
+                        tries[report_id],
+                    )
             if job_id is not None:
                 conn.execute(
                     "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
