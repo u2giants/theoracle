@@ -13,6 +13,19 @@ from typing import Any
 from brain.db import lock_entity_writes
 from brain.extract.normalize import normalize_name
 
+# Looked up by kind and name, the key of an alias. Through the entity it would read all
+# mentions of a common one again for each of its aliases (159,415 times 65, #2586);
+# OFFSET 0 keeps the planner from doing that.
+UNSUPPORTED_SQL = """
+SELECT a.entity_id::text, a.entity_type, a.normalized_name, e.canonical_name
+FROM cmap.entity_alias a JOIN cmap.entity e ON e.id = a.entity_id
+WHERE a.entity_id = ANY(%s::uuid[]) AND a.source = 'resolve' AND NOT EXISTS (
+  SELECT 1 FROM (
+    SELECT m.entity_id FROM cmap.mention m
+    WHERE m.entity_type = a.entity_type AND m.normalized_name = a.normalized_name OFFSET 0
+  ) named WHERE named.entity_id = a.entity_id)
+"""
+
 
 def touched_entities(conn: Any, source_id: str) -> set[str]:
     """Entities named by this source's mentions (call before deleting chunks)."""
@@ -32,7 +45,7 @@ def drop_orphaned(conn: Any, touched: set[str]) -> dict[str, int]:
 
     Only aliases the resolver recorded are considered (never a translated or
     imported one). An alias is kept when a remaining mention of the entity still uses that
-    name, or when it is the entity's own canonical name. The surviving
+    name for the same kind of thing, or when it is the entity's own canonical name. The surviving
     entities are marked for a recount. Call after the chunks are deleted, in
     the same transaction.
     """
@@ -48,14 +61,7 @@ def drop_orphaned(conn: Any, touched: set[str]) -> dict[str, int]:
         "WHERE da.entity_id = e.id AND da.source = 'directory')",
         (ids,),
     ).rowcount
-    unsupported = conn.execute(
-        "SELECT a.entity_id::text, a.entity_type, a.normalized_name, e.canonical_name "
-        "FROM cmap.entity_alias a JOIN cmap.entity e ON e.id = a.entity_id "
-        "WHERE a.entity_id = ANY(%s::uuid[]) AND a.source = 'resolve' AND NOT EXISTS ("
-        "  SELECT 1 FROM cmap.mention m WHERE m.entity_id = a.entity_id "
-        "  AND m.normalized_name = a.normalized_name)",
-        (ids,),
-    ).fetchall()
+    unsupported = conn.execute(UNSUPPORTED_SQL, (ids,)).fetchall()
     aliases = 0
     for _entity_id, entity_type, name, canonical in unsupported:
         if normalize_name(str(canonical or ""), str(entity_type)) == name:
