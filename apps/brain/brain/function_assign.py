@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Json
 
+from brain import reuse
 from brain.config import Settings, get_settings
 from brain.db import get_pool, insert_job, uuid_ranges
 from brain.decisions import decision_model, decisions_available, post_decision
@@ -245,24 +246,26 @@ def scores_to_weights(
     return picked
 
 
+def _decision_questions(functions: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "primary_function": {
+            "type": "choice",
+            "instructions": "Pick the business function most relevant to this passage.",
+            "criteria": decision_function_criteria(functions),
+        }
+    }
+
+
 def _call_decision_classify(
     chunk_text: str, functions: list[dict[str, Any]], settings: Settings
 ) -> tuple[dict[str, Any], str] | None:
     """Classify chunk functions via OpenRouter Decisions; return None to fall back."""
     if not decisions_available(settings):
         return None
-    criteria = decision_function_criteria(functions)
-    questions = {
-        "primary_function": {
-            "type": "choice",
-            "instructions": "Pick the business function most relevant to this passage.",
-            "criteria": criteria,
-        }
-    }
     try:
         raw = post_decision(
             chunk_text,
-            questions,
+            _decision_questions(functions),
             settings=settings,
             error_cls=FunctionAssignError,
             label="function assign",
@@ -338,6 +341,50 @@ def _parse_response(body: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _question(
+    chunk_text: str, functions: list[dict[str, Any]], settings: Settings, origin: str | None
+) -> str | None:
+    """The fingerprint of what the seat's own model is asked, departments included."""
+    if decisions_available(settings):
+        sent = [chunk_text, _decision_questions(functions)]
+        return reuse.question(decision_model(settings) or "", sent)
+    model = message_function_model(settings) if origin else stage_model(settings, "flat")
+    return reuse.question(model, build_prompt(chunk_text, functions)) if model else None
+
+
+def _evidence(
+    answer: dict[str, Any], known: dict[str, str], settings: Settings
+) -> dict[str, float]:
+    """The departments a model's own answer names, before any prior is added."""
+    if "scores" in answer:
+        return scores_to_weights(
+            answer["scores"], known, threshold=settings.brain_decision_function_threshold
+        )
+    return validate_response(answer, known)
+
+
+def _with_donors(
+    conn: Any,
+    pending: list[dict[str, Any]],
+    functions: list[dict[str, Any]],
+    prompt_hash: str,
+    settings: Settings,
+) -> list[dict[str, Any]]:
+    """The passages, each with the answer an earlier version of its conversation has."""
+    known = {item["key"]: item["id"] for item in functions}
+    asked = {
+        item["chunk_id"]: (item["text"], asked_now)
+        for item in pending
+        if item["origin"] and item["origin"] != DESIGNFLOW_LICENSING_ORIGIN
+        and (asked_now := _question(item["text"], functions, settings, item["origin"]))
+    }
+    donors = reuse.find(
+        conn, "function", prompt_hash, asked,
+        lambda donor: set(_evidence(donor.answer, known, settings)),
+    )
+    return [{**item, "donor": donors.get(item["chunk_id"])} for item in pending]
+
+
 def _classify_chunk_with_model(
     chunk_text: str,
     functions: list[dict[str, Any]],
@@ -345,7 +392,12 @@ def _classify_chunk_with_model(
     settings: Settings,
     *,
     origin: str | None = None,
+    reply: dict[str, Any] | None = None,
 ) -> tuple[dict[str, float], str]:
+    """The passage's departments and the model that named them.
+
+    ``reply`` gets what a later version needs to use a whole answer again.
+    """
     known = {item["key"]: item["id"] for item in functions}
     if not known:
         raise FunctionAssignError("no active functions to classify against")
@@ -357,12 +409,10 @@ def _classify_chunk_with_model(
     decision_res = _call_decision_classify(chunk_text, functions, settings)
     if decision_res is not None:
         scores, used_model = decision_res
-        evidence = scores_to_weights(
-            scores,
-            known,
-            threshold=settings.brain_decision_function_threshold,
-        )
-        return merge_priors(evidence, priors), used_model
+        answer: dict[str, Any] = {"scores": scores}
+        if reply is not None and scores:
+            reply.update(question=_question(chunk_text, functions, settings, origin), answer=answer)
+        return merge_priors(_evidence(answer, known, settings), priors), used_model
 
     stage, chosen_model = (
         message_function_seat(settings) if origin else ("flat", stage_model(settings, "flat"))
@@ -379,7 +429,18 @@ def _classify_chunk_with_model(
         )
     finally:
         _ACTIVE_FUNCTION_SEAT.reset(token)
-    evidence = validate_response(_parse_response(body), known)
+    answer = _parse_response(body)
+    if (
+        reply is not None
+        and not decisions_available(settings)  # else this model only stood in
+        and isinstance(answer.get("functions"), list)
+        and reuse.is_whole(body, chosen_model)
+    ):
+        reply.update(
+            question=_question(chunk_text, functions, settings, origin),
+            answer={"functions": answer["functions"]},
+        )
+    evidence = validate_response(answer, known)
     # A refused call is answered by the backup: credit the model that did the work.
     answered_by = str(body.get("model") or chosen_model)
     if _norm_model(answered_by) == _norm_model(chosen_model):
@@ -795,25 +856,46 @@ def _classify_and_write(
         priors = _hint_prior(conn, item["department_hint"])
         priors.update(_speaker_priors(conn, item["speaker"]))
         conn.commit()
-    weights, used_model = _classify_chunk_with_model(
-        item["text"],
-        functions,
-        priors,
-        cfg,
-        origin=item.get("origin"),
-    )
-    payload = {"functions": [{"key": key, "weight": w} for key, w in weights.items()]}
-    with pool.connection() as conn:
-        written = _write_chunk_functions(
-            conn,
-            item["chunk_id"],
-            weights,
-            known,
-            prompt_hash,
-            used_model,
-            payload,
+    donor: reuse.Donor | None = item.get("donor")
+    reply: dict[str, Any] = {}
+    if donor is None:
+        weights, used_model = _classify_chunk_with_model(
+            item["text"],
+            functions,
+            priors,
+            cfg,
+            origin=item.get("origin"),
+            reply=reply,
         )
-        conn.commit()
+    else:
+        weights = merge_priors(_evidence(donor.answer, known, cfg), priors)
+        used_model, reply = donor.model, donor.reply()
+    payload = {
+        "functions": [{"key": key, "weight": w} for key, w in weights.items()],
+        **reply,
+    }
+    try:
+        with pool.connection() as conn:
+            written = _write_chunk_functions(
+                conn,
+                item["chunk_id"],
+                weights,
+                known,
+                prompt_hash,
+                used_model,
+                payload,
+            )
+            if donor is not None and written:
+                reuse.confirm(
+                    conn, "function", prompt_hash, item["chunk_id"], donor,
+                    lambda d: set(_evidence(d.answer, known, cfg)),
+                )
+            conn.commit()
+    except reuse.DonorGoneError:
+        item["donor"] = None  # also for the caller's count
+        with pool.connection() as conn:
+            item["text"] = reuse.words_now(conn, item["chunk_id"])
+        return _classify_and_write(item, functions, known, prompt_hash, cfg)
     return written
 
 
@@ -893,7 +975,9 @@ def run_function_assign(
             conn.execute(
                 "INSERT INTO cmap.rollup_change (kind) VALUES ('source'), ('entity')"
             )
-        pending = _pending_chunks(conn, prompt_hash)
+        pending = _with_donors(
+            conn, _pending_chunks(conn, prompt_hash), functions, prompt_hash, cfg
+        )
         conn.commit()
 
     default_model = stage_model(cfg, "flat") or message_function_model(cfg)
@@ -939,6 +1023,8 @@ def run_function_assign(
         "eval_filled": eval_filled,
         "more": int(more),
     }
+    if reused := sum(item["donor"] is not None for item in pending):
+        stats["reused"] = reused
     logger.info("function_assign %s", stats)
     return stats
 
@@ -1218,7 +1304,13 @@ def assign_sources_functions(
             return {"classified": 0, "sources": 0}
         known = {item["key"]: item["id"] for item in functions}
         prompt_hash = function_assign_prompt_hash()
-        pending = _pending_chunks_for_sources(conn, prompt_hash, cleaned_ids)
+        pending = _with_donors(
+            conn,
+            _pending_chunks_for_sources(conn, prompt_hash, cleaned_ids),
+            functions,
+            prompt_hash,
+            cfg,
+        )
         conn.commit()
 
     done = classified = 0
@@ -1236,6 +1328,8 @@ def assign_sources_functions(
             sources = _aggregate_sources_subset(conn, finished, known)
             conn.commit()
     stats = {"classified": classified, "sources": sources}
+    if reused := sum(item["donor"] is not None for item in pending[:done]):
+        stats["reused"] = reused
     if done > classified:
         stats["skipped"] = done - classified
     logger.info("assign_sources_functions %s", stats)
