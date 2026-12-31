@@ -307,11 +307,16 @@ def _queue_build(conn: Any, stats: dict[str, int]) -> None:
     at a time, so it waits for neither: the roll-up returns too often.
     """
     behind = conn.execute(
-        "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = 'project' "
-        f"AND state = 'done' AND {_GRAPH_CHANGE}) "
-        "> COALESCE((SELECT max(started_at) FROM cmap.job "
-        "            WHERE kind = 'communities' AND state = 'done' "
-        f"            AND NOT {_REPAIR}), '-infinity'::timestamptz)"
+        "SELECT inputs.changed_at > COALESCE(last_build.started_at, '-infinity'::timestamptz) "
+        "OR (last_build.payload#>>'{usage,l0_deferred}')::int > 0 "
+        "OR (last_build.payload#>>'{usage,reports}')::int = 0 "
+        "FROM (SELECT max(finished_at) AS changed_at FROM cmap.job WHERE state = 'done' AND ("
+        f"    (kind = 'project' AND {_GRAPH_CHANGE}) OR "
+        "    (kind = 'function_assign' AND payload @> '{\"refresh_communities\": true}' "
+        "     AND payload#>>'{stats,more}' = '0'))) inputs "
+        "LEFT JOIN (SELECT started_at, payload FROM cmap.job "
+        f"           WHERE kind = 'communities' AND state = 'done' AND NOT {_REPAIR} "
+        "           ORDER BY finished_at DESC NULLS LAST LIMIT 1) last_build ON true"
     ).fetchone()[0]
     if (
         behind

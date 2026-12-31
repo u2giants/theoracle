@@ -424,3 +424,45 @@ def test_a_repair_run_is_no_build(db: Any) -> None:
     _job(db, "communities", 1, payload='{"repair": true}')
     assert chain.build_due(db)
     db.commit()
+
+
+@pytest.mark.parametrize("usage", ['{"reports": 0}', '{"reports": 9, "l0_deferred": 4}'])
+def test_hourly_retry_needs_no_new_projection(db: Any, usage: str) -> None:
+    from brain import chain
+
+    _job(db, "project", 3)
+    _job(db, "communities", 2, payload=f'{{"usage": {usage}}}')
+    _job(db, "communities", 1, payload='{"repair": true}')
+    stats = {"communities": 0}
+    chain._queue_build(db, stats)
+    assert stats["communities"] == 1
+    chain._queue_build(db, stats)
+    assert stats["communities"] == 1
+
+
+def test_final_assignment_batch_waits_for_the_daily_build(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    from brain import chain, function_assign
+    from brain.graph import project
+
+    _job(db, "communities", 1, payload='{"usage": {"reports": 9}}')
+    monkeypatch.setattr(function_assign, "run_function_assign", lambda **_: {"more": 0})
+    queued: list[bool] = []
+    monkeypatch.setattr(project, "_enqueue_communities", lambda: queued.append(True))
+    job = {"payload": {"refresh_communities": True}}
+    function_assign.handle_function_assign(job)
+    assert not queued
+
+    db.execute("UPDATE cmap.job SET finished_at = now() - interval '31 hours', "
+               "started_at = now() - interval '31 hours' WHERE kind = 'communities'")
+    db.commit()
+    stats = {"communities": 0}
+    function_assign.handle_function_assign(job)
+    assert queued == [True]
+    _job(db, "function_assign", 3, payload='{"refresh_communities": true, "stats": {"more": 1}}')
+    chain._queue_build(db, stats)
+    assert stats["communities"] == 0
+    _job(db, "function_assign", 2, payload='{"refresh_communities": true, "stats": {"more": 0}}')
+    chain._queue_build(db, stats)
+    assert stats["communities"] == 1
