@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-31 | A loop of steps is read before it is stored (#2857) | Muse Ember 1.1 (answers live) and GPT-6 Luna, three wordings | Chosen wording, on 14 loops not used to write it: both reject 24 of 24 false loops; Ember keeps 15 of 18 real ones, Luna 14. | [Record](2026-12-31-loop-check.md) |
 | 2026-12-31 | The name of an entry when its description is written (#520) | Muse Ember 1.1 with and without the number of uses of each name | With counts: 12 and 13 names better against 1 and 2 worse in two runs of 131; all 3 known worse names corrected. | [Record](2026-12-31-names-with-counts.md) |
 | 2026-12-31 | Name matching: the first live joins | Gemini Decision 2 against DeepSeek 1214 | Keep Gemini: on the 40 of 313 names they decide differently, 0 wrong and 4 missed joins against 3 and 9. | [Record](2026-12-31-gemini-live-joins.md) |
 | 2026-12-30 | The answer check's five instruction lines on section headings (#3050) | Muse Ember 1.1 with and without the lines | Remove them: 9 more right sentences refused against 3 fewer wrong ones accepted. | [Record](2026-12-30-check-instruction-lines.md) |
