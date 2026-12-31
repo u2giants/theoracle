@@ -32,6 +32,8 @@ Test every piece of work against these, and say in the plan or PR how it passes:
 
 **Oracle's core faults are collected in [oracle_brain_broken.md](oracle_brain_broken.md) (owner, 2026-12-30).** Read it before you repair or extend the brain, and add every core fault of design, structure or logic you find; its top says how.
 
+**Greenfield Operational Brain & dedicated Ashburn Postgres (2026-12-31, #3324):** read [plan_oracle_greenfield_operational_brain.md](plan_oracle_greenfield_operational_brain.md) STATUS first; do not re-derive or re-plan. Owns Stages 1–8 (#3325–#3332): freezing legacy GraphRAG, dedicated 16 GB Ashburn Postgres + DigitalOcean Spaces + direct Microsoft SSO, hard-walled `ops` schema, POP master spine, open/closed stage expectations, obligation folding, typed bitemporal SQL property graph with schedule slack, and FalkorDB/`cmap` retirement.
+
 ## 1. Project summary
 
 The Oracle is the Company Map for POP Creations / Spruce Line. It reads company source documents and meeting transcripts into a map of how the business works, answers employee questions from that map, and interviews employees over Teams to fill gaps. Moving parts: the Next.js web app on Vercel (`apps/web`), the Python brain service on Coolify (`apps/brain`), and Supabase for database, auth and storage. The outcome that matters is explainable business knowledge: every fact keeps a verbatim quote and its source. The older claims system, Trigger.dev workers and Oracle 2 were removed in #398 (2026-11-04).

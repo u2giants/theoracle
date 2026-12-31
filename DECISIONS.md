@@ -14,6 +14,11 @@ The Vercel token shared during overnight setup is in the chat transcript. **Rota
 
 # Decisions log
 
+## D-greenfield-ops-and-ashburn-postgres: greenfield operational brain on dedicated Ashburn Postgres, DigitalOcean Spaces, and Microsoft SSO (2026-12-31)
+
+- **Decision (Albert, 2026-12-31)**: Do not attempt a third in-place refactor of `cmap` GraphRAG. Build the staged greenfield Operational Brain (`ops`, parent issue [#3324](https://github.com/u2giants/theoracle/issues/3324), stages [#3325](https://github.com/u2giants/theoracle/issues/3325)–[#3332](https://github.com/u2giants/theoracle/issues/3332), [plan](plan_oracle_greenfield_operational_brain.md)). A `$200/month` 16 GB Supabase database is ruled out: host a dedicated 16 GB Postgres-only server on Hetzner Cloud (`Ashburn` / `us-east`) attached to a Hetzner Private Network with `hetz`, keep The Oracle web app on Vercel and the Python brain (`oracle-api` + `oracle-worker`) on `hetz`, use DigitalOcean Spaces for file storage and Microsoft SSO directly for login, and retire Oracle's Supabase project and `oracle-falkordb` once stage gates pass.
+- **Why**: `oracle_brain_broken.md` documented 48 structural failures in `cmap` noun/edge harvesting, while `oracle-brain` + `oracle-falkordb` consumed `12.32 GiB` of `hetz`'s `30.6 GiB` RAM (`hetz` disk `89%` full). Dedicated Ashburn Postgres gives 8x Supabase's current RAM over a `<1 ms` private LAN at roughly one-third of managed Postgres cost without risking PopDAM/PopCRM on `hetz`.
+
 ## D-decision-models-sort-first: decision models do the sorting (2026-12-30)
 
 - **Decision (Albert)**: "this filtering should be done by decision models: 'does this contain personal, health-related, PTO-related, pay-related content?': yes/no; 'does this have to do with the the operations of a wholesale importing company: sales, production, sourcing, logistics, design, licensing?': yes/no; a decision model should also be routing ever piece of data to a data domain using multiple-choice categorization."
