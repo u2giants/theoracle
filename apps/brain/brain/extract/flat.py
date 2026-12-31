@@ -49,6 +49,7 @@ from brain.llm import (
     is_billing_refusal,
     is_non_retryable_exception,
     mark_non_retryable,
+    model_now,
     parse_json_reply,
 )
 from brain.read.cleanup import drop_orphaned
@@ -416,6 +417,8 @@ class _CallCounters:
         self.lock = threading.Lock()
         self.usage: dict[str, int] = {}
         self.prior_frontier_calls = prior_frontier_calls
+        # The model whose names a later version may use (``llm.model_now``), read once.
+        self.names_by = ""
         # (instruction, passage) -> the answer an earlier version already has.
         self.donors: dict[tuple[str, str], reuse.Donor] = {}
 
@@ -506,9 +509,11 @@ def _frontier_flat(text: str, counters: _CallCounters) -> dict[str, Any]:
                     item["start"], item["end"] = positions[start], positions[end - 1] + 1
     payload.pop("question", None)
     model = stage_model(counters.settings, "flat") or ""
-    if isinstance(payload.get("entities"), list) and reuse.is_whole(body, model):
-        payload["question"] = reuse.question(model, messages)
-    return payload
+    if isinstance(payload.get("entities"), list) and reuse.is_whole(
+        body, model, counters.names_by
+    ):
+        payload["question"] = reuse.question(counters.names_by, messages)
+    return reuse.Reply(payload, reuse.answered_by(body, model))
 
 
 def _names_left(donor: reuse.Donor) -> set[str]:
@@ -519,7 +524,9 @@ def _names_left(donor: reuse.Donor) -> set[str]:
 
 
 def _find_donors(
-    pending: Sequence[tuple[str, str, int, dict[str, Any] | None]], settings: Settings
+    pending: Sequence[tuple[str, str, int, dict[str, Any] | None]],
+    settings: Settings,
+    names_by: str,
 ) -> dict[tuple[str, str], reuse.Donor]:
     """The answers earlier versions of the conversation have for these passages."""
     label_model = decision_model(settings) if decisions_available(settings) else None
@@ -528,17 +535,16 @@ def _find_donors(
         for chunk_id, text, _, classify_done in pending
         if label_model and classify_done is None
     }
-    model = stage_model(settings, "flat")
     asked_names = {
-        chunk_id: (text, reuse.question(model, _frontier_messages(text, [])))
+        chunk_id: (text, reuse.question(names_by, _frontier_messages(text, [])))
         for chunk_id, text, _, _ in pending
-        if model
+        if names_by
     }
     labels, names = classify_prompt_hash(), frontier_prompt_hash()
     with get_pool().connection() as conn:
         found = {
-            labels: reuse.find(conn, "flat", labels, asked_labels, lambda _: set()),
-            names: reuse.find(conn, "flat", names, asked_names, _names_left),
+            labels: reuse.find(conn, "flat", labels, label_model or "", asked_labels, lambda _: set()),
+            names: reuse.find(conn, "flat", names, names_by, asked_names, _names_left),
         }
     return {(p, chunk_id): donor for p, by_id in found.items() for chunk_id, donor in by_id.items()}
 
@@ -558,13 +564,17 @@ def _process_chunk(
         if donor is None:
             return None
         outcome.donors[prompt_hash] = donor
-        return {**donor.payload, "reused_from": donor.extraction_id}
+        return reuse.Reply({**donor.payload, "reused_from": donor.extraction_id}, donor.model)
 
     def frontier() -> dict[str, Any]:
         nonlocal frontier_cache
         if frontier_cache is None:
             frontier_cache = reused(frontier_prompt_hash()) or _frontier_flat(text, counters)
         return frontier_cache
+
+    def named_by() -> str:
+        seat = stage_model(counters.settings, "flat") or "frontier"
+        return getattr(frontier(), "by", "") or seat
 
     if classify_done is not None:
         top_label, scores = _classify_half(classify_done)
@@ -590,7 +600,7 @@ def _process_chunk(
             top_label, scores = _classify_half(fallback)
             outcome.records.append(
                 ModelRecord(
-                    model=stage_model(counters.settings, "flat") or "frontier",
+                    model=named_by(),
                     prompt_hash=frontier_prompt_hash(),
                     payload=fallback,
                 )
@@ -607,7 +617,7 @@ def _process_chunk(
     ):
         outcome.records.append(
             ModelRecord(
-                model=stage_model(counters.settings, "flat") or "frontier",
+                model=named_by(),
                 prompt_hash=frontier_prompt_hash(),
                 payload=fallback,
             )
@@ -867,7 +877,9 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         after = chunks[-1][2]
 
     if pending:
-        counters.donors = _find_donors(pending, settings)
+        seat = stage_model(settings, "flat")
+        counters.names_by = model_now(settings, "flat", seat) if seat else ""
+        counters.donors = _find_donors(pending, settings, counters.names_by)
     outcomes: list[ChunkOutcome] = []
     failed = 0
     last_error: Exception | None = None
