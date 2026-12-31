@@ -470,7 +470,8 @@ def get_function_detail(
             }
             for sub in conn.execute(
                 "SELECT id, title, report_md, cardinality(entity_ids) FROM cmap.community "
-                "WHERE function_id = %s AND level = 0 AND graph_version = %s",
+                "WHERE function_id = %s AND level = 0 AND graph_version = %s "
+                "AND report_md IS NOT NULL",
                 (function["id"], version),
             ).fetchall():
                 _, sub_summary = _split_report_md(str(sub[2] or ""))
@@ -586,7 +587,9 @@ def list_communities(
         rows = conn.execute(
             "SELECT id, level, parent_id, title, report_md, findings, "
             "cardinality(entity_ids) FROM cmap.community "
-            "WHERE level = %s AND graph_version = %s",
+            # A new topic not written yet is no card (#3070).
+            "WHERE level = %s AND graph_version = %s "
+            "AND (level <> 0 OR report_md IS NOT NULL)",
             (level, version),
         ).fetchall()
     cards: list[dict[str, Any]] = []

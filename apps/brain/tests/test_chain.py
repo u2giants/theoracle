@@ -279,3 +279,80 @@ def test_quarantined_source_is_read_only_after_release(db: Any) -> None:
     )
     db.commit()
     assert run_ensure_chain()["read_source"] == 1
+
+
+def _job(db: Any, kind: str, hours_ago: float, state: str = "done", payload: str = "{}") -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, created_at, started_at, finished_at) "
+        "SELECT %s, %s::jsonb, %s, at, at, at "
+        "FROM (SELECT now() - make_interval(mins => %s) AS at) t",
+        (kind, payload, state, int(hours_ago * 60)),
+    )
+    db.commit()
+
+
+def _blank_topic(db: Any) -> str:
+    blank = db.execute(
+        "INSERT INTO cmap.community (id, level, entity_ids, graph_version, incomplete) "
+        "VALUES (gen_random_uuid(), 0, '{}', 1, true) RETURNING id::text"
+    ).fetchone()[0]
+    db.commit()
+    return str(blank)
+
+
+def _finish_repair(db: Any, state: str, failed: int) -> None:
+    db.execute(
+        "UPDATE cmap.job SET state = %s, finished_at = clock_timestamp(), "
+        "payload = payload || jsonb_build_object('usage', "
+        "jsonb_build_object('reports_failed', %s::int)) "
+        "WHERE payload ? 'repair' AND state = 'queued'",
+        (state, failed),
+    )
+    db.commit()
+
+
+@pytest.mark.parametrize(
+    ("state", "failed", "again"), [("done", 0, 0), ("done", 1, 1), ("failed", 0, 1)]
+)
+def test_one_repair_between_two_builds_and_one_after_a_failed_check(
+    db: Any, state: str, failed: int, again: int
+) -> None:
+    """#3070: a repair reads the whole map, so it may not run every hour."""
+    _job(db, "communities", 20, payload='{"usage": {"reports": 9}}')
+    _blank_topic(db)
+    assert run_ensure_chain()["report_repair"] == 1
+    assert run_ensure_chain()["report_repair"] == 0  # one is waiting
+    _finish_repair(db, state, failed)
+    assert run_ensure_chain()["report_repair"] == again
+    _finish_repair(db, "done", 1)
+    assert run_ensure_chain()["report_repair"] == 0  # never a third
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, finished_at) "
+        "VALUES ('communities', '{}', 'done', clock_timestamp())"
+    )
+    db.commit()
+    assert run_ensure_chain()["report_repair"] == 1
+    db.commit()
+
+
+def test_a_last_repair_names_the_report_it_leaves_blank(
+    monkeypatch: pytest.MonkeyPatch, db: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    from brain.graph import communities
+
+    blank = _blank_topic(db)
+    _job(db, "communities", 1, payload='{"repair": true}')
+    monkeypatch.setattr(communities, "run_communities", lambda **_: {})
+    communities.handle_communities(
+        {"id": None, "payload": {"repair": True, "targets": [blank]}}
+    )
+    assert f"report {blank} still has no text" in caplog.text
+
+
+def test_a_repair_run_is_no_build(db: Any) -> None:
+    """The map changed after the last build: a repair since then does not count."""
+    _job(db, "communities", 5, payload='{"usage": {"reports": 9}}')
+    _job(db, "project", 2)
+    _job(db, "communities", 1, payload='{"repair": true}')
+    assert run_ensure_chain()["communities"] == 1
+    db.commit()

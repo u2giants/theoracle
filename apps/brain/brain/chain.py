@@ -21,6 +21,7 @@ permanent fault is retried a few times a day, not every hour.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -62,6 +63,8 @@ OVERDUE_HOURS = 24
 # A full scan takes about an hour and read the map nine times a day for 0 to 6
 # conflicts a run (#3004).
 SCAN_EVERY_HOURS = 12
+# A repair run is a ``communities`` job that is no build.
+_REPAIR = "COALESCE(payload ? 'repair', false)"
 
 
 def maybe_queue_ensure_chain() -> bool:
@@ -105,7 +108,8 @@ def _rag_fa_probe(conn: Any, prompt_hash: str) -> Any:
 def _recently_failed(conn: Any, kind: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'failed' "
-        f"AND {_LINKING} AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
+        f"AND {_LINKING} AND NOT {_REPAIR} "
+        "AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
         (kind, FAILED_COOLDOWN_SECONDS),
     ).fetchone()
     return row is not None
@@ -246,7 +250,8 @@ def _overdue(conn: Any, kind: str, before: str) -> bool:
             f"WHERE b.kind = %s AND b.state = 'done' AND {_GRAPH_CHANGE} "
             "AND b.finished_at > COALESCE(("
             "  SELECT max(started_at) FROM cmap.job "
-            f"  WHERE kind = %s AND state = 'done' AND {_WHOLE}), '-infinity'::timestamptz)",
+            f"  WHERE kind = %s AND state = 'done' AND {_WHOLE} "
+            f"  AND NOT {_REPAIR}), '-infinity'::timestamptz)",
             (OVERDUE_HOURS, before, kind),
         ).fetchone()[0]
     )
@@ -264,13 +269,33 @@ def _scanned_lately(conn: Any) -> bool:
     )
 
 
+def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
+    """Queue a run that writes only the reports left without text (#3070).
+
+    A withdrawal or a failed check must not leave a gap until the night. How
+    often is limited: see ``repair_allowed``.
+    """
+    from brain.graph.communities import (  # noqa: PLC0415
+        blank_reports,
+        repair_allowed,
+    )
+
+    if _active(conn, "communities"):  # one run at a time
+        return
+    targets = blank_reports(conn)
+    if targets and repair_allowed(conn):
+        _queue(conn, "communities", json.dumps({"repair": True, "targets": targets}))
+        stats["report_repair"] += 1
+        conn.commit()
+
+
 def steps_without_success(conn: Any) -> list[dict[str, Any]]:
     """Whole-company steps with no success in the last day, for the health page."""
     kinds = ["resolve", *(kind for kind, _ in GRAPH_STEPS), "recommend"]
     rows = conn.execute(
         "SELECT k.kind, max(j.finished_at) FROM unnest(%s::text[]) WITH ORDINALITY k(kind, n) "
         f"LEFT JOIN cmap.job j ON j.kind = k.kind AND j.state = 'done' AND {_WHOLE} "
-        f"AND {_LINKING} GROUP BY k.kind, k.n "
+        f"AND {_LINKING} AND NOT COALESCE(j.payload ? 'repair', false) GROUP BY k.kind, k.n "
         "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => %s) "
         "ORDER BY k.n",
         (kinds, OVERDUE_HOURS),
@@ -317,7 +342,8 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
             "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = %s AND state = 'done' "
             f"AND {_GRAPH_CHANGE}) "
             "> COALESCE((SELECT max(started_at) FROM cmap.job "
-            "            WHERE kind = %s AND state = 'done'), '-infinity'::timestamptz)",
+            "            WHERE kind = %s AND state = 'done' "
+            f"            AND NOT {_REPAIR}), '-infinity'::timestamptz)",
             (before, kind),
         ).fetchone()[0]
         if not behind:
@@ -375,14 +401,31 @@ def run_ensure_chain() -> dict[str, int]:
         "process_pass": 0,
         "contradictions": 0,
         "communities": 0,
+        "report_repair": 0,
         "decisions": 0,
     }
     with get_pool().connection() as conn:
         _heal_sources(conn, stats)
         _heal_graph(conn, stats)
+        _queue_repair(conn, stats)
         _heal_decisions(conn, stats)
         conn.commit()
     return stats
+
+
+def _drop_dead_report_text() -> None:
+    """Hourly, what each build also does first: no report keeps a retracted source.
+
+    A withdrawal blanks its reports itself. This is the backstop, also between
+    builds (#3070).
+    """
+    from brain.graph.communities import _repair_reports  # noqa: PLC0415
+
+    try:
+        with get_pool().connection() as conn:
+            _repair_reports(conn)
+    except Exception as exc:  # noqa: BLE001 - the next hour tries again
+        logger.warning("ensure_chain: reports not checked: %s", type(exc).__name__)
 
 
 def handle_ensure_chain(job: dict[str, Any]) -> None:
@@ -391,6 +434,7 @@ def handle_ensure_chain(job: dict[str, Any]) -> None:
     stats = run_ensure_chain()
     if any(stats.values()):
         logger.warning("ensure_chain healed stalled work: %s", stats)
+    _drop_dead_report_text()
     with get_pool().connection() as conn:
         queue_weekly_count(conn)
         queue_weekly_recount(conn)
