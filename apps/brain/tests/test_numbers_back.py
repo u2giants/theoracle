@@ -91,6 +91,72 @@ def test_a_real_password_stays_out(
     assert _text(db, item) == CUT
 
 
+X = PASSWORD_REMOVED
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "stays_out"),
+    [
+        (f"I received two DHL code:\n{X}\n\n{X}\n\nOk?", "I received two DHL code:\r\n481516\r\n002342\r\nOk?",
+         {"481516", "002342"}),
+        (f"Order {X} is ready.\nThe password is:\n{X}", "Order 2AB345 is ready.\nThe password is:\nGarden",
+         {"Garden"}),
+        (f"Your login: {X}", "Your login: 2AB345", {"2AB345"}),
+        (f"shop.test/\nme@pop.test<mailto:me@pop.test>\n{X}", "shop.test/\nme@pop.test<mailto:me@pop.test>\nGarden",
+         {"Garden"}),
+        (f"me@pop.test\n{X}", "me@pop.test\n2AB345", set()),
+        *(
+            (f"{label}: {X}", f"{label}: 7325538", {"7325538"})
+            for label in (
+                "Last digits of your ID card", "Identity number", "身份证号码", "Passport",
+                "Social Security", "SSN", "Tax ID", "Taxpayer number", "EIN", "TIN", "税号",
+                "Bank account", "Account number", "Routing", "IBAN", "SWIFT", "银行",
+            )
+        ),
+        *((f"{label}\n{X}", f"{label}\n7325538", {"7325538"}) for label in ("TIN", "Bank acct:", "Acct:")),
+        # A tin sign is a product, not a tax number.
+        (f"license tin sign\n{X}", "license tin sign\n7325538", set()),
+        # A mark is no word for a password itself, nor is one that stands far above.
+        (f"PO {X} and {X}", "PO 2AB345 and AB12CDEF01", set()),
+        (f"Password help\na\nb\nc\n{X}", "Password help\na\nb\nc\n2AB345", set()),
+        (f"Codes: {X} {X}", "Codes: 2AB345 ABCDEF20-ABCDEF-123456", set()),
+        (f"password {X} for {X}", f"password {X} for 2AB345", {"2AB345"}),
+        (f"see {X} now", "see 2AB345 later", None),
+    ],
+)
+def test_a_value_beside_a_word_for_a_secret_is_named(
+    before: str, after: str, stays_out: set[str] | None
+) -> None:
+    marks = numbers_back._compare_marks(before, after)
+    assert (marks and marks[1]) == stays_out
+
+
+def test_the_report_names_the_places_that_stay_out(
+    db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """By number, never the value: in the history the value stays out, above it comes back."""
+
+    def cut_history(rows: list[dict[str, Any]], _conn: Any) -> Removed:
+        for row in rows:
+            row["raw"] = row["raw"] | {"body": {"content": f"{CUT} history"}}
+        return Removed(1, False)
+
+    item = _cut(db, "m", "a")
+    monkeypatch.setattr(numbers_back, "strip_passwords", cut_history)
+    _run(mode="numbers_back", ids=[item])
+    assert _saved(db, "numbers_back")["proved_by"] == {f"some_left {item} {{'body': [1]}}": 1}
+
+
+def test_a_password_the_check_misses_stays_out(
+    db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = _cut(db, "m", "a")
+    monkeypatch.setattr(numbers_back, "beside_secret_word", lambda value, *_: value == "zebra")
+    _run(mode="numbers_back", ids=[item], act=True)
+    assert _saved(db, "numbers_back")["held"] == {item: ["still_removed"]}
+    assert _text(db, item) == CUT
+
+
 def test_a_value_that_is_still_there_is_not_taken_out(
     db: Any, boxes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

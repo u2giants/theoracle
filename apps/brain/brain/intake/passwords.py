@@ -26,6 +26,7 @@ from typing import Any, NamedTuple
 from brain.config import Settings, get_settings
 from brain.db import get_pool
 from brain.intake.clean import html_to_text
+from brain.intake.private_papers import PRIVATE_NUMBER
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
@@ -193,6 +194,31 @@ def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool
             _CODE_WORD.search(near)
             and len(value) <= SHORT_CODE
             and ("-" not in value or re.fullmatch(_NUMERIC_CODE, value))
+        )
+    )
+
+
+def beside_secret_word(value: str, text: str, at: int) -> bool:
+    """Whether the ``value`` at ``at`` in ``text`` has a word for a secret beside it:
+    a password, a login, or an identity, social security, tax or bank number.
+
+    On its own line or the three before it. "code" counts for a short value that is
+    no order number. An email address right before it counts too: a login is often
+    sent as the two together.
+    """
+    end = text.find("\n", at)
+    lines = [line for line in text[:at].split("\n")[:-1] if line.strip()][-3:]
+    line = text[text.rfind("\n", 0, at) + 1 : end if end >= 0 else len(text)]
+    near = re.sub(r"\S+://\S+", "", "\n".join([*lines, line]).replace(PASSWORD_REMOVED, ""))
+    return bool(
+        CREDENTIAL_WORD.search(near)
+        or PRIVATE_NUMBER.search(near)
+        or _LABEL.search(near)
+        or (_ADDRESS_LAST.search(text[:at].rstrip()) and not _is_known_number(value, line, ""))
+        or (
+            _CODE_WORD.search(near)
+            and len(value) <= SHORT_CODE
+            and not _is_known_number(value, line, "")
         )
     )
 

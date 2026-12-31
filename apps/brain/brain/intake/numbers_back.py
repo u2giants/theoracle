@@ -9,6 +9,7 @@ out. Changes nothing unless told to; the report holds ids and fixed words only.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -28,7 +29,12 @@ from brain.intake.held_copies import (
 )
 from brain.intake.ingest import _items
 from brain.intake.mail_copies import LINKS
-from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
+from brain.intake.passwords import (
+    PASSWORD_REMOVED,
+    _without,
+    beside_secret_word,
+    strip_passwords,
+)
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import lock_intake_source_changes, queue_thread_reassembly
 from brain.intake.screen import screen
@@ -45,6 +51,45 @@ _COPIES_SQL = (
 
 def _marks(body_text: str | None, raw: Any) -> int:
     return str((body_text, raw)).count(PASSWORD_REMOVED)
+
+
+def _compare_marks(before: str, after: str) -> tuple[list[int], set[str]] | None:
+    """Which marks of ``before`` are still in ``after`` (1 is the first), and the values
+    back in ``after`` that stand beside a word for a password, login or code.
+
+    None when a mark of ``before`` cannot be matched to its value.
+    """
+    # Copies of one email differ in spaces and empty lines.
+    before, after = (
+        re.sub(r"\s*\n\s*", "\n", re.sub(r"[^\S\n]+", " ", text)).strip() for text in (before, after)
+    )
+    first, *parts = before.split(PASSWORD_REMOVED)
+    if not after.startswith(first):
+        return None
+    at, stay, found = len(first), [], set()
+    for n, part in enumerate(parts, 1):
+        if after.startswith(PASSWORD_REMOVED, at):
+            stay.append(n)
+            end = at + len(PASSWORD_REMOVED)
+            if not after.startswith(part, end):
+                return None
+        else:
+            end = after.find(part, at + 1) if part else len(after)
+            if end < 0 or "\n" in after[at:end]:
+                return None
+            if beside_secret_word(after[at:end], after, at):
+                found.add(after[at:end])
+        at = end + len(part)
+    return (stay, found) if at == len(after) else None
+
+
+def _pairs(text: str, raw: dict[str, Any], new: str, new_raw: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """The stored and the new form of each text of an email that has a mark."""
+    pairs = {"text": (text, new)}
+    for key in ("uniqueBody", "body"):
+        old, now = (str((r.get(key) or {}).get("content") or "") for r in (raw, new_raw))
+        pairs[key] = (old, now)
+    return {key: pair for key, pair in pairs.items() if PASSWORD_REMOVED in pair[0]}
 
 
 def _matching_copy(
@@ -107,8 +152,18 @@ def _checked(
         mine |= {"body_text": text, "raw": new_raw}
         removed = strip_passwords(rows, conn)
         conn.commit()
-    if any(secret in str((stored, raw)) for secret in removed.secrets):
+    # The check can miss one. What stood beside a word for a secret stays out anyway.
+    beside: set[str] = set()
+    for old, new in _pairs(stored, raw, mine["body_text"], mine["raw"]).values():
+        marks = _compare_marks(old, new)
+        if marks is None:
+            return "unclear_value"
+        beside |= marks[1]
+    if any(secret in str((stored, raw)) for secret in {*removed.secrets, *beside}):
         return "takes_more_out"  # a value that is still there today
+    mine |= _without(
+        {"body_text": mine["body_text"], "raw": mine["raw"]}, sorted(beside, key=len, reverse=True)
+    )
     return "no_answer" if removed.guessed else (mine["body_text"], mine["raw"])
 
 
@@ -168,7 +223,14 @@ def put_numbers_back(
                 conn.commit()
             return True
 
-        return [], "some_left" if left else "all_back", save
+        if not left:
+            return [], "all_back", save
+        places = {
+            key: marks[0]
+            for key, pair in _pairs(text, raw, new_text, new_raw).items()
+            if (marks := _compare_marks(*pair)) and marks[0]
+        }
+        return [], f"some_left {item_id} {places}", save
 
     return _batch(
         pool, "numbers_back", _WHERE, judge,
