@@ -201,7 +201,8 @@ def beside_secret_word(value: str, text: str, at: int) -> bool:
     """Whether the ``value`` at ``at`` in ``text`` has a word for a secret beside it.
 
     On its own line or the three before it. "code" counts for a short value that is
-    no order number.
+    no order number. An email address right before it counts too: a login is often
+    sent as the two together.
     """
     end = text.find("\n", at)
     lines = [line for line in text[:at].split("\n")[:-1] if line.strip()][-3:]
@@ -210,6 +211,7 @@ def beside_secret_word(value: str, text: str, at: int) -> bool:
     return bool(
         CREDENTIAL_WORD.search(near)
         or _LABEL.search(near)
+        or (_ADDRESS_LAST.search(text[:at].rstrip()) and not _is_known_number(value, line, ""))
         or (
             _CODE_WORD.search(near)
             and len(value) <= SHORT_CODE

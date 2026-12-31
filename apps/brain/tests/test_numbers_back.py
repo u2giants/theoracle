@@ -102,6 +102,9 @@ X = PASSWORD_REMOVED
         (f"Order {X} is ready.\nThe password is:\n{X}", "Order 2AB345 is ready.\nThe password is:\nGarden",
          {"Garden"}),
         (f"Your login: {X}", "Your login: 2AB345", {"2AB345"}),
+        (f"shop.test/\nme@pop.test<mailto:me@pop.test>\n{X}", "shop.test/\nme@pop.test<mailto:me@pop.test>\nGarden",
+         {"Garden"}),
+        (f"me@pop.test\n{X}", "me@pop.test\n2AB345", set()),
         # A mark is no word for a password itself, nor is one that stands far above.
         (f"PO {X} and {X}", "PO 2AB345 and AB12CDEF01", set()),
         (f"Password help\na\nb\nc\n{X}", "Password help\na\nb\nc\n2AB345", set()),
