@@ -112,6 +112,11 @@ class Calculation:
     action_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
     undated_ids: tuple[str, ...] = ()
     expected_action: str | None = field(default=None, init=False)
+    # Works the same calculation out again from what the reader may see now, or
+    # ``None`` when there is nothing left to work it out from (#1921).
+    rework: Callable[[], Calculation | None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -421,6 +426,13 @@ def display_value(calc: Calculation) -> str:
     if calc.kind == "rate":
         return f"{calc.result:.1f}%"
     return f"{calc.result:,.1f} {calc.unit}"
+
+
+def claim(calc: Calculation) -> str:
+    """The sentence of a roll-up calculation, without marker and full stop."""
+    if calc.kind == "first_action":
+        return f"{calc.label}: {calc.expected_action}"
+    return f"{calc.label} {display_value(calc)} {calc.population}"
 
 
 def reference_dict(
