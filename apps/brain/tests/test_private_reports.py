@@ -18,11 +18,12 @@ from brain.config import get_settings
 from brain.db import get_pool, insert_job
 from brain.intake import ingest, private_reports
 from brain.intake.private_talk import PrivateTalkError
-from brain.intake.retract import retract_or_delete_source_data
+from brain.intake.retract import retract_intake_item, retract_or_delete_source_data
 from brain.visibility import close_private_paper
 from tests.conftest import reseed
 from tests.test_intake_screen import T0
 from tests.test_private_talk import PRIVATE, _since, asked, chat  # noqa: F401  (fixtures)
+from tests.test_removed_mail_reports import _other_source
 
 ORDINARY = "PO 4471 ships Friday."
 # The same fact as PRIVATE, without the word that made it private.
@@ -1015,3 +1016,41 @@ def test_words_running_over_two_lines_are_asked_about_though_one_line_holds_them
     body = ["The teal lamp ships soon and the teal", "lamp was the one."]
     private_reports._judged(get_settings(), [], body, ["Kim: teal lamp"], False)
     assert "\n".join(body) in seen
+
+
+def test_a_private_cut_stays_one_when_the_rest_is_deleted(
+    db: Any,
+    asked: list[str],  # noqa: F811
+    chat: tuple[str, list[bytes]],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def chat_(_stage: str, messages: list[dict[str, Any]], *_a: Any, **_k: Any) -> dict[str, Any]:
+        prompt = messages[0]["content"]
+        if "\nREMOVED LINES:\n" in prompt or "\nREMOVED SENTENCE:\n" in prompt:
+            return _named(prompt, lambda line: "Pat is away" in line)
+        # The deleted-mail questions find nothing: another source says it all.
+        return {"choices": [{"message": {"content": json.dumps({"found": []})}}]}
+
+    monkeypatch.setattr(private_reports, "stage_chat", chat_)
+    key, _ = chat
+    text = f"# T\n\nWeek.\n\n## Findings\n- {ORDINARY}\n- {RETOLD}"
+    report, _old, new = _stored_then_cut(db, key, text, 0)
+    other = _other_source(db, RETOLD)
+    db.execute(
+        "UPDATE cmap.held_report SET source_ids = source_ids || %s::uuid WHERE community_id = %s",
+        (other, report),
+    )
+
+    private_reports.hold_removed(db, [new])
+    for (item,) in db.execute(
+        "SELECT external_id FROM cmap.intake_item WHERE origin = 'teams_chat' "
+        "AND thread_key = %s",
+        (key,),
+    ).fetchall():
+        retract_intake_item(db, "teams_chat", item)
+    private_reports.queue_check(db, [new])
+    db.commit()
+    _run(db)
+
+    text = str(_shown(db, report)[0])
+    assert ORDINARY in text and RETOLD not in text

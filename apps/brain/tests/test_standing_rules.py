@@ -463,3 +463,135 @@ def test_a_failed_search_vector_is_made_by_the_next_job(models, db, monkeypatch)
     monkeypatch.setattr(rules, "embed_texts", lambda texts, _: [[0.001] * 1024 for _ in texts])
     _any_job()
     assert _shown(db)[2:] == (True, True)
+
+
+# ------------------------------------------------------------ the old copies
+
+RECORD = (
+    "SELECT id::text, kind, title, summary, quote, source_id::text, chunk_id::text, decided_at, "
+    "confidence, prompt_hash, created_at, lifecycle_state, superseded_by, standing_rule_id, "
+    "retracted_at, embedding::text FROM cmap.decision_record WHERE kind <> 'rule' ORDER BY id"
+)
+
+
+def _clean(db: Any, **chosen: Any) -> None:
+    dec.handle_decisions({"payload": {"standing_rule": chosen}})
+    db.commit()
+
+
+def _replaced(db: Any) -> set[str]:
+    rows = db.execute(f"SELECT d.id::text FROM cmap.decision_record d WHERE {rules.REPLACED_SQL}").fetchall()
+    db.commit()
+    return {record_id for (record_id,) in rows}
+
+
+def test_a_rule_replaces_its_copies_up_to_the_limit_and_gives_them_back(models, db, client, monkeypatch) -> None:
+    rule_id, _ = _rule(db, (1, 2, 3, 4, 5))
+    db.execute(
+        "UPDATE cmap.decision_record SET embedding = %s::vector WHERE kind = 'decision'",
+        (rules.vector_literal([0.001] * 1024),),
+    )
+    db.commit()
+    before = db.execute(RECORD).fetchall()
+    texts = db.execute("SELECT id, text FROM cmap.chunk ORDER BY id").fetchall()
+    monkeypatch.setattr(rules, "CLEAN_PAGE", 2)
+
+    _clean(db, replace=3)
+    assert len(_replaced(db)) == 3
+    _clean(db, replace=100)
+    _clean(db, replace=100)
+    assert len(_replaced(db)) == 5
+    after = db.execute(RECORD).fetchall()
+    assert [row[:11] for row in after] == [row[:11] for row in before]  # every word and source is kept
+    assert {(row[11], str(row[13]), row[15]) for row in after} == {("superseded", rule_id, None)}
+    assert db.execute("SELECT id, text FROM cmap.chunk ORDER BY id").fetchall() == texts
+    db.commit()
+    headers = {"x-brain-token": TEST_TOKEN, "x-user-id": ADMIN_AUTH_USER_ID}
+    listed = client.get("/decisions", headers=headers).json()["decisions"]
+    assert [(row["kind"], row["repeats"]["conversations"]) for row in listed] == [("rule", 5)]
+    asked = client.get("/decisions?lifecycle_state=superseded", headers=headers).json()["decisions"]
+    assert len(asked) == 5
+
+    _clean(db, restore=True, rule=str(uuid.uuid4()))
+    assert len(_replaced(db)) == 5
+    _clean(db, restore=True)
+    assert db.execute(RECORD).fetchall() == before
+
+
+def test_admin_must_restore_a_replaced_copy_before_editing(models, db, client, admin_headers) -> None:
+    _rule(db)
+    _clean(db, replace=1)
+    [record_id] = _replaced(db)
+    path = f"/decisions/{record_id}"
+    for state in ("active", "reverted"):
+        response = client.patch(path, headers=admin_headers, json={"lifecycle_state": state})
+        assert response.status_code == 409
+    assert _replaced(db) == {record_id}
+
+    _clean(db, restore=True)
+    assert not _replaced(db)
+    response = client.patch(path, headers=admin_headers, json={"lifecycle_state": "reverted"})
+    assert response.status_code == 200
+
+
+def test_only_an_untouched_copy_of_a_visible_rule_is_replaced(models, db) -> None:
+    _, sources = _rule(db, (1, 2))
+    plain = {r for (r,) in db.execute("SELECT id::text FROM cmap.decision_record WHERE kind = 'decision'").fetchall()}
+    changed = f"From now on {LINE}"
+    kept = [
+        _copy(db, *_message(db, 3, changed), 3),
+        _copy(db, *_message(db, 4, "The blue label is fine for this order"), 4, "The blue label is fine for this order"),
+        *(_copy(db, *_message(db, day), day) for day in (5, 6, 7, 8, 9)),
+    ]
+    approval, by_hand, reverted, named, newer = kept[2:]
+    for sql, record in (
+        ("kind = 'approval'", approval),
+        ("prompt_hash = ''", by_hand),
+        ("lifecycle_state = 'reverted'", reverted),
+        (f"lifecycle_state = 'superseded', superseded_by = '{named}'", newer),
+    ):
+        db.execute(f"UPDATE cmap.decision_record SET {sql} WHERE id = %s", (record,))
+    db.commit()
+    db.execute(
+        "INSERT INTO cmap.decision_repeat (rule_id, chunk_id, source_id, quote) SELECT r.id, d.chunk_id, "
+        "d.source_id, d.quote FROM cmap.decision_record d, cmap.standing_rule r WHERE d.kind <> 'rule' "
+        "ON CONFLICT DO NOTHING"
+    )
+    db.execute("UPDATE cmap.decision_record SET retracted_at = now() WHERE kind = 'rule'")
+    db.commit()
+    _clean(db, replace=100)
+    assert _replaced(db) == set()  # a rule nobody sees stands for nothing
+    db.execute("UPDATE cmap.decision_record SET retracted_at = NULL WHERE kind = 'rule'")
+    db.commit()
+    _clean(db, replace=100)
+    assert _replaced(db) == plain
+
+
+def test_a_withdrawn_copy_comes_back_without_a_search_vector(models, db) -> None:
+    _, sources = _rule(db)
+    _clean(db, replace=100)
+    retract_or_delete_source_data(db, [sources[1]])
+    db.commit()
+    _clean(db, restore=True)
+    rows = db.execute(
+        "SELECT source_id::text, lifecycle_state, retracted_at IS NULL, embedding IS NOT NULL "
+        "FROM cmap.decision_record WHERE kind = 'decision'"
+    ).fetchall()
+    assert {row[0]: row[1:] for row in rows} == {
+        source: ("active", source != sources[1], source != sources[1]) for source in sources
+    }
+
+
+def test_a_replaced_copy_follows_its_words_to_another_rule(models, db) -> None:
+    short = _copy(db, *_message(db, 1, LONG), 1, SHORT)
+    long = _copy(db, *_message(db, 2, LONG), 2, LONG)
+    first = rules.decide(db, [long])
+    db.commit()
+    _clean(db, replace=100)
+    assert _replaced(db) == {short, long}
+    other = _copy(db, *_message(db, 3, SHORT), 3, SHORT)
+    second = rules.decide(db, [other])
+    db.commit()
+    assert dict(
+        db.execute("SELECT id::text, standing_rule_id::text FROM cmap.decision_record WHERE kind = 'decision'").fetchall()
+    ) == {short: second, long: first, other: None}

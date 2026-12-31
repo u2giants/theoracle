@@ -297,6 +297,8 @@ def _job(db: Any, kind: str, hours_ago: float, state: str = "done", payload: str
         ("done", '{"reports": 9}', 1, True, False),
         ("done", '{"reports": 9}', 21, True, True),
         ("done", '{"reports": 9}', 21, False, False),  # not by day
+        ("done", '{"reports": 9}', 14, True, True),  # ended in the morning (#3254)
+        ("done", '{"reports": 9}', 6, True, False),  # not twice in one night
         ("done", '{"reports": 9}', 31, False, True),  # a night was missed
         ("failed", "{}", 1, False, True),
         ("done", '{"reports": 9, "l0_deferred": 4}', 1, False, True),  # unfinished
