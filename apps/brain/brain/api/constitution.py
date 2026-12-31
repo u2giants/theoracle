@@ -31,7 +31,7 @@ STATUSES = ("proposed", "canonical", "deprecated")
 _TERM_COLUMNS = (
     "t.id::text, t.term, t.normalized_term, t.definition, t.aliases, "
     "t.owning_function_id::text, f.name, t.linked_metric_key, t.status, t.version, "
-    "t.evidence_source_ids::text[], t.updated_by::text, t.updated_at"
+    "t.evidence_source_ids::text[], t.updated_by::text, t.updated_at, t.avoid, t.from_page"
 )
 
 
@@ -86,6 +86,8 @@ def _term_row(
         "sources": sources,
         "updated_by": row[11],
         "updated_at": row[12].isoformat() if row[12] else None,
+        "avoid": row[13],
+        "from_page": row[14],
     }
 
 
@@ -200,6 +202,18 @@ def put_glossary(
         raise HTTPException(status_code=400, detail="nothing to change")
     sets = ", ".join(f"{col} = %s" for col in values)
     with get_pool().connection() as conn:
+        try:
+            held = conn.execute(
+                "SELECT from_page FROM cmap.business_term WHERE id = %s::uuid", (term_id,)
+            ).fetchone()
+        except InvalidTextRepresentation as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail="invalid term change") from exc
+        if held is not None and held[0]:
+            # The next library sync would undo the change (popcre/shared-db#8064).
+            raise HTTPException(
+                status_code=409, detail="this term is kept on POP's glossary page: change it there"
+            )
         try:
             row = conn.execute(
                 f"UPDATE cmap.business_term SET {sets}, updated_by = %s, "
