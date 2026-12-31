@@ -26,6 +26,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -95,8 +96,15 @@ COPY_CHARS = 22  # shorter than this, a sentence such as "Thank you for your ema
 COPY_SHARE = 0.1  # a sentence marked in fewer of its places is business, marked by mistake
 _ALWAYS_COPIED = _PAPER_ITSELF - {"job"} | {"password"}  # however few are marked
 _CODE_OR_AMOUNT = re.compile(r"(?=(?:\D*\d){6})[^\w/]*\d[\d.,-]*")  # not a date with slashes
-# What a freelancer charges is mostly a small amount. Without a sign it could be a quantity.
-_PRICE = re.compile(r"(?:us|usd)?[$€£¥]\d[\d.,]*(?:usd)?|\d[\d,]*\.\d\d(?:usd)?|\d[\d.,]*usd")
+_CENTS = re.compile(r"\d[\d,]*\.\d\d")  # alone on its line this is money, no quantity
+# An amount with its currency or rate word. A bare number could be a quantity.
+_CHARGE = re.compile(
+    r"(?:(?:[$€£¥]|\b(?:usd|rmb|cny|eur|gbp)\b)\s*)+(?P<a>\d[\d,]*(?:\.\d+)?)|"
+    r"(?<![\w.,/-])(?P<b>\d[\d,]*(?:\.\d+)?)\s*"
+    r"(?:[$€£¥元]|(?:usd|rmb|cny|eur|gbp|dollars?|euros?)\b|"
+    r"(?:/|per\b|an?\b)\s*(?:hour|hr|h|day|week|month|design|artwork|image|project)\b)",
+    re.IGNORECASE,
+)
 _SOCIAL_NUMBER = re.compile(
     r"(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
 )
@@ -105,6 +113,16 @@ _BANK_LABEL = re.compile(
     r"\b(?:account|acct|routing|aba|iban)\b[^\d\n]{0,30}(\d[\d -]{5,}\d)?", re.IGNORECASE
 )
 _LONG_NUMBER = re.compile(r"\d[\d -]{5,}\d")
+# A telephone number: no amount, date, or part of a link or a code.
+_PHONE = re.compile(
+    r"(?<![\w$€£¥.,/=-])(?!\d{1,4}[.-]\d{1,2}[.-]\d{2,4}(?!\d))"
+    r"\+?\(?\d(?:[ .()-]{0,3}\d){6,14}(?![\w/]|[.,]\d)"
+)
+_PHONE_LABEL = re.compile(
+    r"(?:\b(?:tel|telephone|phone|ph|cell|mobile|mob|fax|direct|office|main|[tfmocpdw])\b|"
+    r"电话|手机|传真)[\s.:：|#(+]*$",
+    re.IGNORECASE,
+)
 _FILE_NOTE = re.compile(r"\[[^\[\]\n]*attached file[^\[\]\n]*\]")
 
 Turn = dict[str, Any]
@@ -401,13 +419,76 @@ def _says_something(key: str, text: str) -> bool:
     )
 
 
+def _phones(text: str) -> dict[str, bool]:
+    """The telephone numbers in a line and whether a label stands before each.
+
+    Only the last ten digits: "+86" or "1" before a number makes no other number.
+    """
+    return {
+        re.sub(r"\D", "", m[0])[-10:]: bool(_PHONE_LABEL.search(text[: m.start()]))
+        for m in _PHONE.finditer(text)
+    }
+
+
+def _phone_copies(lines: list[tuple[int, int, str]], marks: Marks) -> Marks:
+    """Every line with a telephone number that stands in a marked line.
+
+    A number that a business signature shows too stays, and the log counts it. The label
+    alone makes no signature: right below a marked line it is the private one again.
+    """
+    # An account number has as many digits, and an order may have the same ones.
+    known = {
+        phone: kind
+        for i, kind in marks.items()
+        if kind != "bank"
+        for phone in _phones(lines[i][2])
+    }
+    if not known:
+        return {}
+    found: dict[str, list[int]] = {}
+    business: set[str] = set()
+    for i, (t, _, text) in enumerate(lines):
+        if i in marks:
+            continue
+        for phone, label in _phones(text).items():
+            if phone not in known:
+                continue
+            found.setdefault(phone, []).append(i)
+            if label and not any(n in marks and lines[n][0] == t for n in range(i - 3, i)):
+                business.add(phone)
+    if business:
+        logger.warning(
+            "private-talk check: %d marked number(s) also stand in a signature and stay there",
+            len(business),
+        )
+    return {i: known[p] for p, places in found.items() if p not in business for i in places}
+
+
+def _charges(text: str) -> set[Decimal]:
+    return {Decimal((m["a"] or m["b"]).replace(",", "")) for m in _CHARGE.finditer(text)}
+
+
+def _charge_copies(lines: list[tuple[int, int, str]], marks: Marks) -> Marks:
+    """Every line with an amount a freelancer charges, whatever words stand around it (Q157)."""
+    known = {
+        amount for i, kind in marks.items() if kind == "freelance" for amount in _charges(lines[i][2])
+    }
+    if not known:
+        return {}
+    return {
+        i: "freelance"
+        for i, (_, _, text) in enumerate(lines)
+        if i not in marks and known & _charges(text)
+    }
+
+
 def _copies(lines: list[tuple[int, int, str]], marks: Marks) -> Marks:
     """The other copies of marked lines and their kinds, as a reply repeats what it answers.
 
     A copy is the same sentence without quote signs and spaces. A short or general one,
     such as a name or "Thanks", goes only where it stands beside a copy that goes, as
     it does beside the marked line. A login code or an amount in a private bill goes too,
-    and everything with a number in it that a freelancer charges (Q157).
+    and a sentence with a number in it that a freelancer charges (Q157).
     """
     keys = [
         "" if _FILE_NOTE.search(text) else _QUOTE_SIGNS.sub("", text).casefold()
@@ -422,11 +503,12 @@ def _copies(lines: list[tuple[int, int, str]], marks: Marks) -> Marks:
     for i, kind in marks.items():
         if i not in place:
             continue
-        price = kind == "freelance" and _PRICE.fullmatch(keys[i])
-        if kind in _ALWAYS_COPIED or (kind == "freelance" and re.search(r"\d", keys[i])):
-            known = bool(
-                price or _CODE_OR_AMOUNT.fullmatch(keys[i]) or _says_something(keys[i], lines[i][2])
+        if kind in _ALWAYS_COPIED:
+            known = bool(_CODE_OR_AMOUNT.fullmatch(keys[i])) or _says_something(
+                keys[i], lines[i][2]
             )
+        elif kind == "freelance" and re.search(r"\d", keys[i]):
+            known = bool(_CENTS.fullmatch(keys[i])) or _says_something(keys[i], lines[i][2])
         else:
             places = same[keys[i]]
             known = _says_something(keys[i], lines[i][2]) and (
@@ -467,7 +549,9 @@ def cut(
     if not marks:
         return Cut(turns, 0)
     if copies:
+        marks = marks | _charge_copies(lines, marks)
         marks = marks | _copies(lines, marks)
+        marks = marks | _phone_copies(lines, marks)
     gone = set(marks) | _links_to_papers(lines, marks)
     touched = {lines[i][0] for i in gone}
     left: dict[int, dict[int, list[str]]] = {t: {} for t in touched}

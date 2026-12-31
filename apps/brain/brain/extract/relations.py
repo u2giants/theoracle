@@ -493,8 +493,12 @@ def build_message_prompt(
     known: list[KnownMention],
     previous_context: str,
     prior_context: str = "",
+    people_context: str = "",
 ) -> str:
-    """Fill ``prompts/relations_messages.md`` for a message-source window (#607)."""
+    """Fill ``prompts/relations_messages.md`` for a message-source window (#607).
+
+    ``people_context`` lists the people of the window's own conversation.
+    """
     mentions_json = json.dumps(
         [
             {"key": item.key, "type": item.entity_type, "name": item.name}
@@ -506,7 +510,7 @@ def build_message_prompt(
         load_message_relations_prompt()
         .replace("{{mentions_json}}", mentions_json)
         .replace("{{previous_context}}", previous_context)
-        .replace("{{people_context}}", _PEOPLE_CONTEXT.get() or "(not known)")
+        .replace("{{people_context}}", people_context or "(not known)")
         .replace("{{chunk_text}}", chunk_text)
     ) + _prior_block(prior_context)
 
@@ -1286,11 +1290,6 @@ def _record_drop_reasons(
         conn.commit()
 
 
-_PEOPLE_CONTEXT: ContextVar[str] = ContextVar(
-    "relations_people_context", default=""
-)
-
-
 def _people_context(source_id: str) -> str:
     """R1.1: sender, recipients, their jobs and side for a message source."""
     try:
@@ -1501,6 +1500,7 @@ def _process_window(
     *,
     message_mode: bool = False,
     prior_context: str = "",
+    people_context: str = "",
 ) -> ChunkResult:
     """Ask the model for one window's relations and validate them."""
     known = known_mentions(window)
@@ -1510,7 +1510,7 @@ def _process_window(
         anchor_text = "\n\n".join(text for _cid, text, _mentions in window)
         previous_context = ""
         prompt = build_message_prompt(
-            anchor_text, known, previous_context, prior_context
+            anchor_text, known, previous_context, prior_context, people_context
         )
         first_payload = _call_with_retries(prompt, chunk_id, counters)
         replies = [first_payload]
@@ -1677,6 +1677,8 @@ class _BundleRun:
     settings: Settings
     counters: _Counters
     windows: dict[str, list[WindowEntry]]
+    # The people of each window's own conversation: a bundle mixes conversations.
+    people: dict[str, str]
     prep: dict[str, _PreparedWindow] = field(default_factory=dict)
     failed_ids: set[str] = field(default_factory=set)
     cap_error: FrontierCapReached | None = None
@@ -1769,7 +1771,11 @@ def _draft_round(
         BatchItem(
             custom_id=cid,
             prompt=build_message_prompt(
-                run.prep[cid].anchor_text, run.prep[cid].known, "", prior.get(cid, "")
+                run.prep[cid].anchor_text,
+                run.prep[cid].known,
+                "",
+                prior.get(cid, ""),
+                run.people[cid],
             ),
             max_output_tokens=TRUNCATION_RETRY_MAX_TOKENS,
             stage="relations_messages",
@@ -1999,6 +2005,7 @@ def _run_message_batch(
     counters: _Counters,
     claimed: _IdentityIndex | dict[str, _IdentityIndex],
     *,
+    people: dict[str, str],
     drops_by_chunk: dict[str, dict[str, int]] | None = None,
 ) -> tuple[
     list[tuple[str, list[WindowEntry]]], int, int, int, FrontierCapReached | None
@@ -2010,7 +2017,7 @@ def _run_message_batch(
     back cleanly to synchronous ``_process_window``; any per-item error inside a
     completed batch retries synchronously on that window alone.
     """
-    run = _BundleRun(model, counters.settings, counters, dict(pending))
+    run = _BundleRun(model, counters.settings, counters, dict(pending), people)
     active_ids = _start_bundle(run)
     if not active_ids:
         return [], 0, 0, 0, run.cap_error
@@ -2232,6 +2239,7 @@ class _RelationsJob:
     defer_to_colab: bool
     # The model whose answers a later version may use, read once for the whole job.
     answers_now: str
+    people: str  # the people of this conversation, as every message prompt lists them
 
 
 @dataclass
@@ -2261,7 +2269,6 @@ def _describe_job(
 
     settings = get_settings()
     if origin and message_relations_chosen(settings):
-        _PEOPLE_CONTEXT.set(_people_context(source_id))
         mode, prompt_hash = "messages", message_relations_prompt_hash()
     elif not origin and not defer_to_colab and pair_relations.enabled(settings):
         mode, prompt_hash = "pairs", pair_relations.prompt_hash()
@@ -2281,6 +2288,7 @@ def _describe_job(
         prompt_hash=prompt_hash,
         defer_to_colab=defer_to_colab,
         answers_now=model_now(settings, stage, model) if model and mode == "messages" else "",
+        people=_people_context(source_id) if mode == "messages" else "",
     )
 
 
@@ -2374,6 +2382,7 @@ class _Bundle:
     windows: list[tuple[str, list[WindowEntry]]]
     claimed: dict[str, _IdentityIndex]
     drops: dict[str, dict[str, int]]
+    people: dict[str, str]
     siblings: list[_SiblingJob] = field(default_factory=list)
 
 
@@ -2420,7 +2429,9 @@ def _add_siblings(
             claimed=_load_identity_index(source_id, done, this.prompt_hash),
         )
         bundle.windows.extend(pending)
+        people = _people_context(source_id)
         for cid in sibling.chunk_ids:
+            bundle.people[cid] = people
             bundle.claimed[cid] = sibling.claimed
             bundle.drops[cid] = sibling.drops
         bundle.siblings.append(sibling)
@@ -2487,6 +2498,7 @@ def _read_bundle(
             windows=list(pending),
             claimed={cid: claimed for cid, _w in pending},
             drops={cid: own_drops for cid, _w in pending},
+            people={cid: this.people for cid, _w in pending},
         )
         _add_siblings(this, bundle, sibling_jobs, unsettled, window_cap)
         remaining, written, failed, relation_count, cap_error = _run_message_batch(
@@ -2495,6 +2507,7 @@ def _read_bundle(
             this.prompt_hash,
             counters,
             bundle.claimed,
+            people=bundle.people,
             drops_by_chunk=bundle.drops,
         )
         unread = {cid for cid, _w in remaining}
@@ -2538,7 +2551,11 @@ def _reuse_answers(
             window[-1][1],
             _message_question(
                 build_message_prompt(
-                    "\n\n".join(text for _c, text in pairs[cid]), known[cid], "", prior.get(cid, "")
+                    "\n\n".join(text for _c, text in pairs[cid]),
+                    known[cid],
+                    "",
+                    prior.get(cid, ""),
+                    this.people,
                 ),
                 counters.answers_now,
             ),
@@ -2656,6 +2673,7 @@ def _read_window(
                 counters,
                 message_mode=this.mode == "messages",
                 prior_context=prior_context,
+                people_context=this.people,
             )
     finally:
         _ACTIVE_RELATIONS_STAGE.reset(token)
@@ -2692,7 +2710,7 @@ def _read_one_by_one(
         thread_name_prefix="brain-job", max_workers=CONCURRENCY
     ) as pool:
         futures = {
-            # Helper threads keep the job's pricing tier and people context (#891).
+            # Helper threads keep the job's pricing tier (#891).
             pool.submit(
                 copy_context().run,
                 _read_window,
