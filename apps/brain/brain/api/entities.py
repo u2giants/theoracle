@@ -35,6 +35,7 @@ Action contracts:
 from __future__ import annotations
 
 import logging
+import time
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -62,6 +63,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _RENAME_ALIAS_SOURCE = "correction"
+LOCK_WAIT_SECONDS = 5.0
 
 
 class MergeBody(BaseModel):
@@ -138,20 +140,26 @@ def _entity_row(conn: Any, entity_id: str) -> tuple[str, str]:
 
 
 def _lock_or_try_later(conn: Any) -> None:
-    """Take the entity-write lock until this transaction ends, or answer 409 at once.
+    """Take the entity-write lock until this transaction ends, or answer 409.
 
     A name run links mentions under this lock and a mention's entry has no foreign
-    key, so an edit beside it could leave mentions on a deleted entry. A person is
-    waiting, so the request never stands in line.
+    key, so an edit beside it could leave mentions on a deleted entry. Each batch
+    holds it for a moment only, so a few seconds pass that; a person is waiting, so
+    the request never waits longer.
     """
-    (got,) = conn.execute(
-        "SELECT pg_try_advisory_xact_lock(%s)", (ENTITY_WRITE_LOCK,)
-    ).fetchone()
-    if not got:
-        raise HTTPException(
-            status_code=409,
-            detail="names are being matched right now; try again in a few minutes",
-        )
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        (got,) = conn.execute(
+            "SELECT pg_try_advisory_xact_lock(%s)", (ENTITY_WRITE_LOCK,)
+        ).fetchone()
+        if got:
+            return
+        if time.monotonic() >= deadline:
+            raise HTTPException(
+                status_code=409,
+                detail="names are being matched right now; try again in a few minutes",
+            )
+        time.sleep(0.25)
 
 
 def _entity_brief(conn: Any, entity_id: str) -> dict[str, str]:
