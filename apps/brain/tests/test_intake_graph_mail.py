@@ -1009,9 +1009,12 @@ def test_conflicting_history_restricts_same_reply(monkeypatch: pytest.MonkeyPatc
     conn = Mock()
     digest = hashlib.sha256(b"FYI").hexdigest()
     conn.execute.return_value.fetchone.side_effect = [
-        ("item", digest, None, None, {"content": "FYI\nApproved"}, "FYI"),
-        ("external",),
+        (
+            "item", digest, None, None,
+            {"body": {"content": "FYI\nApproved"}, "uniqueBody": {"content": "FYI"}},
+        ),
         None,
+        ("external",),
     ]
     retract = Mock()
     monkeypatch.setattr(mail_copies, "_invalidate_item_sources", Mock())
