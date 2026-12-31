@@ -119,6 +119,8 @@ def list_decisions(
     if lifecycle_state is not None:
         sql += " AND d.lifecycle_state = %s"
         params.append(lifecycle_state)
+    else:
+        sql += f" AND NOT {standing_rules.REPLACED_SQL}"  # their rule stands for them
     sql += " ORDER BY d.decided_at DESC NULLS LAST, d.created_at DESC LIMIT %s"
     params.append(limit)
     with get_pool().connection() as conn:
@@ -274,8 +276,9 @@ def set_decision_lifecycle(
             if found is None:
                 raise HTTPException(status_code=404, detail="superseded_by not found")
         row = conn.execute(
-            "UPDATE cmap.decision_record SET lifecycle_state = %s, superseded_by = %s "
-            "WHERE id = %s RETURNING id::text, lifecycle_state, superseded_by::text",
+            "UPDATE cmap.decision_record d SET lifecycle_state = %s, superseded_by = %s "
+            f"WHERE id = %s AND NOT {standing_rules.REPLACED_SQL} "
+            "RETURNING id::text, lifecycle_state, superseded_by::text",
             (
                 body.lifecycle_state,
                 str(body.superseded_by) if body.superseded_by else None,
@@ -283,6 +286,13 @@ def set_decision_lifecycle(
             ),
         ).fetchone()
         if row is None:
+            if conn.execute(
+                "SELECT 1 FROM cmap.decision_record WHERE id = %s", (str(decision_id),)
+            ).fetchone():
+                raise HTTPException(
+                    status_code=409,
+                    detail="Restore this standing rule copy before changing its lifecycle.",
+                )
             raise HTTPException(status_code=404, detail="decision not found")
         conn.commit()
     return {"id": row[0], "lifecycle_state": row[1], "superseded_by": row[2]}

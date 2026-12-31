@@ -295,9 +295,11 @@ def test_a_summary_that_rests_on_it_blanks(
     assert f"{report} stays blank: title" in caplog.text
 
 
-def test_an_unanswered_check_blanks(
-    db: Any, store: None, monkeypatch: pytest.MonkeyPatch
+def test_an_unanswered_check_waits_and_is_asked_again(
+    db: Any, store: None, judge: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    known = private_reports.stage_chat
+
     def down(*_a: Any, **_k: Any) -> dict[str, Any]:
         raise PrivateTalkError("no answer")
 
@@ -306,20 +308,189 @@ def test_an_unanswered_check_blanks(
     report = _report(db, STAYS)
     _junk(db, key, "1")
     _rebuild(db, key)
-    assert _run(db) == {"blank": 1}
-    assert _shown(db, report) is None
+    assert _run(db) == {"waiting_answer": 1}
+    assert _shown(db, report) is None and _waiting(db) == 1
+    monkeypatch.setattr(private_reports, "stage_chat", known)
+    db.execute("INSERT INTO cmap.job (kind, payload) VALUES ('check_held_reports', '{}')")
+    assert _run(db) == {"kept": 1}
+    assert STAYS in str(_shown(db, report))
 
 
-def test_no_replacement_stays_held(db: Any, store: None, judge: list[str]) -> None:
+def test_no_money_after_a_deletion_waits(
+    db: Any, store: None, judge: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(private_reports, "_money_left", lambda *_: False)
+    key = _conversation(db, f"{ONLY} {uuid4()}")
+    other = _other_source(db, STAYS)
+    report = _report(db, STAYS, others={STAYS: other})
+
+    _junk(db, key, "0")
+
+    assert _run(db) == {"waiting_money": 1}
+    assert _shown(db, report) is None and _waiting(db) == 1 and not judge
+
+
+@pytest.mark.parametrize("unreadable,outcome", [(1, "cut"), (2, "blank")])
+def test_a_reply_that_cannot_be_read_is_asked_for_once_more(
+    db: Any,
+    store: None,
+    judge: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    unreadable: int,
+    outcome: str,
+) -> None:
+    known = private_reports.stage_chat
+    bad = [unreadable]
+
+    def first(*a: Any, **k: Any) -> dict[str, Any]:
+        if "\nREPORT LINES:\n<<<" in a[1][0]["content"] and bad[0]:
+            bad[0] -= 1
+            return {"choices": [{"message": {"content": "not json"}}]}
+        return known(*a, **k)
+
+    monkeypatch.setattr(private_reports, "stage_chat", first)
+    monkeypatch.setattr(private_reports, "PIECE_THREADS", 1)
+    key = _conversation(db, f"{ONLY} {uuid4()}")
+    other = _other_source(db, STAYS)
+    _report(db, STAYS, ONLY, others={STAYS: other})
+
+    _junk(db, key, "0")
+
+    assert _run(db) == {outcome: 1}
+    assert bad == [0]
+
+
+def _other_source(db: Any, said: str) -> str:
+    """A source of its own that says ``said``."""
+    other = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, map_eligible, "
+        "visibility_scope) VALUES ('text', 'o', %s, md5(random()::text), 1, true, 'workspace') "
+        "RETURNING id::text",
+        (f"other/{uuid4()}",),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) VALUES (%s, 0, '{}', %s, 1)",
+        (other, said),
+    )
+    db.commit()
+    return other
+
+
+def _cited(db: Any, report: str) -> list[str]:
+    return db.execute(
+        "SELECT source_ids::text[] FROM cmap.community WHERE id = %s", (report,)
+    ).fetchone()[0]
+
+
+def test_a_conversation_with_nothing_left_is_asked_about_at_once(
+    db: Any, store: None, judge: list[str]
+) -> None:
+    key = _conversation(db, f"{ONLY}\n{TOLD_TWICE}")
+    gone = _current(db, key)
+    other = _other_source(db, TOLD_TWICE)
+    report = _report(db, STAYS, ONLY, TOLD_TWICE, others={STAYS: other, TOLD_TWICE: other})
+    db.execute(
+        "INSERT INTO cmap.open_question (question, why, entity_ids, state, source_ids) "
+        "VALUES ('Who ships?', 'Orders', '{}', 'open', %s::uuid[])",
+        ([gone, other],),
+    )
+
+    _junk(db, key, "0")
+
+    assert _shown(db, report) is None and _checks_queued(db) == 1
+    assert _run(db) == {"cut": 1}
+    text = str(_shown(db, report))
+    assert STAYS in text and TOLD_TWICE in text and ONLY not in text
+    assert set(_cited(db, report)) == {other} and _waiting(db) == 0
+    findings, rewrite = db.execute(
+        "SELECT findings, rewrite_sources::text[] FROM cmap.community WHERE id = %s", (report,)
+    ).fetchone()
+    assert {f["text"] for f in findings} == {STAYS, TOLD_TWICE}
+    assert all(f["source_ids"] == [other] for f in findings)
+    assert gone in rewrite  # erasing it later still finds the report
+    assert db.execute(
+        "SELECT source_ids::text[] FROM cmap.open_question WHERE question = 'Who ships?'"
+    ).fetchone()[0] == [other]
+
+
+def test_a_line_only_the_emptied_conversation_backs_goes_whatever_the_model_says(
+    db: Any, store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(private_reports, "_judged", lambda *_a: [])
+    key = _conversation(db, ONLY)
+    other = _other_source(db, STAYS)
+    report = _report(db, STAYS, ONLY, others={STAYS: other})
+    db.execute(
+        "UPDATE cmap.community SET findings = jsonb_set(findings, '{0,source_ids}', "
+        "jsonb_build_array(%s::text)) WHERE id = %s",
+        (other, report),
+    )
+    db.commit()
+
+    _junk(db, key, "0")
+
+    assert _run(db) == {"cut": 1}
+    text = str(_shown(db, report))
+    assert STAYS in text and ONLY not in text
+
+
+def test_a_report_on_nothing_but_the_emptied_conversation_stays_blank_unasked(
+    db: Any, store: None, judge: list[str]
+) -> None:
     key = _conversation(db, ONLY)
     report = _report(db, ONLY)
+
     _junk(db, key, "0")
-    _rebuild(db, key)
-    assert _shown(db, report) is None and _waiting(db) == 1 and _checks_queued(db) == 0
-    # Another reason to run the check leaves it where it is, asking nothing.
-    db.execute("INSERT INTO cmap.job (kind, payload) VALUES ('check_held_reports', '{}')")
-    assert _run(db) == {"waiting": 1}
-    assert _shown(db, report) is None and _waiting(db) == 1 and not judge
+
+    assert _run(db) == {"blank": 1}
+    assert _shown(db, report) is None and _waiting(db) == 0 and not judge
+
+
+@pytest.mark.parametrize("rebuilt_between", [False, True])
+def test_every_message_deleted_one_after_the_other_ends_the_same_way(
+    db: Any, store: None, judge: list[str], rebuilt_between: bool
+) -> None:
+    key = _conversation(db, ONLY, TOLD_TWICE)
+    other = _other_source(db, STAYS)
+    report = _report(db, STAYS, ONLY, TOLD_TWICE, others={STAYS: other})
+
+    _junk(db, key, "0")
+    if rebuilt_between:
+        _rebuild(db, key)
+    else:
+        db.execute("INSERT INTO cmap.job (kind, payload) VALUES ('check_held_reports', '{}')")
+        assert _run(db) == {"waiting_rebuild": 1}
+    _junk(db, key, "1")
+
+    assert _run(db) == {"cut": 1}
+    text = str(_shown(db, report))
+    assert STAYS in text and ONLY not in text and TOLD_TWICE not in text
+    assert set(_cited(db, report)) == {other}
+
+
+def test_a_report_also_waiting_for_a_rebuild_still_waits_for_that_one(
+    db: Any, store: None, judge: list[str]
+) -> None:
+    emptied = _conversation(db, ONLY)
+    kept = _conversation(db, STAYS, TOLD_TWICE)
+    second = _current(db, kept)
+    report = _report(db, STAYS, ONLY, TOLD_TWICE)
+    db.execute(
+        "UPDATE cmap.community SET source_ids = %s::uuid[] WHERE id = %s",
+        ([_current(db, emptied), second], report),
+    )
+    db.commit()
+    _junk(db, kept, "1")
+
+    _junk(db, emptied, "0")
+
+    assert _run(db) == {"waiting_rebuild": 1}
+    assert _shown(db, report) is None and not judge
+    _rebuild(db, kept)
+    assert _run(db) == {"cut": 1}
+    text = str(_shown(db, report))
+    assert STAYS in text and ONLY not in text and TOLD_TWICE not in text
+    assert _cited(db, report) == [_current(db, kept)]
 
 
 def test_a_rebuilt_version_deleted_from_again_waits_for_the_next(
@@ -330,7 +501,7 @@ def test_a_rebuilt_version_deleted_from_again_waits_for_the_next(
     _junk(db, key, "1")
     _rebuild(db, key)
     _junk(db, key, "2")
-    assert _run(db) == {"waiting": 1}
+    assert _run(db) == {"waiting_rebuild": 1}
     assert _shown(db, report) is None and not judge
 
     _rebuild(db, key)
@@ -521,3 +692,63 @@ def test_mailbox_denial_discards_a_report_waiting_on_an_earlier_deletion(
     assert _waiting(db) == 1
     mail_copies.record_failure(db, TENANT, BOX_A, kind="grant_lost", at=T0)
     assert _shown(db, report) is None and _waiting(db) == 0
+
+
+@pytest.mark.parametrize("money,queued", [(True, 1), (False, 0)])
+def test_the_full_build_queues_one_check_for_waiting_reports(
+    db: Any, store: None, monkeypatch: pytest.MonkeyPatch, money: bool, queued: int
+) -> None:
+    jobs = "SELECT count(*) FROM cmap.job WHERE kind = 'check_held_reports' AND state = 'queued'"
+    private_reports.queue_nightly(db)
+    assert db.execute(jobs).fetchone() == (0,)  # nothing waits
+
+    key = _conversation(db, f"{ONLY} {uuid4()}")
+    other = _other_source(db, STAYS)
+    _report(db, STAYS, others={STAYS: other})
+    _junk(db, key, "0")
+    db.execute("DELETE FROM cmap.job WHERE kind = 'check_held_reports'")
+    monkeypatch.setattr(private_reports, "_money_left", lambda *_: money)
+
+    private_reports.queue_nightly(db)
+    private_reports.queue_nightly(db)
+
+    assert db.execute(jobs).fetchone() == (queued,)
+
+
+@pytest.mark.parametrize("delay,jobs", [("5 minutes", 1), ("20 days", 2)])
+def test_only_a_job_that_runs_soon_stands_for_a_new_check(
+    db: Any, store: None, delay: str, jobs: int
+) -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, run_after) "
+        "VALUES ('check_held_reports', '{}', now() + %s::interval)",
+        (delay,),
+    )
+
+    private_reports._queue(db)
+
+    count = "SELECT count(*) FROM cmap.job WHERE kind = 'check_held_reports' AND state = 'queued'"
+    assert db.execute(count).fetchone() == (jobs,)
+
+
+def test_a_confirmation_that_fails_waits_instead_of_cutting(
+    db: Any, store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _naming(monkeypatch, "refused", "refused")
+    named = private_reports.stage_chat
+
+    def down(*a: Any, **k: Any) -> dict[str, Any]:
+        prompt = a[1][0]["content"]
+        if "\nREPORT LINE:\n<<<" in prompt and "\nREMAINING LINES:\n<<<" not in prompt:
+            raise PrivateTalkError("no answer")
+        return named(*a, **k)
+
+    monkeypatch.setattr(private_reports, "stage_chat", down)
+    key = _conversation(db, "The buyer refused the blue sample on Monday.")
+    other = _other_source(db, STAYS)
+    report = _report(db, STAYS, "Blue sample refused.", others={STAYS: other})
+
+    _junk(db, key, "0")
+
+    assert _run(db) == {"waiting_answer": 1}
+    assert _shown(db, report) is None and _waiting(db) == 1

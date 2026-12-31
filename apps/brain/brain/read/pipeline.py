@@ -7,6 +7,7 @@ approval: a source either becomes chunks or fails with its error recorded.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from contextlib import nullcontext
@@ -79,6 +80,7 @@ from brain.read.detect import (
 )
 from brain.read.fill_messages import store_messages
 from brain.read.image import read_image
+from brain.read.kept_marks import keep, old_passages, puts_back
 from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
 from brain.read.picture_secrets import PictureSecretError, screen_pictures
@@ -158,10 +160,39 @@ def read_chunks(
     raise ValueError(f"unsupported source kind {kind!r}")
 
 
+def _cut_passwords_in_file(storage_path: str, data: bytes) -> bytes:
+    """A stored ClickUp conversation without its passwords, in the store as well.
+
+    Its passages are cut from this file at every reading, so a password left in the
+    file could come back with the next one (#520). Email and Teams lose theirs before
+    the file is made.
+    """
+    stored = json.loads(data)
+    # After a deleted message the file says so beside its messages.
+    messages = stored["turns"] if isinstance(stored, dict) else stored
+    said = [message.get("text") or "" for message in messages]
+    texts = clean_passages(said)
+    if texts == said:
+        return data
+    for message, old, new in zip(messages, said, texts, strict=True):
+        if new != old:
+            message["text"] = new
+    data = json.dumps(stored, ensure_ascii=False, indent=0).encode("utf-8")
+    storage_mod.get_storage().upload(storage_path, data, "application/json")
+    return data
+
+
 def _store_chunks(
-    source_id: str, chunks: list[Chunk], turns: list[Turn] | None = None
-) -> list[tuple[str, str]]:
-    """Replace the source's chunks and return ``(chunk_id, text)`` pairs."""
+    source_id: str,
+    chunks: list[Chunk],
+    turns: list[Turn] | None = None,
+    compared: list[str] | None = None,
+) -> list[tuple[str, str]] | None:
+    """Replace the source's chunks and return ``(chunk_id, text)`` pairs.
+
+    ``compared``: the old passages the caller looked through for marks. None, and no
+    change, when something was taken out of them since that the new ones put back.
+    """
     pool = get_pool()
     pairs: list[tuple[str, str]] = []
     with pool.connection() as conn:
@@ -174,6 +205,11 @@ def _store_chunks(
         conn.execute(
             "SELECT id FROM cmap.source WHERE id = %s FOR NO KEY UPDATE", (source_id,)
         )
+        if compared is not None:
+            now = old_passages(conn, source_id, lock=True)
+            if now != compared and puts_back(now, [c.text for c in chunks]):
+                conn.rollback()
+                return None
         conn.execute("DELETE FROM cmap.chunk WHERE source_id = %s", (source_id,))
         drop_orphaned(conn, touched)
         for ordinal, chunk in enumerate(chunks):
@@ -316,6 +352,8 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             data = storage_mod.get_storage().download(storage_path)
             if is_message_source and kind == KIND_TRANSCRIPT:
                 # Message threads are packed into full passages (intake plan 1.6).
+                if origin == "clickup":
+                    data = _cut_passwords_in_file(storage_path, data)
                 chunks, turns = read_message_thread(_decode_text(data))
             elif origin == "clickup" and storage_path.endswith(EXTRACTED_PDF_SUFFIX):
                 chunks = read_extracted_pdf(_decode_text(data))
@@ -341,7 +379,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                 raise PictureSecretError("the file shows a credential")
             if is_checked_file and kind == KIND_XLSX:
                 chunks = held_files.only_chosen_sheets(source_id, chunks)
-            if origin == "clickup":
+            if origin == "clickup" and turns is None:
                 # Pages, tasks and files: only the value goes, the rest is read.
                 texts = clean_passages([c.text for c in chunks])
                 chunks = [
@@ -369,7 +407,20 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)
             _record_read_notes(source_id, notes)
-            pairs = _store_chunks(source_id, chunks, turns)
+            with pool.connection() as conn:
+                old = old_passages(conn, source_id)
+            pairs = None
+            if not puts_back(old, (c.text for c in chunks)):
+                pairs = _store_chunks(source_id, chunks, turns, old)
+            if pairs is None:
+                unfinished, bare = keep(source_id)
+                embed_and_store(bare, usage=usage)
+                record_job_usage(job.get("id"), usage)
+                if unfinished:
+                    enqueue_job("classify_extract", {"source_id": source_id})
+                else:
+                    source_chain_ended(source_id, failed=False)
+                return
             if is_checked_file:
                 record_check(source_id, checked)
             with pool.connection() as conn:

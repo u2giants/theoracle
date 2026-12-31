@@ -61,6 +61,7 @@ from brain.read.detect import (
     detect_kind,
     verify_office_zip,
 )
+from brain.read.kept_marks import count_kept
 from brain.scoring import (
     DEFAULT_AUTHORITY_TIER,
     DEFAULT_SOURCE_ROLE,
@@ -1168,6 +1169,13 @@ def spending_go_on(
         if not daily_spending.go_on(conn, admin.employee_id, body.usd):
             raise HTTPException(status_code=409, detail="today's limit has not been reached")
         return {"spending_report": daily_spending.report_today(conn)}
+
+
+@router.get("/sources/kept-passages")
+def kept_passages(_: Annotated[User | None, Depends(admin_or_service)]) -> dict[str, int]:
+    """How many sources a reading left as they were (``brain.read.kept_marks``)."""
+    with get_pool().connection() as conn:
+        return {"kept": count_kept(conn)}
 
 
 @router.get("/sources/health")

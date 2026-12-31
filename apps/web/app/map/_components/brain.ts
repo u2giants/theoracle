@@ -219,6 +219,7 @@ export type ContradictionRow = {
   };
   entity_ids: string[];
   entities: { id: string; name: string; type: string }[];
+  also_said_in?: { id: string; title: string }[];
 };
 
 export type EntityDetail = {

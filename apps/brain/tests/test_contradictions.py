@@ -57,6 +57,8 @@ class FakeClassifier:
         del settings
         self.prompts.append(str(messages[-1]["content"]))
         payload = {"classification": self.classification, "summary": self.summary}
+        if "LOOP CHECK" in self.prompts[-1]:
+            payload = {"real": True, "reason": "the orders exclude each other"}
         return {
             "choices": [{"message": {"content": json.dumps(payload)}}],
             "usage": {"total_tokens": 10},
@@ -364,7 +366,7 @@ def test_interview_answer_contradicting_doc_creates_gap(
 def test_precedes_cycle_flagged(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A PRECEDES cycle among current relations is flagged without a model call."""
+    """A PRECEDES cycle among current relations is flagged once its sentences are read."""
     step_a = _seed_entity(db, "Draft package", "Step")
     step_b = _seed_entity(db, "Send to licensor", "Step")
     step_c = _seed_entity(db, "Record approval", "Step")
@@ -402,7 +404,9 @@ def test_precedes_cycle_flagged(
     fake = FakeClassifier("true contradiction")
     monkeypatch.setattr(cx, "_post_chat", fake)
     stats = cx.run_contradictions()
-    assert fake.prompts == []
+    assert len(fake.prompts) == 1
+    for quote in ("Draft first.", "Send before recording.", "Recording comes before"):
+        assert quote in fake.prompts[0]
     assert stats["cycles"] == 1 and stats["gaps"] == 1
     rows = _contradictions(db)
     assert rows[0][:2] == ("precedes_cycle", "open")
@@ -1662,6 +1666,243 @@ def test_one_sentence_read_both_ways_asks_nobody(
     _seed_relation(db, other, c, a, "four", "Ship, then sign off.", rel_type="PRECEDES")
     stats = cx.run_contradictions()
     assert (stats["cycles"], stats["misread_cycles"], stats["gaps"]) == (1, 1, 1)
+
+
+KEEP = "The dots on her face need to be kept, not deleted."
+DELETE = "If possible just delete the dots on her face altogether."
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "same_things", "expected"),
+    [
+        (KEEP, KEEP.upper(), False, True),
+        ("Hello. " + KEEP, KEEP, False, True),  # one copy holds a bit more
+        (KEEP, DELETE, True, False),
+        ("9/22/2026", "9/22/2026", True, True),
+        ("9/22/2026", "9/22/2026", False, False),  # a date of another order
+        ("Shipped 9/22/2026", "9/22/2026", True, False),
+        ("we ship in 5 days or so", "we ship in 55 days or so", True, False),
+        ("?", "!", True, False),
+        ("Ship the order on this Friday.", "Do not ship the order on this Friday.", True, False),
+        ("Ship the order on this Friday.", "Don't ship the order on this Friday.", True, False),
+        (KEEP, KEEP + " Unless the licensor says otherwise.", True, False),
+    ],
+)
+def test_one_sentence_is_known_by_its_words(
+    one: str, other: str, same_things: bool, expected: bool
+) -> None:
+    left = cx._side({"quote": one, "from_entity": "a", "to_entity": "b"})
+    right = cx._side({"quote": other, "from_entity": "a", "to_entity": "b" if same_things else "c"})
+    assert cx._said_the_same(left, right) is expected
+    assert cx._said_the_same(right, left) is expected
+
+
+def _sources_of(db: Any, *relations: str) -> list[str]:
+    return [
+        str(row[0])
+        for row in db.execute(
+            "SELECT c.source_id FROM cmap.relation r JOIN cmap.chunk c ON c.id = r.chunk_id "
+            "WHERE r.id = ANY(%s::uuid[])",
+            (list(relations),),
+        ).fetchall()
+    ]
+
+
+def test_a_question_of_another_finding_with_the_same_summary_stays(
+    db: Any, frontier_env: None
+) -> None:
+    face, dots = _seed_entity(db, "Face"), _seed_entity(db, "Dots")
+    texts = [(KEEP, DELETE), (KEEP, DELETE), ("The lid must be blue on all of them.", "Make the lid red.")]
+    for n, quotes in enumerate(texts):
+        pair = [
+            _seed_relation(db, _seed_source(db, f"{q} {n}", "2026-03-01"), face, dots, q, q)
+            for q in quotes
+        ]
+        db.execute(
+            "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary, detected_at) "
+            "VALUES (%s::uuid, %s::uuid, 'true_contradiction', 'they disagree', "
+            "'2026-03-01'::timestamptz + %s * interval '1 day')",
+            (*pair, n),
+        )
+        db.execute(
+            "INSERT INTO cmap.open_question (question, why, entity_ids, state, source_ids) "
+            "VALUES (%s, %s, '{}', 'open', %s::uuid[])",
+            (f"question {n}", f"{cx.GAP_WHY_PREFIX}they disagree", _sources_of(db, *pair)),
+        )
+    db.commit()
+    assert cx._settle_repeats(db)["repeat_questions_closed"] == 1
+    assert db.execute(
+        "SELECT question, state FROM cmap.open_question ORDER BY question"
+    ).fetchall() == [("question 0", "open"), ("question 1", "dismissed"), ("question 2", "open")]
+
+
+def test_a_copy_that_never_had_a_question_gets_one_when_it_stands_alone(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    face, dots = _seed_entity(db, "Face"), _seed_entity(db, "Dots")
+    keep = _seed_relation(db, _seed_source(db, "Mail 1", "2026-03-01"), face, dots, "k1", KEEP)
+    _seed_relation(db, _seed_source(db, "Mail 2", "2026-03-01"), face, dots, "d", DELETE)
+    _fake_classifier(monkeypatch, "true contradiction")
+    assert cx.run_contradictions()["gaps"] == 1
+    _seed_relation(db, _seed_source(db, "Mail 3", "2026-03-01"), face, dots, "k3", "Hi. " + KEEP)
+    # Its own twin is no disagreement.
+    _fake_classifier(monkeypatch, "same")
+    assert cx.run_contradictions()["repeats"] == 1
+    db.execute("DELETE FROM cmap.contradiction WHERE %s::uuid IN (relation_a, relation_b)", (keep,))
+    db.execute("UPDATE cmap.relation SET retracted_at = now() WHERE id = %s::uuid", (keep,))
+    db.commit()
+    stats = cx.run_contradictions()
+    assert stats["repeats_reopened"] == 1
+    asked = [
+        str(row[0])
+        for row in db.execute(
+            "SELECT question FROM cmap.open_question WHERE state = 'open'"
+        ).fetchall()
+    ]
+    assert len([q for q in asked if "k3" in q and "k1" not in q]) == 1
+    assert cx.run_contradictions()["repeats_reopened"] == 0
+
+
+def test_a_sentence_said_again_is_one_disagreement(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy adds its document to the finding, and asks neither model nor staff (#3256)."""
+    face, dots = _seed_entity(db, "Face"), _seed_entity(db, "Dots")
+    for title, quote in (("Mail 1", KEEP), ("Mail 2", DELETE)):
+        _seed_relation(db, _seed_source(db, title, "2026-03-01"), face, dots, title, quote)
+    fake = _fake_classifier(monkeypatch, "true contradiction")
+    assert cx.run_contradictions()["conflicts"] == 1
+    copy = _seed_source(db, "Mail 3", "2026-03-01")
+    _seed_relation(db, copy, face, dots, "said again", "Hi all. " + KEEP)
+    prompts = len(fake.prompts)
+    stats = cx.run_contradictions()
+    # The copy against the opposite sentence is known; against its own twin it is asked.
+    assert (stats["conflicts"], stats["repeats"], stats["gaps"]) == (1, 1, 1)
+    assert len(fake.prompts) == prompts + 1
+    first = next(r for r in cx.list_rows(db) if "Mail 2" in str(r) and r["also_said_in"])
+    assert [s["title"] for s in first["also_said_in"]] == ["Mail 3"]
+    # Another sentence about the same things is still compared.
+    other = _seed_source(db, "Mail 4", "2026-03-01")
+    _seed_relation(db, other, face, dots, "new", "Please make the dots on her face green.")
+    stats = cx.run_contradictions()
+    assert (stats["conflicts"], stats["repeats"]) == (2, 1)
+
+
+def test_stored_copies_point_to_the_first_finding_and_come_back(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    face, dots, eyes = (_seed_entity(db, name) for name in ("Face", "Dots", "Eyes"))
+    rels = []
+    for n, thing in enumerate((dots, dots, eyes)):
+        keep = _seed_source(db, f"Keep {n}", "2026-03-01")
+        gone = _seed_source(db, f"Delete {n}", "2026-03-01")
+        rels.append(
+            (
+                _seed_relation(db, keep, face, thing, "k", KEEP),
+                _seed_relation(db, gone, face, thing, "d", DELETE),
+            )
+        )
+    for n, (keep, gone) in enumerate(rels):
+        db.execute(
+            "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary, detected_at) "
+            "VALUES (%s::uuid, %s::uuid, 'true_contradiction', %s, "
+            "'2026-03-01'::timestamptz + %s * interval '1 day')",
+            (*((keep, gone) if n else (gone, keep)), f"finding {n}", n),
+        )
+        db.execute(
+            "INSERT INTO cmap.open_question (question, why, entity_ids, state, source_ids) "
+            "VALUES (%s, %s, '{}', 'open', %s::uuid[])",
+            (f"question {n}", f"{cx.GAP_WHY_PREFIX}finding {n}", _sources_of(db, keep, gone)),
+        )
+    db.commit()
+
+    def state() -> list[tuple[str, str]]:
+        db.commit()
+        return db.execute(
+            "SELECT ct.status, q.state FROM cmap.contradiction ct JOIN cmap.open_question q "
+            "ON starts_with(q.why, %s || ct.summary) ORDER BY ct.summary",
+            (cx.GAP_WHY_PREFIX,),
+        ).fetchall()
+
+    assert cx._settle_repeats(db) == {
+        "repeats_marked": 2, "repeats_reopened": 0, "repeat_questions_closed": 2,
+    }
+    assert state() == [("open", "open"), ("explained", "dismissed"), ("explained", "dismissed")]
+    assert cx._settle_repeats(db)["repeats_marked"] == 0
+    assert len(cx.list_rows(db)) == 1
+    db.execute("DELETE FROM cmap.contradiction WHERE summary = 'finding 0'")
+    assert cx._settle_repeats(db) == {
+        "repeats_marked": 1, "repeats_reopened": 1, "repeat_questions_closed": 0,
+    }
+    assert state() == [("open", "open"), ("explained", "dismissed")]
+
+
+def test_a_copy_keeps_its_question_when_the_first_finding_has_none(
+    db: Any, frontier_env: None
+) -> None:
+    face, dots = _seed_entity(db, "Face"), _seed_entity(db, "Dots")
+    for n in range(2):
+        pair = [
+            _seed_relation(db, _seed_source(db, f"{quote} {n}", "2026-03-01"), face, dots, "x", quote)
+            for quote in (KEEP, DELETE)
+        ]
+        db.execute(
+            "INSERT INTO cmap.contradiction (relation_a, relation_b, kind, summary, detected_at) "
+            "VALUES (%s::uuid, %s::uuid, 'true_contradiction', %s, "
+            "'2026-03-01'::timestamptz + %s * interval '1 day')",
+            (*pair, f"finding {n}", n),
+        )
+    db.execute(
+        "INSERT INTO cmap.open_question (question, why, entity_ids, state, source_ids) "
+        "VALUES ('which?', %s, '{}', 'open', %s::uuid[])",
+        (f"{cx.GAP_WHY_PREFIX}finding 1", _sources_of(db, *pair)),
+    )
+    db.commit()
+    stats = cx._settle_repeats(db)
+    assert (stats["repeats_marked"], stats["repeat_questions_closed"]) == (1, 0)
+
+
+def test_a_loop_is_stored_as_the_model_read_it(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A "no" is kept and never asked again; no usable answer stores nothing (#2857)."""
+    source = _seed_source(db, "Mail", "2026-03-01")
+    for n in range(3):
+        a, b = _seed_entity(db, f"One {n}", "Step"), _seed_entity(db, f"Two {n}", "Step")
+        _seed_relation(db, source, a, b, "x", f"{n}: one, then two.", rel_type="PRECEDES")
+        _seed_relation(db, source, b, a, "y", f"{n}: two, then one.", rel_type="PRECEDES")
+    answers: list[Any] = []
+    asked: list[str] = []
+
+    def chat(messages: list[dict[str, Any]], settings: Any) -> dict[str, Any]:
+        asked.append(messages[-1]["content"])
+        return {"choices": [{"message": {"content": json.dumps(answers.pop(0))}}]}
+
+    monkeypatch.setattr(cx, "_post_chat", chat)
+
+    def scan(*replies: Any) -> tuple[int, ...]:
+        answers[:] = replies
+        stats = cx.run_contradictions()
+        assert not answers
+        return tuple(
+            stats[k] for k in ("cycles", "loops_read_as_none", "loops_unread", "gaps")
+        )
+
+    no = {"real": False, "reason": "two different acts"}
+    yes = {"real": True, "reason": "opposite orders"}
+    assert scan({"real": "maybe"}, {"real": True}, ["no"]) == (0, 0, 3, 0)
+    assert _contradictions(db) == [] and _gap_rows(db) == []
+    monkeypatch.setattr(cx, "MAX_MODEL_LOOPS_PER_RUN", 2)
+    assert scan(no, yes) == (1, 1, 1, 1)
+    assert scan(no) == (0, 1, 0, 0)
+    assert scan() == (0, 0, 0, 0)
+    assert len(asked) == 6
+    assert sorted(row[1] for row in _contradictions(db)) == ["explained", "explained", "open"]
+    assert len(_gap_rows(db)) == 1
+    assert db.execute(
+        "SELECT count(*) FROM cmap.contradiction WHERE resolution = %s",
+        (cx.READ_AS_NO_LOOP + "two different acts",),
+    ).fetchone() == (2,)
 
 
 def test_a_changed_rule_reaches_the_stored_loops(
