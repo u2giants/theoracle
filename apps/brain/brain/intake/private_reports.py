@@ -19,7 +19,14 @@ A message found in Junk or Deleted Items withdraws its conversation before there
 is a version without it. Reports resting on it wait the same way (``hold_removed``)
 until the conversation is rebuilt (``arrived``). The question then is another: a
 line goes when it rests on a deleted line and neither the rebuilt conversation nor
-another source it cites says it. Until then the report stays off view.
+another source it cites says it. Until then the report stays off view. After a
+deletion, no money or no answer is not a verdict: the report goes on waiting and
+a later run asks again. A reply that cannot be read is asked for once more. The full build also queues one check
+when reports wait and there is money, and the check counts why each still waits.
+
+A conversation with no message left is never rebuilt (``_emptied``). The same
+question is asked at once, with every line of it as deleted and nothing of it
+remaining, and the report no longer cites it.
 """
 
 from __future__ import annotations
@@ -98,6 +105,75 @@ def hold_removed(conn: Any, source_ids: Sequence[str]) -> None:
         hold(conn, {s: s for s in ids}, removed=ids)
 
 
+def queue_check(conn: Any, versions: Sequence[str]) -> None:
+    """Ask soon about reports waiting on a conversation that now has no message.
+
+    ``arrived`` asks once a conversation is rebuilt; one with no message left
+    never is. Call once the deleted message is withdrawn.
+    """
+    held = [
+        r[0]
+        for r in conn.execute(
+            "SELECT DISTINCT x::text FROM cmap.held_report h, unnest(h.removed) x "
+            "WHERE x = ANY(%s::uuid[])",
+            ([str(v) for v in versions],),
+        ).fetchall()
+    ]
+    if held and _emptied(conn, held):
+        _queue(conn)
+
+
+def _emptied(conn: Any, source_ids: Sequence[str]) -> set[str]:
+    """Those of ``source_ids`` whose conversation has no message left to rebuild from.
+
+    Only when its messages are known and every one is withdrawn: otherwise the
+    reports go on waiting. Lost access and erasure never get here: they drop the
+    waiting reports.
+    """
+    rows = conn.execute(
+        "WITH RECURSIVE later(root, id) AS ("
+        "  SELECT x, x FROM unnest(%s::uuid[]) x UNION "
+        "  SELECT l.root, v.source_id FROM later l JOIN cmap.source_version v "
+        "  ON v.supersedes_source_id = l.id AND v.origin = 'intake_update'"
+        "), keys AS ("
+        "  SELECT l.root, t.origin, t.thread_key FROM later l "
+        "  JOIN cmap.intake_thread t ON t.source_id = l.id "
+        "  UNION SELECT l.root, s.origin, s.external_ref FROM later l "
+        "  JOIN cmap.source s ON s.id = l.id"
+        ") SELECT k.root::text FROM keys k "
+        "JOIN cmap.source s ON s.id = k.root AND s.retracted_at IS NOT NULL "
+        "JOIN cmap.intake_item i ON i.origin = k.origin AND i.thread_key = k.thread_key "
+        "GROUP BY k.root HAVING bool_and(i.retracted_at IS NOT NULL)",
+        (list(source_ids),),
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def _resting_alone(
+    findings: Any,
+    final: Mapping[str, str],
+    lost: set[str],
+    heads: list[str],
+    body: list[str],
+) -> list[str] | None:
+    """The lines stating a finding that only ``lost`` sources back; None for a head.
+
+    These go whatever the model says of them.
+    """
+    stated = [
+        part.strip()
+        for f in findings or []
+        if isinstance(f, dict)
+        and f.get("source_ids")
+        and {final.get(str(s), str(s)) for s in f["source_ids"]} <= lost
+        for part in str(f.get("text") or "").split("\n")
+        if part.strip()
+    ]
+    if any(one in head for one in stated for head in heads):
+        return None
+    return [line for line in body if any(one in line for one in stated)]
+
+
 def arrived(conn: Any, old_id: str, new_id: str) -> None:
     """The rebuilt version ``new_id`` of a conversation is stored: ask what waited."""
     if conn.execute(
@@ -119,10 +195,23 @@ def arrived(conn: Any, old_id: str, new_id: str) -> None:
 
 
 def _queue(conn: Any) -> None:
+    # One put off for long (a month, an older release) must not stand in for this one.
     if not conn.execute(
-        "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'queued' LIMIT 1", (KIND,)
+        "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'queued' "
+        "AND run_after <= now() + interval '30 minutes' LIMIT 1",
+        (KIND,),
     ).fetchone():
         insert_job(conn, KIND, {})
+
+
+def queue_nightly(conn: Any) -> None:
+    """The full build's one check for waiting reports, while there is money (#520).
+
+    Nothing else starts one again after no money or no answer.
+    """
+    kinds = conn.execute("SELECT DISTINCT stored FROM cmap.held_report").fetchall()
+    if any(_money_left(conn, stored) for (stored,) in kinds):
+        _queue(conn)
 
 
 # A report's questions carry its title as their ``why`` and its entities. Lists
@@ -259,12 +348,12 @@ def _subject(title: str | None) -> str:
     return re.sub(r"^(\s*re\s*:)+\s*", "", title or "", flags=re.IGNORECASE).strip()
 
 
-def removed_lines(conn: Any, old_ids: list[str], new_id: str) -> list[str]:
+def removed_lines(conn: Any, old_ids: list[str], new_id: str | None) -> list[str]:
     """Every line of the versions ``old_ids`` that the cut version ``new_id`` lacks.
 
-    Raises when a version cannot be read.
+    With no ``new_id`` nothing is kept. Raises when a version cannot be read.
     """
-    title, said = _said(conn, new_id)
+    title, said = _said(conn, new_id) if new_id else (None, [])
     # By speaker too: another person saying the same words does not keep them.
     kept = set(said)
     gone: dict[str, None] = {}
@@ -505,6 +594,7 @@ def _rests_on_deleted(
                 TELLS_PATH,
                 _around(report_md, texts[n], texts[n]),
                 TELLS_PLACE_PATH,
+                must_answer=True,  # a deleted line: the report waits instead
             ):
                 continue
             kept = False
@@ -573,6 +663,7 @@ def _confirmed(
     path: Path = CONFIRM_PATH,
     around: str = "",
     place: Path = PLACE_PATH,
+    must_answer: bool = False,
 ) -> bool:
     """Whether a named line goes: everything but a clear no, within the money limits.
 
@@ -593,7 +684,7 @@ def _confirmed(
                 lambda: confirms(cfg, removed, line, place, around),
             )
     except Exception as exc:  # a failed question cuts the line, as before it was asked
-        if is_billing_refusal(exc) or isinstance(exc, _NoMoneyError):
+        if must_answer or is_billing_refusal(exc) or isinstance(exc, _NoMoneyError):
             raise
         logger.warning("%s: a confirming question failed: %s", KIND, type(exc).__name__)
         return True
@@ -827,6 +918,19 @@ def _cached(parts: list[str], stored: bool, ask: Callable[[], tuple[Any, float]]
     return found
 
 
+def _twice(ask: Callable[[], tuple[Any, float]]) -> Callable[[], tuple[Any, float]]:
+    """``ask``, once more when the reply cannot be read."""
+
+    def run() -> tuple[Any, float]:
+        found, usd = ask()
+        if found is None:
+            found, more = ask()
+            usd += more
+        return found, usd
+
+    return run
+
+
 def _asked(
     cfg: Settings,
     report: list[str],
@@ -844,7 +948,7 @@ def _asked(
     # not read, and code from before this reads none saved since.
     parts = ["pairs", path.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)]
     if path != PROMPT_PATH:  # the look was not tested on the deleted-mail question
-        return _cached(parts, stored, lambda: names(cfg, report, lines, path))
+        return _cached(parts, stored, _twice(lambda: names(cfg, report, lines, path)))
     if not look:
         if first_look.cleared(_sha(parts)):  # before the source was closed
             parts.append("closed")
@@ -896,7 +1000,7 @@ def _said_still(
     return _cached(
         [ELSEWHERE_PATH.read_text(encoding="utf-8"), _numbered(deleted), line, *remaining],
         stored,
-        lambda: says_still(cfg, deleted, line, remaining),
+        _twice(lambda: says_still(cfg, deleted, line, remaining)),
     )
 
 
@@ -951,10 +1055,12 @@ def _put_back(
     replaced: Mapping[str, str],
     asked_closed: set[str],
     gone: list[str],
+    lost: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
     """Show the held text again, citing the cut versions; False if it may not be.
 
-    The ``gone`` lines are left out, and a question among them stays hidden.
+    The ``gone`` lines are left out, and a question among them stays hidden. The
+    ``lost`` sources, of conversations with no message left, are no longer cited.
 
     Not when a source was withdrawn or closed for another reason meanwhile.
     """
@@ -978,7 +1084,9 @@ def _put_back(
         (community_id,),
     ).fetchone()
     final = _final(replaced)
-    lineage = {final.get(source_id, source_id) for source_id in source_ids}
+    lineage = {final.get(source_id, source_id) for source_id in source_ids} - lost
+    if not lineage:
+        return False
     closed_now = {final.get(source_id, source_id) for source_id in closed}
     # Sources first, as a withdrawal takes them: one still committing is waited
     # for, and one that comes later waits and then finds the report written.
@@ -1009,6 +1117,8 @@ def _put_back(
         return False
     list_key, title = restored
     keep_replaced_reports(conn, final, only=community_id)
+    if lost:
+        _uncite(conn, community_id, lost)
     # No translation comes back: only the English text was asked about.
     conn.execute(
         "DELETE FROM cmap.translation WHERE kind = 'community' AND ref_id = %s",
@@ -1022,9 +1132,42 @@ def _put_back(
             "AND NOT question = ANY(%s)",
             (old, new, title, list_key, old, hidden),
         )
+    for one in sorted(lost):
+        # A question nothing else backs stays hidden.
+        conn.execute(
+            "UPDATE cmap.open_question q SET source_ids = array_remove(source_ids, %s::uuid) "
+            f"WHERE why = %s AND {_QUESTION_KEY} = %s AND %s::uuid = ANY(source_ids) "
+            "AND cardinality(array_remove(source_ids, %s::uuid)) > 0 "
+            "AND NOT question = ANY(%s)",
+            (one, title, list_key, one, one, hidden),
+        )
     if gone:
         report_check.dismiss_questions(conn, gone)
     return True
+
+
+def _uncite(conn: Any, community_id: str, lost: set[str] | frozenset[str]) -> None:
+    """Stop citing the ``lost`` sources; an erasure of one still finds the report."""
+    findings = conn.execute(
+        "SELECT findings FROM cmap.community WHERE id = %s", (community_id,)
+    ).fetchone()[0]
+    kept = []
+    for finding in findings or []:
+        if isinstance(finding, dict) and finding.get("source_ids"):
+            left = [s for s in finding["source_ids"] if str(s) not in lost]
+            if not left:
+                continue
+            finding = {**finding, "source_ids": left}
+        kept.append(finding)
+    conn.execute(
+        "UPDATE cmap.community SET findings = %(findings)s, "
+        "source_ids = ARRAY(SELECT x FROM unnest(source_ids) x "
+        "WHERE NOT x = ANY(%(lost)s::uuid[])), "
+        "rewrite_sources = ARRAY(SELECT DISTINCT x FROM unnest("
+        "COALESCE(rewrite_sources, '{}') || %(lost)s::uuid[]) x) "
+        "WHERE id = %(id)s",
+        {"findings": Json(kept), "lost": sorted(lost), "id": community_id},
+    )
 
 
 _HELD_SQL = (
@@ -1046,7 +1189,11 @@ def _check(cfg: Settings, community_id: str) -> str:
     # Each cut conversation the report used, by its last version.
     targets = {new for old, new in final.items() if old in rests_on}
     # A version went with a deleted message and nothing has taken its place yet.
+    emptied: set[str] = set()
     if targets & removed:
+        with get_pool().connection() as conn:
+            emptied = _emptied(conn, sorted(targets & removed))
+    if targets & removed - emptied:
         with get_pool().connection() as conn:
             # A build that wrote the row since has made the held text moot.
             moot = conn.execute(
@@ -1054,7 +1201,10 @@ def _check(cfg: Settings, community_id: str) -> str:
                 "AND h.community_id = %s AND c.content_hash IS NOT NULL RETURNING 1",
                 (community_id,),
             ).fetchone()
-        return "gone" if moot else "waiting"
+        return "gone" if moot else "waiting_rebuild"
+    lost = emptied | {old for old, new in final.items() if new in emptied}
+    # Nothing is left of what it read: there is nothing to ask.
+    alone = bool(lost) and {final.get(s, s) for s in source_ids} <= lost
     closed: set[str] = set()
     why: list[str] = []
     try:
@@ -1075,7 +1225,11 @@ def _check(cfg: Settings, community_id: str) -> str:
             # which may contain a line the cut removed.
             comparisons: dict[tuple[bool, str], list[str]] = {}
             for old, new in replaced.items():
-                if final[old] in targets and old != new:
+                # A private cut stays one when the rest of the conversation is deleted:
+                # its lines go whatever else repeats them.
+                if final[old] in targets and old != new and (
+                    final[old] not in emptied or old not in removed
+                ):
                     comparisons.setdefault((old in removed, new), []).append(old)
             rebuilt: set[str] = set()
             for (mail, new), old_ids in sorted(comparisons.items()):
@@ -1083,6 +1237,8 @@ def _check(cfg: Settings, community_id: str) -> str:
                 asked.update(dict.fromkeys(removed_lines(conn, sorted(old_ids), new)))
                 if mail:
                     rebuilt |= {final[old] for old in old_ids}
+            if lost and not alone:
+                deleted.update(dict.fromkeys(removed_lines(conn, sorted(lost), None)))
             if deleted:
                 remaining = _remaining(conn, community_id, final, sorted(rebuilt))
             for target in sorted(closed):
@@ -1091,7 +1247,7 @@ def _check(cfg: Settings, community_id: str) -> str:
                 lines.update(dict.fromkeys(private))
             heads, body = _texts(conn, community_id)
             written = conn.execute(
-                "SELECT report_md FROM cmap.held_report WHERE community_id = %s",
+                "SELECT report_md, findings FROM cmap.held_report WHERE community_id = %s",
                 (community_id,),
             ).fetchone()
         # No connection is held while the model answers: the job pool is shared.
@@ -1108,9 +1264,18 @@ def _check(cfg: Settings, community_id: str) -> str:
                 why,
                 str(written[0]) if written else "",
             )
-            if targets
+            if targets and not alone
             else None
         )
+        if gone is not None and lost:
+            resting = _resting_alone(
+                written[1] if written else None, final, lost, heads, body
+            )
+            if resting is None:
+                why.append("title")
+                gone = None
+            else:
+                gone = [*gone, *(line for line in resting if line not in gone)]
     except Exception as exc:  # a failed check blanks, as the withdrawal would
         if is_billing_refusal(exc):  # it stays off view and is asked later
             raise
@@ -1118,6 +1283,11 @@ def _check(cfg: Settings, community_id: str) -> str:
         logger.warning("%s: a check failed: %s", KIND, type(exc).__name__)
         why.append("money" if isinstance(exc, _NoMoneyError) else "error")
         gone = None
+    # After a deletion that is not an answer: a later run asks again.
+    if gone is None and removed & set(final) and why and why[0] in ("money", "error"):
+        logger.info("%s: %s goes on waiting: %s", KIND, community_id, why[0])
+        # Counted apart in the job's report, so a lasting fault is seen.
+        return "waiting_money" if why[0] == "money" else "waiting_answer"
     with get_pool().connection() as conn:
         held = conn.execute(_HELD_SQL + " FOR UPDATE", (community_id,)).fetchone()
         if held is None:
@@ -1125,7 +1295,9 @@ def _check(cfg: Settings, community_id: str) -> str:
         # Cut again, or another text held, while we asked: the next run asks anew.
         if held[:3] != (replaced, content_hash, text_hash):
             return "again"
-        put_back = gone is not None and _put_back(conn, community_id, replaced, closed, gone)
+        put_back = gone is not None and _put_back(
+            conn, community_id, replaced, closed, gone, lost
+        )
         conn.execute("DELETE FROM cmap.held_report WHERE community_id = %s", (community_id,))
     if not put_back:
         reason = why[0] if why else "nothing" if not targets else "source"

@@ -80,7 +80,7 @@ from brain.graph.project import (
     _load_entities,
     bulk_read,
 )
-from brain.intake import private_papers, private_talk, report_check
+from brain.intake import private_papers, private_reports, private_talk, report_check
 from brain.lang import detect_language, looks_english
 from brain.llm import kinds_waiting_for_money
 from brain.mail_privacy import withheld_ids
@@ -5216,6 +5216,10 @@ def handle_communities(job: dict[str, Any]) -> None:
                 "SELECT created_at::text FROM cmap.job WHERE id = %s", (job_id,)
             ).fetchone()
         build_since = row[0] if row else None
+    if not (job.get("payload") or {}).get("continuation_of"):
+        with get_pool().connection() as conn:
+            private_reports.queue_nightly(conn)
+            conn.commit()
     stats = run_communities(build_since=build_since)
     try:
         stats.update(read_stand_ins_ahead())
