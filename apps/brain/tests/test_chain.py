@@ -279,3 +279,56 @@ def test_quarantined_source_is_read_only_after_release(db: Any) -> None:
     )
     db.commit()
     assert run_ensure_chain()["read_source"] == 1
+
+
+def _job(db: Any, kind: str, hours_ago: float, state: str = "done", payload: str = "{}") -> None:
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, created_at, started_at, finished_at) "
+        "SELECT %s, %s::jsonb, %s, at, at, at "
+        "FROM (SELECT now() - make_interval(mins => %s) AS at) t",
+        (kind, payload, state, int(hours_ago * 60)),
+    )
+    db.commit()
+
+
+@pytest.mark.parametrize(
+    ("state", "usage", "hours", "night", "due"),
+    [
+        ("done", '{"reports": 9}', 1, True, False),
+        ("done", '{"reports": 9}', 21, True, True),
+        ("done", '{"reports": 9}', 21, False, False),  # not by day
+        ("done", '{"reports": 9}', 31, False, True),  # a night was missed
+        ("failed", "{}", 1, False, True),
+        ("done", '{"reports": 9, "l0_deferred": 4}', 1, False, True),  # unfinished
+        ("done", '{"reports": 3, "reports_failed": 3}', 1, False, True),  # no texts
+    ],
+)
+def test_a_full_build_runs_once_a_day(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Any,
+    state: str,
+    usage: str,
+    hours: int,
+    night: bool,
+    due: bool,
+) -> None:
+    """#3070: five builds a day wrote nearly every report again."""
+    from brain import chain
+
+    assert chain.build_due(db)  # never built
+    monkeypatch.setattr(chain, "NIGHT_STARTS", 0 if night else 24)
+    monkeypatch.setattr(chain, "NIGHT_ENDS", 0)
+    _job(db, "communities", hours, state, f'{{"usage": {usage}}}')
+    assert chain.build_due(db) is due
+    db.commit()
+
+
+def test_the_healer_queues_the_daily_build(db: Any) -> None:
+    _job(db, "communities", 2, payload='{"usage": {"reports": 9}}')
+    _job(db, "project", 1)
+    assert run_ensure_chain()["communities"] == 0
+    db.execute("UPDATE cmap.job SET finished_at = now() - interval '31 hours', "
+               "started_at = now() - interval '31 hours' WHERE kind = 'communities'")
+    db.commit()
+    assert run_ensure_chain()["communities"] == 1
+    assert run_ensure_chain()["communities"] == 0  # one is waiting
