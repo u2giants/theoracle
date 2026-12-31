@@ -19,7 +19,9 @@ A message found in Junk or Deleted Items withdraws its conversation before there
 is a version without it. Reports resting on it wait the same way (``hold_removed``)
 until the conversation is rebuilt (``arrived``). The question then is another: a
 line goes when it rests on a deleted line and neither the rebuilt conversation nor
-another source it cites says it. Until then the report stays off view.
+another source it cites says it. Until then the report stays off view. After a
+deletion, no money or no answer is not a verdict: the report goes on waiting and
+a later run asks again. A reply that cannot be read is asked for once more.
 
 A conversation with no message left is never rebuilt (``_emptied``). The same
 question is asked at once, with every line of it as deleted and nothing of it
@@ -900,6 +902,19 @@ def _cached(parts: list[str], stored: bool, ask: Callable[[], tuple[Any, float]]
     return found
 
 
+def _twice(ask: Callable[[], tuple[Any, float]]) -> Callable[[], tuple[Any, float]]:
+    """``ask``, once more when the reply cannot be read."""
+
+    def run() -> tuple[Any, float]:
+        found, usd = ask()
+        if found is None:
+            found, more = ask()
+            usd += more
+        return found, usd
+
+    return run
+
+
 def _asked(
     cfg: Settings,
     report: list[str],
@@ -917,7 +932,7 @@ def _asked(
     # not read, and code from before this reads none saved since.
     parts = ["pairs", path.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)]
     if path != PROMPT_PATH:  # the look was not tested on the deleted-mail question
-        return _cached(parts, stored, lambda: names(cfg, report, lines, path))
+        return _cached(parts, stored, _twice(lambda: names(cfg, report, lines, path)))
     if not look:
         if first_look.cleared(_sha(parts)):  # before the source was closed
             parts.append("closed")
@@ -969,7 +984,7 @@ def _said_still(
     return _cached(
         [ELSEWHERE_PATH.read_text(encoding="utf-8"), _numbered(deleted), line, *remaining],
         stored,
-        lambda: says_still(cfg, deleted, line, remaining),
+        _twice(lambda: says_still(cfg, deleted, line, remaining)),
     )
 
 
@@ -1248,6 +1263,10 @@ def _check(cfg: Settings, community_id: str) -> str:
         logger.warning("%s: a check failed: %s", KIND, type(exc).__name__)
         why.append("money" if isinstance(exc, _NoMoneyError) else "error")
         gone = None
+    # After a deletion that is not an answer: a later run asks again.
+    if gone is None and removed & set(final) and why and why[0] in ("money", "error"):
+        logger.info("%s: %s goes on waiting: %s", KIND, community_id, why[0])
+        return "waiting"
     with get_pool().connection() as conn:
         held = conn.execute(_HELD_SQL + " FOR UPDATE", (community_id,)).fetchone()
         if held is None:

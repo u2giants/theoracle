@@ -295,9 +295,11 @@ def test_a_summary_that_rests_on_it_blanks(
     assert f"{report} stays blank: title" in caplog.text
 
 
-def test_an_unanswered_check_blanks(
-    db: Any, store: None, monkeypatch: pytest.MonkeyPatch
+def test_an_unanswered_check_waits_and_is_asked_again(
+    db: Any, store: None, judge: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    known = private_reports.stage_chat
+
     def down(*_a: Any, **_k: Any) -> dict[str, Any]:
         raise PrivateTalkError("no answer")
 
@@ -306,8 +308,56 @@ def test_an_unanswered_check_blanks(
     report = _report(db, STAYS)
     _junk(db, key, "1")
     _rebuild(db, key)
-    assert _run(db) == {"blank": 1}
-    assert _shown(db, report) is None
+    assert _run(db) == {"waiting": 1}
+    assert _shown(db, report) is None and _waiting(db) == 1
+    monkeypatch.setattr(private_reports, "stage_chat", known)
+    db.execute("INSERT INTO cmap.job (kind, payload) VALUES ('check_held_reports', '{}')")
+    assert _run(db) == {"kept": 1}
+    assert STAYS in str(_shown(db, report))
+
+
+def test_no_money_after_a_deletion_waits(
+    db: Any, store: None, judge: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(private_reports, "_money_left", lambda *_: False)
+    key = _conversation(db, f"{ONLY} {uuid4()}")
+    other = _other_source(db, STAYS)
+    report = _report(db, STAYS, others={STAYS: other})
+
+    _junk(db, key, "0")
+
+    assert _run(db) == {"waiting": 1}
+    assert _shown(db, report) is None and _waiting(db) == 1 and not judge
+
+
+@pytest.mark.parametrize("unreadable,outcome", [(1, "cut"), (2, "blank")])
+def test_a_reply_that_cannot_be_read_is_asked_for_once_more(
+    db: Any,
+    store: None,
+    judge: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    unreadable: int,
+    outcome: str,
+) -> None:
+    known = private_reports.stage_chat
+    bad = [unreadable]
+
+    def first(*a: Any, **k: Any) -> dict[str, Any]:
+        if "\nREPORT LINES:\n<<<" in a[1][0]["content"] and bad[0]:
+            bad[0] -= 1
+            return {"choices": [{"message": {"content": "not json"}}]}
+        return known(*a, **k)
+
+    monkeypatch.setattr(private_reports, "stage_chat", first)
+    monkeypatch.setattr(private_reports, "PIECE_THREADS", 1)
+    key = _conversation(db, f"{ONLY} {uuid4()}")
+    other = _other_source(db, STAYS)
+    _report(db, STAYS, ONLY, others={STAYS: other})
+
+    _junk(db, key, "0")
+
+    assert _run(db) == {outcome: 1}
+    assert bad == [0]
 
 
 def _other_source(db: Any, said: str) -> str:
