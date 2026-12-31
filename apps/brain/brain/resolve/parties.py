@@ -630,12 +630,6 @@ def collect_parties(conn: Any) -> dict[str, Any]:
             side = "unknown"
         dir_role = emp[3] if emp else ""
         pid, lifted = _person_entity(conn, emp[0] if emp else None)
-        own_id, entry_reason = own.get(key, (None, "automated"))
-        if pid:
-            entry_reason = "directory"
-        elif side != "automated":
-            pid = own_id
-        stats["with_entry"] += pid is not None
         role = lifted or dir_role
         basis = "automated" if side == "automated" else ("directory" if role and role.lower() != "employee" else "unknown")
         profile = {
@@ -650,7 +644,6 @@ def collect_parties(conn: Any) -> dict[str, Any]:
             "aliases": group_aliases,
             "directory_disabled": bool(emp[5]) if emp else False,
             "shared_mailbox_hint": local in SHARED_MAILBOX_LOCALS,
-            "entry_reason": entry_reason,
         }
         candidates = [existing[old_key] for old_key in group_keys if old_key in existing]
         state = max(
@@ -707,6 +700,14 @@ def collect_parties(conn: Any) -> dict[str, Any]:
             org_kind = edits.get("org_kind", org_kind)
             job_context = edits.get("job_context", job_context)
             basis, confidence, open_question = "corrected", 1.0, ""
+        # Only now is it known whether somebody marked this address as automated.
+        if side == "automated":
+            pid, profile["entry_reason"] = None, "automated"
+        elif pid:
+            profile["entry_reason"] = "directory"
+        else:
+            pid, profile["entry_reason"] = own[key]
+        stats["with_entry"] += pid is not None
         conn.execute(
             """
             INSERT INTO cmap.party (identity_key, display_name, email, employee_id, person_entity_id,

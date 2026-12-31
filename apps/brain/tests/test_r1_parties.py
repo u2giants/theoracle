@@ -481,7 +481,7 @@ def _box(email, *names, staff=""):
 
 
 def test_an_address_leads_to_an_entry_only_when_it_is_one_persons_own():
-    from brain.resolve.own_entry import own_name
+    from brain.resolve.own_entry import Mailbox, own_name
 
     said = {
         ("jdoe@shop.example", "Doe, Jane (NYBO)", "jdoe@shop.example"): ("jane doe", "name_fits_address"),
@@ -497,6 +497,10 @@ def test_an_address_leads_to_an_entry_only_when_it_is_one_persons_own():
     }
     for (email, *names), expected in said.items():
         assert own_name(_box(email, *names)) == expected, (email, names)
+    # A shared mailbox stays shared when the staff directory has it under one name.
+    assert own_name(_box("info@popcre.com", staff="Jane Doe")) == ("", "shared_mailbox")
+    both = Mailbox("k", ("jdoe@popcre.com", "info@popcre.com"), (), "Jane Doe")
+    assert own_name(both) == ("jane doe", "directory")
 
 
 def test_a_name_at_two_companies_or_under_two_entries_is_only_listed():
@@ -573,5 +577,10 @@ def test_a_sync_connects_an_address_and_takes_it_back_when_the_name_is_shared(db
 
     mail("r1own-1", "sales7@r1own.example", "Jane Ownbox")
     assert entry() == (entity_id, "one_name")
+    # Somebody marks the address as automated: no person has it any more.
+    marked = "UPDATE cmap.party SET side = %s, role_basis = %s WHERE email = 'sales7@r1own.example'"
+    db.execute(marked, ("automated", "corrected"))
+    assert entry() == (None, "automated")
+    db.execute(marked, ("external", "unknown"))
     mail("r1own-2", "sales7@r1own.example", "Max Otherman")
     assert entry() == (None, "several_names")

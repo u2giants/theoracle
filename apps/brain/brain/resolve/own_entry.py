@@ -72,11 +72,13 @@ def _fits(name: str, email: str) -> bool:
 
 def own_name(box: Mailbox) -> tuple[str, str]:
     """(full name, how it is known) of the one person of a mailbox, or ("", why not)."""
+    shared = [_local(email) in SHARED_MAILBOX_LOCALS for email in box.emails]
+    # A colleague may also have a shared address beside their own.
+    if any(shared) and (all(shared) or not box.staff_name):
+        return "", "shared_mailbox"
     if box.staff_name:
         name = _full_name(box.staff_name)
         return (name, DIRECTORY) if name else ("", "no_full_name")
-    if {_local(email) for email in box.emails} & SHARED_MAILBOX_LOCALS:
-        return "", "shared_mailbox"
     full: dict[frozenset[str], str] = {}  # the same words in another order are one name
     said: set[str] = set()  # all words of the names that hold a full one
     rest: set[str] = set()  # the words of every other name
