@@ -3537,6 +3537,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
     }
     seen_questions: set[str] = set()
     kept_sets: set[frozenset[str]] = set()
+    locked_areas: dict[str, frozenset[str]] = {}
     with get_pool().connection() as conn:
         start_versions = current_map_rights_versions(conn)
         # Each model step is checked against the versions read just before it,
@@ -3586,11 +3587,16 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                         raise
             conn.rollback()
             if row_id:
-                conn.execute(
-                    "UPDATE cmap.community SET incomplete = true WHERE id = %s",
+                old = conn.execute(
+                    "UPDATE cmap.community SET incomplete = true WHERE id = %s "
+                    "RETURNING entity_ids, report_md IS NOT NULL",
                     (row_id,),
-                )
+                ).fetchone()
                 conn.commit()
+                if old and old[1]:
+                    # The old questions belong to the stored membership, which
+                    # can differ from the one proposed for this build.
+                    locked_areas[row_id] = frozenset(map(str, old[0] or []))
             logger.warning(
                 "communities: sources stayed locked; report left for the next build"
             )
@@ -4436,6 +4442,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 conn.commit()
                 partial_function = True
                 continue
+            locked_areas.pop(function_id, None)
             level1_rows[function_id] = row_id
             stats["findings_dropped"] += dropped
             stats["open_questions"] += open_questions
@@ -4667,6 +4674,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     if commit_report(
                         company_source_ids, row_id=company_row, cleared=company_cleared
                     ):
+                        locked_areas.pop(company_row, None)
                         stats["findings_dropped"] += dropped
                         stats["open_questions"] += open_questions
                     else:
@@ -4724,6 +4732,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         # number, and the map shows only the newest.
         _show_parents(conn, graph_version)
         commit_report([])
+        # A successful parent retry removed its entry after committing.
+        kept_sets.update(locked_areas.values())
         try:
             stats["open_questions_retired"] = _refresh_open_questions(
                 conn, run_started, kept_sets, frontier, cfg, departments=departments

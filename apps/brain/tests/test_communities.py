@@ -499,6 +499,11 @@ def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:
         "JOIN cmap.entity e ON e.id = ANY(c.entity_ids) "
         "WHERE c.level = 0 AND e.canonical_name = 'Acme Factory'"
     ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.open_question (question, why, entity_ids, created_at) "
+        "SELECT 'Who handles area ' || id || '?', 'old', entity_ids, now() - interval '1 day' "
+        "FROM cmap.community"
+    )
     db.commit()
     monkeypatch.setattr(mail_copies, "REPORT_LOCK_TIMEOUT", "100ms")
     monkeypatch.setattr(communities_mod, "LOCK_RETRY_SECONDS", 0.0123)
@@ -547,6 +552,17 @@ def test_a_report_whose_sources_stay_locked_keeps_its_text_and_stays_marked(
         else:
             assert "build 1 report" in report_md
     assert sum(source in sources for *_, sources in rows) == 3
+    assert db.execute(
+        "SELECT count(*) FROM cmap.community WHERE level = 1 AND report_md IS NOT NULL "
+        "AND graph_version = (SELECT max(graph_version) FROM cmap.community)"
+    ).fetchone() == (1,)
+    states = db.execute(
+        "SELECT %s::uuid = ANY(c.source_ids), q.state FROM cmap.community c "
+        "JOIN cmap.open_question q ON q.question = 'Who handles area ' || c.id || '?'"
+        " ORDER BY 1",
+        (source,),
+    ).fetchall()
+    assert states == [(False, "dismissed")] + [(True, "open")] * 3
     assert len(waits) % 2 == 0 and waits  # two waits for every three tries
 
 
