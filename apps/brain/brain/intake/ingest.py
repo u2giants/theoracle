@@ -494,10 +494,11 @@ def _clean_names(conn: Any, source_ids: list[str], clean: Callable[[Any], Any]) 
             if entity:
                 left.add(entity)
     for eid, name, text, other in conn.execute(
-        "SELECT e.id, e.canonical_name, e.description, (SELECT m.surface_name "
-        "FROM cmap.mention m WHERE m.entity_id = e.id GROUP BY 1 "
-        "ORDER BY count(*) DESC, 1 LIMIT 1) FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
-        (sorted(left | described),),
+        # Another name only for an entry that lost one: a large entry has very many mentions.
+        "SELECT e.id, e.canonical_name, e.description, CASE WHEN e.id = ANY(%s::uuid[]) THEN "
+        "(SELECT m.surface_name FROM cmap.mention m WHERE m.entity_id = e.id GROUP BY 1 "
+        "ORDER BY count(*) DESC, 1 LIMIT 1) END FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
+        (sorted(left), sorted(left | described)),
     ).fetchall():
         shown = (other or clean(name)) if str(eid) in left and clean(name) != name else name
         if (shown, clean(text)) != (name, text):
