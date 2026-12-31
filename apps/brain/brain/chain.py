@@ -71,8 +71,6 @@ BUILD_LATE_HOURS = 30
 NIGHT_STARTS, NIGHT_ENDS = 22, 4
 # A build and the advice that follows it run once a day, so a day is not late.
 DAILY_LATE_HOURS = 36
-# A repair reads the whole map again, so blank reports wait for one another.
-REPAIR_EVERY_HOURS = 3
 # A repair run is a ``communities`` job that is no build.
 _REPAIR = "COALESCE(payload ? 'repair', false)"
 
@@ -305,7 +303,8 @@ def build_due(conn: Any) -> bool:
 def _queue_build(conn: Any, stats: dict[str, int]) -> None:
     """Queue the daily build, on its own so the other steps cannot crowd it out.
 
-    It waits for the roll-up of functions and the contradiction scan.
+    One worker runs it, the roll-up of functions and the contradiction scan one
+    at a time, so it waits for neither: the roll-up returns too often.
     """
     behind = conn.execute(
         "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = 'project' "
@@ -317,8 +316,6 @@ def _queue_build(conn: Any, stats: dict[str, int]) -> None:
     if (
         behind
         and not _active(conn, "communities")
-        and not _active(conn, "function_assign", whole=True)
-        and not _active(conn, "contradictions", whole=True)
         and not _recently_failed(conn, "communities")
         and build_due(conn)
     ):
@@ -338,14 +335,7 @@ def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
         repair_tries,
     )
 
-    recent = conn.execute(
-        f"SELECT 1 FROM cmap.job WHERE kind = 'communities' AND {_REPAIR} "
-        "AND (state IN ('queued', 'running') "
-        "OR finished_at > now() - make_interval(hours => CASE WHEN state = 'failed' "
-        "THEN %s ELSE %s END)) LIMIT 1",
-        (FAILED_COOLDOWN_SECONDS // 3600, REPAIR_EVERY_HOURS),
-    ).fetchone()
-    if recent or _active(conn, "communities"):
+    if _active(conn, "communities"):  # one run at a time; the hourly look is the pace
         return
     tries = repair_tries(conn)
     targets = [rid for rid in blank_reports(conn) if tries[rid] < REPAIR_TRIES]

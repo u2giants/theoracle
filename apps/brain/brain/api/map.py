@@ -451,7 +451,8 @@ def get_function_detail(
             }
             for sub in conn.execute(
                 "SELECT id, title, report_md, cardinality(entity_ids) FROM cmap.community "
-                "WHERE function_id = %s AND level = 0 AND graph_version = %s",
+                "WHERE function_id = %s AND level = 0 AND graph_version = %s "
+                "AND report_md IS NOT NULL",
                 (function["id"], version),
             ).fetchall():
                 _, sub_summary = _split_report_md(str(sub[2] or ""))
@@ -567,7 +568,9 @@ def list_communities(
         rows = conn.execute(
             "SELECT id, level, parent_id, title, report_md, findings, "
             "cardinality(entity_ids) FROM cmap.community "
-            "WHERE level = %s AND graph_version = %s",
+            # A new topic not written yet is no card (#3070).
+            "WHERE level = %s AND graph_version = %s "
+            "AND (level <> 0 OR report_md IS NOT NULL)",
             (level, version),
         ).fetchall()
     cards: list[dict[str, Any]] = []
@@ -999,7 +1002,8 @@ def search(
 def rebuild_map(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]:
     """Queue ``resolve``; the worker chains ``project`` then ``communities``.
 
-    A manual rebuild is immediate: it wakes any debounced hold (issue #415).
+    A manual rebuild is immediate: it wakes any debounced hold (issue #415), and
+    its reports are written at once, not at night (#3070).
     """
     del user
     with get_pool().connection() as conn:
@@ -1012,6 +1016,12 @@ def rebuild_map(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]
         conn.execute(
             "UPDATE cmap.job SET run_after = now() "
             "WHERE kind = 'resolve' AND state = 'queued' "
+            "AND payload->>'mode' IS DISTINCT FROM 'count_repairs'"
+        )
+        # Whichever run is waiting or going carries the request to the projection.
+        conn.execute(
+            "UPDATE cmap.job SET payload = payload || '{\"reports_now\": true}'::jsonb "
+            "WHERE kind IN ('resolve', 'project') AND state IN ('queued', 'running') "
             "AND payload->>'mode' IS DISTINCT FROM 'count_repairs'"
         )
         conn.commit()

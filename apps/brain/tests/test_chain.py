@@ -334,6 +334,41 @@ def test_the_healer_queues_the_daily_build(db: Any) -> None:
     assert run_ensure_chain()["communities"] == 0  # one is waiting
 
 
+def test_the_daily_build_waits_for_no_other_step(db: Any) -> None:
+    """#3070: the roll-up returns every half hour and would cost the night."""
+    _job(db, "communities", 31, payload='{"usage": {"reports": 9}}')
+    _job(db, "project", 1)
+    for kind in ("function_assign", "contradictions"):
+        _job(db, kind, 0, state="queued")
+    assert run_ensure_chain()["communities"] == 1
+    db.commit()
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_a_rebuild_an_admin_presses_writes_reports_at_once(
+    monkeypatch: pytest.MonkeyPatch, db: Any, asked: bool
+) -> None:
+    from brain.graph import project
+    from brain.resolve import resolve
+
+    _job(db, "communities", 1, payload='{"usage": {"reports": 9}}')  # not due
+    resolve._enqueue_project()
+    if asked:
+        resolve._enqueue_project(True)  # joins the waiting projection
+    db.commit()
+    job_id, payload = db.execute(
+        "SELECT id, payload FROM cmap.job WHERE kind = 'project'"
+    ).fetchone()
+    monkeypatch.setattr(project, "run_project", lambda **_: {})
+
+    project.handle_project({"id": job_id, "payload": payload})
+
+    db.commit()
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = 'communities' AND state = 'queued'"
+    ).fetchone()[0] == int(asked)
+
+
 def test_a_report_that_stays_blank_gets_three_repair_runs(db: Any) -> None:
     """#3070: then it waits for the next full build."""
     _job(db, "communities", 20, payload='{"usage": {"reports": 9}}')

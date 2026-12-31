@@ -436,6 +436,7 @@ def test_rebuild_is_admin_only_and_queues_resolve_once(
     assert second["queued"] is False
     kinds = [row[0] for row in db.execute("SELECT kind FROM cmap.job").fetchall()]
     assert kinds == ["resolve"]
+    assert db.execute("SELECT payload ? 'reports_now' FROM cmap.job").fetchone()[0]  # #3070
 
 
 def test_name_search_matches_names_aliases_and_hides_unseen(db: Any) -> None:
@@ -1100,3 +1101,25 @@ def test_busy_name_is_limited_with_totals(
     assert len(owns[1]["quotes"]) == 2
     assert third_id not in {owns[0]["entity_id"], owns[1]["entity_id"]}
     assert all(1 <= len(item["quotes"]) <= MAX_QUOTES_PER_NEIGHBOUR for item in owns)
+
+
+def test_a_new_topic_without_text_is_no_card(
+    client: TestClient,
+    user_headers: dict[str, str],
+    db: Any,
+    seeded: dict[str, Any],
+) -> None:
+    """#3070: the blank row a repair writes later is not shown until it has text."""
+    blank = db.execute(
+        "INSERT INTO cmap.community (id, level, entity_ids, graph_version, incomplete, "
+        "function_id) VALUES (gen_random_uuid(), 0, '{}', "
+        "(SELECT max(graph_version) FROM cmap.community), true, %s) RETURNING id::text",
+        (seeded["licensing_function_id"],),
+    ).fetchone()[0]
+    db.commit()
+
+    cards = client.get("/communities?level=0", headers=user_headers).json()
+    page = client.get("/map/functions/licensing", headers=user_headers).json()
+
+    assert blank not in {card["id"] for card in cards["communities"]}
+    assert blank not in {topic["id"] for topic in page["sub_topics"]}
