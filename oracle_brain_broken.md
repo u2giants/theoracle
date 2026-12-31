@@ -193,6 +193,10 @@ Part of this is deliberate: staff review comes last, by Albert's order. It still
 
 Nor can anyone tell whether Oracle found something out or was told it. The figure of 15 days planned and 21 needed stands in POP's rule library, which Oracle reads. It could pass question 4 of section 5 by repeating it. My reading, not tested with a live question. (Chat "Plan the test of an Oracle that follows the work", December 31.)
 
+*The model that was chosen and tested is not always the one that answers.* One refused request moves a whole kind of work to another model, and it stays there until a person clears it ([route_guard.py](apps/brain/brain/route_guard.py)). Three such moves are active: links from messages and the `resolve` step (names) since December 16, pictures since December 18, after one or two refusals each. All 2,057 calls that compared statements on December 30 went to the replacement model. The owner gets one alert and the daily cost record names the model, but tests do not look at it: twice on December 31 a chat built or tested for the model that no longer answers ([#3210](https://github.com/u2giants/theoracle/pull/3210), [#3257](https://github.com/u2giants/theoracle/pull/3257)). Proven. Moving only the refused text, and keeping with each judgement the model that made it, would be the cure (a reading). (Chat "Company brain architecture review", December 31.)
+
+*A stricter check has a price that nobody sees.* Five new lines of instruction for the check of reworded sentences went in without a measurement. Tested later, 14 wrong sentences passed with them against 17 without, but 240 of 278 were judged right against 246. The gaps are small and may be chance. (Chat "Task 11: judge the 18 held automatic fixes", December 31.)
+
 **11. We build the way Oracle thinks: collect first, patch later. The counts are proven; the judgment is mine.**
 
 - Of 1,932 changes since October 27, 933 are named fixes and 260 new features.
@@ -200,6 +204,8 @@ Nor can anyone tell whether Oracle found something out or was told it. The figur
 - There are now 58 separate AI instructions. Many only check or repair what an earlier one did.
 - "Done" meant the code was merged, its tests passed and it ran once. Problem 4 shows what that is worth.
 - This coordinator did it too: "build reports nightly" and "pay only for names with a fact" were passed on as repairs.
+
+The automatic fixer works the same way: it answers one review remark at a time and does not know why the code was as it was. Of ten doubtful fixes looked at again, four had to be put back in whole or in part ([#3050](https://github.com/u2giants/theoracle/issues/3050)). They were picked because they looked doubtful, so this is not a rate for all fixes. (Chat "Task 11: judge the 18 held automatic fixes", December 31.)
 
 **12. The reviews asked "does it match the plan?", never "does it serve the purpose?" The review is proven; that this is why it was missed is a reading.**
 Albert asked how three very smart models could miss something so simple. The one review found of the reading step, by one Opus session on October 28, checked the code against the plan and answered about two minutes after the request ([#245](https://github.com/u2giants/theoracle/issues/245)). The plan had already fixed the list of kinds as "Locked". No review of that original plan by the two other models was found; both reviewed later plans built on it. (Chat "Overspending Oracle job misunderstanding, issues 3070 and 3071", December 30.)
