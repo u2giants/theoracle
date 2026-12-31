@@ -30,6 +30,9 @@ BOX_A = "person-a@example.test"
 BOX_B = "person-b@example.test"
 
 
+PERSON = "person@example.test"
+
+
 def mail(
     mid: str, conv: str, when: str, text: str = "synthetic words", **kw: Any
 ) -> dict[str, Any]:
@@ -120,25 +123,35 @@ def test_junk_and_deleted_folder_messages_are_skipped() -> None:
 
 @pytest.mark.parametrize("recent", [True, False])
 @pytest.mark.parametrize(
-    ("subject", "folder", "folder_known", "skipped"),
+    ("subject", "folder", "folder_known", "skipped", "sender"),
     [
-        ("Synchronization Log: ", "sync", True, True),
-        ("同步处理日志: ", "sync", True, True),
-        ("Modification Resolution", "sync", True, True),
+        ("Synchronization Log: ", "sync", True, True, PERSON),
+        ("同步处理日志: ", "sync", True, True, PERSON),
+        ("Modification Resolution", "sync", True, True, PERSON),
         # Email about a synchronization problem, or anything a person files there.
-        ("Synchronization Log: ", "inbox", True, False),
-        ("RE: Synchronization Log: ", "sync", True, False),
-        ("Synchronization problem with the item list", "inbox", True, False),
-        ("Order 1234", "sync", True, False),
+        ("Synchronization Log: ", "inbox", True, False, PERSON),
+        ("RE: Synchronization Log: ", "sync", True, False, PERSON),
+        ("Synchronization problem with the item list", "inbox", True, False, PERSON),
+        ("Order 1234", "sync", True, False, PERSON),
         # An unknown folder skips nothing.
-        ("Synchronization Log: ", "sync", False, False),
+        ("Synchronization Log: ", "sync", False, False, PERSON),
+        # A notice from Teams, in any language, but not email about Teams.
+        ("Ana sent a message", "inbox", True, True, "No-Reply@teams.mail.microsoft"),
+        ("Ana 发送了一条消息", "inbox", False, True, "no-reply@teams.mail.microsoft"),
+        ("Ana sent a message", "inbox", True, False, PERSON),
+        ("Fwd: Ana sent a message in Microsoft Teams", "inbox", True, False, PERSON),
+        ("Your order", "inbox", True, False, "no-reply@customer.example"),
+        ("Team news", "inbox", True, False, "news@teams.mail.microsoft"),
     ],
 )
-def test_only_the_logs_outlook_writes_for_itself_are_skipped(
-    subject: str, folder: str, folder_known: bool, skipped: bool, recent: bool
+def test_only_mail_a_program_writes_is_skipped(
+    subject: str, folder: str, folder_known: bool, skipped: bool, sender: str, recent: bool
 ) -> None:
     when = "2026-11-06T10:00:00Z" if recent else "2026-10-01T00:00:00Z"
-    message = mail("m", "conv", when, parentFolderId=folder, subject=subject)
+    message = mail(
+        "m", "conv", when, parentFolderId=folder, subject=subject,
+        **{"from": {"emailAddress": {"address": sender}}},
+    )
     root = f"/v1.0/users/{BOX_A}"
     client = make_client({
         f"{root}/messages": [{"value": [message]}],
@@ -151,7 +164,7 @@ def test_only_the_logs_outlook_writes_for_itself_are_skipped(
     stats = graph_mail.Stats()
     threads, present = graph_mail.reconcile_mailbox(client, BOX_A, SINCE, stats, [], floor)
     assert (len(threads), present) == (0 if skipped else 1, {"m"})
-    # A log stored before this rule is left alone, not reported as removed.
+    # One stored before this rule is left alone, not reported as removed.
     stats = graph_mail.Stats()
     tracked = [("m", message["internetMessageId"], False, None, 1)]
     _, present = graph_mail.reconcile_mailbox(client, BOX_A, SINCE, stats, tracked, floor)

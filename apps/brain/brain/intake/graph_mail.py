@@ -206,6 +206,9 @@ def _excluded_folder_ids(
     return ids
 
 
+# Mail a program writes to staff that says nothing Oracle does not get elsewhere (#2271).
+# Exact sender addresses: Teams' notices repeat the opening of a chat message (#520).
+_MACHINE_SENDERS = {"no-reply@teams.mail.microsoft": "teams_notice"}
 # The subjects of the logs Outlook writes for itself, in the languages staff use.
 _OUTLOOK_LOG = re.compile(
     r"\s*(?:synchronization log|同步处理日志|modification resolution|ost integrity check)\s*[:：]?\s*",
@@ -213,11 +216,12 @@ _OUTLOOK_LOG = re.compile(
 )
 
 
-class _OutlookLogs:
-    """Tells the logs Outlook keeps in Sync Issues from email about the same thing (#2271).
+class _MachineMail:
+    """Tells mail written by a program from email about the same thing (#2271).
 
-    Both the folder and the subject must fit. The folder is looked up only when a
-    subject fits; when it cannot be found, nothing is skipped.
+    For Outlook's own logs both the Sync Issues folder and the subject must fit. The
+    folder is looked up only when a subject fits; when it cannot be found, no log is
+    skipped.
     """
 
     def __init__(self, client: httpx.Client, mailbox: str) -> None:
@@ -234,13 +238,15 @@ class _OutlookLogs:
         except Exception:  # noqa: BLE001 - never block collection on folder lookup
             return None
 
-    def holds(self, m: dict[str, Any]) -> bool:
+    def kind(self, m: dict[str, Any]) -> str | None:
+        """Why the message is not collected; None for ordinary email."""
+        sender = ((m.get("from") or {}).get("emailAddress") or {}).get("address") or ""
+        if known := _MACHINE_SENDERS.get(sender.strip().lower()):
+            return known
         folder = m.get("parentFolderId")
-        return (
-            bool(folder)
-            and _OUTLOOK_LOG.fullmatch(m.get("subject") or "") is not None
-            and folder == self._folder
-        )
+        if folder and _OUTLOOK_LOG.fullmatch(m.get("subject") or "") and folder == self._folder:
+            return "outlook_log"
+        return None
 
 
 def mailbox_messages(
@@ -249,7 +255,7 @@ def mailbox_messages(
 ) -> list[dict[str, Any]]:
     """Non-draft, non-junk messages of one mailbox received inside the window."""
     kept: list[dict[str, Any]] = []
-    logs = _OutlookLogs(client, mailbox)
+    machine = _MachineMail(client, mailbox)
     params = {
         "$select": SELECT,
         "$filter": f"receivedDateTime ge {_since_param(since)}",
@@ -263,8 +269,8 @@ def mailbox_messages(
         if m.get("isDraft"):
             stats.skip("draft")
             continue
-        if logs.holds(m):
-            stats.skip("outlook_log")
+        if reason := machine.kind(m):
+            stats.skip(reason)
             continue
         capture_body(m)
         kept.append(m)
@@ -523,7 +529,8 @@ def reconcile_mailbox(
     tracked_external = {ext for _, ext, *_ in tracked}
     url = f"{GRAPH}/users/{mailbox}/messages"
     inventory = graph_pages(
-        client, url, {"$select": "id,internetMessageId,parentFolderId,isDraft,receivedDateTime,subject",
+        client, url,
+        {"$select": "id,internetMessageId,parentFolderId,isDraft,receivedDateTime,subject,from",
          "$top": INVENTORY_PAGE},
         require_value=True,
     )
@@ -535,7 +542,7 @@ def reconcile_mailbox(
     recent = {str(m["id"]) for _, m in stats.copies}
     present: set[str] = set()
     pending: list[tuple[str, str, str]] = []
-    logs = _OutlookLogs(client, mailbox)
+    machine = _MachineMail(client, mailbox)
     missed: list[tuple[str, str, str, datetime]] = []
     for m in chain(() if first is None else (first,), inventory):
         pid = str(m["id"])
@@ -547,7 +554,7 @@ def reconcile_mailbox(
             continue
         present.add(pid)
         # By mailbox id first: the list shortens an internet id of over 255 characters.
-        if pid in recent or ext in withdrawn or tracked_ids.get(pid) is False or logs.holds(m):
+        if pid in recent or ext in withdrawn or tracked_ids.get(pid) is False or machine.kind(m):
             continue
         if ext not in tracked_external:
             when = m.get("receivedDateTime")
