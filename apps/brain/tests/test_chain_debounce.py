@@ -342,7 +342,9 @@ def test_stalled_chain_is_healed(db: Any) -> None:
         "WHERE kind = 'project'"
     )
     db.commit()
-    assert run_ensure_chain()["function_assign"] == 1
+    stats = run_ensure_chain()
+    # The build waits for no other step: one worker runs them in turn (#3070).
+    assert stats["function_assign"] == 1 and stats["communities"] == 1
     db.execute(
         "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now() "
         "WHERE kind = 'function_assign'"
@@ -360,7 +362,6 @@ def test_stalled_chain_is_healed(db: Any) -> None:
         "WHERE kind = 'contradictions'"
     )
     db.commit()
-    assert run_ensure_chain()["communities"] == 1
     db.execute(
         "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now() "
         "WHERE kind = 'communities'"

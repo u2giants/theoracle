@@ -1247,9 +1247,13 @@ def handle_function_assign(job: dict[str, Any]) -> None:
     stats = run_function_assign(full=bool((job.get("payload") or {}).get("full")))
     if not stats["more"] and (job.get("payload") or {}).get("refresh_communities"):
         # Reports may have run between batches, before the entity roll-up committed.
+        from brain.chain import build_due  # noqa: PLC0415 - chain imports the steps
         from brain.graph.project import _enqueue_communities  # noqa: PLC0415
 
-        _enqueue_communities()
+        with get_pool().connection() as conn:
+            due = build_due(conn)
+        if due:  # one full build a day (#3070)
+            _enqueue_communities()
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

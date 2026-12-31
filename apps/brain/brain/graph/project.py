@@ -785,7 +785,17 @@ def handle_project(job: dict[str, Any]) -> None:
             )
             conn.commit()
     logger.info("project stats=%s", stats)
-    _enqueue_communities()
+    from brain.chain import build_due  # noqa: PLC0415 - chain imports the steps
+
+    with get_pool().connection() as conn:
+        # Read now, not from the claim: an admin may have asked since.
+        asked = conn.execute(
+            "SELECT 1 FROM cmap.job WHERE id = %s AND payload ? 'reports_now'",
+            (job.get("id"),),
+        ).fetchone()
+        due = bool(asked) or build_due(conn)
+    if due:  # one full build a day (#3070); the healer queues the night's
+        _enqueue_communities()
 
 
 def _enqueue_communities(payload: dict[str, Any] | None = None) -> None:

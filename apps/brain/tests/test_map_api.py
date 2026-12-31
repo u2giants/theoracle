@@ -436,6 +436,7 @@ def test_rebuild_is_admin_only_and_queues_resolve_once(
     assert second["queued"] is False
     kinds = [row[0] for row in db.execute("SELECT kind FROM cmap.job").fetchall()]
     assert kinds == ["resolve"]
+    assert db.execute("SELECT payload ? 'reports_now' FROM cmap.job").fetchone()[0]  # #3070
 
 
 def test_name_search_matches_names_aliases_and_hides_unseen(db: Any) -> None:
