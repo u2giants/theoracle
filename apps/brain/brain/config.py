@@ -143,7 +143,9 @@ class Settings(BaseSettings):
     brain_interview_enabled: bool = False
     brain_interview_weekly_cap: int = 2
     brain_party_sync_enabled: bool = True
-    brain_party_sync_interval_seconds: int = 900
+    # Every run lists all collected messages (355 MB), and nothing needs a new
+    # sender's job sooner (#3222).
+    brain_party_sync_interval_seconds: int = 21600
     brain_party_profile_batch_limit: int = 120
     # Rollback switch for the interview fast lane (#604 plan Step 4). Off sends
     # every job to the main lane and starts only the main worker.
@@ -257,8 +259,8 @@ class Settings(BaseSettings):
     @field_validator("brain_party_sync_interval_seconds")
     @classmethod
     def _validate_party_sync_interval_seconds(cls, v: int) -> int:
-        if not 60 <= v <= 1800:
-            raise ValueError("brain_party_sync_interval_seconds must be between 60 and 1800")
+        if not 60 <= v <= 21600:
+            raise ValueError("brain_party_sync_interval_seconds must be between 60 and 21600")
         return v
 
     @field_validator("brain_party_profile_batch_limit")
