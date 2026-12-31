@@ -12,12 +12,26 @@ from test_old_table_names import HEADER, _file, _mention, _name
 
 from brain.extract import clean_table_names, old_table_names, tables
 from brain.extract.clean_table_names import Refused, act, count, undo
+from brain.function_assign import _roll_up_entities
 
 SAVED = ("removed_mention", "removed_entity", "removed_entity_alias", "removed_resolve_decision")
 
+TABLES = (
+    "mention",
+    "entity",
+    "entity_alias",
+    "entity_vector",
+    "entity_function",
+    "resolve_decision",
+    "relation",
+    "chunk",
+)
+
 
 @pytest.fixture(autouse=True)
-def _small_and_without_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+def _small_and_without_waiting(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    db.execute("TRUNCATE " + ", ".join(f"cmap.{table}" for table in SAVED))
+    db.commit()
     monkeypatch.setattr(old_table_names, "KEEP_FIRST", 0)
     monkeypatch.setattr(clean_table_names, "PART", 3)
     monkeypatch.setattr(clean_table_names, "BUSY", 1000)
@@ -51,6 +65,27 @@ def _sales(db: Any, tag: str = "clean-names") -> tuple[str, list[str], str]:
     )
 
 
+def _departments(db: Any, chunks: list[str]) -> None:
+    """Give these passages a department and let the regular job hand it to their names."""
+    function_id = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('t2586', 'T2586') "
+        "ON CONFLICT (key) DO UPDATE SET name = excluded.name RETURNING id"
+    ).fetchone()[0]
+    for n, chunk_id in enumerate(chunks):
+        db.execute(
+            "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight) VALUES (%s, %s, %s)",
+            (chunk_id, function_id, 0.5 + n / 100),
+        )
+    db.commit()
+    _department_job(db)
+
+
+def _department_job(db: Any) -> None:
+    db.rollback()
+    _roll_up_entities(db)
+    db.commit()
+
+
 def _state(db: Any) -> dict[str, list[str]]:
     """Every row the clean-up may touch, whole."""
     db.rollback()
@@ -61,7 +96,7 @@ def _state(db: Any) -> dict[str, list[str]]:
                 f"SELECT to_jsonb(t)::text FROM cmap.{table} t ORDER BY 1"
             ).fetchall()
         ]
-        for table in ("mention", "entity", "entity_alias", "resolve_decision", "relation", "chunk")
+        for table in TABLES
     }
 
 
@@ -80,9 +115,9 @@ def test_old_names_go_and_undo_puts_every_row_back(db: Any) -> None:
     goes = _name(db, "Metric", "twelve")
     also_there = _name(db, "Customer", "shop")
     db.execute(
-        "UPDATE cmap.entity SET description = 'a number', embedding = "
-        "(SELECT array_agg(0.5)::vector FROM generate_series(1, 1024)) WHERE id = %s",
-        (goes,),
+        "UPDATE cmap.entity SET description = 'a number', description_sources = ARRAY[%s]::uuid[], "
+        "embedding = (SELECT array_agg(0.5)::vector FROM generate_series(1, 1024)) WHERE id = %s",
+        (source_id, goes),
     )
     for chunk_id in skipped[:5]:
         _mention(db, chunk_id, "Metric", "twelve", goes)
@@ -98,8 +133,13 @@ def test_old_names_go_and_undo_puts_every_row_back(db: Any) -> None:
         "SELECT id, %s, false FROM cmap.mention WHERE surface_name IN ('shop', 'shop inc')",
         (goes,),
     )
-    db.commit()
+    _departments(db, [*skipped[:5], read])
     before = _state(db)
+    assert len(before["entity_vector"]) >= 1 and len(before["entity_function"]) >= 2
+
+    rehearsed = act(source_id, rehearse=True)
+    assert rehearsed["taken_back"] and rehearsed["parts"] == 1 and rehearsed["mentions"] == 3
+    assert _state(db) == before and _saved(db) == [0, 0, 0, 0], "a rehearsal is taken back"
 
     found = count(source_id)
     assert found["would_remove_at_least"] == 7 and found["names_that_would_go"] == 1
@@ -108,7 +148,10 @@ def test_old_names_go_and_undo_puts_every_row_back(db: Any) -> None:
     done = act(source_id)
     assert (done["parts"], done["mentions"], done["names"]) == (3, 7, 1)
     assert done["saved_mentions"] == 7 and done["saved_bytes"] > 0
+    _department_job(db)
     after = _state(db)
+    assert after["entity_vector"] == [], "deleted with its name"
+    assert len(after["entity_function"]) == len(before["entity_function"]) - 1
     assert after["chunk"] == before["chunk"], "every row stays searchable"
     assert _names(db) >= {"shop"} and "twelve" not in _names(db)
     assert len(after["mention"]) == len(before["mention"]) - 7
@@ -122,6 +165,7 @@ def test_old_names_go_and_undo_puts_every_row_back(db: Any) -> None:
     back = undo(source_id)
     assert (back["mentions"], back["names"]) == (7, 1)
     assert (back["aliases"], back["match_decisions"]) == (2, 2)
+    _department_job(db)
     assert _state(db) == before
     assert _saved(db) == [0, 0, 0, 0]
 
@@ -138,6 +182,8 @@ def test_a_name_something_rests_on_keeps_its_last_place(db: Any) -> None:
         "corrected": _name(db, "Vendor", "corrected"),
         "an order in an event": _name(db, "Artifact", "an order in an event"),
         "decided about": _name(db, "Product", "decided about"),
+        "department chosen": _name(db, "Product", "department chosen"),
+        "Kangaroo  Kim": _name(db, "Product", "Kangaroo  Kim"),
     }
     goes = _name(db, "Person", "a foreign shop")
     for name, entity_id in [*stay.items(), ("a foreign shop", goes)]:
@@ -169,9 +215,15 @@ def test_a_name_something_rests_on_keeps_its_last_place(db: Any) -> None:
         "chunk_id, quote, confidence) VALUES ('decision', 't', 's', %s, %s, %s, 'q', 0.9)",
         (stay["decided about"], source_id, skipped[0]),
     )
+    _departments(db, [])
+    db.execute(
+        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+        "SELECT %s, id, 1, 'admin' FROM cmap.function WHERE key = 't2586'",
+        (stay["department chosen"],),
+    )
     db.commit()
 
-    act(source_id)
+    act(source_id, frozenset({"kangaroo kim"}))
     assert set(stay) <= _names(db)
     assert "a foreign shop" not in _names(db)
 
@@ -269,3 +321,143 @@ def test_a_saved_name_goes_with_its_passage(db: Any) -> None:
     db.execute("DELETE FROM cmap.chunk WHERE id = %s", (skipped[0],))
     db.commit()
     assert _saved(db) == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_undo_of_two_files_in_either_order(db: Any, first: int) -> None:
+    files = [_sales(db, f"clean-names-two-{n}") for n in (1, 2)]
+    name = _name(db, "Customer", "shop")
+    other = _name(db, "Customer", "another shop")
+    db.execute(
+        "UPDATE cmap.entity SET description = 'a shop', description_sources = %s::uuid[] "
+        "WHERE id = %s",
+        ([source_id for source_id, _s, _r in files], name),
+    )
+    for n, (_source_id, skipped, read) in enumerate(files):
+        _mention(db, skipped[0], "Customer", f"shop {n}", name)
+        _alias(db, "Customer", f"shop {n}", name)
+        _mention(db, read, "Customer", "another shop", other)
+    _alias(db, "Customer", "shop", name)
+    db.execute(
+        "INSERT INTO cmap.resolve_decision (mention_id, candidate_entity_id, decided_same, reason) "
+        "SELECT m.id, e.id, false, 'x' FROM cmap.mention m, cmap.entity e "
+        "WHERE m.entity_id <> e.id AND e.entity_type = 'Customer'"
+    )
+    db.commit()
+    before = _state(db)
+    for source_id, _skipped, _read in files:
+        act(source_id)
+    assert "shop" not in _names(db)
+
+    undo(files[first][0])
+    halfway = _state(db)
+    aliases = {row.split('"normalized_name": "')[1].split('"')[0] for row in halfway["entity_alias"]}
+    assert {"shop", f"shop {first}"} <= aliases and f"shop {1 - first}" not in aliases
+    # Its own mention's verdict, and those of the two read rows about it.
+    assert len(halfway["resolve_decision"]) == 3
+    undo(files[1 - first][0])
+    assert _state(db) == before
+    assert _saved(db) == [0, 0, 0, 0]
+
+
+def _named_twice(db: Any, described: bool = True) -> tuple[str, list[str], str]:
+    """A name in two skipped rows of a file, spelled in two ways."""
+    source_id, skipped, _read = _sales(db)
+    name = _name(db, "Person", "secret word")
+    db.execute(
+        "UPDATE cmap.entity SET description = 'says the secret word', described_at_count = 2, "
+        "description_sources = %s::uuid[] WHERE id = %s",
+        ([source_id] if described else None, name),
+    )
+    for chunk_id, spelling in zip(skipped, ("secret word", "plain word"), strict=False):
+        _mention(db, chunk_id, "Person", spelling, name)
+        _alias(db, "Person", spelling, name)
+    db.commit()
+    act(source_id)
+    assert _saved(db) == [2, 1, 2, 0]
+    return source_id, skipped, name
+
+
+@pytest.mark.parametrize(
+    "closing", ["retracted_at = now()", "visibility_scope = 'restricted'"]
+)
+def test_what_was_saved_from_a_closed_file_is_forgotten(db: Any, closing: str) -> None:
+    source_id, _skipped, _name_id = _named_twice(db)
+    db.execute(f"UPDATE cmap.source SET {closing} WHERE id = %s", (source_id,))
+    db.commit()
+    assert _saved(db) == [0, 0, 0, 0]
+    for work in (undo, act):
+        with pytest.raises(Refused, match="closed or withdrawn"):
+            work(source_id)
+
+
+@pytest.mark.parametrize("change", ["UPDATE cmap.chunk SET text = 'cut'", "DELETE FROM cmap.chunk"])
+def test_words_taken_out_of_a_passage_do_not_come_back(db: Any, change: str) -> None:
+    source_id, skipped, name = _named_twice(db)
+    db.execute(f"{change} WHERE id = %s", (skipped[0],))
+    db.commit()
+    assert _saved(db) == [1, 1, 1, 0]
+    undo(source_id)
+    db.rollback()
+    assert db.execute(
+        "SELECT canonical_name, description, described_at_count FROM cmap.entity WHERE id = %s",
+        (name,),
+    ).fetchone() == ("plain word", None, 0)
+    assert "secret" not in str([_state(db)[t] for t in ("mention", "entity", "entity_alias")])
+
+
+def test_a_description_without_recorded_files_comes_back_empty(db: Any) -> None:
+    source_id, _skipped, name = _named_twice(db, described=False)
+    db.execute(
+        "INSERT INTO cmap.translation (kind, ref_id, field, lang, text) "
+        "VALUES ('entity', %s, 'description', 'zh-CN', 'x')",
+        (name,),
+    )
+    db.commit()
+    undo(source_id)
+    db.rollback()
+    assert db.execute(
+        "SELECT canonical_name, description, described_at_count FROM cmap.entity WHERE id = %s",
+        (name,),
+    ).fetchone() == ("secret word", None, 0)
+    assert not db.execute("SELECT 1 FROM cmap.translation WHERE ref_id = %s", (name,)).fetchone()
+
+
+def test_a_name_a_later_document_brought_back_is_not_doubled(db: Any) -> None:
+    source_id, _skipped, _old = _named_twice(db)
+    newer = _name(db, "Person", "secret word")
+    _alias(db, "Person", "secret word", newer)
+    db.commit()
+    undo(source_id)
+    db.rollback()
+    assert db.execute(
+        "SELECT DISTINCT m.entity_id::text FROM cmap.mention m WHERE m.entity_type = 'Person'"
+    ).fetchall() == [(newer,)]
+    assert db.execute(
+        "SELECT count(*) FROM cmap.entity WHERE entity_type = 'Person'"
+    ).fetchone() == (1,)
+    assert _saved(db)[:2] == [0, 0]
+
+
+def test_it_says_how_often_it_waited(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    source_id, skipped, _read = _sales(db)
+    _mention(db, skipped[0], "Person", "a shop", _name(db, "Person", "a shop"))
+    db.commit()
+    monkeypatch.setattr(clean_table_names, "BUSY", -1)
+    naps: list[float] = []
+
+    def nap(seconds: float) -> None:
+        naps.append(seconds)
+        if len(naps) == 2:
+            monkeypatch.setattr(clean_table_names, "BUSY", 1000)
+
+    monkeypatch.setattr(clean_table_names.time, "sleep", nap)
+    done = act(source_id)
+    assert done["times_it_waited_for_a_busy_database"] == 1
+    assert done["seconds_waited_for_a_busy_database"] == 30
+    monkeypatch.setattr(clean_table_names, "BUSY", -1)
+    monkeypatch.setattr(clean_table_names, "LONGEST_WAIT", -1)
+    _mention(db, skipped[1], "Person", "one more", _name(db, "Person", "one more"))
+    db.commit()
+    with pytest.raises(Refused, match="busy"):
+        act(source_id)
