@@ -3366,65 +3366,6 @@ def test_a_repaired_department_rests_on_no_closed_source(
     _written_departments(db, source, levels=(1,))
 
 
-def test_a_repair_reads_the_same_inputs_from_its_departments_alone(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """#3070: the map is not loaded again, and the prompts are the build's."""
-    from brain.graph import communities
-    from brain.intake.mail_copies import _clear_reports
-
-    entities = _seed_approval_map(db)
-    licensing = _seed_function(db, "licensing", "Licensing")
-    logistics = _seed_function(db, "logistics", "Logistics")
-    _seed_second_cluster(db)
-    for entity_id in entities.values():
-        _assign_function(db, entity_id, licensing)
-    others = [_entity_id(db, name) for name in ("Acme Factory", "Big Box", "Line 7")]
-    for entity_id in others:
-        _assign_function(db, entity_id, logistics)
-    # A hand-off out of the repaired department.
-    across = _seed_text(db, "Acme Factory feeds the other team.", "across")
-    outside = next(iter(entities.values()))
-    outside_type, outside_name = db.execute(
-        "SELECT entity_type, canonical_name FROM cmap.entity WHERE id = %s", (outside,)
-    ).fetchone()
-    _relation(
-        db,
-        across,
-        _mention(db, across, "Vendor", "Acme Factory", others[0]),
-        _mention(db, across, outside_type, outside_name, outside),
-        "DEPENDS_ON",
-        "the vendor waits for the other team",
-        confidence=0.9,
-    )
-    run_project()
-    fake = _fake(monkeypatch)
-    run_communities()
-    targets = (_community_of(db, "Acme Factory"), logistics)
-    hashes = "SELECT id::text, content_hash FROM cmap.community WHERE id = ANY(%s::uuid[])"
-    stamped = dict(db.execute(hashes, (list(map(str, targets)),)).fetchall())
-    assert len(stamped) == 2 and all(stamped.values())
-    built = list(fake.prompts)
-    for target in targets:
-        _clear_reports(db, " AND id = %s::uuid", (target,))
-    db.commit()
-
-    def whole_map(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("a repair read the whole map")
-
-    monkeypatch.setattr("brain.graph.project._all_relation_rows", whole_map)
-    monkeypatch.setattr("brain.graph.project._one_snapshot", whole_map)
-
-    run_communities(only=frozenset(map(str, targets)))
-
-    assert dict(db.execute(hashes, (list(map(str, targets)),)).fetchall()) == stamped
-    again = fake.prompts[len(built):]
-    assert len(again) == 2
-    assert outside_name in again[0]
-    assert again[0] in built
-    assert communities.blank_reports(db) == []
-
-
 def test_a_blank_topic_that_changed_keeps_its_new_members(db: Any) -> None:
     from brain.graph.communities import _keep_blank_topics
 

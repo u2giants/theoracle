@@ -331,19 +331,18 @@ def _queue_build(conn: Any, stats: dict[str, int]) -> None:
 def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
     """Queue a run that writes only the reports left without text (#3070).
 
-    A withdrawal or a failed check must not leave a gap until the night.
+    A withdrawal or a failed check must not leave a gap until the night. How
+    often is limited: see ``repair_allowed``.
     """
     from brain.graph.communities import (  # noqa: PLC0415
-        REPAIR_TRIES,
         blank_reports,
-        repair_tries,
+        repair_allowed,
     )
 
-    if _active(conn, "communities"):  # one run at a time; the hourly look is the pace
+    if _active(conn, "communities"):  # one run at a time
         return
-    tries = repair_tries(conn)
-    targets = [rid for rid in blank_reports(conn) if tries[rid] < REPAIR_TRIES]
-    if targets:
+    targets = blank_reports(conn)
+    if targets and repair_allowed(conn):
         _queue(conn, "communities", json.dumps({"repair": True, "targets": targets}))
         stats["report_repair"] += 1
         conn.commit()
