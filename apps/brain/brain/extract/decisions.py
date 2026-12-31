@@ -923,7 +923,6 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
     with pool.connection() as conn:
         chunks = eligible_chunks(conn, source_id, p_hash)
         rules = standing_rules.load(conn) if chunks else {}
-    notices = frozenset(map(decision_check.wording, rules))
     stage = seat_for(src.origin)
     drops = dict.fromkeys(DROP_REASONS, 0)
     written = 0
@@ -958,32 +957,44 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
-        result = validate(chunk.chunk_id, chunk.text, items, notices)
+        while True:
+            notices = frozenset(map(decision_check.wording, rules))
+            failed_vectors = 0
+            result = validate(chunk.chunk_id, chunk.text, items, notices)
+            kept: list[Candidate] = []
+            copies: list[tuple[str, Candidate]] = []
+            for cand in result.kept:
+                rule_id = standing_rules.rule_of(cand.kind, cand.quote, chunk.text, rules)
+                if rule_id is None:
+                    kept.append(cand)
+                else:
+                    copies.append((rule_id, cand))
+            vectors: list[list[float]] = []
+            if kept:
+                try:
+                    vectors = embed_texts([embed_text(c) for c in kept], cfg)
+                except (EmbedError, ValueError) as exc:
+                    # Keep the quoted record without a vector: it is still listed
+                    # and audited; vector retrieval simply skips it.
+                    logger.warning("decisions embed failed for %s: %s", chunk.chunk_id, exc)
+                    failed_vectors = len(kept)
+                    vectors = [[] for _ in kept]
+            with pool.connection() as conn:
+                # Approvals take the exclusive lock. Recheck after slow model calls,
+                # then keep the shared lock through the write, never across a call.
+                conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext('cmap.standing_rule'))")
+                current = standing_rules.load(conn)
+                if current != rules:
+                    rules = current
+                    continue
+                written += write_chunk(
+                    conn, src, chunk, kept, vectors, p_hash, model, copies
+                )
+                conn.commit()
+            break
         for reason, count in result.drops.items():
             drops[reason] += count
-        kept: list[Candidate] = []
-        copies: list[tuple[str, Candidate]] = []
-        for cand in result.kept:
-            rule_id = standing_rules.rule_of(cand.kind, cand.quote, chunk.text, rules)
-            if rule_id is None:
-                kept.append(cand)
-            else:
-                copies.append((rule_id, cand))
-        vectors: list[list[float]] = []
-        if kept:
-            try:
-                vectors = embed_texts([embed_text(c) for c in kept], cfg)
-            except (EmbedError, ValueError) as exc:
-                # Keep the quoted record without a vector: it is still listed
-                # and audited; vector retrieval simply skips it.
-                logger.warning("decisions embed failed for %s: %s", chunk.chunk_id, exc)
-                embed_failed += len(kept)
-                vectors = [[] for _ in kept]
-        with pool.connection() as conn:
-            written += write_chunk(
-                conn, src, chunk, kept, vectors, p_hash, model, copies
-            )
-            conn.commit()
+        embed_failed += failed_vectors
         repeated += len(copies)
     with pool.connection() as conn:
         _record_drops(conn, source_id, drops, written)

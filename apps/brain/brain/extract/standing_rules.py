@@ -285,6 +285,7 @@ def decide(
     if rule_id is not None:
         for changed in sorted({rule_id, *_move_repeats(conn)}):
             _note_old_copies(conn, changed)
+        _restore_other_notices(conn)
         settle(conn)
     return rule_id
 
@@ -315,6 +316,40 @@ def _move_repeats(conn: Any) -> set[str]:
         )
         lost.add(held_by)
     return lost
+
+
+def _restore_other_notices(conn: Any) -> None:
+    """A fresh extraction keeps every quote, even when two shared one repeat row.
+
+    Either quote may have been stored last. Check both after moves, and date
+    each missing notice from its own message just as the extractor does.
+    """
+    from brain.extract.decisions import ChunkRow, SourceInfo, said_when
+    from brain.read.writer import earlier_passages
+
+    texts = load(conn)
+    rows = conn.execute(
+        "SELECT c.id::text, c.text, c.locator, s.id::text, s.origin, s.external_ref, "
+        "s.effective_date, p.held, e.payload->'decisions' "
+        "FROM (SELECT chunk_id, array_agg(rule_id::text) AS held FROM cmap.decision_repeat "
+        "GROUP BY chunk_id) p JOIN cmap.chunk c ON c.id = p.chunk_id "
+        "JOIN cmap.source s ON s.id = c.source_id "
+        "JOIN cmap.extraction e ON e.chunk_id = c.id AND e.stage = 'decision' "
+        "WHERE e.error IS NULL AND e.payload->'decisions'->1 IS NOT NULL "
+        "AND s.retracted_at IS NULL"
+    ).fetchall()
+    for chunk_id, text, locator, source, origin, ref, day, held, items in rows:
+        for item in items:
+            quote = item.get("quote") or ""
+            owner = rule_of(item.get("kind"), quote, text, texts)
+            if owner is None or owner in held:
+                continue
+            chunk = ChunkRow(chunk_id, text, locator or {}, None)
+            src = SourceInfo(source, origin, ref, day, "", False)
+            before = earlier_passages(conn, [chunk_id]).get(chunk_id, [])
+            _, at, precision = said_when(conn, src, chunk, before, quote)
+            record_repeat(conn, owner, chunk_id, source, quote, at, precision)
+            held.append(owner)
 
 
 def _note_old_copies(conn: Any, rule_id: str) -> None:
