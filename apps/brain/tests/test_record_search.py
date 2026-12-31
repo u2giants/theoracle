@@ -210,6 +210,38 @@ def test_a_rarer_code_the_person_may_not_see_takes_no_search_away(
     assert _codes_searched(db, withdrawn, monkeypatch) == ["mg06", "zz9gone01"]
 
 
+@pytest.mark.parametrize("tier", ["full", "rag_only"])
+def test_chinese_words_are_found_among_the_closest_texts(
+    db: Any, monkeypatch: pytest.MonkeyPatch, tier: str
+) -> None:
+    record = _passage(db, "chinese", text="大货下单之前样品确认。", ingest_tier=tier)
+    _passage(db, "other", 0.1, text="Deposit first, then ship.", ingest_tier=tier)
+    columns: list[str] = []
+    real = passage_index.matching
+    monkeypatch.setattr(
+        passage_index,
+        "matching",
+        lambda *args, **kwargs: columns.append(kwargs["word_column"]) or real(*args, **kwargs),
+    )
+    superseded, where, params = A._retrieval_filters(False, None, None)
+
+    hits, _ = A._lexical_arms(
+        db,
+        "大货下单之前要确认什么？",
+        superseded,
+        where,
+        params,
+        extra_where="" if tier == "full" else " AND s.ingest_tier = 'rag_only'",
+        vec=vector_literal(_direction(0.0)),
+        by_text=_direction(0.0),
+        records=None if tier == "full" else "",
+    )
+    db.rollback()
+
+    assert columns == ["fts_simple"]  # the small index, not the vector walk
+    assert [hit["id"] for hit in hits] == [record]
+
+
 def test_a_common_code_alone_is_found_through_the_small_index(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

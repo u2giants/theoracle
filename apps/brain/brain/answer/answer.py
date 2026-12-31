@@ -3658,8 +3658,8 @@ def _lexical_arms(
     crowd an exact order or item number out of the pool. With ``by_key``,
     ``extra_where`` names the passages by id and every match among them is
     compared, never walked to through the vector index. With ``by_text``
-    (the question's vector), English words are looked for among the closest
-    passage texts instead of by walking the vector index (#1920); ``scoped``
+    (the question's vector), English and Chinese words are looked for among
+    the closest passage texts instead of by walking the vector index (#1920); ``scoped``
     says ``where`` limits them to some functions, and ``held`` is the closest
     permitted texts if the passage search already built them. ``records`` is
     given when system records are searched: the filter ``extra_where`` adds
@@ -3729,9 +3729,11 @@ def _lexical_arms(
         ]
         try:
             frequent = name == "lexical_simple" and query_params[0] in common
+            # to_tsquery is words (English, or Chinese pairs); a code is plain.
+            words = query_sql.startswith("to_tsquery")
             if (
                 by_text is not None
-                and (name == "lexical_en" or frequent)
+                and (words or frequent)
                 and not by_key
                 and (records is not None or not extra_where)
             ):
