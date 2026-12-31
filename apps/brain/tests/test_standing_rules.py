@@ -10,13 +10,16 @@ import uuid
 from typing import Any
 from unittest.mock import Mock
 
+import psycopg
 import pytest
 from conftest import ADMIN_AUTH_USER_ID, EMPLOYEE_AUTH_USER_ID, TEST_TOKEN
 
 from brain.api.decisions import exception_rollup
+from brain.config import get_settings
 from brain.extract import decisions as dec
 from brain.extract import standing_rules as rules
 from brain.extract.decision_check import _folded
+from brain.intake import retract
 from brain.intake.retract import retract_or_delete_source_data
 from brain.visibility import _set_visibility
 
@@ -189,6 +192,39 @@ def test_the_rule_moves_on_in_the_step_that_closes_its_message(models, db, how) 
     db.commit()
     row = _shown(db)
     assert row is None or row[2:] == (False, False)
+
+
+@pytest.mark.parametrize("hard", [False, True])
+@pytest.mark.parametrize("missed", ["locked", "out of time"])
+def test_a_missed_move_leaves_no_words_and_the_next_job_makes_it(models, db, monkeypatch, hard, missed) -> None:
+    rule_id, sources = _rule(db)
+    with psycopg.connect(get_settings().database_url) as other:
+        if missed == "locked":
+            other.execute("SELECT 1 FROM cmap.standing_rule WHERE id = %s FOR KEY SHARE", (rule_id,))
+        else:
+            monkeypatch.setattr(rules, "settle", lambda conn: conn.execute("SELECT pg_sleep(1)"))
+            monkeypatch.setattr(retract, "AT_ONCE_MS", 50)
+        retract_or_delete_source_data(db, [sources[0]], hard_delete=hard)
+        db.commit()
+    row = _shown(db)
+    assert row is None if hard else row[2:] == (False, False)
+    monkeypatch.undo()
+    monkeypatch.setattr(rules, "embed_texts", lambda texts, _: [[0.001] * 1024 for _ in texts])
+    _any_job()
+    assert _shown(db) == (sources[1], "2026-03-02", True, True)
+
+
+def test_the_sender_of_an_approved_notice_is_no_decider(models, db, monkeypatch) -> None:
+    _rule(db)
+    source, chunk = _message(db, 9)
+    db.commit()
+    item = {"kind": "exception", "title": "t", "summary": "s", "quote": LINE, "confidence": 0.9, "decider": "Pat"}
+    reply = {"choices": [{"message": {"content": json.dumps({"decisions": [item]})}}]}
+    monkeypatch.setattr(dec, "_post_chat", lambda *_: reply)
+    dec.extract_source(source)
+    assert db.execute(
+        "SELECT kind, decider_text FROM cmap.decision_record WHERE chunk_id = %s", (chunk,)
+    ).fetchall() == [("exception", "")]
 
 
 def test_a_rule_without_an_open_message_comes_back_with_the_next(models, db) -> None:

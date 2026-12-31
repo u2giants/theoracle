@@ -29,7 +29,6 @@ import hashlib
 import json
 import logging
 import re
-import time as clock
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
@@ -95,7 +94,6 @@ _FOLD_SQL = (
     "".join(chr(p) if isinstance(p, int) else str(p) for p in _QUOTE_FOLD.values()),
 )
 MIN_CONFIDENCE = 0.5
-NOTICES_SECONDS = 3600.0
 MAX_TOKENS = 4000
 UNKNOWN = "unknown_at_decision_time"
 DROP_REASONS = (
@@ -253,21 +251,6 @@ def validate(
             ))
         )
     return out
-
-
-_notices: tuple[float, frozenset[str]] | None = None
-
-
-def standing_notices(conn: Any) -> frozenset[str]:
-    """Texts stored under many names; read once an hour per process."""
-    global _notices
-    if _notices is None or clock.monotonic() - _notices[0] > NOTICES_SECONDS:
-        rows = conn.execute(
-            "SELECT quote, coalesce(decider_text, ''), count(DISTINCT source_id) "
-            "FROM cmap.decision_record WHERE retracted_at IS NULL GROUP BY 1, 2"
-        ).fetchall()
-        _notices = clock.monotonic(), decision_check.standing(rows)
-    return _notices[1]
 
 
 def _borne_out(
@@ -939,8 +922,8 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         return {"skipped": True}
     with pool.connection() as conn:
         chunks = eligible_chunks(conn, source_id, p_hash)
-        notices = standing_notices(conn) if chunks else frozenset()
         rules = standing_rules.load(conn) if chunks else {}
+    notices = frozenset(map(decision_check.wording, rules))
     stage = seat_for(src.origin)
     drops = dict.fromkeys(DROP_REASONS, 0)
     written = 0

@@ -7,20 +7,17 @@ passage does not bear out is emptied, and the decision stays.
 
 Half of the records stored by then were copies of a dozen standing notices, sent
 under almost every sample request by whoever wrote it. Their sender decided
-nothing, so words stored under many different names never name a decider. One
-mail quoted in twenty replies is no notice: its one writer stays the decider.
+nothing, so words that open like an approved standing rule (``standing_rules``)
+never name a decider.
 """
 
 from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 
 from brain.extract.relations import _QUOTE_FOLD
-
-STANDING_CONVERSATIONS = 20
-STANDING_NAMES = 6
 
 _CJK = "\u4e00-\u9fff"
 _NAME = rf"(?:[A-Z][\w'’.-]*(?:,? [A-Z][\w'’.-]*){{0,3}}|[{_CJK}]{{2,4}})"
@@ -134,21 +131,6 @@ def _same_person(one: str, other: str) -> bool:
 def wording(quote: str) -> str:
     """The quote's first words, the same for every copy of a notice."""
     return _folded(quote)[:60]
-
-
-def standing(stored: Iterable[tuple[str, str, int]]) -> frozenset[str]:
-    """Notices, from ``(quote, decider, conversations)`` rows: many senders, one text."""
-    seen: Counter[str] = Counter()
-    senders: dict[str, set[str]] = {}
-    for quote, decider, conversations in stored:
-        words = wording(quote)
-        seen[words] += conversations
-        senders.setdefault(words, set()).update(filter(None, [_folded(decider)]))
-    return frozenset(
-        w
-        for w, n in seen.items()
-        if n >= STANDING_CONVERSATIONS and len(senders[w]) >= STANDING_NAMES and len(w) >= 20
-    )
 
 
 def _told_by_name(decider: str, passage: str, quote: str) -> bool:

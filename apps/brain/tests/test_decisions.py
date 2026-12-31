@@ -327,7 +327,6 @@ def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
     chunks = [
         dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(2)
     ]
-    monkeypatch.setattr(dec, "standing_notices", lambda _: frozenset())
     monkeypatch.setattr(dec.standing_rules, "load", lambda _: {})
     monkeypatch.setattr(dec, "eligible_chunks", lambda *_: chunks)
     monkeypatch.setattr(
@@ -359,7 +358,6 @@ def test_billing_refusal_stops_the_source_at_once(monkeypatch) -> None:
         lambda *_: dec.SourceInfo("source", None, None, None, "standard", False),
     )
     chunks = [dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(3)]
-    monkeypatch.setattr(dec, "standing_notices", lambda _: frozenset())
     monkeypatch.setattr(dec.standing_rules, "load", lambda _: {})
     monkeypatch.setattr(dec, "eligible_chunks", lambda *_: chunks)
     call = Mock(side_effect=dec.DecisionsError("HTTP 402: billing_not_configured"))
