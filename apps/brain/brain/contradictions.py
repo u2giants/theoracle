@@ -486,9 +486,10 @@ def _rejudge_loops(conn: Any, steps: list[dict[str, Any]]) -> dict[str, int]:
     What a person resolved, was asked, answered or dismissed stays as it is. A
     question that only has a person goes too: the machine picked that person.
     """
+    edge_ids = re.compile(r"[0-9a-f]{8}-[0-9a-f-]{27}")
     by_id = {rel["id"]: rel for rel in steps}
     loops = [
-        (loop_id, summary, status, re.findall(r"[0-9a-f]{8}-[0-9a-f-]{27}", summary))
+        (loop_id, summary, status, edge_ids.findall(summary))
         for loop_id, summary, status in conn.execute(
             "SELECT id::text, summary, status FROM cmap.contradiction "
             "WHERE kind = %s AND (status IN ('open', 'resolved') OR resolution = %s)",
@@ -501,21 +502,24 @@ def _rejudge_loops(conn: Any, steps: list[dict[str, Any]]) -> dict[str, int]:
             (sorted({edge for *_, edges in loops for edge in edges}),),
         ).fetchall()
     )
+    mark = f" [{CLOSED_BY_RULES}]"
     questions = conn.execute(
-        "SELECT id::text, lower(btrim(substr(question, %s), ' ?')), state "
-        "FROM cmap.open_question WHERE starts_with(question, %s)",
-        (len(_LOOP_QUESTION) + 1, _LOOP_QUESTION),
+        "SELECT id::text, lower(btrim(substr(question, %s), ' ?')), state, why "
+        "FROM cmap.open_question WHERE starts_with(question, %s) "
+        "AND (state <> 'dismissed' OR right(why, %s) = %s)",
+        (len(_LOOP_QUESTION) + 1, _LOOP_QUESTION, len(mark), mark),
     ).fetchall()
-    by_a_person = {names for _, names, state in questions if state == "answered"} | {
+    by_a_person = {names for _, names, state, _ in questions if state == "answered"} | {
         _loop_names(summary) for _, summary, status, _ in loops if status == "resolved"
     }
-    close, reopen, standing = [], [], set()
+    close, reopen = [], []
+    standing: dict[str, set[frozenset[str]]] = {}
     for loop_id, summary, status, edges in loops:
         names = _loop_names(summary)
         if status == "resolved" or names in by_a_person:
             continue
         if _still_a_loop([by_id.get(e) for e in edges], [str(quotes.get(e, "")) for e in edges]):
-            standing.add(names)
+            standing.setdefault(names, set()).add(frozenset(edges))
             if status != "open":
                 reopen.append(loop_id)
         elif status == "open":
@@ -530,17 +534,25 @@ def _rejudge_loops(conn: Any, steps: list[dict[str, Any]]) -> dict[str, int]:
         "WHERE id = ANY(%s::uuid[]) AND resolution = %s",
         (reopen, CLOSED_BY_RULES),
     )
-    mark = f" [{CLOSED_BY_RULES}]"
-    without_loop = [q for q, names, _ in questions if names not in standing | by_a_person]
+    keep = standing.keys() | by_a_person
+    without_loop = [q for q, names, _, _ in questions if names not in keep]
     closed = conn.execute(
         "UPDATE cmap.open_question SET state = 'dismissed', why = why || %s "
         "WHERE id = ANY(%s::uuid[]) AND state = 'open'",
         (mark, without_loop),
     ).rowcount
+    # Replacement evidence can already have produced a new question. If several
+    # scans closed earlier copies, prefer the one backed by today's links.
+    active = {names for _, names, state, _ in questions if state in ("open", "asked")}
+    restore = {}
+    for q, names, state, why in questions:
+        if state == "dismissed" and names in standing and names not in active:
+            if names not in restore or frozenset(edge_ids.findall(why)) in standing[names]:
+                restore[names] = q
     conn.execute(
         "UPDATE cmap.open_question SET state = 'open', why = left(why, %s) "
         "WHERE id = ANY(%s::uuid[]) AND state = 'dismissed' AND right(why, %s) = %s",
-        (-len(mark), [q for q, names, _ in questions if names in standing], len(mark), mark),
+        (-len(mark), list(restore.values()), len(mark), mark),
     )
     conn.commit()
     return {

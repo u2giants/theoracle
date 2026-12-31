@@ -1721,6 +1721,40 @@ def test_a_changed_rule_reaches_the_stored_loops(
     assert state("Changed") == ("open", "open")
 
 
+def test_replacement_loop_evidence_keeps_only_the_new_question_open(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_classifier(monkeypatch, "same")
+    a, b = _seed_entity(db, "Cut", "Step"), _seed_entity(db, "Print", "Step")
+    old = _seed_source(db, "Old instructions", "2026-03-01")
+    new = _seed_source(db, "New instructions", "2026-03-02")
+    _seed_relation(db, old, a, b, "first", "Cut before printing.", rel_type="PRECEDES")
+    edge = _seed_relation(db, old, b, a, "second", "Print before cutting.", rel_type="PRECEDES")
+    assert cx.run_contradictions()["gaps"] == 1
+    db.execute("UPDATE cmap.relation SET retracted_at = now() WHERE id = %s", (edge,))
+    db.commit()
+    assert cx.run_contradictions()["loop_questions_closed"] == 1
+
+    replacement = _seed_relation(
+        db, new, b, a, "replacement", "Print, then cut.", rel_type="PRECEDES"
+    )
+    assert cx.run_contradictions()["gaps"] == 1
+
+    def check_questions() -> None:
+        assert db.execute(
+            "SELECT state, source_ids::text[] FROM cmap.open_question ORDER BY state"
+        ).fetchall() == [("dismissed", [old]), ("open", sorted([old, new]))]
+
+    check_questions()
+    db.execute("UPDATE cmap.relation SET retracted_at = now() WHERE id = %s", (replacement,))
+    db.commit()
+    assert cx.run_contradictions()["loop_questions_closed"] == 1
+    db.execute("UPDATE cmap.relation SET retracted_at = NULL WHERE id = %s", (replacement,))
+    db.commit()
+    assert cx.run_contradictions()["loops_reopened"] == 1
+    check_questions()
+
+
 def test_a_run_asks_the_model_only_so_often(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
