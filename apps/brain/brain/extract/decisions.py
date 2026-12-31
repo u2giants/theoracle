@@ -94,6 +94,7 @@ _FOLD_SQL = (
     "".join(chr(p) if isinstance(p, int) else str(p) for p in _QUOTE_FOLD.values()),
 )
 MIN_CONFIDENCE = 0.5
+NOTICES_SECONDS = 3600.0
 MAX_TOKENS = 4000
 UNKNOWN = "unknown_at_decision_time"
 DROP_REASONS = (
