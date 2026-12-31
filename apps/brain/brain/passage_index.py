@@ -164,18 +164,16 @@ _COPIES = (
 # above, with the department test, reads about 500 MB however few documents are
 # asked about; from the documents it reads their passages only (#1920). Up to
 # FEW_PASSAGES passages that is also the faster way once both are in memory
-# (0.1-0.6 s against 0.5-0.9 s), and it took 6 s at most read from disk, where
-# the whole list overran the 8 s a search has. Above it the two cost the same.
+# (0.1-0.6 s against 0.5-0.9 s). Above it the two cost the same.
 #
-# Each chunk looks up its own row, and the wording forces that: a lateral with
-# OFFSET 0 cannot be flattened into a join. As a plain join the planner's row
-# estimate decided, and it matched 250 chunks against the whole 110 MB key index,
-# 6 s cold.
+# A document's passages are read together (index 196). Reached passage by
+# passage, through cmap.chunk, it was one disk read a passage: 11,561 of them
+# took 16 s of the 8 s a search has. cmap.sync_passage keeps source_id here
+# equal to the passage's. OFFSET 0 keeps the wording: flattened, DISTINCT key
+# tempted the planner to walk the whole key index instead.
 _COPIES_OF = (
-    "(SELECT p.chunk_id AS id, p.source_id, p.key FROM cmap.chunk k "
-    "CROSS JOIN LATERAL (SELECT chunk_id, source_id, key FROM cmap.chunk_passage "
-    "WHERE chunk_id = k.id OFFSET 0) p "
-    "WHERE k.source_id = ANY(%s::uuid[])) c "
+    "(SELECT chunk_id AS id, source_id, key FROM cmap.chunk_passage "
+    "WHERE source_id = ANY(%s::uuid[]) OFFSET 0) c "
     "JOIN cmap.source s ON s.id = c.source_id"
 )
 FEW_PASSAGES = 40_000
