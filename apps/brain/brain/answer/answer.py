@@ -3700,7 +3700,8 @@ def _lexical_arms(
     # One code with no small index to turn to is searched as it stands.
     weigh = len(codes) > 1 or (bool(codes) and by_text is not None)
     common, rare = _code_spread(
-        conn, codes if weigh else [], where, params, deadline=deadline
+        # ``params`` fills ``extra_where`` as well as ``where``.
+        conn, codes if weigh else [], where + extra_where, params, deadline=deadline
     )
     for query_sql, query_params in lexical.simple_queries(question):
         if rare and query_params[0] in common:
