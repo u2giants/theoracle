@@ -166,13 +166,17 @@ def _cut_passwords_in_file(storage_path: str, data: bytes) -> bytes:
     file could come back with the next one (#520). Email and Teams lose theirs before
     the file is made.
     """
-    messages = json.loads(data)
-    texts = clean_passages([message["text"] for message in messages])
-    if texts == [message["text"] for message in messages]:
+    stored = json.loads(data)
+    # After a deleted message the file says so beside its messages.
+    messages = stored["turns"] if isinstance(stored, dict) else stored
+    said = [message.get("text") or "" for message in messages]
+    texts = clean_passages(said)
+    if texts == said:
         return data
-    for message, text in zip(messages, texts, strict=True):
-        message["text"] = text
-    data = json.dumps(messages, ensure_ascii=False, indent=0).encode("utf-8")
+    for message, old, new in zip(messages, said, texts, strict=True):
+        if new != old:
+            message["text"] = new
+    data = json.dumps(stored, ensure_ascii=False, indent=0).encode("utf-8")
     storage_mod.get_storage().upload(storage_path, data, "application/json")
     return data
 

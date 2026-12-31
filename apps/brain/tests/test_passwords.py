@@ -381,8 +381,9 @@ def test_a_clickup_source_is_read_without_the_password(
     assert f"DB_PASSWORD={PASSWORD_REMOVED}" in texts and "DB_NAME=postgres" in texts
 
 
+@pytest.mark.parametrize("reassembled", [False, True])
 def test_a_password_in_a_clickup_conversation_does_not_come_back(
-    db: Any, storage: Any, asked: list[str], monkeypatch: pytest.MonkeyPatch
+    db: Any, storage: Any, asked: list[str], monkeypatch: pytest.MonkeyPatch, reassembled: bool
 ) -> None:
     from brain.read import pipeline
 
@@ -393,7 +394,10 @@ def test_a_password_in_a_clickup_conversation_does_not_come_back(
     messages = [
         {"speaker": who, "text": text, "timestamp": "2026-12-01T10:00:00+00:00"} for who, text in said
     ]
-    storage.upload(path, json.dumps(messages).encode(), "application/json")
+    messages.append({"speaker": "Lee", "timestamp": "2026-12-01T10:05:00+00:00"})  # without a text
+    # The form a conversation gets after one of its messages was deleted.
+    whole = {"reassembled_from": str(uuid4()), "turns": messages} if reassembled else messages
+    storage.upload(path, json.dumps(whole).encode(), "application/json")
     source_id = db.execute(
         "INSERT INTO cmap.source (kind, title, original_filename, storage_path, sha256, bytes, origin) "
         "VALUES ('transcript', 'Task', 'thread.json', %s, %s, 40, 'clickup') RETURNING id::text",
@@ -407,8 +411,12 @@ def test_a_password_in_a_clickup_conversation_does_not_come_back(
         return db.execute("SELECT text FROM cmap.chunk WHERE source_id = %s", (source_id,)).fetchall()
 
     assert read() == [(clean,)]
-    assert PW not in storage.download(path).decode()
-    assert json.loads(storage.download(path))[1] == messages[1]
+    stored = json.loads(storage.download(path))
+    assert PW not in str(stored)
+    if reassembled:
+        assert stored["reassembled_from"] == whole["reassembled_from"]
+        stored = stored["turns"]
+    assert stored[1:] == messages[1:]
     assert db.execute(
         "SELECT messages IS NOT NULL FROM cmap.conversation_messages WHERE source_id = %s", (source_id,)
     ).fetchone() == (True,)
