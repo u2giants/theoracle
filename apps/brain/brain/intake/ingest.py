@@ -417,6 +417,7 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
             conn.execute(
                 "UPDATE cmap.extraction SET payload = %s WHERE id = %s", (Json(clean(payload)), eid)
             )
+    _clean_names(conn, ids, clean)
     store = storage_mod.get_storage()
     for (path,) in conn.execute(
         "SELECT storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
@@ -432,6 +433,64 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
         if clean(stored) != stored:
             data = json.dumps(clean(stored), ensure_ascii=False, indent=0).encode("utf-8")
             store.upload(path, data, "application/json")
+
+
+def _clean_names(conn: Any, source_ids: list[str], clean: Callable[[Any], Any]) -> None:
+    """Take the same secrets out of what was read from those versions (#520).
+
+    A name that was the secret leaves its entry, and the entry loses that spelling.
+    The mark must not stand there as a name: it would join unrelated things.
+    """
+    from brain.extract.normalize import normalize_name
+    from brain.read.cleanup import drop_orphaned
+
+    for rid, *old in conn.execute(
+        "SELECT r.id, r.quote, r.description FROM cmap.relation r "
+        "JOIN cmap.chunk c ON c.id = r.chunk_id WHERE c.source_id = ANY(%s::uuid[])",
+        (source_ids,),
+    ).fetchall():
+        if clean(old) != old:
+            conn.execute(
+                "UPDATE cmap.relation SET quote = %s, description = %s WHERE id = %s",
+                (*clean(old), rid),
+            )
+    left: set[str] = set()
+    described: set[str] = set()  # an entry's description may repeat a quote
+    for mid, kind, name, entity, *old in conn.execute(
+        "SELECT m.id, m.entity_type, m.surface_name, m.entity_id::text, m.quote, m.description "
+        "FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "WHERE c.source_id = ANY(%s::uuid[])",
+        (source_ids,),
+    ).fetchall():
+        new = clean(old)
+        if new != old:
+            conn.execute(
+                "UPDATE cmap.mention SET quote = %s, description = %s WHERE id = %s", (*new, mid)
+            )
+            if entity:
+                described.add(entity)
+        # A plain word can be a password on one line and an ordinary name on another.
+        if clean(name) != name and name not in new[0]:
+            conn.execute(
+                "UPDATE cmap.mention SET surface_name = %s, normalized_name = %s, "
+                "entity_id = NULL WHERE id = %s",
+                (clean(name), normalize_name(clean(name), kind), mid),
+            )
+            if entity:
+                left.add(entity)
+    for eid, name, text, other in conn.execute(
+        "SELECT e.id, e.canonical_name, e.description, (SELECT m.surface_name "
+        "FROM cmap.mention m WHERE m.entity_id = e.id GROUP BY 1 "
+        "ORDER BY count(*) DESC, 1 LIMIT 1) FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
+        (sorted(left | described),),
+    ).fetchall():
+        shown = (other or clean(name)) if str(eid) in left and clean(name) != name else name
+        if (shown, clean(text)) != (name, text):
+            conn.execute(
+                "UPDATE cmap.entity SET canonical_name = %s, description = %s WHERE id = %s",
+                (shown, clean(text), eid),
+            )
+    drop_orphaned(conn, left)
 
 
 def _apply_stripped(
