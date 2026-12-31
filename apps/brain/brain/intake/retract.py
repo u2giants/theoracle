@@ -363,7 +363,11 @@ def retract_or_delete_source_data(
         )
     elif cut_by:
         hold(conn, cut_by)
-    drop_reports_for_sources(conn, [i for i in ids if i not in kept])
+    drop_reports_for_sources(
+        conn,
+        [i for i in ids if i not in kept],
+        reason="erased" if hard_delete else "withdrawn",
+    )
     # Keep only the remote cleanup receipt for an attachment being read.
     conn.execute(
         "UPDATE cmap.job SET payload = payload #- '{attachment_vision_batch,results}', "
