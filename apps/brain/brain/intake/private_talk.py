@@ -80,7 +80,7 @@ _PAPER_WORD = re.compile(
     r"401 ?\(?k|retirement|pension|resume\b|résumé|\bcv\b|candidate|applicant|hiring|\bhire|"
     r"offer letter|employment|onboarding|terminat|severance|visa\b|immigration|passport|"
     r"licen[sc]e number|\bssn\b|social security|lawsuit|attorney|lawyer|court|"
-    r"divorce|custody|settlement|client portal|secure (?:link|file|message|portal)|e-?sign|"
+    r"divorce|custody|settlement|client portal|secure (?:link|file|message|portal)|\be-?sign|"
     r"工资|薪|税|银行|简历|护照|身份证|签证|病",
     re.IGNORECASE,
 )
@@ -95,6 +95,8 @@ COPY_CHARS = 22  # shorter than this, a sentence such as "Thank you for your ema
 COPY_SHARE = 0.1  # a sentence marked in fewer of its places is business, marked by mistake
 _ALWAYS_COPIED = _PAPER_ITSELF - {"job"} | {"password"}  # however few are marked
 _CODE_OR_AMOUNT = re.compile(r"(?=(?:\D*\d){6})[^\w/]*\d[\d.,-]*")  # not a date with slashes
+# What a freelancer charges is mostly a small amount. Without a sign it could be a quantity.
+_PRICE = re.compile(r"(?:us|usd)?[$€£¥]\d[\d.,]*(?:usd)?|\d[\d,]*\.\d\d(?:usd)?|\d[\d.,]*usd")
 _SOCIAL_NUMBER = re.compile(
     r"(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
 )
@@ -399,12 +401,13 @@ def _says_something(key: str, text: str) -> bool:
     )
 
 
-def _copies(lines: list[tuple[int, int, str]], marks: Marks) -> set[int]:
-    """The other copies of marked lines, as a reply repeats what it answers.
+def _copies(lines: list[tuple[int, int, str]], marks: Marks) -> Marks:
+    """The other copies of marked lines and their kinds, as a reply repeats what it answers.
 
     A copy is the same sentence without quote signs and spaces. A short or general one,
     such as a name or "Thanks", goes only where it stands beside a copy that goes, as
-    it does beside the marked line. A login code or an amount in a private bill goes too.
+    it does beside the marked line. A login code or an amount in a private bill goes too,
+    and everything with a number in it that a freelancer charges (Q157).
     """
     keys = [
         "" if _FILE_NOTE.search(text) else _QUOTE_SIGNS.sub("", text).casefold()
@@ -415,12 +418,15 @@ def _copies(lines: list[tuple[int, int, str]], marks: Marks) -> set[int]:
     same: dict[str, list[int]] = {}
     for i in said:
         same.setdefault(keys[i], []).append(i)
-    found: set[int] = set()
+    found: Marks = {}
     for i, kind in marks.items():
         if i not in place:
             continue
-        if kind in _ALWAYS_COPIED:
-            known = _CODE_OR_AMOUNT.fullmatch(keys[i]) or _says_something(keys[i], lines[i][2])
+        price = kind == "freelance" and _PRICE.fullmatch(keys[i])
+        if kind in _ALWAYS_COPIED or (kind == "freelance" and re.search(r"\d", keys[i])):
+            known = bool(
+                price or _CODE_OR_AMOUNT.fullmatch(keys[i]) or _says_something(keys[i], lines[i][2])
+            )
         else:
             places = same[keys[i]]
             known = _says_something(keys[i], lines[i][2]) and (
@@ -431,14 +437,14 @@ def _copies(lines: list[tuple[int, int, str]], marks: Marks) -> set[int]:
         for copy in same[keys[i]]:
             if copy in marks:
                 continue
-            found.add(copy)
+            found[copy] = kind
             for step in (1, -1):
                 a, b = place[i] + step, place[copy] + step
                 while 0 <= min(a, b) and max(a, b) < len(said):
                     if said[a] not in marks or keys[said[a]] != keys[said[b]]:
                         break
                     if said[b] not in marks:
-                        found.add(said[b])
+                        found.setdefault(said[b], marks[said[a]])
                     a, b = a + step, b + step
     return found
 
@@ -460,9 +466,9 @@ def cut(
     marks = all_marks(lines, asked, answers)
     if not marks:
         return Cut(turns, 0)
-    gone = set(marks) | _links_to_papers(lines, marks)
     if copies:
-        gone |= _copies(lines, marks)
+        marks = marks | _copies(lines, marks)
+    gone = set(marks) | _links_to_papers(lines, marks)
     touched = {lines[i][0] for i in gone}
     left: dict[int, dict[int, list[str]]] = {t: {} for t in touched}
     for i, (t, n, text) in enumerate(lines):

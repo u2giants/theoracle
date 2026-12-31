@@ -208,6 +208,38 @@ def test_a_line_marked_once_among_many_copies_is_business() -> None:
     assert _marked(ask, f"PO 4471\n{ask}", marks={ask: "legal"}) == ["PO 4471"]
 
 
+def test_the_link_beside_a_repeated_private_line_goes_too() -> None:
+    private = "My own tax return shows a refund of $4,321.00 this year."
+    mail = f"{private}\nThe papers are here: {LINK}/papers"
+    reply = f"PO 4471 ships Friday.\n{mail}"
+    # The model marked the first message only. The artwork of another message stays.
+    art = f"The artwork is here: {LINK}/art"
+    assert _marked(mail, reply, art, marks={private: "tax"}) == ["PO 4471 ships Friday.", art]
+
+
+def test_what_a_freelancer_charges_goes_in_every_copy() -> None:
+    marks = {"$85.00": "freelance", "I charge": "freelance"}
+    # The sentence is marked once among many copies, and still goes.
+    said = "I charge 45 an hour for the drawings."
+    replies = [f"PO {n}\n{said}\n$85.00" for n in range(4471, 4483)]
+    assert _marked(f"{said}\n$85.00\nOk", *replies, marks=marks) == [
+        "Ok",
+        *[f"PO {n}" for n in range(4471, 4483)],
+    ]
+    # A bare number can be a quantity, and a sentence without a number states no price.
+    text = "85\nKim can draw the new box for us."
+    marks = {"85": "freelance", "Kim can": "freelance"}
+    assert _marked(text, *[text] * 12, marks=marks) == [text] * 12
+
+
+def test_the_word_design_is_no_signature() -> None:
+    address = "Send the samples to my flat, 5 Invented Street."
+    art = f"The design files are here {LINK}/art"
+    assert _marked(f"{address}\n{art}", marks={address: "legal"}) == [art]
+    sign = f"Please e-sign it here {LINK}/sign"
+    assert _marked(f"{address}\nOk\n{sign}", marks={address: "legal"}) == ["Ok"]
+
+
 def test_an_answer_is_kept_and_never_asked_twice(db: Any, asked: list[str]) -> None:
     turns = _turns(*[f"Line {n} about PO {uuid4()}" for n in range(50)], PRIVATE)
     first = drop_private(db, turns, "teams_chat")
