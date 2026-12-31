@@ -321,10 +321,11 @@ def retract_or_delete_source_data(
             "WHERE source_id = ANY(%(ids)s::uuid[])",
             p,
         )
+    withdrawn: list[Any] = []
     if hard_delete:
         # Keep the staging tombstones after the source and its links are gone.
         # Collectors will still accept new messages with different external IDs.
-        conn.execute(
+        withdrawn = conn.execute(
             "WITH threads AS ("
             "  SELECT origin, external_ref AS thread_key FROM cmap.source "
             "  WHERE id = ANY(%(ids)s::uuid[]) "
@@ -333,9 +334,10 @@ def retract_or_delete_source_data(
             ") UPDATE cmap.intake_item i "
             "SET retracted_at = COALESCE(i.retracted_at, now()), suppress_recollect = true, "
             "withdrawal_reason = COALESCE(i.withdrawal_reason, 'unknown_legacy') "
-            "FROM threads t WHERE i.origin = t.origin AND i.thread_key = t.thread_key",
+            "FROM threads t WHERE i.origin = t.origin AND i.thread_key = t.thread_key "
+            "RETURNING i.id::text",
             p,
-        )
+        ).fetchall()
     conn.execute(
         "UPDATE cmap.source SET retracted_at = COALESCE(retracted_at, now()) "
         "WHERE id = ANY(%(ids)s::uuid[])",
@@ -441,6 +443,10 @@ def retract_or_delete_source_data(
     if len(ids) == 1:
         payload["removed_source_id"] = ids[0]
     _queue_project(conn, payload)
+    if withdrawn:  # last: a running party sync may make this wait
+        from brain.resolve.parties import forget_samples  # noqa: PLC0415
+
+        forget_samples(conn, [r[0] for r in withdrawn])
     return paths
 
 
@@ -488,13 +494,13 @@ def retract_intake_item(
         "UPDATE cmap.intake_item SET retracted_at = now(), suppress_recollect = true, "
         "withdrawal_reason = COALESCE(withdrawal_reason, 'unknown_legacy') "
         "WHERE origin = %s AND external_id = %s AND retracted_at IS NULL "
-        "RETURNING thread_key, withdrawal_reason",
+        "RETURNING id::text, thread_key, withdrawal_reason",
         (origin, external_id),
     ).fetchone()
     if row is None:
         _forget_erased_answers(conn, origin, external_id)
         return False
-    thread_key, reason = row
+    item_id, thread_key, reason = row
     if origin in ("email", "teams_chat"):
         # B3: the message's files lose this parent; a file with none left goes too.
         from brain.intake.message_files import withdraw_message_files  # noqa: PLC0415
@@ -548,6 +554,9 @@ def retract_intake_item(
             queue_thread_reassembly(conn, origin, other)
     if live:
         queue_thread_reassembly(conn, origin, thread_key)
+    from brain.resolve.parties import forget_samples  # noqa: PLC0415
+
+    forget_samples(conn, [item_id])
     return True
 
 

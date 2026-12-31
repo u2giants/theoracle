@@ -334,7 +334,7 @@ def test_collect_combines_edits_resets_bots_and_tracks_legacy_totals():
     def collect():
         conn.reset_mock()
         conn.execute.return_value.fetchall.side_effect = [
-            [], [], old, [], [(a, "role", "Buyer"), (b, "organization", "Retail Co")],
+            [], [], [], old, [], [(a, "role", "Buyer"), (b, "organization", "Retail Co")],
         ]
         with patch.object(parties, "gather", return_value=facts):
             parties.collect_parties(conn)
@@ -379,3 +379,96 @@ def test_a_sender_not_synced_yet_keeps_their_name(db):
     )
     db.commit()
     assert parties.people_context(db, "teams_chat", "r1-new-thread") == "- Nora New — teams:r1-new-user"
+
+
+def _mail(db, ref, sender, to, text):
+    raw = {"from": _addr(sender, "S"), "toRecipients": [_addr(to, "R")]}
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, external_id, thread_key, sent_at, body_text, raw) "
+        "VALUES ('email', %s, %s, now(), %s, %s::jsonb)",
+        (ref, ref, text, json.dumps(raw)),
+    )
+    db.commit()
+
+
+def _samples(db, key):
+    return db.execute(
+        "SELECT profile->'sent_samples', profile->'received_samples' FROM cmap.party "
+        "WHERE identity_key = %s", (key,),
+    ).fetchone()
+
+
+def _sync(db):
+    stats = parties.collect_parties(db)
+    db.commit()
+    return stats
+
+
+A, B, C = "email:r1w-a@retail.example", "email:r1w-b@retail.example", "email:r1w-c@retail.example"
+
+
+def _three_mails(db):
+    db.execute("DELETE FROM cmap.intake_item")
+    db.execute("DELETE FROM cmap.party WHERE identity_key LIKE 'email:r1w-%'")
+    db.commit()
+    parties._SCANNED.clear()
+    _mail(db, "r1w-open", A[6:], B[6:], "open words")
+    _mail(db, "r1w-gone", A[6:], B[6:], "withdrawn words")
+    _mail(db, "r1w-alone", C[6:], B[6:], "other withdrawn words")
+
+
+def test_a_withdrawn_message_leaves_every_profile_at_once(db):
+    from brain.intake.retract import retract_intake_item
+
+    _three_mails(db)
+    _sync(db)
+    assert "withdrawn words" in json.dumps(_samples(db, A))
+    assert retract_intake_item(db, "email", "r1w-gone")
+    assert retract_intake_item(db, "email", "r1w-alone")
+    db.commit()
+    # Before any sync: nothing of them is left, in the sender's or the recipient's.
+    assert _samples(db, A)[0] == [] and _samples(db, B)[1] == [] and _samples(db, C)[0] == []
+    # The next run fills the samples again from what is open.
+    _sync(db)
+    kept = json.dumps([_samples(db, A), _samples(db, B), _samples(db, C)])
+    assert "open words" in kept and "withdrawn words" not in kept
+
+
+def test_a_message_withdrawn_while_a_sync_reads_does_not_come_back(db, monkeypatch):
+    _three_mails(db)
+    real = parties.gather
+
+    def gather_then_withdraw(conn):
+        facts = real(conn)
+        conn.execute("UPDATE cmap.intake_item SET retracted_at = now() WHERE external_id = 'r1w-gone'")
+        return facts
+
+    monkeypatch.setattr(parties, "gather", gather_then_withdraw)
+    _sync(db)
+    assert "withdrawn words" not in json.dumps([_samples(db, A), _samples(db, B)])
+
+
+def test_someone_with_no_open_message_keeps_no_sample(db):
+    _three_mails(db)
+    _sync(db)
+    # Withdrawn before profiles were cleared at once: nothing emptied C then.
+    db.execute("UPDATE cmap.intake_item SET retracted_at = now() WHERE external_id = 'r1w-alone'")
+    db.commit()
+    assert "other withdrawn words" in json.dumps(_samples(db, C))
+    _sync(db)
+    assert _samples(db, C) == ([], [])
+
+
+def test_a_secret_found_later_leaves_every_profile(db):
+    from brain.intake.ingest import screen_legacy_rows
+
+    _three_mails(db)
+    db.execute(
+        "UPDATE cmap.intake_item SET body_text = 'the password: hunter22pass' "
+        "WHERE external_id = 'r1w-gone'"
+    )
+    db.commit()
+    _sync(db)
+    assert "hunter22pass" in json.dumps(_samples(db, A))
+    assert screen_legacy_rows(db, storage=object()) == 1
+    assert "hunter22pass" not in json.dumps([_samples(db, A), _samples(db, B)])

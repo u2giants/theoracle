@@ -329,6 +329,9 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
         )
     ids = [r[0] for r in hits]
     if ids:
+        from brain.resolve.parties import forget_samples  # noqa: PLC0415
+
+        forget_samples(conn, ids)  # before raw is blanked
         conn.execute(
             "UPDATE cmap.intake_item SET drop_reason = 'secret', body_text = '', "
             "raw = '{}'::jsonb, content_hash = encode(sha256(''::bytea), 'hex') "
