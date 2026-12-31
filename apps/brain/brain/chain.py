@@ -259,7 +259,12 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
 
 
 def _overdue(conn: Any, kind: str, before: str) -> bool:
-    """True when finished work of ``before`` has waited a day for ``kind``."""
+    """True when finished work of ``before`` has waited a day for ``kind``.
+
+    The contradictions scan waits ``SCAN_EVERY_HOURS``: linking was busy at every
+    hourly check of a day, so only this rule starts a scan (#3207).
+    """
+    hours = SCAN_EVERY_HOURS if kind == "contradictions" else OVERDUE_HOURS
     return bool(
         conn.execute(
             "SELECT min(b.finished_at) < now() - make_interval(hours => %s) FROM cmap.job b "
@@ -267,7 +272,7 @@ def _overdue(conn: Any, kind: str, before: str) -> bool:
             "AND b.finished_at > COALESCE(("
             "  SELECT max(started_at) FROM cmap.job "
             f"  WHERE kind = %s AND state = 'done' AND {_WHOLE}), '-infinity'::timestamptz)",
-            (OVERDUE_HOURS, before, kind),
+            (hours, before, kind),
         ).fetchone()[0]
     )
 
@@ -376,8 +381,8 @@ def steps_without_success(conn: Any) -> list[dict[str, Any]]:
 
 def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
     # A step normally waits until the one before it is idle. Linking hardly ever
-    # is, so no process pass started for three days (#520): after a day a step
-    # goes ahead with what is there.
+    # is, so no process pass started for three days (#520): after a day (a scan:
+    # ``SCAN_EVERY_HOURS``) a step goes ahead with what is there.
     steps = [step for step in GRAPH_STEPS if step[0] != "communities"]
     for kind, before in steps:
         if (
