@@ -1,5 +1,5 @@
 ---
-summary: "Late samples are proven live and #2197 is closed; plainer wording is proposed. #768: the new decision instruction waits for a small paid test, then a pilot; the regrade waits for #1920 and #1921."
+summary: "Late samples are done. #768 Phase 4: the name check and standing rules are merged and wait for a release, the 6 rules, the clean-up and a new blind grade; Phase 5 waits for #1920 and #1921."
 kind: handoff
 status: OPEN
 read-when: "Working on late samples (#2197) or the unfinished live proofs of phases 4 and 5 of #768."
@@ -9,13 +9,9 @@ owner: claude/fervent-rhodes-05b0ba
 
 # Late samples (#2197) and the last proofs of #768
 
-Written December 30, 2026, 11:42 AM EST, on `edge-dev4`, by the Claude chat for Task 10 of the Oracle coordinator. It replaces the handoff of December 26, 7:29 PM EST, on the same work; everything still open there is carried here. This chat holds no shared-db claim (its one shared-db change was a document). [#2197](https://github.com/u2giants/theoracle/issues/2197) is closed with its proof. This file is finished when phases 4 and 5 of [#768](https://github.com/u2giants/theoracle/issues/768) are proven or live in another open handoff.
+Updated December 31, 2026, 3:00 AM EST (first written December 30, 11:42 AM EST), on `edge-dev4`, by the Claude chat for Task 10 of the Oracle coordinator. It replaces the handoff of December 26, 7:29 PM EST, on the same work; everything still open there is carried here. This chat holds no shared-db claim (its one shared-db change was a document). [#2197](https://github.com/u2giants/theoracle/issues/2197) is closed with its proof. This file is finished when phases 4 and 5 of [#768](https://github.com/u2giants/theoracle/issues/768) are proven or live in another open handoff.
 
 ## 0. ⚠️ BUSINESS DECISIONS ONLY THE OWNER CAN MAKE
-
-**Asked already, waiting for an answer (never ask again; read the answer on his questions page):**
-
-- **Q169: who may see the late-sample counts in chat?** A: every employee. B: totals for everyone, factory and Licensor names for admins. C: admins only. It stays at C until he answers. Blocks step 5 only.
 
 **Not settled, a wrong guess is recoverable. Check the questions page before asking:**
 
@@ -24,6 +20,7 @@ Written December 30, 2026, 11:42 AM EST, on `edge-dev4`, by the Claude chat for 
 
 **Already settled, do NOT ask again:**
 
+- Q169 (December 30): every employee who can use Oracle may see the late-sample figures. Live and proven ([proof](https://github.com/u2giants/theoracle/issues/768#issuecomment-8236679769)).
 - **How long design files take (staff answer, recorded December 30):** normally up to two working days after the Licensor's concept approval, under two conditions. The rule, its conditions and its limits: [shared business rules](https://github.com/popcre/shared-db/blob/main/docs/business-rules/product-development-workflow.md), section "Time to send the design files to the factory". Where a condition is not met or not known, do not count the case as late on this rule.
 - Q79 (December 24): a late sample is a process failure; name the step that failed. See [owner rulings](https://github.com/u2giants/theoracle/blob/main/docs/owner-rulings.md).
 - Q144 (December 25): what counts as the delivery date for each sales order term.
@@ -53,14 +50,14 @@ Close what the December 26 handoff left: record the staff answer about design fi
 - Nightly sheet copy: both sheets applied on all four nights of December 27 to 30, between 2:44 and 3:49 AM EST. [popdam3 #2497](https://github.com/u2giants/popdam3/issues/2497) is closed.
 - #768 Phase 6: 170 of 170 live answers since December 26, 7:06 PM EST record constitution version 1. Box ticked.
 
-- Live chat proof: asked as an admin on December 30, 11:51 AM EST, on version `3968e62d`. The answer gave 254 late of 386 judged and the same causes as the day's count. It was 13 sentences that all begin "Number of sample batches", so a plainer wording was proposed to the release owner (step 2).
+- Late-sample answers read as plain sentences, state staff's rule and its conditions ([#3001](https://github.com/u2giants/theoracle/pull/3001), [#3014](https://github.com/u2giants/theoracle/pull/3014), [#3080](https://github.com/u2giants/theoracle/pull/3080)), and are open to every employee (Q169). Decision names on screen say they are Oracle's reading, not confirmed ([#3033](https://github.com/u2giants/theoracle/pull/3033)).
 
-**Written, not live**
+**Merged on December 31, not live yet** (they ship with the first release after `0e6d64d7`)
 
-- [#3001](https://github.com/u2giants/theoracle/pull/3001) is **merged** ([`0d79e902`](https://github.com/u2giants/theoracle/commit/0d79e902504ea0d23f70027a4bb90b30c39bab57)), not live yet: the late-samples answer states staff's rule and its conditions, and says that no batch is called late on it. No count changes.
-- [#3003](https://github.com/u2giants/theoracle/pull/3003): a tighter instruction for the decision extractor. It also stops the heal step from sending the last 7 days' passages (about 65,000, $15 to $58) back to the model when the instruction changes. **Do not merge before the frozen test below is recorded there**; the release owner asked for it. The test is prepared and not run: 99 passages, 19 of them holding a record that the December 24 grade approved, old and new instruction, two runs each. It is a paid test (about 400 calls, estimated under $0.50) and waits for the release owner's word, because Muse stood at $18.82 on December 30.
+- [#3045](https://github.com/u2giants/theoracle/pull/3045) (`96fcad5f`): a decision keeps a decider or subject only when the passage bears it out. Else the name is emptied and the decision stays.
+- [#3178](https://github.com/u2giants/theoracle/pull/3178) (`8fcce807`): a repeated notice is one standing rule, not a decision a copy. How it works, who decides, and how to remove a private wording: [quirks, "Standing rules"](https://github.com/u2giants/theoracle/blob/main/docs/agents/11-intentional-quirks.md).
 
-**Agreed with the release owner on December 30:** the Reports chat splits the function in `answer.py` that makes the advisory check "brain code quality" fail on every brain pull request since #2988; they queue the nine ClickUp files, and place the pilot after recount-4, ClickUp and older mail.
+**Not started:** the 6 rules are not approved yet, and the old copies stand unchanged. About 9,900 decision jobs and the Licensing pilot stay closed until a blind test on unused passages is 90% right.
 
 **Counts on December 30:** 386 batches judged, **254 late**: factory 131, design files 43, cause not known 32, Licensor approval 30, our own changes 18. On time 126, waiting for an order 6. A batch is the samples of one Licensor approved and photographed on the same days. The daily job runs at about 9:12 AM EST and writes one row per sample to `cmap.sample_delay`.
 
@@ -75,6 +72,9 @@ Close what the December 26 handoff left: record the staff answer about design fi
 - **Proving the two conditions of staff's rule from the records.** Samples link to no RFQ line, and Sample Vendor is almost always empty. Staff's rule therefore stays out of the measure.
 - **Taking the first batch of an email thread as the files date.** An item added to the thread later gets a date that is too early (3 of 10 in the December 30 check). See #3002.
 - **Retrying every ClickUp file that failed.** Most cannot be read: archives over 100 files, files that cannot be opened as PDF, artwork files. Only the nine stopped by the rate limit are worth it.
+- **A tighter instruction for the extractor.** Paid blind test of December 31, 120 unused passages: old instruction 67% fully right, old plus the name check 77%, new instruction 66% (60% with the check). [#3003](https://github.com/u2giants/theoracle/pull/3003) is closed with the table.
+- **An extra rule that a decision must state something.** It dropped nothing false and would have lost short real approvals, so it was taken out of #3045.
+- **Calling a text a notice after 6 names.** Replaced by approved wordings: 20 conversations and 12 speakers only propose one. A customs notice first counted as the seventh rule stands in only 4 conversations.
 - **Expecting the lost-name repair to fix decision records.** A free, unblinded look at 25 random newer Licensing records found about 16 right; 19 of 50 were right before, and 45 of 50 are needed. The instruction itself had never been tightened.
 
 ## 5. Root causes and key findings
@@ -84,15 +84,16 @@ Close what the December 26 handoff left: record the staff answer about design fi
 - The OrderList refresh also changes production PO dates that Oracle copies into its order records ([`order_history.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/extract/order_history.py)). That makes new versions of those records, which is normal and harmless.
 - ColdLion holds the customer's cancel date (16 of 18 checked orders matched). No Oracle code calls an order late or on time.
 - Both Google sheets can be opened by anyone who has the link. The refresh depends on that; closing the link breaks it.
-- The decision extractor's cache key is the hash of its instruction. Until #3003 is live, any wording change starts paid reading of the last 7 days' passages by itself.
+- Half of the 45,582 stored decisions are copies of one sample notice. The 6 rules (14 wordings) hold 22,442 records in 1,843 conversations; 5 near variants hold 18 records.
+- Reading a passage again deletes its records, so a rule has its own id and is quoted again from another open message.
 
 ## 6. Exact next steps
 
-1. **#3001 is merged.** *You'll know it is done when* its commit is in the running version after the next release.
-2. **Plainer wording, if the release owner agrees.** Let a `Calculation` in [`calc.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/answer/calc.py) carry its own full sentence, accept only that exact sentence, and still read the store again. Then in [`numbers.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/answer/numbers.py) state "254 of 386 sample batches judged in the past year were late", all causes in one sentence, and at most four patterns. *You'll know it worked when* a changed number or word is refused in the tests, and a live answer reads that way.
-3. **#768 Phase 4.** (a) With the release owner's word, run `frozen_test.py` (private folder, section 8; it sends nothing unless `GO=1`, and takes the Meta key by 1Password reference). Have a reader who does not know which instruction gave which record mark right, wrong and missed. Report also how many of the 19 approved records are lost, and decisions whose only words are "yes, go ahead". Post counts only on #3003, then hand it over for a release. (b) Before the pilot, save the decision records and stored replies of the 200 Licensing sources to the private folder: a new reading replaces them, and putting those rows back is the only undo. (c) The release owner queues one `decisions` job for Licensing with limit 200 (about 2,830 passages, $0.70 to $2.60) on a day that starts under $12. (d) An independent reader grades 50 random new records blind. *You'll know it worked when* 45 of 50 are correct. Record it in [the precision record](https://github.com/u2giants/theoracle/blob/main/docs/verification/context-layer-decisions-precision.md) and tick the box. Until then decisions stay out of answers.
+1. **The release owner releases #3045 and #3178,** then queues the 6 saved payloads, one `decisions` job per rule. This comes before any held decision job, because until then no text counts as a notice. *You'll know it worked when* `cmap.decision_record` holds 6 rows of kind `rule`, `cmap.decision_repeat` about 22,440 rows, and `/decisions?kind=rule` shows counts. Use small indexed reads.
+2. **Clean-up of the old copies, only on the release owner's go.** Not built. Mark copies `superseded` with their `standing_rule_id`. First write the undo list to the private folder, then do 100 copies. Before the rest: 20 questions about decisions asked before and after with no real answer lost, and a check whether superseded records push real hits out of the search. *You'll know it worked when* both checks pass and the undo was tried on the 100.
+3. **#768 Phase 4.** Draw about 200 unused records and grade them blind; ask the release owner with the amount first. *You'll know it worked when* 90% are fully right. Then save the decision records of the 200 Licensing sources to the private folder, let the release owner queue the Licensing pilot (limit 200, on a day under $12), record the grade in [the precision record](https://github.com/u2giants/theoracle/blob/main/docs/verification/context-layer-decisions-precision.md) and tick the box. Until then decisions stay out of answers.
 4. **#768 Phase 5.** When [#1920](https://github.com/u2giants/theoracle/issues/1920) and [#1921](https://github.com/u2giants/theoracle/issues/1921) are both closed, grade live answers again. *You'll know it worked when* an independent grade passes the gate named in #768.
-5. **When Q169 is answered:** set `CHAT_AUDIENCE` in [`late_samples.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/brain/late_samples.py) to `everyone` (A), `totals` (B) or `admins` (C), change the assertion in [`test_late_samples.py`](https://github.com/u2giants/theoracle/blob/main/apps/brain/tests/test_late_samples.py), and record the ruling in [owner rulings](https://github.com/u2giants/theoracle/blob/main/docs/owner-rulings.md). For C only record it. *You'll know it worked when* the tests for all three levels pass and the setting is in the running version.
+5. **Look at a decision with an unconfirmed name on the live page** (#3033), optional. *You'll know it worked when* it says the name is Oracle's reading.
 6. **Nine ClickUp files** that hit the provider's rate limit: the release owner holds the list. *You'll know it worked when* each is read or has a recorded reason. The other 53 failures need no retry; what is known of them is in the December 30 comment on #768.
 7. **#3002** (the files date of an item added later to an email thread) is a separate fix. *You'll know it worked when* its own done-when is met.
 8. **Not started, not asked for yet:** carrying the owner's RFQ factory choice to the sample (Q145), and measuring orders against the cancel date (Q133, Q144). Do not build these without a request.
@@ -116,9 +117,9 @@ Close what the December 26 handoff left: record the staff answer about design fi
 - GitHub: the `gh` command, signed in as `u2giants`. Sign every post.
 - Oracle's own database: the Supabase connector named `supabase-oracle`; small, indexed reads only.
 - Shared company database, read only: user `ai_readonly_reader`. Its password is in the 1Password vault `vibe_coding`; use it only by reference, never print it.
-- **Private notes** are in the owner's Dropbox, folder `ai/oracle-late-samples-20261226`: the first 20 hand-checked cases and the 10 of December 30, the milestone annex for Q133, `decision_sample.json` and `decision_grade_b.json` (the failed grade), `freeze.py`, `frozen_test.py` and the frozen passages, and `recount.py`, which counts late samples again without writing or using a model. They hold names, so never copy them to GitHub.
+- **Private notes** are in the owner's Dropbox, folder `ai/oracle-late-samples-20261226`. Of December 31: `quotes_pull_20261231.json` (all active decisions), `rule_count.py` (what the rules catch), `rule_payloads.py` (the 6 payloads), `fresh_test.py`, `grade_instructions.md` and the blind sheets. Older: the first 20 hand-checked cases and the 10 of December 30, the milestone annex for Q133, `decision_sample.json` and `decision_grade_b.json` (the failed grade), `freeze.py`, `frozen_test.py` and the frozen passages, and `recount.py`, which counts late samples again without writing or using a model. They hold names, so never copy them to GitHub.
 - The copies of both sheets from before the first refresh are in Dropbox, `ai/google-sheet-copies-before-first-refresh-20261225.jsonl.gz`.
-- Database tests need Postgres and run in the pull request's checks. The others run locally with `pytest --noconftest tests/test_late_samples.py`.
+- Database tests run in the pull request's checks, or on this computer against a throwaway Postgres 16 with pgvector inside Ubuntu (WSL): start one on a free port and set `DATABASE_URL` and `PGTZ=UTC`. Tests that need the graph store run only in the checks. Port 55432 belongs to another chat.
 
 ## 9. Open questions and risks
 
