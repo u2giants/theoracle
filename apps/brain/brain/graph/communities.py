@@ -80,14 +80,22 @@ from brain.graph.project import (
     _load_entities,
     bulk_read,
 )
-from brain.intake import report_check
+from brain.intake import private_papers, private_talk, report_check
 from brain.lang import detect_language, looks_english
 from brain.llm import kinds_waiting_for_money
 from brain.mail_privacy import withheld_ids
-from brain.own_words import SourceTexts, Texts, folded, reword
+from brain.own_words import (
+    CHECK_PROMPT_PATH,
+    REWORD_PROMPT_PATH,
+    SourceTexts,
+    Texts,
+    folded,
+    reword,
+)
 from brain.questions import pause_job_thread
 from brain.resolve.index import get_entity_vector_cache
 from brain.resolve.resolve import FrontierCapReached, _Frontier
+from brain.seats import stage_model
 from brain.translate import ensure_english_question, upsert_translation
 from brain.visibility import shown_descriptions
 
@@ -596,7 +604,8 @@ def _boundary_edges(
     out: list[dict[str, Any]] = []
     if edges_by_entity is not None:
         seen_ids: set[int] = set()
-        for member_id in member_ids:
+        # In a fixed order, so equal ranks cut the same relations every build.
+        for member_id in sorted(member_ids):
             for edge in edges_by_entity.get(member_id, ()):
                 eid_obj = id(edge)
                 if eid_obj in seen_ids:
@@ -1608,7 +1617,7 @@ def _context_l0_lines(
     if edges_by_entity is not None:
         seen_edge_ids: set[int] = set()
         scoped = []
-        for member_id in member_ids:
+        for member_id in sorted(member_ids):
             for edge in edges_by_entity.get(member_id, ()):
                 eid_obj = id(edge)
                 if (
@@ -1910,6 +1919,77 @@ def _context_reports(
             )
         )
     return _fit(lines, frontier)
+
+
+# Raise it when stored reports must be written again though their input is the
+# same: a changed check or rewording rule that is not in the files below.
+REPORT_RULES = 1
+_RULE_PROMPTS = (
+    REPORT_PROMPT_PATH,
+    SUMMARISE_PROMPT_PATH,
+    KNOWLEDGE_PROMPT_PATH,
+    REWORD_PROMPT_PATH,
+    CHECK_PROMPT_PATH,
+    private_talk.PROMPT_PATH,
+    private_talk.WHOLE_PROMPT_PATH,
+)
+_SCORE = re.compile(r"(?<= weight=)(\S+) score=\S+")
+
+
+def _rules_key(settings: Settings) -> str:
+    """Fingerprint of the instructions, models and check rules behind a topic report."""
+    seats = ("reports", "flat", private_talk.SEAT)  # writes, rewords, checks
+    parts = [
+        str(REPORT_RULES),
+        private_papers.VERSION,
+        SCOPE_L0,
+        *(str(stage_model(settings, seat)) for seat in seats),
+        *(path.read_text(encoding="utf-8") for path in _RULE_PROMPTS),
+    ]
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
+def _input_key(lines: Sequence[str], rules: str) -> str:
+    """Fingerprint of all that decides one topic report (#3254): ``rules``, then
+    the lines shown to the writer, in any order.
+
+    A relation's score is left out: it falls a little every day with the age of
+    its sources and states nothing.
+    """
+    context = "\n".join(sorted(_SCORE.sub(r"\1", line) for line in lines))
+    shown = f"{pop_wording(context)}\0{context}"
+    return f"{rules}:{hashlib.sha256(shown.encode('utf-8')).hexdigest()}"
+
+
+def _keep_unchanged(
+    conn: psycopg.Connection, cluster: Mapping[str, Any], graph_version: int
+) -> dict[str, Any] | None:
+    """Keep a topic's stored text when its writer would read the same (#3254).
+
+    The caller holds the topic's sources. None, and nothing written, when the
+    row is blank, held, incomplete, waits to be rewritten, or has other names:
+    its questions are found by its title and its exact names.
+    """
+    row = conn.execute(
+        "UPDATE cmap.community c SET graph_version = %s, content_hash = %s, "
+        "source_ids = %s::uuid[], read_record = %s::jsonb "
+        "WHERE c.id = %s::uuid AND c.input_key = %s AND c.entity_ids = %s::uuid[] "
+        "AND c.report_md IS NOT NULL AND c.title IS NOT NULL "
+        "AND c.content_hash IS NOT NULL AND NOT c.incomplete "
+        "AND c.rewrite_sources IS NULL AND NOT EXISTS "
+        "(SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id) "
+        f"RETURNING {_ROW_COLUMNS}",
+        (
+            graph_version,
+            cluster["content_hash"],
+            cluster["source_ids"],
+            json.dumps(cluster["read_record"]),
+            cluster["row_id"],
+            cluster["input_key"],
+            cluster["member_ids"],
+        ),
+    ).fetchone()
+    return None if row is None else _parse_row(row)
 
 
 def _ask_report(
@@ -2229,6 +2309,7 @@ def _store(
     waiting: Iterable[str] = (),
     cleared: Iterable[str] = (),
     read_record: Mapping[str, Any] | None = None,
+    input_key: str | None = None,
 ) -> tuple[str, int]:
     """Write one report, updating its stable row in place when there is one.
 
@@ -2270,9 +2351,9 @@ def _store(
     row = conn.execute(
         "INSERT INTO cmap.community (id, level, parent_id, title, report_md, "
         "findings, entity_ids, graph_version, content_hash, incomplete, function_id, "
-        "source_ids, rewrite_sources, cleared_ids, read_record) "
+        "source_ids, rewrite_sources, cleared_ids, read_record, input_key) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid[], %s::uuid[], "
-        "%s::uuid[], %s::jsonb) "
+        "%s::uuid[], %s::jsonb, %s) "
         "ON CONFLICT (id) DO UPDATE SET parent_id = EXCLUDED.parent_id, "
         "title = EXCLUDED.title, report_md = EXCLUDED.report_md, "
         "findings = EXCLUDED.findings, entity_ids = EXCLUDED.entity_ids, "
@@ -2280,7 +2361,8 @@ def _store(
         "content_hash = EXCLUDED.content_hash, incomplete = EXCLUDED.incomplete, "
         "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids, "
         "rewrite_sources = EXCLUDED.rewrite_sources, "
-        "cleared_ids = EXCLUDED.cleared_ids, read_record = EXCLUDED.read_record "
+        "cleared_ids = EXCLUDED.cleared_ids, read_record = EXCLUDED.read_record, "
+        "input_key = EXCLUDED.input_key "
         "RETURNING id",
         (
             community_id,
@@ -2298,6 +2380,7 @@ def _store(
             waiting or None,
             sorted(set(cleared).intersection(stored_sources)) or None,
             None if read_record is None else json.dumps(read_record),
+            input_key,
         ),
     ).fetchone()
     community_id = str(row[0])
@@ -3032,7 +3115,7 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     died.
     """
     rows = conn.execute(
-        f"SELECT {_ROW_COLUMNS}, function_id::text, read_record "
+        f"SELECT {_ROW_COLUMNS}, function_id::text, read_record, input_key "
         "FROM cmap.community WHERE level = 0"
     ).fetchall()
     out = []
@@ -3040,6 +3123,7 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
         parsed = _parse_row(row)
         parsed["function_id"] = str(row[10]) if row[10] is not None else None
         parsed["read_record"] = row[11]
+        parsed["input_key"] = row[12]
         out.append(parsed)
     return out
 
@@ -3307,7 +3391,7 @@ def _compose_report(
         "ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, "
         "report_md = EXCLUDED.report_md, findings = EXCLUDED.findings, "
         "entity_ids = EXCLUDED.entity_ids, graph_version = EXCLUDED.graph_version, "
-        "content_hash = NULL, incomplete = true, "
+        "content_hash = NULL, input_key = NULL, incomplete = true, "
         "function_id = EXCLUDED.function_id, source_ids = EXCLUDED.source_ids, "
         "rewrite_sources = EXCLUDED.rewrite_sources",
         (
@@ -3678,11 +3762,13 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
     cfg = settings if settings is not None else get_settings()
     frontier = _Frontier(cfg, "reports")
     reserve = _top_level_reserve(frontier.calls_left())
+    rules_key = _rules_key(cfg)
     stats: dict[str, Any] = {
         "communities_l0": 0,
         "communities_l1": 0,
         "reports": 0,
         "reports_reused": 0,
+        "reports_same_input": 0,
         "reports_failed": 0,
         "findings_dropped": 0,
         "texts_checked": 0,
@@ -3958,6 +4044,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     and not previous["incomplete"]
                     and bool(previous["title"])
                     and previous["content_hash"] == cluster["content_hash"]
+                    # Changed instructions or checks: every topic is asked again.
+                    and (previous["input_key"] or "").startswith(rules_key)
                 )
                 if repair:
                     # A repair writes no stored text again. A topic it reads
@@ -4144,6 +4232,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             if not report_check.can_ask():
                 _wait_for_check(stats)
             chunk = ask_items[start : start + size]
+            step = len(chunk)
             chunk_eids = sorted(
                 {eid for cluster in chunk for eid in cluster["member_ids"]}
             )
@@ -4220,6 +4309,45 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             ]
             for cluster, read in zip(chunk, read_by_kind, strict=True):
                 cluster["read_record"] = _read_record(cluster, current, read)
+            asking: list[tuple[dict[str, Any], list[str]]] = []
+            for cluster, lines in zip(chunk, raw_lines_list, strict=True):
+                cluster["input_key"] = _input_key(lines, rules_key)
+                earlier = cluster["previous"]
+                if (
+                    not repair
+                    and earlier is not None
+                    # As above: never carry text on without all its sources.
+                    and earlier["input_key"] == cluster["input_key"]
+                    and earlier["source_ids"] is not None
+                    and earlier["source_ids"].issubset(cluster["source_ids"])
+                    and not cluster["waiting"]
+                    and awaiting.isdisjoint(cluster["member_ids"])
+                ):
+                    # Withdrawn or locked: a new text could not be stored either.
+                    if not hold_inputs(cluster["source_ids"], row_id=cluster["row_id"]):
+                        continue
+                    same = _keep_unchanged(conn, cluster, graph_version)
+                    if same is not None and commit_report(
+                        cluster["source_ids"], row_id=cluster["row_id"]
+                    ):
+                        cluster["summary"] = _summary_of(same)
+                        cluster["kept"] = True
+                        kept_sets.add(frozenset(cluster["member_ids"]))
+                        for key in (
+                            "l0_completed",
+                            "reports",
+                            "reports_reused",
+                            "reports_same_input",
+                        ):
+                            stats[key] += 1
+                        continue
+                asking.append((cluster, lines))
+            conn.commit()  # let go of sources held for a topic that did change
+            chunk = [cluster for cluster, _lines in asking]
+            raw_lines_list = [lines for _cluster, lines in asking]
+            if not chunk:
+                start += step
+                continue
             fit_results: list[tuple[str, bool]] = [("", False)] * len(chunk)
             if len(chunk) == 1:
                 fit_results[0] = _fit(raw_lines_list[0], frontier)
@@ -4328,6 +4456,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     source_ids=cluster["source_ids"],
                     waiting=cluster["waiting"],
                     read_record=cluster["read_record"],
+                    input_key=cluster["input_key"],
                 )
                 cluster["source_ids"] = sorted(
                     set(cluster["source_ids"])
@@ -4358,7 +4487,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cluster["summary"] = _summary_of(report)
                 cluster["kept"] = True
                 stats["reports"] += 1
-            start += len(chunk)
+            start += step
             logger.info(
                 "communities l0 progress: %d/%d",
                 start,
