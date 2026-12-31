@@ -57,6 +57,8 @@ class FakeClassifier:
         del settings
         self.prompts.append(str(messages[-1]["content"]))
         payload = {"classification": self.classification, "summary": self.summary}
+        if "LOOP CHECK" in self.prompts[-1]:
+            payload = {"real": True, "reason": "the orders exclude each other"}
         return {
             "choices": [{"message": {"content": json.dumps(payload)}}],
             "usage": {"total_tokens": 10},
@@ -364,7 +366,7 @@ def test_interview_answer_contradicting_doc_creates_gap(
 def test_precedes_cycle_flagged(
     db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A PRECEDES cycle among current relations is flagged without a model call."""
+    """A PRECEDES cycle among current relations is flagged once its sentences are read."""
     step_a = _seed_entity(db, "Draft package", "Step")
     step_b = _seed_entity(db, "Send to licensor", "Step")
     step_c = _seed_entity(db, "Record approval", "Step")
@@ -402,7 +404,9 @@ def test_precedes_cycle_flagged(
     fake = FakeClassifier("true contradiction")
     monkeypatch.setattr(cx, "_post_chat", fake)
     stats = cx.run_contradictions()
-    assert fake.prompts == []
+    assert len(fake.prompts) == 1
+    for quote in ("Draft first.", "Send before recording.", "Recording comes before"):
+        assert quote in fake.prompts[0]
     assert stats["cycles"] == 1 and stats["gaps"] == 1
     rows = _contradictions(db)
     assert rows[0][:2] == ("precedes_cycle", "open")
@@ -1662,6 +1666,49 @@ def test_one_sentence_read_both_ways_asks_nobody(
     _seed_relation(db, other, c, a, "four", "Ship, then sign off.", rel_type="PRECEDES")
     stats = cx.run_contradictions()
     assert (stats["cycles"], stats["misread_cycles"], stats["gaps"]) == (1, 1, 1)
+
+
+def test_a_loop_is_stored_as_the_model_read_it(
+    db: Any, frontier_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A "no" is kept and never asked again; no usable answer stores nothing (#2857)."""
+    source = _seed_source(db, "Mail", "2026-03-01")
+    for n in range(3):
+        a, b = _seed_entity(db, f"One {n}", "Step"), _seed_entity(db, f"Two {n}", "Step")
+        _seed_relation(db, source, a, b, "x", f"{n}: one, then two.", rel_type="PRECEDES")
+        _seed_relation(db, source, b, a, "y", f"{n}: two, then one.", rel_type="PRECEDES")
+    answers: list[Any] = []
+    asked: list[str] = []
+
+    def chat(messages: list[dict[str, Any]], settings: Any) -> dict[str, Any]:
+        asked.append(messages[-1]["content"])
+        return {"choices": [{"message": {"content": json.dumps(answers.pop(0))}}]}
+
+    monkeypatch.setattr(cx, "_post_chat", chat)
+
+    def scan(*replies: Any) -> tuple[int, ...]:
+        answers[:] = replies
+        stats = cx.run_contradictions()
+        assert not answers
+        return tuple(
+            stats[k] for k in ("cycles", "loops_read_as_none", "loops_unread", "gaps")
+        )
+
+    no = {"real": False, "reason": "two different acts"}
+    yes = {"real": True, "reason": "opposite orders"}
+    assert scan({"real": "maybe"}, {"real": True}, ["no"]) == (0, 0, 3, 0)
+    assert _contradictions(db) == [] and _gap_rows(db) == []
+    monkeypatch.setattr(cx, "MAX_MODEL_LOOPS_PER_RUN", 2)
+    assert scan(no, yes) == (1, 1, 1, 1)
+    assert scan(no) == (0, 1, 0, 0)
+    assert scan() == (0, 0, 0, 0)
+    assert len(asked) == 6
+    assert sorted(row[1] for row in _contradictions(db)) == ["explained", "explained", "open"]
+    assert len(_gap_rows(db)) == 1
+    assert db.execute(
+        "SELECT count(*) FROM cmap.contradiction WHERE resolution = %s",
+        (cx.READ_AS_NO_LOOP + "two different acts",),
+    ).fetchone() == (2,)
 
 
 def test_a_changed_rule_reaches_the_stored_loops(

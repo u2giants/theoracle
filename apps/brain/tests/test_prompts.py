@@ -87,6 +87,12 @@ def test_contradiction_prompt_contract() -> None:
     assert "one and the same act in both statements" in text  # nor are two different acts
 
 
+def test_loop_check_prompt_contract() -> None:
+    text = (PROMPTS_DIR / "loop_check.md").read_text(encoding="utf-8")
+    assert "{{links_json}}" in text and '"real"' in text and '"reason"' in text
+    assert "Never save the timeline with something no quote mentions" in text
+
+
 def test_partial_compliance_is_a_policy_gap() -> None:
     text = (PROMPTS_DIR / "contradiction_compare.md").read_text(encoding="utf-8")
     assert "gives a looser version" not in text
