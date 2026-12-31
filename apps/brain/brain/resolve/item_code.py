@@ -60,6 +60,7 @@ def item_codes() -> frozenset[str]:
             names = (normalize_name(str(row[0]), "Product") for row in rows)
             _codes = frozenset(name for name in names if _is_code(name))
             _read_again_at = time.monotonic() + KEEP_SECONDS
+            logger.info("read %d item codes from DesignFlow", len(_codes))
         except psycopg.Error:
             logger.exception("item codes were not read; %d known codes stay in use", len(_codes))
             _read_again_at = time.monotonic() + RETRY_SECONDS
