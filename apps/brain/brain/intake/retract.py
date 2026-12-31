@@ -27,6 +27,7 @@ from psycopg.types.json import Json
 from psycopg_pool import PoolTimeout
 
 from brain.extract.events import PRUNE_COVERAGE_SQL
+from brain.extract.normalize import normalize_name
 
 logger = logging.getLogger(__name__)
 
@@ -344,7 +345,6 @@ def retract_or_delete_source_data(
 
     if hard_delete:  # while the passages still tell which spelling was theirs
         respell_names(conn, ids)
-        _queue_erased_names(conn, ids)
     gone = [i for i in ids if i not in kept]
     gone += replaced_copies(conn, gone)
     _record_replacements(conn, ids, kept)
@@ -386,7 +386,7 @@ def retract_or_delete_source_data(
         pass
     conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{budget}ms",))
     started = time.monotonic()
-    _clear_orphan_entities(conn, ids, kept)
+    _clear_orphan_entities(conn, ids, kept, erased=hard_delete)
     remaining = budget - math.ceil((time.monotonic() - started) * 1000)
     conn.execute(
         "SELECT set_config('statement_timeout', %s, true), "
@@ -725,6 +725,7 @@ def _clear_orphan_entities(
     replaced_by: Mapping[str, str] | None = None,
     *,
     keep_known: bool = False,
+    erased: bool = False,
 ) -> None:
     """Every entity a retracted source mentions loses its description.
 
@@ -740,6 +741,11 @@ def _clear_orphan_entities(
     rewritten; ``rewrite_sources`` keeps both, so losing either still clears it.
 
     ``keep_known`` leaves a description alone that records other sources only.
+
+    ``erased``: the sources are deleted next. The job is told which names are shown
+    as they spell them, since nothing tells it afterwards (#3173). It is asked in
+    the one statement that reads their mentions anyway: a deletion must not fail
+    on a second reading.
     """
     kept = replaced_by or {}
     for old, new in kept.items():
@@ -762,16 +768,18 @@ def _clear_orphan_entities(
     rows = conn.execute(
         """
         WITH affected AS MATERIALIZED (
-            SELECT m.entity_id
+            SELECT entity_id, bool_or(shown) AS shown FROM (
+            SELECT m.entity_id, m.surface_name = e.canonical_name AS shown
             FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
             JOIN cmap.entity e ON e.id = m.entity_id
             WHERE c.source_id = ANY(%(ids)s::uuid[])
             AND NOT (%(keep_known)s AND """
         + WRITTEN_FROM_OTHERS_SQL
         + """)
-            UNION
-            SELECT w.id FROM cmap.entity w
+            UNION ALL
+            SELECT w.id, false FROM cmap.entity w
             WHERE w.rewrite_sources IS NOT NULL AND w.rewrite_sources && %(ids)s::uuid[]
+            ) named GROUP BY entity_id
         ), cleared AS (
             UPDATE cmap.entity e
             SET description = NULL, described_at_count = 0, rewrite_sources = NULL
@@ -783,31 +791,20 @@ def _clear_orphan_entities(
             DELETE FROM cmap.translation t USING affected
             WHERE t.kind = 'entity' AND t.ref_id = affected.entity_id
         )
-        SELECT entity_id::text FROM affected
+        SELECT entity_id::text, shown FROM affected
         """,
         {"ids": gone, "keep_known": keep_known},
     ).fetchall()
     # The ids, not the sources: a hard delete takes the mentions with it. In
     # slices, so that no one job outgrows its statement limit.
     for start in range(0, len(rows), ORPHAN_JOB_SLICE):
+        part = rows[start : start + ORPHAN_JOB_SLICE]
+        payload = {"entity_ids": [r[0] for r in part]}
+        if erased:
+            payload["erased_name_ids"] = [r[0] for r in part if r[1]]
         conn.execute(
             "INSERT INTO cmap.job (kind, payload) VALUES ('entity_orphans', %s)",
-            (Json({"entity_ids": [r[0] for r in rows[start : start + ORPHAN_JOB_SLICE]]}),),
-        )
-
-
-def _queue_erased_names(conn: Any, source_ids: list[str]) -> None:
-    """Hand over the names still shown as erased sources spell them (#3173).
-
-    After the deletion nothing tells whose spelling it was. Ids only: the words
-    themselves must not wait in a job.
-    """
-    names = _names_as_spelled_in(conn, _passages(conn, source_ids))
-    for start in range(0, len(names), ORPHAN_JOB_SLICE):
-        part = names[start : start + ORPHAN_JOB_SLICE]
-        conn.execute(
-            "INSERT INTO cmap.job (kind, payload) VALUES ('entity_orphans', %s)",
-            (Json({"erased_name_ids": part}),),
+            (Json(payload),),
         )
 
 
@@ -921,20 +918,27 @@ def _names_as_spelled_in(conn: Any, passages: list[str]) -> list[str]:
     for start in range(0, len(passages), CHUNK_SLICE):
         rows = conn.execute(
             # The passages apart: joined at once, PostgreSQL reads every name there is.
-            "WITH said AS MATERIALIZED (SELECT DISTINCT m.entity_id, m.entity_type, "
-            "  m.normalized_name, m.surface_name FROM cmap.mention m "
+            "WITH said AS MATERIALIZED (SELECT DISTINCT m.entity_id, m.surface_name "
+            "  FROM cmap.mention m "
             "  WHERE m.chunk_id = ANY(%s::uuid[]) AND m.entity_id IS NOT NULL) "
             "SELECT DISTINCT e.id::text FROM said JOIN cmap.entity e ON e.id = said.entity_id "
-            "AND e.canonical_name = said.surface_name "
-            # A spelling from the staff list or an administrator stays.
-            "WHERE NOT EXISTS (SELECT 1 FROM cmap.entity_alias a WHERE a.entity_id = e.id "
-            "  AND a.entity_type = said.entity_type "
-            "  AND a.normalized_name = said.normalized_name "
-            "  AND a.source IS NOT NULL AND a.source <> 'resolve')",
+            "AND e.canonical_name = said.surface_name",
             (passages[start : start + CHUNK_SLICE],),
         ).fetchall()
         names.update((row[0], None) for row in rows)
     return list(names)
+
+
+def _not_given_by_staff(conn: Any, ids: list[str]) -> list[str]:
+    """Those whose shown name is not a spelling of the staff list or an administrator."""
+    rows = conn.execute(
+        "SELECT e.id::text, e.entity_type, e.canonical_name, ARRAY(SELECT a.normalized_name "
+        "FROM cmap.entity_alias a WHERE a.entity_id = e.id AND a.entity_type = e.entity_type "
+        "AND a.source IS NOT NULL AND a.source <> 'resolve') "
+        "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
+        (ids,),
+    ).fetchall()
+    return [i for i, etype, name, given in rows if normalize_name(name, etype) not in given]
 
 
 def _finish_closed(conn: Any, source_id: str) -> None:
@@ -970,7 +974,7 @@ def handle_entity_orphans(job: dict[str, Any]) -> None:
             _finish_closed(conn, source_id)
         for start in range(0, len(erased), RESPELL_SLICE):
             part = erased[start : start + RESPELL_SLICE]
-            _name_as_open_documents_do(conn, part, erased=True)
+            _name_as_open_documents_do(conn, _not_given_by_staff(conn, part), erased=True)
             conn.commit()
         if sources:
             # A whole cleanup by source, which queues its own check by entity.
