@@ -594,6 +594,34 @@ def _merged_elsewhere(corrections: Corrections, linked: dict[str, str]) -> set[s
     }
 
 
+def _forbidden(corrections: Corrections, linked: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """The (name key, entity) links that a never-merge or split correction forbids.
+
+    A correction on a frequent name forbids one other name, not the name itself:
+    the batch links it by its alias too, but one by one. After one product was
+    split off "Peanuts", 2,000 mentions of the licensor waited for that (#3071).
+    """
+    asked = {(key, eid) for key, eid in linked if corrections.has_blocking_pair(key)}
+    if not asked:
+        return set()
+    ids = sorted({eid for _, eid in asked})
+    with get_pool().connection() as conn:
+        keys = entity_key_sets(conn, ids)
+        canonical = {
+            str(eid): entity_key(str(name), str(etype))
+            for eid, name, etype in conn.execute(
+                "SELECT id::text, canonical_name, entity_type FROM cmap.entity "
+                "WHERE id = ANY(%s::uuid[])",
+                (ids,),
+            ).fetchall()
+        }
+    return {
+        (key, eid)
+        for key, eid in asked
+        if corrections.blocks_join(key, canonical.get(eid), keys.get(eid, set()))
+    }
+
+
 def _commit_known(
     rows: list[Any],
     corrections: Corrections,
@@ -603,19 +631,23 @@ def _commit_known(
     """Link (mention id, type, surface, name, entity) rows, ``KNOWN_LINK_BATCH``
     per commit.
 
-    Names a correction speaks about are left to the batch, except merged names
-    that already lead to one entity: the batch would link them the same way.
+    A name is left to the batch when a correction forbids the entity it leads to,
+    or merges it with a name that leads elsewhere. Otherwise the batch would link
+    it the same way.
     """
     elsewhere = _merged_elsewhere(
         corrections,
         {mention_key(name, etype): eid for _, etype, _, name, eid in rows if name},
+    )
+    forbidden = _forbidden(
+        corrections, {(mention_key(name, etype), eid) for _, etype, _, name, eid in rows if name}
     )
     known = [
         (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
         for mid, etype, surface, name, eid in rows
         if name
         and (key := mention_key(name, etype)) not in elsewhere
-        and not corrections.has_blocking_pair(key)
+        and (key, eid) not in forbidden
     ]
     for first in range(0, len(known), KNOWN_LINK_BATCH):
         pause_job_thread()  # nothing is locked between commits
