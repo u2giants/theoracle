@@ -302,7 +302,7 @@ def _message_chunk() -> Chunk:
                 }
             ]
         )
-    )[0]
+    )[0][0]
 
 
 def test_offline_message_reader_timestamp() -> None:
@@ -670,7 +670,7 @@ def _conversation(db: Any, *messages: tuple[str, str, str]) -> tuple[str, str]:
             (f"{thread}-{number}", thread, at, body, json.dumps(raw)),
         )
     turns = [{"speaker": n, "text": body, "timestamp": at} for n, at, body in messages]
-    [passage] = read_message_thread(json.dumps(turns))
+    [passage] = read_message_thread(json.dumps(turns))[0]
     return sid, _chunk(db, sid, passage.text, passage.locator)
 
 

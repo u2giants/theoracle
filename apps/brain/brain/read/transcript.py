@@ -360,9 +360,13 @@ def pack_turns(turns: Sequence[Turn]) -> list[Chunk]:
     return chunks
 
 
-def read_message_thread(text: str) -> list[Chunk]:
-    """Read a rendered message thread (JSON turn list) into packed passages."""
-    return pack_turns(parse_turns(text))
+def read_message_thread(text: str) -> tuple[list[Chunk], list[Turn]]:
+    """A rendered message thread (JSON turn list) as packed passages, and its messages.
+
+    A passage's ``turn`` is the place of its first message in that list, from 1.
+    """
+    turns = [turn for turn in parse_turns(text) if turn.text.strip()]
+    return pack_turns(turns), turns
 
 
 def read_transcript(text: str) -> list[Chunk]:

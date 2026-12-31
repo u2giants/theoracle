@@ -32,7 +32,7 @@ from brain.graph.communities import _split_report_md
 from brain.graph.project import _load_edges
 from brain.graph.version import current_graph_version
 from brain.mail_privacy import TITLE_SHOWN_SQL
-from brain.read.writer import certain_locators
+from brain.read.writer import certain_locators, messages_of
 from brain.relation_lookup import relation_ids_touching
 from brain.translate import translations_for
 from brain.visibility import (
@@ -905,6 +905,7 @@ def get_source_chunks(
             (key,),
         ).fetchall()
         functions = item_assignments(conn, "source_function", "source_id", key)
+        messages = messages_of(conn, [key], user.employee_id).get(key)
     return {
         "source": {
             "id": str(row[0]),
@@ -928,7 +929,9 @@ def get_source_chunks(
                 "passage_kind": item[4],
             }
             for item, locator in zip(
-                chunks, certain_locators([(c[2], str(c[3])) for c in chunks]), strict=True
+                chunks,
+                certain_locators([(c[2], str(c[3])) for c in chunks], messages),
+                strict=True,
             )
         ],
         "functions": functions,
