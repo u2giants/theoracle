@@ -33,7 +33,7 @@ from brain.db import get_pool
 from brain.extract.normalize import normalize_name
 from brain.flow_understanding import is_stale, load_main_flows
 from brain.insights import open_contradictions
-from brain.visibility import written_from_visible_sql
+from brain.visibility import visible_names, written_from_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -216,13 +216,17 @@ def _contradiction_gaps(conn: Any) -> Iterable[Gap]:
 
 
 def _exception_gaps(conn: Any) -> Iterable[Gap]:
-    for entity_id, name, sources in conn.execute(
+    rows = conn.execute(
         "SELECT e.id::text, e.canonical_name, e.source_count FROM cmap.entity e "
         "WHERE e.entity_type = 'Exception' AND e.source_count >= 5 AND NOT EXISTS ("
         "  SELECT 1 FROM cmap.mention m JOIN cmap.relation r "
         "    ON m.id IN (r.from_mention_id, r.to_mention_id) AND r.retracted_at IS NULL "
         "  WHERE m.entity_id = e.id) ORDER BY e.source_count DESC, e.id"
-    ).fetchall():
+    ).fetchall()
+    shown = visible_names(conn, [r[0] for r in rows], unchecked_files=True)
+    for entity_id, name, sources in rows:
+        if entity_id not in shown:
+            continue
         yield Gap(
             "exception_handling", entity_id, f"What is done differently in this case: {name}?",
             f"{sources} sources mention it; none says what happens then.", "none",
@@ -347,18 +351,25 @@ def load_gaps(
     What colleagues asked is included only when ``asked``.
     """
     shown_sql, shown_params = written_from_visible_sql("g", employee_id)
+    rows = conn.execute(
+        "SELECT id::text, kind, question, why, function_id::text, target_role, value_score, "
+        "flow_id::text, first_seen_at, entity_ids::text[] FROM cmap.gap g "
+        f"WHERE state = 'open' AND {shown_sql} "
+        "AND (%s OR kind <> 'unanswered_question') ORDER BY value_score DESC, key",
+        [*shown_params, asked],
+    ).fetchall()
+    # The names in it can stand in other documents than its own (#2263).
+    named = visible_names(
+        conn, {e for r in rows for e in r[9] or []}, employee_id, unchecked_files=True
+    )
     return [
         {
             "id": r[0], "kind": r[1], "question": r[2], "why": r[3], "function_id": r[4],
             "target_role": r[5], "value_score": float(r[6]), "flow_id": r[7],
             "first_seen_at": r[8].isoformat(),
         }
-        for r in conn.execute(
-            "SELECT id::text, kind, question, why, function_id::text, target_role, value_score, "
-            f"flow_id::text, first_seen_at FROM cmap.gap g WHERE state = 'open' AND {shown_sql} "
-            "AND (%s OR kind <> 'unanswered_question') ORDER BY value_score DESC, key",
-            [*shown_params, asked],
-        ).fetchall()
+        for r in rows
+        if named.keys() >= set(r[9] or [])
     ]
 
 

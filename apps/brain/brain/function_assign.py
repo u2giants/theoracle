@@ -27,9 +27,13 @@ import hashlib
 import json
 import logging
 import random
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Json
 
@@ -40,7 +44,7 @@ from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
 from brain.graph.project import bulk_read
 from brain.llm import message_content
-from brain.read.writer import certain_locator, earlier_passages
+from brain.read.writer import certain_locator, earlier_passages, messages_of
 from brain.route_guard import _norm_model
 from brain.seats import message_relations_chosen, screen_only, stage_model
 from brain.stage_chat import stage_chat
@@ -60,6 +64,8 @@ PRIOR_WEIGHT = 0.5
 MAX_MODEL_FUNCTIONS = 3
 MAX_TOKENS = 2000
 ENTITY_FUNCTION_BATCH_SIZE = 5_000
+# Past this many noted changes a full recount is cheaper than holding them all.
+FULL_ABOVE_CHANGES = 200_000
 # A source whose chunks carry no function at all still lands in one function
 # (the live gate is "every source has >= 1 function"); this is the vocabulary's
 # company-wide bucket, written at a low weight and logged, never silent.
@@ -421,12 +427,16 @@ def _with_speakers(conn: Any, rows: list[Any]) -> list[dict[str, Any]]:
     person says nothing about what the others in it wrote (#2764).
     """
     before = earlier_passages(conn, [row[0] for row in rows]) if rows else {}
+    messages = messages_of(conn, [row[5] for row in rows]) if rows else {}
     return [
         {
             "chunk_id": row[0],
             "text": row[1],
             "speaker": (
-                certain_locator(row[2], row[1], before=before.get(row[0], ())) or {}
+                certain_locator(
+                    row[2], row[1], before=before.get(row[0], ()), messages=messages.get(row[5])
+                )
+                or {}
             ).get("speaker"),
             "department_hint": row[3],
             "origin": row[4],
@@ -630,34 +640,35 @@ def _aggregate_sources(conn: Any, known: dict[str, str]) -> int:
         for (sid, fid), weight in desired_auto.items()
         if (sid, fid) not in existing_auto or abs(existing_auto[(sid, fid)] - weight) > 1e-6
     ]
-    for offset in range(0, len(to_delete), ENTITY_FUNCTION_BATCH_SIZE):
-        batch = to_delete[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
-        source_ids, function_ids = zip(*batch, strict=True)
-        conn.execute(
-            "DELETE FROM cmap.source_function sf USING "
-            "unnest(%s::uuid[], %s::uuid[]) AS v(source_id, function_id) "
-            "WHERE sf.source_id = v.source_id AND sf.function_id = v.function_id "
-            "AND sf.origin = 'auto' "
-            "AND NOT EXISTS ("
-            "  SELECT 1 FROM cmap.chunk ch "
-            "  JOIN cmap.chunk_function cf ON cf.chunk_id = ch.id "
-            "  WHERE ch.source_id = sf.source_id AND cf.function_id = sf.function_id"
-            ")",
-            (list(source_ids), list(function_ids)),
-        )
-    for offset in range(0, len(to_upsert), ENTITY_FUNCTION_BATCH_SIZE):
-        batch = to_upsert[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
-        source_ids, function_ids, weights = zip(*batch, strict=True)
-        conn.execute(
-            "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
-            "SELECT v.source_id, v.function_id, v.weight, 'auto' "
-            "FROM unnest(%s::uuid[], %s::uuid[], %s::real[]) AS v(source_id, function_id, weight) "
-            "JOIN cmap.source s ON s.id = v.source_id "
-            "FOR KEY SHARE OF s "
-            "ON CONFLICT (source_id, function_id) DO UPDATE "
-            "SET weight = EXCLUDED.weight WHERE cmap.source_function.origin = 'auto'",
-            (list(source_ids), list(function_ids), list(weights)),
-        )
+    with _own_writes(conn):
+        for offset in range(0, len(to_delete), ENTITY_FUNCTION_BATCH_SIZE):
+            batch = to_delete[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
+            source_ids, function_ids = zip(*batch, strict=True)
+            conn.execute(
+                "DELETE FROM cmap.source_function sf USING "
+                "unnest(%s::uuid[], %s::uuid[]) AS v(source_id, function_id) "
+                "WHERE sf.source_id = v.source_id AND sf.function_id = v.function_id "
+                "AND sf.origin = 'auto' "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM cmap.chunk ch "
+                "  JOIN cmap.chunk_function cf ON cf.chunk_id = ch.id "
+                "  WHERE ch.source_id = sf.source_id AND cf.function_id = sf.function_id"
+                ")",
+                (list(source_ids), list(function_ids)),
+            )
+        for offset in range(0, len(to_upsert), ENTITY_FUNCTION_BATCH_SIZE):
+            batch = to_upsert[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
+            source_ids, function_ids, weights = zip(*batch, strict=True)
+            conn.execute(
+                "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+                "SELECT v.source_id, v.function_id, v.weight, 'auto' "
+                "FROM unnest(%s::uuid[], %s::uuid[], %s::real[]) AS v(source_id, function_id, weight) "
+                "JOIN cmap.source s ON s.id = v.source_id "
+                "FOR KEY SHARE OF s "
+                "ON CONFLICT (source_id, function_id) DO UPDATE "
+                "SET weight = EXCLUDED.weight WHERE cmap.source_function.origin = 'auto'",
+                (list(source_ids), list(function_ids), list(weights)),
+            )
     covered = conn.execute(
         "SELECT count(DISTINCT source_id) FROM cmap.source_function"
     ).fetchone()[0]
@@ -700,29 +711,30 @@ def _aggregate_entities(conn: Any) -> int:
         for (eid, fid), weight in desired_auto.items()
         if (eid, fid) not in existing_auto or abs(existing_auto[(eid, fid)] - weight) > 1e-6
     ]
-    for offset in range(0, len(to_delete), ENTITY_FUNCTION_BATCH_SIZE):
-        batch = to_delete[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
-        entity_ids, function_ids = zip(*batch, strict=True)
-        conn.execute(
-            "DELETE FROM cmap.entity_function ef USING "
-            "unnest(%s::uuid[], %s::uuid[]) AS v(entity_id, function_id) "
-            "WHERE ef.entity_id = v.entity_id AND ef.function_id = v.function_id "
-            "AND ef.origin = 'auto'",
-            (list(entity_ids), list(function_ids)),
-        )
-    for offset in range(0, len(to_upsert), ENTITY_FUNCTION_BATCH_SIZE):
-        batch = to_upsert[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
-        entity_ids, function_ids, weights = zip(*batch, strict=True)
-        conn.execute(
-            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
-            "SELECT v.entity_id, v.function_id, v.weight, 'auto' "
-            "FROM unnest(%s::uuid[], %s::uuid[], %s::real[]) AS v(entity_id, function_id, weight) "
-            "JOIN cmap.entity e ON e.id = v.entity_id "
-            "FOR KEY SHARE OF e "
-            "ON CONFLICT (entity_id, function_id) DO UPDATE "
-            "SET weight = EXCLUDED.weight WHERE cmap.entity_function.origin = 'auto'",
-            (list(entity_ids), list(function_ids), list(weights)),
-        )
+    with _own_writes(conn):
+        for offset in range(0, len(to_delete), ENTITY_FUNCTION_BATCH_SIZE):
+            batch = to_delete[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
+            entity_ids, function_ids = zip(*batch, strict=True)
+            conn.execute(
+                "DELETE FROM cmap.entity_function ef USING "
+                "unnest(%s::uuid[], %s::uuid[]) AS v(entity_id, function_id) "
+                "WHERE ef.entity_id = v.entity_id AND ef.function_id = v.function_id "
+                "AND ef.origin = 'auto'",
+                (list(entity_ids), list(function_ids)),
+            )
+        for offset in range(0, len(to_upsert), ENTITY_FUNCTION_BATCH_SIZE):
+            batch = to_upsert[offset : offset + ENTITY_FUNCTION_BATCH_SIZE]
+            entity_ids, function_ids, weights = zip(*batch, strict=True)
+            conn.execute(
+                "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+                "SELECT v.entity_id, v.function_id, v.weight, 'auto' "
+                "FROM unnest(%s::uuid[], %s::uuid[], %s::real[]) AS v(entity_id, function_id, weight) "
+                "JOIN cmap.entity e ON e.id = v.entity_id "
+                "FOR KEY SHARE OF e "
+                "ON CONFLICT (entity_id, function_id) DO UPDATE "
+                "SET weight = EXCLUDED.weight WHERE cmap.entity_function.origin = 'auto'",
+                (list(entity_ids), list(function_ids), list(weights)),
+            )
     return int(
         conn.execute(
             "SELECT count(DISTINCT entity_id) FROM cmap.entity_function"
@@ -833,8 +845,40 @@ def _store_entity_counts(conn: Any) -> None:
         )
 
 
-def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
-    """Classify pending chunks, roll up source/entity rows, backfill eval."""
+def _new_york_now() -> datetime:
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
+def queue_weekly_recount(conn: Any) -> bool:
+    """Queue this week's full recount once, in the night to Saturday, New York time.
+
+    It puts right what the narrow recount can miss (sql/190). It is an ordinary
+    ``function_assign`` job: the one whole-map worker runs it, so it never runs
+    beside a report build.
+    """
+    now = _new_york_now()
+    if now.isoweekday() != 6 or now.hour not in range(1, 6):
+        return False
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('function_recount'))")
+    row = conn.execute(
+        "INSERT INTO cmap.job (kind, payload) "
+        "SELECT 'function_assign', '{\"full\": true}'::jsonb "
+        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'function_assign' "
+        "AND payload @> '{\"full\": true}' "
+        "AND created_at > now() - interval '12 hours') RETURNING id"
+    ).fetchone()
+    conn.commit()
+    return row is not None
+
+
+def run_function_assign(
+    settings: Settings | None = None, *, full: bool = False
+) -> dict[str, int]:
+    """Classify pending chunks, roll up source/entity rows, backfill eval.
+
+    The roll-up recounts what changed since the last one; ``full`` recounts
+    everything.
+    """
     cfg = settings if settings is not None else get_settings()
     with get_pool().connection() as conn:
         functions = load_functions(conn)
@@ -844,6 +888,11 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
             )
         known = {item["key"]: item["id"] for item in functions}
         prompt_hash = function_assign_prompt_hash()
+        if full:
+            # Noted like any change, so it survives a backlog or a failed run.
+            conn.execute(
+                "INSERT INTO cmap.rollup_change (kind) VALUES ('source'), ('entity')"
+            )
         pending = _pending_chunks(conn, prompt_hash)
         conn.commit()
 
@@ -874,9 +923,9 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
             ).fetchone():
                 _store_entity_counts(conn)
         else:
-            sources = _aggregate_sources(conn, known)
+            sources = _roll_up_sources(conn, known)
             conn.commit()
-            entities = _aggregate_entities(conn)
+            entities = _roll_up_entities(conn)
             _store_entity_counts(conn)
             conn.commit()
             eval_filled = backfill_eval_functions(conn)
@@ -892,6 +941,191 @@ def run_function_assign(settings: Settings | None = None) -> dict[str, int]:
     }
     logger.info("function_assign %s", stats)
     return stats
+
+
+@contextmanager
+def _own_writes(conn: Any) -> Iterator[None]:
+    """Keep a roll-up's own rows out of ``cmap.rollup_change`` (sql/190).
+
+    No ``finally``: a failed statement aborts the transaction, which ends the
+    setting, and resetting it there would replace the real error.
+    """
+    conn.execute("SELECT set_config('brain.rollup', 'on', true)")
+    yield
+    conn.execute("SELECT set_config('brain.rollup', '', true)")
+
+
+def _claim_changes(conn: Any, kinds: tuple[str, ...]) -> list[Any]:
+    """Take the noted changes of these kinds, in the roll-up's own transaction.
+
+    A failed roll-up puts them back. A change committed after this statement
+    stays for the next run.
+    """
+    if conn.execute(
+        "SELECT count(*) > %s FROM cmap.rollup_change WHERE kind = ANY(%s)",
+        (FULL_ABOVE_CHANGES, list(kinds)),
+    ).fetchone()[0]:
+        conn.execute("DELETE FROM cmap.rollup_change WHERE kind = ANY(%s)", (list(kinds),))
+        return [(kinds[0], None, None, None, None)]
+    return conn.execute(
+        "WITH gone AS (DELETE FROM cmap.rollup_change WHERE kind = ANY(%s) "
+        "RETURNING kind, target, chunk_id, function_id, weight) "
+        "SELECT kind, target::text, chunk_id::text, function_id::text, max(weight) "
+        "FROM gone GROUP BY kind, target, chunk_id, function_id",
+        (list(kinds),),
+    ).fetchall()
+
+
+def _roll_up_sources(conn: Any, known: dict[str, str]) -> int:
+    """Recount the sources that changed; all of them when a row says so."""
+    changes = _claim_changes(conn, ("source",))
+    if any(row[1] is None and row[2] is None for row in changes):
+        return _aggregate_sources(conn, known)
+    targets = {row[1] for row in changes if row[1] is not None}
+    chunks = sorted({row[2] for row in changes if row[1] is None})
+    for start in range(0, len(chunks), ENTITY_FUNCTION_BATCH_SIZE):
+        # A chunk removed since then was noted with its source (sql/190).
+        targets.update(
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT source_id::text FROM cmap.chunk WHERE id = ANY(%s::uuid[])",
+                (chunks[start : start + ENTITY_FUNCTION_BATCH_SIZE],),
+            ).fetchall()
+        )
+    ids = sorted(targets)
+    return sum(
+        _aggregate_sources_subset(conn, ids[start : start + ENTITY_FUNCTION_BATCH_SIZE], known)
+        for start in range(0, len(ids), ENTITY_FUNCTION_BATCH_SIZE)
+    )
+
+
+def _roll_up_entities(conn: Any) -> int:
+    """Recount the names that changed; all of them when a row says so.
+
+    A name's weight for a department is the highest one among its mentions. New
+    evidence can only raise it, so only the new chunks are read. Removed
+    evidence matters only if it was as strong as the stored weight and no other
+    mention is as strong; only then is that department read again.
+    """
+    changes = _claim_changes(conn, ("entity", "entity_added", "entity_lost"))
+    if any(kind == "entity" and target is None and chunk is None
+           for kind, target, chunk, _, _ in changes):
+        return _aggregate_entities(conn)
+    redo = sorted({target for kind, target, _, _, _ in changes if kind == "entity"})
+    seen = set(redo)
+    linked: dict[str, list[str]] = {}
+    chunks = sorted({chunk for _, target, chunk, _, _ in changes if target is None})
+    for start in range(0, len(chunks), ENTITY_FUNCTION_BATCH_SIZE):
+        # A mention removed since then was noted with its name (sql/190).
+        for chunk, target in conn.execute(
+            "SELECT DISTINCT chunk_id::text, entity_id::text FROM cmap.mention "
+            "WHERE chunk_id = ANY(%s::uuid[]) AND entity_id IS NOT NULL",
+            (chunks[start : start + ENTITY_FUNCTION_BATCH_SIZE],),
+        ).fetchall():
+            linked.setdefault(chunk, []).append(target)
+    added: set[tuple[str, str]] = set()
+    lost: dict[tuple[str, str], float] = {}
+    for kind, target, chunk, function_id, weight in changes:
+        for name in [target] if target is not None else linked.get(chunk, []):
+            if name in seen:
+                continue
+            if kind == "entity_added":
+                added.add((name, chunk))
+            elif kind == "entity_lost":
+                lost[(name, function_id)] = max(weight, lost.get((name, function_id), 0.0))
+    with _own_writes(conn):
+        _recount_names(conn, redo)
+        _recount_lost(conn, sorted(lost.items()))
+        _add_evidence(conn, sorted(added))
+    return len(seen | {name for name, _ in added} | {name for name, _ in lost})
+
+
+def _recount_names(conn: Any, names: list[str]) -> None:
+    """Every auto row of these names again, from all their mentions."""
+    for start in range(0, len(names), ENTITY_FUNCTION_BATCH_SIZE):
+        ids = names[start : start + ENTITY_FUNCTION_BATCH_SIZE]
+        conn.execute(
+            "DELETE FROM cmap.entity_function "
+            "WHERE origin = 'auto' AND entity_id = ANY(%s::uuid[])",
+            (ids,),
+        )
+        conn.execute(
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+            "SELECT m.entity_id, cf.function_id, max(cf.weight), 'auto' "
+            "FROM cmap.mention m "
+            "JOIN cmap.chunk_function cf ON cf.chunk_id = m.chunk_id "
+            "JOIN cmap.entity e ON e.id = m.entity_id "
+            "WHERE m.entity_id = ANY(%s::uuid[]) "
+            "GROUP BY m.entity_id, cf.function_id "
+            "ON CONFLICT (entity_id, function_id) DO NOTHING",
+            (ids,),
+        )
+
+
+def _recount_lost(conn: Any, lost: list[tuple[tuple[str, str], float]]) -> None:
+    """Read a name's department again only if its stored weight lost its support."""
+    for start in range(0, len(lost), ENTITY_FUNCTION_BATCH_SIZE):
+        batch = lost[start : start + ENTITY_FUNCTION_BATCH_SIZE]
+        # OFFSET 0 keeps the look-up one probe per row that stops at the first hit.
+        gone = conn.execute(
+            "SELECT ef.entity_id::text, ef.function_id::text "
+            "FROM unnest(%s::uuid[], %s::uuid[], %s::real[]) "
+            "  AS v(entity_id, function_id, weight) "
+            "JOIN cmap.entity_function ef "
+            "  ON ef.entity_id = v.entity_id AND ef.function_id = v.function_id "
+            "WHERE ef.origin = 'auto' AND ef.weight <= v.weight AND NOT EXISTS ("
+            "  SELECT 1 FROM cmap.mention m JOIN cmap.chunk_function cf "
+            "    ON cf.chunk_id = m.chunk_id AND cf.function_id = ef.function_id "
+            "  WHERE m.entity_id = ef.entity_id AND cf.weight >= ef.weight OFFSET 0)",
+            (
+                [name for (name, _), _ in batch],
+                [function_id for (_, function_id), _ in batch],
+                [weight for _, weight in batch],
+            ),
+        ).fetchall()
+        if not gone:
+            continue
+        names, functions = zip(*gone, strict=True)
+        conn.execute(
+            "DELETE FROM cmap.entity_function ef USING "
+            "unnest(%s::uuid[], %s::uuid[]) AS v(entity_id, function_id) "
+            "WHERE ef.entity_id = v.entity_id AND ef.function_id = v.function_id "
+            "AND ef.origin = 'auto'",
+            (list(names), list(functions)),
+        )
+        conn.execute(
+            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
+            "SELECT m.entity_id, cf.function_id, max(cf.weight), 'auto' "
+            "FROM unnest(%s::uuid[], %s::uuid[]) AS v(entity_id, function_id) "
+            "JOIN cmap.mention m ON m.entity_id = v.entity_id "
+            "JOIN cmap.chunk_function cf "
+            "  ON cf.chunk_id = m.chunk_id AND cf.function_id = v.function_id "
+            "JOIN cmap.entity e ON e.id = m.entity_id "
+            "GROUP BY m.entity_id, cf.function_id "
+            "ON CONFLICT (entity_id, function_id) DO NOTHING",
+            (list(names), list(functions)),
+        )
+
+
+def _add_evidence(conn: Any, added: list[tuple[str, str]]) -> None:
+    """Raise names' weights with the departments of these (name, chunk) pairs."""
+    for start in range(0, len(added), ENTITY_FUNCTION_BATCH_SIZE):
+        names, chunks = zip(*added[start : start + ENTITY_FUNCTION_BATCH_SIZE], strict=True)
+        conn.execute(
+            "INSERT INTO cmap.entity_function AS held "
+            "(entity_id, function_id, weight, origin) "
+            "SELECT m.entity_id, cf.function_id, max(cf.weight), 'auto' "
+            "FROM unnest(%s::uuid[], %s::uuid[]) AS v(entity_id, chunk_id) "
+            "JOIN cmap.mention m "
+            "  ON m.entity_id = v.entity_id AND m.chunk_id = v.chunk_id "
+            "JOIN cmap.chunk_function cf ON cf.chunk_id = m.chunk_id "
+            "JOIN cmap.entity e ON e.id = m.entity_id "
+            "GROUP BY m.entity_id, cf.function_id "
+            "ON CONFLICT (entity_id, function_id) DO UPDATE "
+            "SET weight = EXCLUDED.weight "
+            "WHERE held.origin = 'auto' AND held.weight < EXCLUDED.weight",
+            (list(names), list(chunks)),
+        )
 
 
 def _aggregate_sources_subset(
@@ -910,47 +1144,48 @@ def _aggregate_sources_subset(
     ]
     if not source_ids:
         return 0
-    conn.execute("LOCK TABLE cmap.source_function IN SHARE ROW EXCLUSIVE MODE")
-    conn.execute(
-        "DELETE FROM cmap.source_function WHERE origin = 'auto' AND source_id = ANY(%s::uuid[])",
-        (source_ids,),
-    )
-    conn.execute(
-        "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
-        "SELECT ch.source_id, cf.function_id, max(cf.weight), 'auto' "
-        "FROM cmap.chunk_function cf JOIN cmap.chunk ch ON ch.id = cf.chunk_id "
-        "WHERE ch.source_id = ANY(%s::uuid[]) "
-        "GROUP BY ch.source_id, cf.function_id "
-        "ON CONFLICT (source_id, function_id) DO NOTHING",
-        (source_ids,),
-    )
-    empty = conn.execute(
-        "SELECT s.id::text FROM cmap.source s "
-        "WHERE s.id = ANY(%s::uuid[]) AND NOT EXISTS "
-        "(SELECT 1 FROM cmap.source_function sf WHERE sf.source_id = s.id)",
-        (source_ids,),
-    ).fetchall()
-    fallback_id = known.get(FALLBACK_FUNCTION_KEY)
-    for (source_id,) in empty:
-        if fallback_id is None:
-            logger.warning(
-                "source %s carried no function and %s is not in the vocabulary",
-                source_id,
-                FALLBACK_FUNCTION_KEY,
-            )
-            continue
+    with _own_writes(conn):
+        conn.execute("LOCK TABLE cmap.source_function IN SHARE ROW EXCLUSIVE MODE")
+        conn.execute(
+            "DELETE FROM cmap.source_function WHERE origin = 'auto' AND source_id = ANY(%s::uuid[])",
+            (source_ids,),
+        )
         conn.execute(
             "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
-            "VALUES (%s, %s, %s, 'auto') "
+            "SELECT ch.source_id, cf.function_id, max(cf.weight), 'auto' "
+            "FROM cmap.chunk_function cf JOIN cmap.chunk ch ON ch.id = cf.chunk_id "
+            "WHERE ch.source_id = ANY(%s::uuid[]) "
+            "GROUP BY ch.source_id, cf.function_id "
             "ON CONFLICT (source_id, function_id) DO NOTHING",
-            (source_id, fallback_id, FALLBACK_WEIGHT),
+            (source_ids,),
         )
-        logger.warning(
-            "source %s carried no function; assigned %s at weight %.2f",
-            source_id,
-            FALLBACK_FUNCTION_KEY,
-            FALLBACK_WEIGHT,
-        )
+        empty = conn.execute(
+            "SELECT s.id::text FROM cmap.source s "
+            "WHERE s.id = ANY(%s::uuid[]) AND NOT EXISTS "
+            "(SELECT 1 FROM cmap.source_function sf WHERE sf.source_id = s.id)",
+            (source_ids,),
+        ).fetchall()
+        fallback_id = known.get(FALLBACK_FUNCTION_KEY)
+        for (source_id,) in empty:
+            if fallback_id is None:
+                logger.warning(
+                    "source %s carried no function and %s is not in the vocabulary",
+                    source_id,
+                    FALLBACK_FUNCTION_KEY,
+                )
+                continue
+            conn.execute(
+                "INSERT INTO cmap.source_function (source_id, function_id, weight, origin) "
+                "VALUES (%s, %s, %s, 'auto') "
+                "ON CONFLICT (source_id, function_id) DO NOTHING",
+                (source_id, fallback_id, FALLBACK_WEIGHT),
+            )
+            logger.warning(
+                "source %s carried no function; assigned %s at weight %.2f",
+                source_id,
+                FALLBACK_FUNCTION_KEY,
+                FALLBACK_WEIGHT,
+            )
     covered = conn.execute(
         "SELECT count(DISTINCT source_id) FROM cmap.source_function WHERE source_id = ANY(%s::uuid[])",
         (source_ids,),
@@ -1009,12 +1244,16 @@ def assign_sources_functions(
 
 def handle_function_assign(job: dict[str, Any]) -> None:
     """Job ``function_assign``: classify chunks and roll up the assignments."""
-    stats = run_function_assign()
+    stats = run_function_assign(full=bool((job.get("payload") or {}).get("full")))
     if not stats["more"] and (job.get("payload") or {}).get("refresh_communities"):
         # Reports may have run between batches, before the entity roll-up committed.
+        from brain.chain import build_due  # noqa: PLC0415 - chain imports the steps
         from brain.graph.project import _enqueue_communities  # noqa: PLC0415
 
-        _enqueue_communities()
+        with get_pool().connection() as conn:
+            due = build_due(conn)
+        if due:  # one full build a day (#3070)
+            _enqueue_communities()
     job_id = job.get("id")
     if job_id is not None:
         with get_pool().connection() as conn:

@@ -85,13 +85,19 @@ def test_an_unusable_reply_stops_the_call(reply: str) -> None:
         private.drop_private(WORK, lambda _p: reply)
 
 
-def test_context_lines_cannot_be_marked_private() -> None:
+def test_a_stretch_that_runs_into_the_context_keeps_its_own_lines() -> None:
+    marks = {"first": 39, "last": 40}
+
     def ask(prompt: str) -> str:
         first, _ = _judged(prompt)
-        return json.dumps({"private": [{"first": 39, "last": 40}] if first == 40 else []})
+        return json.dumps({"private": [marks] if first == 40 else []})
 
+    call = "\n".join(f"Ann: Line {n}." for n in range(41))
+    text, _ = private.drop_private(call, ask)
+    assert "Line 39." in text and "Line 40." not in text
+    marks["first"] = 33  # not among the lines shown: the numbers cannot be trusted
     with pytest.raises(private.PrivateTalkError):
-        private.drop_private("\n".join(f"Ann: Line {n}." for n in range(41)), ask)
+        private.drop_private(call, ask)
 
 
 def test_the_seat_on_pop_admin_chooses_among_tested_models(monkeypatch: pytest.MonkeyPatch) -> None:

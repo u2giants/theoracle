@@ -543,6 +543,29 @@ def test_invoke_tool_every_capability_returns_provenance(
     assert [p["source_id"] for p in report["provenance"]] == [ids["live"]]
 
 
+def test_department_overview_names_only_what_open_documents_say(
+    client: Any, synthetic: dict[str, Any], db: Any
+) -> None:
+    ids, headers = synthetic["ids"], synthetic["headers"]
+    db.execute(
+        "UPDATE cmap.process_flow SET sources = ARRAY[%s::uuid] WHERE id = %s",
+        (ids["live"], ids["flow"]),
+    )
+    db.commit()
+
+    def named() -> tuple[int, int]:
+        found = invoke(client, headers, "get_function_overview", {"function": ids["function"]})
+        overview = found["result"]["structuredContent"]
+        return len(overview["people_and_roles"]), len(overview["process_flows"])
+
+    assert named() == (1, 1)
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted' WHERE id = %s", (ids["live"],)
+    )
+    db.commit()
+    assert named() == (0, 0)
+
+
 def test_teams_file_never_leaves_in_either_copy(
     client: Any, synthetic: dict[str, Any], db: Any
 ) -> None:

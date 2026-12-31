@@ -24,6 +24,8 @@ type Term = {
   status: 'proposed' | 'canonical' | 'deprecated';
   version: number;
   sources: { id: string; title: string }[];
+  avoid?: string;
+  from_page?: boolean;
 };
 
 const STATUS_STYLES: Record<Term['status'], string> = {
@@ -68,6 +70,9 @@ function TermRow({
       ) : (
         <p className="text-sm">{term.definition}</p>
       )}
+      {term.avoid && (
+        <p className="text-xs text-muted-foreground">Do not use: {term.avoid}</p>
+      )}
       {term.sources.length > 0 && (
         <p className="text-xs text-muted-foreground">
           Seen in:{' '}
@@ -81,7 +86,8 @@ function TermRow({
           ))}
         </p>
       )}
-      {isAdmin && (
+      {/* POP's glossary page owns these terms; a change here would be undone. */}
+      {isAdmin && !term.from_page && (
         <div className="flex flex-wrap gap-2">
           {editing ? (
             <Button

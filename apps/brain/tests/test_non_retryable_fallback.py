@@ -434,6 +434,8 @@ def test_backfill_continues_past_a_failed_source_and_retries(monkeypatch: pytest
 
     monkeypatch.setattr(decisions, "get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(Mock())))
     monkeypatch.setattr(decisions, "fill_names", lambda _conn: 0)
+    monkeypatch.setattr(decisions.standing_rules, "settle", lambda _conn: 0)
+    monkeypatch.setattr(decisions.standing_rules, "embed_missing", lambda *_: None)
     sources = ["refused", "outage", "fine"]
     monkeypatch.setattr(decisions, "function_sources", lambda *_: sources)
     monkeypatch.setattr(decisions, "extract_source", extract)
@@ -578,3 +580,24 @@ def test_second_try_keeps_its_effort_otherwise(monkeypatch: pytest.MonkeyPatch) 
 def test_refused_second_try_still_reaches_the_fallback_model(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = _efforts(monkeypatch, "meta-direct/muse-ember-1.1", second_status=400)
     assert [m for m, _e in sent] == ["muse-ember-1.1", "muse-ember-1.1", "gpt-5-nano"]
+
+
+def test_backup_is_not_held_to_the_first_models_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def send(payload: dict[str, Any], **_k: Any) -> dict[str, Any]:
+        sent.append(payload)
+        if "deepseek" in payload["model"]:
+            raise llm.mark_non_retryable(RuntimeError("HTTP 404"), error_code="http_404", provider="openrouter")
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    monkeypatch.setattr(llm, "_post_chat_to", send)
+    llm.post_chat_with_rescue(
+        {"model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+         "provider": {"quantizations": ["fp8"], "zdr": True}},
+        settings=_settings(), timeout=1, error_cls=RuntimeError, label="test", stage="resolve_match",
+        fallback_model="meta-direct/muse-ember-1.1",
+    )
+    assert sent[0]["provider"] == {"quantizations": ["fp8"], "zdr": True}
+    assert sent[-1]["model"] == "meta-direct/muse-ember-1.1"
+    assert sent[-1]["provider"] == {"zdr": True}

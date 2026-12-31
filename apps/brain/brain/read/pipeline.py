@@ -77,12 +77,13 @@ from brain.read.detect import (
     KIND_ZIP,
     read_kind,
 )
+from brain.read.fill_messages import store_messages
 from brain.read.image import read_image
 from brain.read.office import read_delimited, read_docx, read_pptx, read_xlsx
 from brain.read.pdf import read_pdf
 from brain.read.picture_secrets import PictureSecretError, screen_pictures
 from brain.read.state import NO_CONTENT_ERROR, set_read_state
-from brain.read.transcript import read_message_thread, read_transcript
+from brain.read.transcript import Turn, read_message_thread, read_transcript
 from brain.read.vision import note_unreadable, parse_visual_json, start_read_notes
 
 logger = logging.getLogger(__name__)
@@ -157,7 +158,9 @@ def read_chunks(
     raise ValueError(f"unsupported source kind {kind!r}")
 
 
-def _store_chunks(source_id: str, chunks: list[Chunk]) -> list[tuple[str, str]]:
+def _store_chunks(
+    source_id: str, chunks: list[Chunk], turns: list[Turn] | None = None
+) -> list[tuple[str, str]]:
     """Replace the source's chunks and return ``(chunk_id, text)`` pairs."""
     pool = get_pool()
     pairs: list[tuple[str, str]] = []
@@ -186,6 +189,9 @@ def _store_chunks(source_id: str, chunks: list[Chunk]) -> list[tuple[str, str]]:
                 ),
             ).fetchone()
             pairs.append((str(row[0]), chunk.text))
+        conn.execute("DELETE FROM cmap.conversation_messages WHERE source_id = %s", (source_id,))
+        if turns:
+            store_messages(conn, source_id, turns)
         conn.commit()
     return pairs
 
@@ -293,6 +299,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
                     return
     set_read_state(source_id, "reading", None)
     notes = start_read_notes()
+    turns: list[Turn] | None = None
     # Mail and Teams files are withheld for a credential, wherever it is found.
     is_message_file = origin in ("email", "teams_chat") and is_attachment
     is_checked_file = origin in CHECKED_ORIGINS and is_attachment
@@ -306,7 +313,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             data = storage_mod.get_storage().download(storage_path)
             if is_message_source and kind == KIND_TRANSCRIPT:
                 # Message threads are packed into full passages (intake plan 1.6).
-                chunks = read_message_thread(_decode_text(data))
+                chunks, turns = read_message_thread(_decode_text(data))
             elif origin == "clickup" and storage_path.endswith(EXTRACTED_PDF_SUFFIX):
                 chunks = read_extracted_pdf(_decode_text(data))
             else:
@@ -359,7 +366,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             if checked is not None and checked not in KEPT:
                 raise PrivatePaperError(checked)
             _record_read_notes(source_id, notes)
-            pairs = _store_chunks(source_id, chunks)
+            pairs = _store_chunks(source_id, chunks, turns)
             if is_checked_file:
                 record_check(source_id, checked)
             with pool.connection() as conn:

@@ -94,6 +94,7 @@ ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 GLM_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 _GLM_PREFIX = "z-ai/"
 SUBQ_BASE_URL = "https://api.subq.ai/v1"
+NACE_BASE_URL = "https://console.nace.ai/v1"  # decision models only (Q168)
 _SUBQ_PREFIX = "subq/"
 # SubQ allows 10 concurrent Savant calls per organization (docs.subq.ai rate
 # limits; measured 2026-12-07). The brain keeps 8 so AI sessions can still use
@@ -175,6 +176,7 @@ _PROVIDER_NAMES: dict[str, str] = {
     ANTHROPIC_BASE_URL: "anthropic",
     GLM_BASE_URL: "glm",
     SUBQ_BASE_URL: "subq",
+    NACE_BASE_URL: "nace",
 }
 
 # Body keys Meta's and OpenAI's direct APIs understand. OpenRouter accepts the
@@ -1004,7 +1006,7 @@ def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], dateti
             return (*OLD_WORK_KINDS, *NEW_MESSAGE_KINDS), reset
         return OLD_WORK_KINDS, reset
     limit = settings.brain_old_work_daily_limit_usd
-    if limit is not None and ai_cost.all_ai_today() >= limit:
+    if limit is not None and ai_cost.all_ai_today() >= max(limit, ai_cost.allowed_today()):
         kinds = DAILY_LIMIT_KINDS
     elif decisions_wait_for_midnight(settings):
         kinds = MUSE_OLD_WORK_KINDS
@@ -1370,6 +1372,11 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     and is_account_or_route_error(exc)
                 ):
                     trip_credit_breaker(account, model, billing=False)
+                    if getattr(exc, "http_status", None) in (401, 403):
+                        route_guard.report_billing_refusal(
+                            provider_name(base_url), exc, settings,
+                            fallback_model="the same model through OpenRouter",
+                        )
                     continue
                 _credit_probe_answered(account)
             if last_for_rate_limits and _is_rate_limited_error(exc):
@@ -1458,6 +1465,9 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
     )
     fb_payload = dict(payload, model=fb)
     fb_payload.pop("_anthropic_effort", None)
+    if isinstance(hosts := fb_payload.get("provider"), dict) and "quantizations" in hosts:
+        # It names the first model's tested copies; the backup may have none of that kind.
+        fb_payload["provider"] = {k: v for k, v in hosts.items() if k != "quantizations"}
     if stage == "workflow_vision":
         fb_payload.pop("reasoning", None)
         fb_payload.pop("provider", None)

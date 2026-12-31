@@ -25,7 +25,9 @@ import httpx
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
+from brain.constitution import clear_cache
 from brain.db import get_pool
+from brain.standard_terms import PAGE, sync_page
 
 logger = logging.getLogger(__name__)
 
@@ -577,6 +579,8 @@ def sync(
             result[outcome] += 1
         result["retracted"] = retract_removed(conn, set(files))
         mark_commit(conn, f"{commit}@{PARSER_VERSION}")
+    # Also on a skipped snapshot: the terms may not have been read from it yet.
+    result["glossary"] = sync_page(conn, files[PAGE]) if PAGE in files else None
     # Recover unfinished batches even on a skipped snapshot.
     result["todo"] = conn.execute(_UNEMBEDDED, (ORIGIN,)).fetchall()
     return result
@@ -615,6 +619,7 @@ def run_business_rules_sync(
                 [vectors[text] for _chunk_id, text in todo],
             )
         conn.commit()
+    clear_cache()
     result["embedded"] = len(todo)
     return result
 

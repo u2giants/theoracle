@@ -384,6 +384,8 @@ def _make_candidate(
             "parent_id": parent_id,
             "task_id": task_id,
             "attachment_id": att_id,
+            # ClickUp gives a changed file a new id or version, and a new address.
+            "file_version": str(raw_d.get("version") or 0),
         },
     )
 
@@ -946,6 +948,58 @@ def _extract_oversized_pdf_markdown(
                 doc.close()
 
 
+# Skips decided by the bytes themselves: the same version gives the same answer.
+_SETTLED_SKIPS = {
+    "unsupported_kind": "skipped_unsupported",
+    "storage_size_limit_exceeded": "skipped_oversized",
+    "oversized_pdf_no_": "skipped_oversized",
+}
+
+
+def _handled_before(
+    conn: Any,
+    cand: AttachmentCandidate,
+    parent: tuple[str, str],
+    acl: dict[str, Any],
+) -> tuple[Any, ...] | None:
+    """The stored row of this exact file version; None when it must be downloaded (#2555).
+
+    A stored file counts only while its source is live and this parent already
+    carries it with the same permission; any difference takes the full path.
+    """
+    version = cand.locator.get("file_version")
+    if version is None:
+        return None
+    row = conn.execute(
+        "SELECT i.status, i.status_reason, i.content_sha256, s.id::text, s.kind, "
+        "i.quarantine_reason, l.locator->'acl' "
+        "FROM cmap.clickup_content_item i "
+        "LEFT JOIN cmap.source s ON s.id = i.source_id AND s.retracted_at IS NULL "
+        "LEFT JOIN cmap.source_parent_link l ON l.source_id = s.id "
+        "AND l.origin = 'clickup' AND l.workspace_id = i.workspace_id "
+        "AND l.retracted_at IS NULL "
+        "AND (l.parent_type, l.parent_id, l.surface) = (%s, %s, %s) "
+        "WHERE i.workspace_id = %s AND i.item_type = 'attachment' "
+        "AND i.provider_id = %s AND i.content_sha256 IS NOT NULL "
+        "AND i.locator_meta->>'file_version' = %s",
+        (*parent, cand.surface, cand.workspace_id, cand.provider_id, version),
+    ).fetchone()
+    if row is None:
+        return None
+    status, status_reason, _sha, source_id, _kind, qreason, stored_acl = row
+    if status == "skipped":
+        settled = (status_reason or "").startswith(tuple(_SETTLED_SKIPS))
+        return row if settled else None
+    if (
+        status in ("ready", "quarantined")
+        and source_id
+        and stored_acl == acl
+        and qreason == acl["reason"]
+    ):
+        return row
+    return None
+
+
 def ingest_attachment_candidate(
     conn: Any,
     client: httpx.Client,
@@ -997,6 +1051,36 @@ def ingest_attachment_candidate(
             status_reason=reason[:200],
         )
         return {"status": outcome, "reason": reason}
+
+    def _queue_read(source_id: str, kind: str, *, new: bool) -> None:
+        image_off = (
+            kind == KIND_IMAGE and not get_settings().brain_clickup_image_reading_enabled
+        )
+        if not enqueue_reads or vis == "quarantined" or image_off:
+            return
+        if new:
+            insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
+        elif not queue_unread(conn, source_id):
+            reconsider_design_skip(conn, source_id)
+
+    known = _handled_before(
+        conn,
+        cand,
+        (parent_type, parent_id),
+        {"scope": vis, "allowed": allowed, "reason": qreason},
+    )
+    if known is not None:
+        status, reason, sha, source_id, stored_kind = known[:5]
+        if status == "skipped":
+            outcome = next(o for r, o in _SETTLED_SKIPS.items() if reason.startswith(r))
+            return _skip(outcome, reason, sha)
+        conn.execute(
+            "UPDATE cmap.clickup_content_item SET last_seen_at = now() "
+            "WHERE workspace_id = %s AND item_type = 'attachment' AND provider_id = %s",
+            (cand.workspace_id, cand.provider_id),
+        )
+        _queue_read(source_id, stored_kind, new=False)
+        return {"status": "unchanged", "source_id": source_id, "sha256": sha}
 
     try:
         raw_bytes, dl_meta = safe_download_attachment(
@@ -1177,10 +1261,6 @@ def ingest_attachment_candidate(
             "(SELECT 1 FROM cmap.chunk WHERE source_id = %s)",
             (CLICKUP_IMAGE_DISABLED_REASON, source_id, source_id),
         )
-    if enqueue_reads and vis != "quarantined" and not clickup_image_disabled:
-        if outcome in ("created", "versioned"):
-            insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
-        elif not queue_unread(conn, source_id):
-            reconsider_design_skip(conn, source_id)
+    _queue_read(source_id, upload_kind, new=outcome in ("created", "versioned"))
 
     return {"status": outcome, "source_id": source_id, "sha256": sha}

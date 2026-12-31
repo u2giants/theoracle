@@ -20,6 +20,7 @@ from brain.config import get_settings
 from brain.consultant import handle_consultant_refresh, maybe_queue_consultant_refresh
 from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
+from brain.daily_spending import check_daily_spending
 from brain.db import (
     INTAKE_LANE,
     MAIN_LANE,
@@ -64,6 +65,7 @@ from brain.intake.business_rules import (
     maybe_queue_business_rules_sync,
 )
 from brain.intake.collect import handle_intake_collect, maybe_queue_intake_collect
+from brain.intake.finish_closing import handle_finish_closing
 from brain.intake.ingest import (
     handle_cut_private_messages,
     handle_intake_ingest,
@@ -93,10 +95,12 @@ from brain.questions import jobs_should_wait
 from brain.read.attachment_batch import POLL_SECONDS as ATTACHMENT_BATCH_POLL_SECONDS
 from brain.read.attachment_batch import AttachmentReadDeferred
 from brain.read.dates import handle_backfill_dates
+from brain.read.fill_messages import handle_fill_messages
 from brain.read.pipeline import handle_read_source
 from brain.read.state import SKIPPED_SUPERSEDED, lock_source_generation
 from brain.recommend.recommend import handle_recommend
 from brain.reembed import handle_reembed
+from brain.relation_quality import handle_relation_quality
 from brain.resolve.parties import handle_party_sync, maybe_queue_party_sync
 from brain.resolve.repair_write import forget_old_repairs
 from brain.resolve.resolve import handle_resolve
@@ -111,6 +115,7 @@ Handler = Callable[[dict[str, Any]], None]
 HANDLERS: dict[str, Handler] = {
     "read_source": handle_read_source,
     "backfill_dates": handle_backfill_dates,
+    "fill_messages": handle_fill_messages,
     "classify_extract": handle_classify_extract,
     "relations": handle_relations,
     "decisions": handle_decisions,
@@ -138,6 +143,7 @@ HANDLERS: dict[str, Handler] = {
     "business_rules_sync": handle_business_rules_sync,
     "designflow_licensing_sync": handle_designflow_licensing_sync,
     "process_mining": handle_process_mining,
+    "relation_quality": handle_relation_quality,
     "structured_backfill": handle_structured_backfill,
     "ensure_chain": handle_ensure_chain,
     "interview_reply": handle_interview_reply,
@@ -153,6 +159,7 @@ HANDLERS: dict[str, Handler] = {
     "check_private_messages": handle_check_private_messages,
     "cut_private_messages": handle_cut_private_messages,
     "check_held_reports": handle_check_held_reports,
+    "finish_closing": handle_finish_closing,
 }
 
 # Kinds whose permanent failure must still get the employee a reply (#604).
@@ -302,6 +309,7 @@ PRIORITY_KINDS: tuple[str, ...] = (
     # or contradiction scan would wait one to four days (#520).
     "process_pass",
     "contradictions",
+    "relation_quality",
     # The hourly Teams transcript collection (about 6 minutes) sat queued from
     # 2026-12-22 behind about 29,000 mail reads and decisions (#593).
     "meeting_sweep",
@@ -312,6 +320,8 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "count_private_descriptions",
     "check_private_messages",
     "cut_private_messages",
+    # Text of closed documents stays readable until it has run (#2263).
+    "finish_closing",
     # Reports wait off view for it. It shares the cut's worker, so it runs after
     # a cut run has finished and asks each report once about all of its lines.
     "check_held_reports",
@@ -853,6 +863,7 @@ WHOLE_MAP_KINDS: tuple[str, ...] = (
     "recommend",
     "process_pass",
     "contradictions",
+    "relation_quality",
 )
 SCHEDULED_KINDS: tuple[str, ...] = tuple(
     k for k in PRIORITY_KINDS if k not in LINKER_KINDS + WHOLE_MAP_KINDS
@@ -939,6 +950,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("interview conversation sweep", conversation_mod.sweep_conversations),
         ("name repair undo expiry", forget_old_repairs),
         ("passage signature caching", keep_signatures_cached),
+        ("daily spending limit", check_daily_spending),
     )
     for label, fn in steps:
         if stop is not None and stop.is_set():

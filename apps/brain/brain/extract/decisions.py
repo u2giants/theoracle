@@ -9,6 +9,9 @@ decisions, approvals, exceptions and overrides, then:
 
 * keeps a record only when its quote is found verbatim in the persisted chunk
   (``find_quote``), counting drops in ``read_notes['decisions']``;
+* empties a decider or subject the passage does not bear out
+  (``decision_check``);
+* keeps a copy of a standing notice as a repeat of its rule (``standing_rules``);
 * never names a decider for routine approvals, automated senders, portal
   templates or the literal ``ClickUp`` author;
 * builds ``context_snapshot`` in Python/SQL with zero model tokens, from state
@@ -26,7 +29,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -35,9 +38,11 @@ from typing import Any
 import httpx
 from psycopg.types.json import Json
 
+from brain import ai_cost
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
+from brain.extract import decision_check, standing_rules
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import _QUOTE_FOLD, _normalize_quote, find_quote
 from brain.intake import email_files
@@ -136,18 +141,19 @@ def _post_chat(
     model = stage_model(settings, stage)
     if model is None:
         raise DecisionsError(f"no model configured for seat {stage}")
-    return stage_chat(
-        stage,
-        messages,
-        settings,
-        model=model,
-        temperature=0,
-        max_tokens=MAX_TOKENS,
-        response_format={"type": "json_object"},
-        timeout=180.0,
-        error_cls=DecisionsError,
-        label="decisions",
-    )
+    with ai_cost.counted_as("decisions"):
+        return stage_chat(
+            stage,
+            messages,
+            settings,
+            model=model,
+            temperature=0,
+            max_tokens=MAX_TOKENS,
+            response_format={"type": "json_object"},
+            timeout=180.0,
+            error_cls=DecisionsError,
+            label="decisions",
+        )
 
 
 def call_model(
@@ -182,6 +188,8 @@ class Candidate:
     decider_role: str = ""
     subject: str = ""
     routine: bool = False
+    # What the passage did not bear out, kept in the stored reply only.
+    emptied: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -196,7 +204,9 @@ def _text(value: Any, limit: int = 2000) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
+def validate(
+    chunk_id: str, chunk_text: str, items: list[Any], notices: Collection[str] = ()
+) -> Validated:
     """Keep only well-formed items whose quote is verbatim in this chunk."""
     out = Validated()
     for raw in items:
@@ -225,7 +235,7 @@ def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
             out.drops["quote_not_found"] += 1
             continue
         out.kept.append(
-            Candidate(
+            _borne_out(chunk_text, notices, Candidate(
                 kind=kind,
                 title=title,
                 summary=summary,
@@ -238,9 +248,29 @@ def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
                 decider_role=_text(raw.get("decider_role"), 200),
                 subject=_text(raw.get("subject"), 300),
                 routine=bool(raw.get("routine")),
-            )
+            ))
         )
     return out
+
+
+def _borne_out(
+    chunk_text: str, notices: Collection[str], cand: Candidate
+) -> Candidate:
+    """Empty a decider or subject the passage does not bear out; keep the decision."""
+    if cand.decider and not decision_check.decider_borne_out(
+        cand.decider, chunk_text, cand.quote, notices
+    ):
+        cand.emptied["decider"] = cand.decider
+        # A summary that still names this person would repeat the claim.
+        for name in ("title", "summary"):
+            if decision_check.names(getattr(cand, name), cand.decider):
+                cand.emptied[name] = getattr(cand, name)
+                setattr(cand, name, _text(cand.quote, 300 if name == "title" else 2000))
+        cand.decider = cand.decider_role = ""
+    if cand.subject and not decision_check.subject_borne_out(cand.subject, chunk_text):
+        cand.emptied["subject"] = cand.subject
+        cand.subject = ""
+    return cand
 
 
 # ------------------------------------------------------------------ decider rules
@@ -313,7 +343,6 @@ def build_snapshot(
     decided_at: datetime | None,
     precision: str,
     function_id: str | None,
-    subject_entity_id: str | None,
 ) -> tuple[dict[str, Any], str, str | None, str | None]:
     """Point-in-time context (zero LLM tokens).
 
@@ -357,14 +386,13 @@ def build_snapshot(
     has_events = conn.execute(
         "SELECT to_regclass('cmap.process_event') IS NOT NULL"
     ).fetchone()[0]
-    if has_events and (function_id or subject_entity_id):
+    if has_events and function_id:
         rows = conn.execute(
             "SELECT id::text, activity, occurred_at, source_id::text, chunk_id::text "
             "FROM cmap.process_event WHERE occurred_at <= %s AND retracted_at IS NULL "
-            "AND (function_id = %s::uuid OR actor_person_entity_id = %s::uuid "
-            "  OR actor_role_entity_id = %s::uuid) "
+            "AND function_id = %s::uuid "
             "ORDER BY occurred_at DESC LIMIT 20",
-            (cutoff, function_id, subject_entity_id, subject_entity_id),
+            (cutoff, function_id),
         ).fetchall()
         if rows:
             events = [
@@ -545,6 +573,32 @@ def _as_written(text: str, quote: str) -> tuple[str, str]:
     return text, found[0] if found else quote
 
 
+# The start of a dated note in a running log, month first: "10.24.25 Bo: ..." or
+# "10.24.25 Bo - LIC Status: ...". In the saved decisions of 2026-12-30 nearly every
+# such note has one word before the colon; a sentence that names a date has more.
+_NOTE_DAY = re.compile(
+    r"[\s*•\[(-]*(\d{1,2})\s?[./-]\s?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?!\d)"
+    r"[\s-]*(?:[^\W\d_]+(?:[\s-]+lic\.?\s+status)?)?\s*[:：]",
+    re.IGNORECASE,
+)
+
+
+def _note_day(text: str, quote: str) -> date | None:
+    """The day written at the start of the line that says ``quote``, if it is a dated note."""
+    at = text.find(quote)
+    # The quote may hold the heading itself, so the match runs to the quote's end.
+    note = (
+        _NOTE_DAY.match(text[text.rfind("\n", 0, at) + 1 : at + len(quote)]) if at >= 0 else None
+    )
+    if note is None:
+        return None
+    month, day, year = map(int, note.groups())
+    try:
+        return date(year + 2000 if year < 100 else year, month, day)
+    except ValueError:
+        return None
+
+
 def said_when(
     conn: Any, src: SourceInfo, chunk: ChunkRow, before: Sequence[str], quote: str
 ) -> tuple[str | None, datetime | None, str]:
@@ -553,7 +607,8 @@ def said_when(
     A passage stores the sender and time of its first message only, and a reply
     repeats the mail it answers (#2764). So the message is looked up in the
     conversation; when it is not found, the passage's own first message counts.
-    Words that message may itself be quoting keep only its day.
+    Words that message may itself be quoting keep only its day, or the earlier day
+    written before them: mails carry a log of dated notes along for months.
     """
     speaker, locator, text = _speaker(chunk.locator, chunk.text), chunk.locator, chunk.text
     if src.origin and src.external_ref:
@@ -572,8 +627,11 @@ def said_when(
             locator = {"speaker": speaker, "t0": sent_at.isoformat()}
     at = chunk_time(locator, text)
     day = at.astimezone(EASTERN).date() if at else src.effective_date
-    sure = certain_locator(locator, *_as_written(text, quote), before)
-    return speaker, *decided_at_for(sure, text, day)
+    text, quote = _as_written(text, quote)
+    noted = _note_day(text, quote)
+    if noted and day and noted < day:
+        return speaker, *decided_at_for({}, text, noted)
+    return speaker, *decided_at_for(certain_locator(locator, text, quote, before), text, day)
 
 
 def write_chunk(
@@ -584,8 +642,12 @@ def write_chunk(
     vectors: list[list[float]],
     p_hash: str,
     model: str,
+    copies: Sequence[tuple[str, Candidate]] = (),
 ) -> int:
-    """Replace this chunk's generated active records and mark it done."""
+    """Replace this chunk's generated active records and mark it done.
+
+    ``copies`` are ``(standing rule, candidate)``: noted as repeats, never as decisions.
+    """
     # Serialize concurrent writes for a source and avoid reviving retracted data.
     if conn.execute(
         "SELECT 1 FROM cmap.source WHERE id = %s AND retracted_at IS NULL FOR UPDATE",
@@ -613,7 +675,17 @@ def write_chunk(
         ).fetchall()
     )
     function_id = _function_for_chunk(conn, chunk.chunk_id, src.source_id)
-    before = earlier_passages(conn, [chunk.chunk_id]).get(chunk.chunk_id, []) if kept else []
+    before = (
+        earlier_passages(conn, [chunk.chunk_id]).get(chunk.chunk_id, [])
+        if kept or copies
+        else []
+    )
+    conn.execute("DELETE FROM cmap.decision_repeat WHERE chunk_id = %s", (chunk.chunk_id,))
+    for rule_id, cand in copies:
+        _, seen_at, precision = said_when(conn, src, chunk, before, cand.quote)
+        standing_rules.record_repeat(
+            conn, rule_id, chunk.chunk_id, src.source_id, cand.quote, seen_at, precision
+        )
     written = 0
     for cand, vector in zip(kept, vectors, strict=True):
         if (cand.kind, cand.quote) in preserved:
@@ -650,7 +722,6 @@ def write_chunk(
             decided_at=decided_at,
             precision=precision,
             function_id=function_id,
-            subject_entity_id=subject_id,
         )
         snapshot["evidence"] = {"source_id": src.source_id, "chunk_id": chunk.chunk_id}
         conn.execute(
@@ -701,7 +772,7 @@ def write_chunk(
             chunk.chunk_id,
             p_hash,
             model,
-            Json({"decisions": [c.__dict__ for c in kept]}),
+            Json({"decisions": [c.__dict__ for c in (*kept, *(c for _, c in copies))]}),
         ),
     )
     return written
@@ -762,24 +833,24 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
     """
     rows = conn.execute(
         "SELECT d.id::text, d.quote, d.decided_at, d.decided_at_precision, "
-        " d.context_snapshot, d.function_id::text, d.subject_entity_id::text, "
+        " d.context_snapshot, d.function_id::text, "
         " c.id::text, c.text, c.locator, s.id::text, s.origin, s.external_ref, s.effective_date, "
         " d.decider_text, d.decider_person_entity_id::text, d.decider_role_entity_id::text "
         "FROM cmap.decision_record d JOIN cmap.chunk c ON c.id = d.chunk_id "
         "JOIN cmap.source s ON s.id = d.source_id "
-        "WHERE d.id > %s::uuid AND d.retracted_at IS NULL "
+        "WHERE d.id > %s::uuid AND d.retracted_at IS NULL AND d.kind <> 'rule' "
         "ORDER BY d.id LIMIT %s FOR UPDATE OF d",
         (after, limit),
     ).fetchall()
-    earlier = earlier_passages(conn, [row[7] for row in rows]) if rows else {}
+    earlier = earlier_passages(conn, [row[6] for row in rows]) if rows else {}
     for row in rows:
-        record_id, quote, old_at, old_precision, old, function_id, subject_id = row[:7]
-        chunk = ChunkRow(row[7], row[8], dict(row[9] or {}), None)
-        src = SourceInfo(row[10], row[11], row[12], row[13], "", False)
+        record_id, quote, old_at, old_precision, old, function_id = row[:6]
+        chunk = ChunkRow(row[6], row[7], dict(row[8] or {}), None)
+        src = SourceInfo(row[9], row[10], row[11], row[12], "", False)
         speaker, at, precision = said_when(
             conn, src, chunk, earlier.get(chunk.chunk_id, []), quote
         )
-        decider = row[14:]
+        decider = row[13:]
         unnamed = any(decider) and speaker is not None and is_system_author(speaker)
         if (at, precision) == (old_at, old_precision) and not unnamed:
             continue
@@ -791,7 +862,6 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
             decided_at=at,
             precision=precision,
             function_id=function_id,
-            subject_entity_id=subject_id,
         )
         first = {
             "decided_at": old_at.astimezone(UTC).isoformat() if old_at else None,
@@ -852,9 +922,12 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         return {"skipped": True}
     with pool.connection() as conn:
         chunks = eligible_chunks(conn, source_id, p_hash)
+        rules = standing_rules.load(conn) if chunks else {}
+    notices = frozenset(map(decision_check.wording, rules))
     stage = seat_for(src.origin)
     drops = dict.fromkeys(DROP_REASONS, 0)
     written = 0
+    repeated = 0
     asked = 0
     failed = 0
     non_retryable_failed = 0
@@ -885,30 +958,40 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
-        result = validate(chunk.chunk_id, chunk.text, items)
+        result = validate(chunk.chunk_id, chunk.text, items, notices)
         for reason, count in result.drops.items():
             drops[reason] += count
+        kept: list[Candidate] = []
+        copies: list[tuple[str, Candidate]] = []
+        for cand in result.kept:
+            rule_id = standing_rules.rule_of(cand.kind, cand.quote, chunk.text, rules)
+            if rule_id is None:
+                kept.append(cand)
+            else:
+                copies.append((rule_id, cand))
         vectors: list[list[float]] = []
-        if result.kept:
+        if kept:
             try:
-                vectors = embed_texts([embed_text(c) for c in result.kept], cfg)
+                vectors = embed_texts([embed_text(c) for c in kept], cfg)
             except (EmbedError, ValueError) as exc:
                 # Keep the quoted record without a vector: it is still listed
                 # and audited; vector retrieval simply skips it.
                 logger.warning("decisions embed failed for %s: %s", chunk.chunk_id, exc)
-                embed_failed += len(result.kept)
-                vectors = [[] for _ in result.kept]
+                embed_failed += len(kept)
+                vectors = [[] for _ in kept]
         with pool.connection() as conn:
             written += write_chunk(
-                conn, src, chunk, result.kept, vectors, p_hash, model
+                conn, src, chunk, kept, vectors, p_hash, model, copies
             )
             conn.commit()
+        repeated += len(copies)
     with pool.connection() as conn:
         _record_drops(conn, source_id, drops, written)
         conn.commit()
     stats = {
         "asked": asked,
         "written": written,
+        "repeated": repeated,
         "failed": failed,
         "retryable_failed": failed - non_retryable_failed,
         "embed_failed": embed_failed,
@@ -943,11 +1026,26 @@ def handle_decisions(job: dict[str, Any]) -> None:
     ``{"function_id": ..., "limit": N}`` is the single-function pilot backfill
     Step 4.2 samples before decisions may reach answers.
     ``{"redate": true}`` corrects the dates of all saved records, without a model.
+    ``{"standing_rule": {"records": [ids]}}`` makes the words of these records one
+    rule; with ``"rule"`` they are added to that rule, with ``"decline": true`` they
+    are no rule and are not proposed again.
     """
+    payload = job.get("payload") or {}
     with get_pool().connection() as conn:
         fill_names(conn)
+        if chosen := payload.get("standing_rule"):
+            standing_rules.decide(
+                conn,
+                [str(r) for r in chosen.get("records") or []],
+                rule_id=chosen.get("rule"),
+                decline=bool(chosen.get("decline")),
+            )
+        standing_rules.settle(conn)
         conn.commit()
-    payload = job.get("payload") or {}
+        standing_rules.embed_missing(conn, get_settings())
+        conn.commit()
+    if chosen:
+        return
     if payload.get("redate"):
         after: str | None = "00000000-0000-0000-0000-000000000000"
         while after:

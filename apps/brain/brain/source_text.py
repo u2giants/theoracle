@@ -132,7 +132,14 @@ REGISTER: dict[str, Rule] = {
     "mention": Rule("evidence_row", "A quote from one passage."),
     "relation": Rule("evidence_row", "A quote from one passage."),
     "extraction": Rule("evidence_row", "What a model read in one passage."),
+    # What the clean-up of old table names took out, kept only for its undo. Triggers in
+    # sql/193 forget it when its document closes or its passage changes.
+    "removed_mention": Rule("not_shown", "Only the undo reads it; it goes when its document closes."),
+    "removed_entity": Rule("not_shown", "Only the undo reads it; it goes with its last mention."),
+    "removed_entity_alias": Rule("not_shown", "Only the undo reads it; it goes with its mentions."),
+    "removed_resolve_decision": Rule("not_shown", "Only the undo reads it; it goes with its mention."),
     "decision_record": Rule("evidence_row", "One quoted decision; also retired on withdrawal."),
+    "decision_repeat": Rule("evidence_row", "Where one message repeats a standing rule."),
     "process_event": Rule("evidence_row", "One quoted event; also deleted on withdrawal."),
     "process_object_link": Rule("evidence_row", "One quoted link; also retired on withdrawal."),
     "commitment": Rule(
@@ -147,6 +154,9 @@ REGISTER: dict[str, Rule] = {
         "not_shown",
         "A report's text while it is off view and asked about cut or deleted lines; "
         "erasing or changing a source deletes it, except a mail deletion it waits out.",
+    ),
+    "standing_rule_text": Rule(
+        "not_shown", "Approved wordings of a notice, only compared with new messages."
     ),
     "intake_thread": Rule("not_shown", "Conversation titles and verdicts for administrators."),
     "clickup_task_event": Rule("not_shown", "Collected task history, used to rebuild events."),
@@ -180,7 +190,7 @@ REGISTER: dict[str, Rule] = {
             "Links a passage or document to a label.": (
                 "chunk_function", "chunk_kind", "chunk_passage", "source_function",
                 "source_version", "colab_lease_item", "passage_backfill", "passage_signature",
-                "passage_vector", "entity_vector", "entity_vector_backfill",
+                "passage_vector", "entity_vector", "entity_vector_backfill", "rollup_change",
                 "entity_signature", "entity_signature_backfill",
             ),
             "Names and links in the shared map; readers check their evidence.": (
@@ -195,11 +205,12 @@ REGISTER: dict[str, Rule] = {
             ),
             "Settings, positions and states of jobs and collectors.": (
                 "ai_cost_daily", "clickup_webhook", "colab_lease", "community_clustering", "connector_state",
-                "conversation", "email_conversation_alias", "employee_flags", "eval_approver",
-                "graph_version", "intake_roster", "interview_conversation", "interview_send",
+                "conversation", "conversation_messages", "email_conversation_alias", "employee_flags", "eval_approver",
+                "google_free_day", "graph_version", "intake_roster", "interview_conversation", "interview_send",
                 "interview_setting", "mail_folder_cursor", "mail_occurrence",
                 "mailbox_freshness", "mcp_usage", "model_route_guard", "model_seat",
                 "openai_batch_item", "private_check", "proactive_job", "rights_version", "schema_file",
+                "spending_report", "standing_rule",
                 "teams_conversation", "worker_process", "worker_setting",
             ),
         }.items()

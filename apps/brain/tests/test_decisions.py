@@ -302,7 +302,7 @@ def _message_chunk() -> Chunk:
                 }
             ]
         )
-    )[0]
+    )[0][0]
 
 
 def test_offline_message_reader_timestamp() -> None:
@@ -327,6 +327,7 @@ def test_offline_provider_failures_do_not_stop_source(monkeypatch) -> None:
     chunks = [
         dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(2)
     ]
+    monkeypatch.setattr(dec.standing_rules, "load", lambda _: {})
     monkeypatch.setattr(dec, "eligible_chunks", lambda *_: chunks)
     monkeypatch.setattr(
         dec,
@@ -357,6 +358,7 @@ def test_billing_refusal_stops_the_source_at_once(monkeypatch) -> None:
         lambda *_: dec.SourceInfo("source", None, None, None, "standard", False),
     )
     chunks = [dec.ChunkRow(str(index), EXCEPTION_TEXT, {}, "rule") for index in range(3)]
+    monkeypatch.setattr(dec.standing_rules, "load", lambda _: {})
     monkeypatch.setattr(dec, "eligible_chunks", lambda *_: chunks)
     call = Mock(side_effect=dec.DecisionsError("HTTP 402: billing_not_configured"))
     monkeypatch.setattr(dec, "call_model", call)
@@ -670,7 +672,7 @@ def _conversation(db: Any, *messages: tuple[str, str, str]) -> tuple[str, str]:
             (f"{thread}-{number}", thread, at, body, json.dumps(raw)),
         )
     turns = [{"speaker": n, "text": body, "timestamp": at} for n, at, body in messages]
-    [passage] = read_message_thread(json.dumps(turns))
+    [passage] = read_message_thread(json.dumps(turns))[0]
     return sid, _chunk(db, sid, passage.text, passage.locator)
 
 
@@ -705,6 +707,32 @@ def test_a_decision_is_dated_by_the_message_that_first_said_it(
     monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=APPROVAL)]))
     assert dec.extract_source(sid)["written"] == 1
     assert _dates(db) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("before", "day"),
+    [
+        ("10.24.25 Bo: ", "2025-10-24"),
+        ("* 1/3/2026 - Bo - Lic. Status: ", "2026-01-03"),
+        ("10/24/25 shipment delayed. New decision: ", "2026-02-05"),  # a sentence
+        ("10.24.25 Bo: seen.\nPlease note: ", "2026-02-05"),  # another line
+        ("24.10.25 Bo: ", "2026-02-05"),  # not a month
+        ("2.9.26 Bo: ", "2026-02-05"),  # after the mail itself
+    ],
+)
+def test_a_dated_note_in_a_mail_has_its_own_day(models, db, monkeypatch, before, day) -> None:
+    sid, _ = _conversation(db, ("Ann Lee", FEB, f"See the log.\n{before}{APPROVAL}"))
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=APPROVAL)]))
+    dec.extract_source(sid)
+    assert _dates(db) == [(f"{day}T00:00:00+00:00", "date_only")]
+
+
+def test_a_quote_that_holds_the_note_heading_has_the_note_day(models, db, monkeypatch) -> None:
+    quote = f"10.24.25 Bo: {APPROVAL}"
+    sid, _ = _conversation(db, ("Ann Lee", FEB, f"See the log.\n{quote}"))
+    monkeypatch.setattr(dec, "_post_chat", FakeModel([_item(quote=quote)]))
+    dec.extract_source(sid)
+    assert _dates(db) == [("2025-10-24T00:00:00+00:00", "date_only")]
 
 
 def test_other_spaces_and_quote_marks_are_the_same_words(models, db, monkeypatch) -> None:
@@ -1322,4 +1350,4 @@ def test_answer_rollup_reads_written_dates_in_new_york(db) -> None:
     db.commit()
     calc.reset()
     lines = ans._exception_rollup_lines("Exceptions last month?")
-    assert "Exceptions or overrides: 2 recorded in unassigned last month" in lines[1]
+    assert "not confirmed: about 2 recorded in unassigned last month" in lines[1]

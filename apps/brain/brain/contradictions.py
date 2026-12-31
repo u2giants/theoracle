@@ -43,6 +43,7 @@ from typing import Any
 from psycopg.types.json import Json
 
 from brain.config import Settings, get_settings
+from brain.constitution import say_in_pop_words
 from brain.contradiction_pairs import (
     CONFLICT_REL_TYPES,
     STATEMENT_ENTITY_TYPES,
@@ -53,6 +54,7 @@ from brain.db import get_pool
 from brain.function_assign import function_for_label
 from brain.llm import message_content, parse_json_reply
 from brain.mail_privacy import shown_titles
+from brain.questions import pause_job_thread
 from brain.relation_lookup import relation_ids_touching
 from brain.resolve.waiting import SOURCE_SHARED, names_are_due
 from brain.seats import stage_model
@@ -108,8 +110,8 @@ MAX_DISAGREEMENTS = 10
 # Passages whose relations one statement reads. The whole map in one statement
 # no longer finishes within the 2-minute limit (#520).
 CHUNKS_PER_READ = 500
-# Model calls one run may make. The other pairs wait for the next run, which
-# skips what is stored.
+# Model calls one run may make, newest statements first. The other pairs wait for the
+# next run, which skips what is stored; an old rest that stays is only a number.
 MAX_MODEL_PAIRS_PER_RUN = 300
 
 
@@ -245,14 +247,14 @@ def classify_pair(
 
 
 def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
-    """Current, entity-resolved relations a pair or a loop can be made of, without
-    their words: only pairs that are compared need those (``_with_words``).
+    """Current, entity-resolved relations a pair or a loop can be made of.
 
     A source closed to everyone (a private paper) is never compared."""
     rows = conn.execute(
         "SELECT r.id::text, r.rel_type, r.stance, fm.entity_id::text, tm.entity_id::text, "
         "fm.entity_type, tm.entity_type, c.source_id::text, s.effective_date, "
-        "s.visibility_scope, s.created_at "
+        "s.visibility_scope, s.created_at, r.quote, r.description, "
+        "(s.authority_tier = 'authoritative')::int "
         "FROM cmap.relation r "
         "JOIN cmap.mention fm ON fm.id = r.from_mention_id "
         "JOIN cmap.mention tm ON tm.id = r.to_mention_id "
@@ -286,6 +288,9 @@ def _relations(conn: Any, where: str, params: tuple[Any, ...]) -> list[dict[str,
             "effective_date": row[8],
             "visibility_scope": str(row[9]),
             "source_created_at": row[10],
+            "quote": str(row[11]),
+            "description": str(row[12]),
+            "authority": row[13],
         }
         for row in rows
     ]
@@ -301,8 +306,19 @@ def _load_relations(conn: Any, scan: ScanFile, source_id: str | None = None) -> 
     def read(where: str, *params: Any) -> list[dict[str, Any]]:
         rows = _relations(conn, where, params)
         scan.add(rows)
+        # A question in flight comes before the next read; nothing is held
+        # open here (#1920).
+        pause_job_thread()
         return rows
 
+    scan.add_people(
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT lower(substring(canonical_name FROM '\\w+')) "
+            "FROM cmap.entity WHERE entity_type = 'Person'"
+        ).fetchall()
+        if row[0]
+    )
     if source_id is None:
         last = "00000000-0000-0000-0000-000000000000"
         while chunks := [
@@ -437,6 +453,103 @@ def _one_sentence(quotes: list[str]) -> bool:
     return len(texts) > 1 and all(text in max(texts, key=len) for text in texts)
 
 
+# Marks what the scan closed itself, so that it can open it again.
+CLOSED_BY_RULES = "no loop under the current rules; closed by the contradictions scan"
+_LOOP_QUESTION = "In what order do these steps actually happen: "
+_LOOP_SUMMARY = "PRECEDES cycle: "
+
+
+def _still_a_loop(links: list[dict[str, Any] | None], quotes: list[str]) -> bool:
+    """Whether the stored links of a loop still make one under the current rules."""
+    kept = [link for link in links if link is not None]
+    return (
+        len(kept) == len(links)
+        and 0 < len(links) <= MAX_CYCLE_STEPS
+        and all(NOT_A_STEP.isdisjoint((k.get("from_type"), k.get("to_type"))) for k in kept)
+        and len({k["from_entity"] for k in kept}) == len(kept)
+        and {k["from_entity"] for k in kept} == {k["to_entity"] for k in kept}
+        and not _one_sentence(quotes)
+    )
+
+
+def _loop_names(summary: str) -> str:
+    """The names of a stored loop as its question lists them."""
+    names = summary.removeprefix(_LOOP_SUMMARY).split(" (relation ids:")[0]
+    return names.rsplit(" -> ", 1)[0].strip().lower()
+
+
+def _rejudge_loops(conn: Any, steps: list[dict[str, Any]]) -> dict[str, int]:
+    """Judge every stored loop again, so a changed rule or link reaches it (#2857).
+
+    A loop that is none any more is marked explained, never deleted, and opens
+    again if it becomes one. A question closes when no open loop has its names.
+    What a person resolved, was asked, answered or dismissed stays as it is. A
+    question that only has a person goes too: the machine picked that person.
+    """
+    by_id = {rel["id"]: rel for rel in steps}
+    loops = [
+        (loop_id, summary, status, re.findall(r"[0-9a-f]{8}-[0-9a-f-]{27}", summary))
+        for loop_id, summary, status in conn.execute(
+            "SELECT id::text, summary, status FROM cmap.contradiction "
+            "WHERE kind = %s AND (status IN ('open', 'resolved') OR resolution = %s)",
+            (KIND_CYCLE, CLOSED_BY_RULES),
+        ).fetchall()
+    ]
+    quotes = dict(
+        conn.execute(
+            "SELECT id::text, quote FROM cmap.relation WHERE id = ANY(%s::uuid[])",
+            (sorted({edge for *_, edges in loops for edge in edges}),),
+        ).fetchall()
+    )
+    questions = conn.execute(
+        "SELECT id::text, lower(btrim(substr(question, %s), ' ?')), state "
+        "FROM cmap.open_question WHERE starts_with(question, %s)",
+        (len(_LOOP_QUESTION) + 1, _LOOP_QUESTION),
+    ).fetchall()
+    by_a_person = {names for _, names, state in questions if state == "answered"} | {
+        _loop_names(summary) for _, summary, status, _ in loops if status == "resolved"
+    }
+    close, reopen, standing = [], [], set()
+    for loop_id, summary, status, edges in loops:
+        names = _loop_names(summary)
+        if status == "resolved" or names in by_a_person:
+            continue
+        if _still_a_loop([by_id.get(e) for e in edges], [str(quotes.get(e, "")) for e in edges]):
+            standing.add(names)
+            if status != "open":
+                reopen.append(loop_id)
+        elif status == "open":
+            close.append(loop_id)
+    conn.execute(
+        "UPDATE cmap.contradiction SET status = 'explained', resolution = %s "
+        "WHERE id = ANY(%s::uuid[]) AND status = 'open'",
+        (CLOSED_BY_RULES, close),
+    )
+    conn.execute(
+        "UPDATE cmap.contradiction SET status = 'open', resolution = NULL "
+        "WHERE id = ANY(%s::uuid[]) AND resolution = %s",
+        (reopen, CLOSED_BY_RULES),
+    )
+    mark = f" [{CLOSED_BY_RULES}]"
+    without_loop = [q for q, names, _ in questions if names not in standing | by_a_person]
+    closed = conn.execute(
+        "UPDATE cmap.open_question SET state = 'dismissed', why = why || %s "
+        "WHERE id = ANY(%s::uuid[]) AND state = 'open'",
+        (mark, without_loop),
+    ).rowcount
+    conn.execute(
+        "UPDATE cmap.open_question SET state = 'open', why = left(why, %s) "
+        "WHERE id = ANY(%s::uuid[]) AND state = 'dismissed' AND right(why, %s) = %s",
+        (-len(mark), [q for q, names, _ in questions if names in standing], len(mark), mark),
+    )
+    conn.commit()
+    return {
+        "loops_closed": len(close),
+        "loops_reopened": len(reopen),
+        "loop_questions_closed": int(closed),
+    }
+
+
 def _cycle_record(
     cycle: dict[str, Any], names: dict[str, str]
 ) -> tuple[str, str, str, str]:
@@ -447,7 +560,7 @@ def _cycle_record(
     label = " -> ".join(
         names.get(entity_id, entity_id[:8]) for entity_id in entities + [entities[0]]
     )
-    summary = f"PRECEDES cycle: {label} (relation ids: {', '.join(sorted(edge_ids))})"
+    summary = f"{_LOOP_SUMMARY}{label} (relation ids: {', '.join(sorted(edge_ids))})"
     names_label = " -> ".join(
         names.get(entity_id, entity_id[:8]) for entity_id in entities
     )
@@ -543,6 +656,7 @@ def _write_gap(
     Store the function and suggested contributor, leaving priority and target
     unset until the report rebuild vets the question. Return True on insert.
     """
+    summary = say_in_pop_words(summary)
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext('open_question'), hashtext(%s))",
         (question.strip().lower(),),
@@ -780,7 +894,7 @@ def run_contradictions(
             )
             if len(entity_ids) >= 2 and _write_gap(
                 conn,
-                f"In what order do these steps actually happen: {names_label}?",
+                f"{_LOOP_QUESTION}{names_label}?",
                 summary,
                 entity_ids,
                 source_ids,
@@ -788,24 +902,10 @@ def run_contradictions(
                 stats["gaps"] += 1
             conn.commit()
             stats["cycles"] += 1
+        if source_id is None:
+            stats |= _rejudge_loops(conn, steps)
     logger.info("contradictions %s", stats)
     return stats
-
-
-def _goes_on(conn: Any, job_id: Any, source_id: Any, left: int) -> bool:
-    """Whether the next run follows at once: always for one source, and for the
-    whole map only while fewer pairs are left than after the scan before. Every
-    scan finds new pairs, so it went round without end (#3004)."""
-    if source_id or not left:
-        return bool(left)
-    before = conn.execute(
-        "SELECT (payload->'stats'->>'left_for_next_run')::int FROM cmap.job "
-        "WHERE kind = 'contradictions' AND state = 'done' AND id <> %s "
-        "AND NOT payload ? 'source_id' AND payload->'stats' ? 'left_for_next_run' "
-        "ORDER BY finished_at DESC LIMIT 1",
-        (job_id,),
-    ).fetchone()
-    return before is not None and left < before[0]
 
 
 def handle_contradictions(job: dict[str, Any]) -> None:
@@ -820,15 +920,16 @@ def handle_contradictions(job: dict[str, Any]) -> None:
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{stats}', %s::jsonb) WHERE id = %s",
                 (Json(stats), job_id),
             )
-            if _goes_on(conn, job_id, source_id, stats["left_for_next_run"]):
-                # Same scope, skipping verdicts already stored by this run. Else the
-                # chain queues the next full scan, after newer linking.
+            if source_id and stats["left_for_next_run"]:
+                # Same source, skipping verdicts already stored by this run. A full
+                # scan never goes on by itself: every one finds new pairs, so it went
+                # round without end (#3004). The chain queues the next after linking.
                 conn.execute(
                     "INSERT INTO cmap.job (kind, payload) "
                     "SELECT 'contradictions', %s::jsonb WHERE NOT EXISTS ("
                     "SELECT 1 FROM cmap.job WHERE kind = 'contradictions' AND state = 'queued' "
                     "AND id <> %s AND payload->>'source_id' IS NOT DISTINCT FROM %s::text)",
-                    (Json({"source_id": source_id} if source_id else {}), job_id, source_id),
+                    (Json({"source_id": source_id}), job_id, source_id),
                 )
             conn.commit()
     logger.info("contradictions job=%s stats=%s", job_id, stats)

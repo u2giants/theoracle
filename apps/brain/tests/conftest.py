@@ -156,13 +156,15 @@ def _clean_cmap() -> None:
             "cmap.teams_intake, cmap.review_flag, cmap.correction, cmap.function, "
             "cmap.insight, cmap.sample_delay, cmap.gap, cmap.function_coverage, cmap.conversation, "
             "cmap.process_flow, cmap.contradiction, cmap.employee_flags, "
+            "cmap.standing_rule, cmap.standing_rule_text, "
             "cmap.correction_note, cmap.interview_conversation, cmap.colab_lease, "
             "cmap.authority_rule, cmap.company_constitution, cmap.business_term, "
             "cmap.clickup_task_event, cmap.clickup_webhook, cmap.clickup_process_capture, "
             "cmap.clickup_content_item, cmap.source_parent_link, "
             "cmap.openai_batch_item, cmap.flex_result_cache, cmap.model_route_guard, "
             "cmap.email_conversation_alias, cmap.community_clustering, "
-            "cmap.entity_recount, cmap.entity_repair, cmap.ai_cost_daily CASCADE"
+            "cmap.entity_recount, cmap.entity_repair, cmap.ai_cost_daily, "
+            "cmap.google_free_day, cmap.rollup_change CASCADE"
         )
         conn.execute(
             "INSERT INTO cmap.worker_setting (id, draining, reason, updated_by, private_talk_since) "

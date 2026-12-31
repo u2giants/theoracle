@@ -25,13 +25,29 @@ from typing import Any
 
 from brain.db import get_pool
 from brain.extract.tables import noted_as_order_or_item
+from brain.intake.clean import REMOVED_MARKER
 from brain.intake.email_files import SKIPPED
+from brain.intake.ingest import CREDENTIAL_REMOVED
+from brain.intake.passwords import PASSWORD_REMOVED
 
 logger = logging.getLogger(__name__)
 
-# Conditions on ``cmap.mention m``; one of them holds for every unlinked mention.
-MENTION_DUE = "m.entity_id IS NULL AND m.waits_since IS NULL"
-MENTION_WAITS = "m.entity_id IS NULL AND m.waits_since IS NOT NULL"
+# Our own marks for removed text are no names. Taken for one, "[password removed]"
+# made every blanked password the same person or thing (#520). Neither is a name that
+# holds one ("[password removed]@..."). A mark counts with or without its brackets,
+# because ``normalize_name`` takes them off.
+_MARKS = "|".join(
+    mark.strip("[]") for mark in (PASSWORD_REMOVED, CREDENTIAL_REMOVED, REMOVED_MARKER)
+)
+_IS_NAMED = " AND ".join(
+    f"m.{column} !~* '{_MARKS}'"
+    for column in ("surface_name", "normalized_name")
+)
+
+# Conditions on ``cmap.mention m``; one of them holds for every unlinked mention
+# that has a name. All linking asks them, so a mark is never linked or learned.
+MENTION_DUE = f"m.entity_id IS NULL AND m.waits_since IS NULL AND {_IS_NAMED}"
+MENTION_WAITS = f"m.entity_id IS NULL AND m.waits_since IS NOT NULL AND {_IS_NAMED}"
 
 # Entities are shown to all staff. Only shared sources may contribute names
 # or count toward frequency. Other mentions stay due if the source opens.

@@ -12,7 +12,7 @@ import { brainGet, brainPatch, sourceHref } from './brain';
 
 export type DecisionRow = {
   id: string;
-  kind: 'decision' | 'approval' | 'exception' | 'override';
+  kind: 'decision' | 'approval' | 'exception' | 'override' | 'rule';
   title: string;
   summary: string;
   condition_text: string | null;
@@ -33,9 +33,10 @@ export type DecisionRow = {
   decider_role_name: string | null;
   policy_title: string | null;
   policy_stale: boolean;
+  repeats?: { conversations: number; first: string | null; last: string | null } | null;
 };
 
-const KINDS = ['decision', 'approval', 'exception', 'override'] as const;
+const KINDS = ['decision', 'approval', 'exception', 'override', 'rule'] as const;
 const STATES = ['active', 'superseded', 'reverted'] as const;
 
 function day(row: DecisionRow): string {
@@ -195,6 +196,14 @@ export function DecisionsClient({ isAdmin }: { isAdmin: boolean }) {
                   )}
                 </div>
                 <p className="mt-1 text-sm">{row.summary}</p>
+                {row.repeats && (
+                  <p className="mt-1 text-xs text-muted-foreground" data-testid="decision-repeats">
+                    Sent in {row.repeats.conversations}{' '}
+                    {row.repeats.conversations === 1 ? 'conversation' : 'conversations'}
+                    {row.repeats.first && `, first ${row.repeats.first.slice(0, 10)}`}
+                    {row.repeats.last && `, last ${row.repeats.last.slice(0, 10)}`}
+                  </p>
+                )}
                 {(row.condition_text || row.rationale_text || row.outcome_text) && (
                   <p className="mt-1 text-xs text-muted-foreground">
                     {[

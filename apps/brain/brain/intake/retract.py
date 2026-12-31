@@ -18,7 +18,8 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import Any
 
 import psycopg
@@ -26,12 +27,17 @@ from psycopg.types.json import Json
 from psycopg_pool import PoolTimeout
 
 from brain.extract.events import PRUNE_COVERAGE_SQL
+from brain.extract.normalize import normalize_name
 
 logger = logging.getLogger(__name__)
 
 # A source mentioning more described entities than this has them cleared ahead
 # of its withdrawal. At the slowest measured 0.75 s a row, this many fit.
 PRECLEAR_OVER = 100
+# What a closing corrects itself, and for how long; a later job does the rest.
+AT_ONCE_MS = 4000
+RESPELL_PASSAGES = 50
+RESPELL_SLICE = 20
 PRECLEAR_SLICE = 100
 CHUNK_SLICE = 500
 ORPHAN_JOB_SLICE = 500
@@ -337,6 +343,8 @@ def retract_or_delete_source_data(
     )
     from brain.flow_words import follow_flow_sources, forget_flow_words, replaced_copies
 
+    if hard_delete:  # while the passages still tell which spelling was theirs
+        respell_names(conn, ids)
     gone = [i for i in ids if i not in kept]
     gone += replaced_copies(conn, gone)
     _record_replacements(conn, ids, kept)
@@ -378,22 +386,32 @@ def retract_or_delete_source_data(
         pass
     conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{budget}ms",))
     started = time.monotonic()
-    _clear_orphan_entities(conn, ids, kept)
+    _clear_orphan_entities(conn, ids, kept, erased=hard_delete)
     remaining = budget - math.ceil((time.monotonic() - started) * 1000)
     conn.execute(
         "SELECT set_config('statement_timeout', %s, true), "
         "set_config('cmap.orphan_ms', %s, true)",
         (prior, str(remaining)),
     )
+    # From the sources' relations to the two indexed columns. Asked the other way
+    # round (does this contradiction touch these sources) every row is probed (#1920).
     conn.execute(
-        "DELETE FROM cmap.contradiction c WHERE EXISTS ("
-        "SELECT 1 FROM cmap.relation r JOIN cmap.chunk ch ON ch.id = r.chunk_id "
-        "WHERE r.id IN (c.relation_a, c.relation_b) "
-        "AND ch.source_id = ANY(%(ids)s::uuid[]))",
+        "WITH gone AS MATERIALIZED (SELECT r.id FROM cmap.chunk ch "
+        "JOIN cmap.relation r ON r.chunk_id = ch.id "
+        "WHERE ch.source_id = ANY(%(ids)s::uuid[])) "
+        "DELETE FROM cmap.contradiction "
+        "WHERE relation_a = ANY(ARRAY(SELECT id FROM gone)) "
+        "OR relation_b = ANY(ARRAY(SELECT id FROM gone))",
         p,
     )
     follow_flow_sources(conn, kept)
     forget_flow_words(conn, gone, live_threads)
+    if _exists(conn, "cmap.standing_rule"):
+        from brain.extract.standing_rules import settle as settle_rules
+
+        # First: a rule moves on before this source's records go. Out of time or locked,
+        # its record goes with them, and the next decisions job quotes another message.
+        within_limit(conn, AT_ONCE_MS, lambda: settle_rules(conn))
     for regclass, sql in _LATER_INVALIDATIONS:
         if _exists(conn, regclass):
             if hard_delete and sql is CLEAR_TRACE_SQL:
@@ -644,7 +662,16 @@ def _record_replacements(conn: Any, ids: list[str], kept: dict[str, str]) -> Non
         )
 
 
-def preclear_descriptions(conn: Any, ids: list[str]) -> None:
+# ``e`` is cmap.entity. Its description records what it was written from, and that is
+# none of these documents (#2263).
+WRITTEN_FROM_OTHERS_SQL = (
+    "(e.description IS NOT NULL AND e.description_sources IS NOT NULL "
+    "AND NOT e.description_sources && %(ids)s::uuid[] "
+    "AND NOT COALESCE(e.rewrite_sources, '{}') && %(ids)s::uuid[])"
+)
+
+
+def preclear_descriptions(conn: Any, ids: list[str], *, keep_known: bool = False) -> None:
     """Clear a large source's descriptions before its withdrawal takes any lock.
 
     Call it before the withdrawal writes anything. It commits each slice on a
@@ -652,7 +679,8 @@ def preclear_descriptions(conn: Any, ids: list[str]) -> None:
     description is safe by itself, since resolve rewrites it, and the withdrawal
     clears again whatever was written back. It does nothing for a small source,
     or in a transaction already holding the intake lock or a cleanup, which the
-    second connection could wait on for ever.
+    second connection could wait on for ever. ``keep_known`` as in
+    ``_clear_orphan_entities``.
     """
     if not ids or conn.execute(_WITHDRAWING_SQL).fetchone()[0]:
         return
@@ -662,9 +690,10 @@ def preclear_descriptions(conn: Any, ids: list[str]) -> None:
             "SELECT DISTINCT e.id::text FROM cmap.chunk c "
             "JOIN cmap.mention m ON m.chunk_id = c.id "
             "JOIN cmap.entity e ON e.id = m.entity_id "
-            "WHERE c.source_id = ANY(%s::uuid[]) "
-            "AND (e.description IS NOT NULL OR e.described_at_count > 0) ORDER BY 1",
-            (ids,),
+            "WHERE c.source_id = ANY(%(ids)s::uuid[]) "
+            "AND (e.description IS NOT NULL OR e.described_at_count > 0) "
+            f"AND NOT (%(keep_known)s AND {WRITTEN_FROM_OTHERS_SQL}) ORDER BY 1",
+            {"ids": ids, "keep_known": keep_known},
         ).fetchall()
     ]
     if len(entities) <= PRECLEAR_OVER:
@@ -697,7 +726,12 @@ def preclear_descriptions(conn: Any, ids: list[str]) -> None:
 
 
 def _clear_orphan_entities(
-    conn: Any, ids: list[str], replaced_by: Mapping[str, str] | None = None
+    conn: Any,
+    ids: list[str],
+    replaced_by: Mapping[str, str] | None = None,
+    *,
+    keep_known: bool = False,
+    erased: bool = False,
 ) -> None:
     """Every entity a retracted source mentions loses its description.
 
@@ -711,6 +745,13 @@ def _clear_orphan_entities(
 
     For a replaced source (old -> new) the description stays, marked to be
     rewritten; ``rewrite_sources`` keeps both, so losing either still clears it.
+
+    ``keep_known`` leaves a description alone that records other sources only.
+
+    ``erased``: the sources are deleted next. The job is told which names are shown
+    as they spell them, since nothing tells it afterwards (#3173). It is asked in
+    the one statement that reads their mentions anyway: a deletion must not fail
+    on a second reading.
     """
     kept = replaced_by or {}
     for old, new in kept.items():
@@ -733,12 +774,18 @@ def _clear_orphan_entities(
     rows = conn.execute(
         """
         WITH affected AS MATERIALIZED (
-            SELECT m.entity_id
+            SELECT entity_id, bool_or(shown) AS shown FROM (
+            SELECT m.entity_id, m.surface_name = e.canonical_name AS shown
             FROM cmap.chunk c JOIN cmap.mention m ON m.chunk_id = c.id
-            WHERE c.source_id = ANY(%(ids)s::uuid[]) AND m.entity_id IS NOT NULL
-            UNION
-            SELECT w.id FROM cmap.entity w
+            JOIN cmap.entity e ON e.id = m.entity_id
+            WHERE c.source_id = ANY(%(ids)s::uuid[])
+            AND NOT (%(keep_known)s AND """
+        + WRITTEN_FROM_OTHERS_SQL
+        + """)
+            UNION ALL
+            SELECT w.id, false FROM cmap.entity w
             WHERE w.rewrite_sources IS NOT NULL AND w.rewrite_sources && %(ids)s::uuid[]
+            ) named GROUP BY entity_id
         ), cleared AS (
             UPDATE cmap.entity e
             SET description = NULL, described_at_count = 0, rewrite_sources = NULL
@@ -750,17 +797,176 @@ def _clear_orphan_entities(
             DELETE FROM cmap.translation t USING affected
             WHERE t.kind = 'entity' AND t.ref_id = affected.entity_id
         )
-        SELECT entity_id::text FROM affected
+        SELECT entity_id::text, shown FROM affected
         """,
-        {"ids": gone},
+        {"ids": gone, "keep_known": keep_known},
     ).fetchall()
     # The ids, not the sources: a hard delete takes the mentions with it. In
     # slices, so that no one job outgrows its statement limit.
     for start in range(0, len(rows), ORPHAN_JOB_SLICE):
+        part = rows[start : start + ORPHAN_JOB_SLICE]
+        payload = {"entity_ids": [r[0] for r in part]}
+        if erased:
+            payload["erased_name_ids"] = [r[0] for r in part if r[1]]
         conn.execute(
             "INSERT INTO cmap.job (kind, payload) VALUES ('entity_orphans', %s)",
-            (Json({"entity_ids": [r[0] for r in rows[start : start + ORPHAN_JOB_SLICE]]}),),
+            (Json(payload),),
         )
+
+
+def _name_as_open_documents_do(conn: Any, ids: list[str], *, erased: bool = False) -> None:
+    """Give a name the spelling of an open document when only closed ones use its own (#2263).
+
+    The next description names it properly; until then everyone sees this name. A
+    spelling from the staff list or an administrator stays. ``erased``: the
+    documents that used it are deleted, so none is looked for.
+    """
+    used = (
+        "SELECT 1 FROM cmap.entity_alias a JOIN cmap.mention m ON m.entity_type = a.entity_type "
+        "AND m.normalized_name = a.normalized_name "
+        # Not "=": PostgreSQL would read every mention of the name for each spelling.
+        "AND m.entity_id IS NOT DISTINCT FROM a.entity_id "
+        "JOIN cmap.chunk c ON c.id = m.chunk_id JOIN cmap.source s ON s.id = c.source_id "
+        "WHERE a.entity_id = e.id AND m.surface_name = e.canonical_name"
+    )
+    conn.execute(
+        # In this order: a common spelling has very many mentions, and the first
+        # open one settles it.
+        "WITH unsaid AS MATERIALIZED (SELECT e.id FROM cmap.entity e "
+        f"  WHERE e.id = ANY(%s::uuid[]) AND NOT EXISTS ({used} AND {SHARED_SOURCE_SQL})), "
+        "closed AS MATERIALIZED (SELECT e.id FROM unsaid JOIN cmap.entity e ON e.id = unsaid.id "
+        f"  WHERE %s OR EXISTS ({used}) AND NOT EXISTS ({used} "
+        "  AND a.source IS NOT NULL AND a.source <> 'resolve')) "
+        "UPDATE cmap.entity e SET canonical_name = open.name, updated_at = now() "
+        "FROM closed CROSS JOIN LATERAL ("
+        "  SELECT mode() WITHIN GROUP (ORDER BY said.surface_name) AS name FROM ("
+        "    SELECT m.surface_name FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        "    JOIN cmap.source s ON s.id = c.source_id "
+        f"    WHERE m.entity_id = closed.id AND m.surface_name <> '' AND {SHARED_SOURCE_SQL} "
+        "    LIMIT 200) said) open "
+        "WHERE e.id = closed.id AND open.name IS NOT NULL",
+        (ids, erased),
+    )
+
+
+def within_limit(conn: Any, ms: int, work: Callable[[], Any]) -> bool:
+    """Do ``work``, or nothing of it when one of its statements runs past ``ms``.
+
+    For what a later job repeats: a closing must never fail on it, because then
+    the text stays open.
+    """
+    try:
+        with conn.transaction():
+            limit = conn.execute("SELECT current_setting('statement_timeout')").fetchone()
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{ms}ms",))
+            work()
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", limit)
+    except psycopg.errors.QueryCanceled:
+        logger.warning("closing: left to the later job after %s ms", ms)
+        return False
+    return True
+
+
+def respell_names(conn: Any, source_ids: list[str]) -> bool:
+    """Correct at once the names shown as sources just closed spell them (#2263).
+
+    Processes first and all of them, since their titles are copied from the name.
+    Of the others as many as fit in the time (the largest file holds 20,000
+    passages). False when some may be left, for job ``entity_orphans``.
+    """
+    _name_as_open_documents_do(
+        conn,
+        [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT process_entity_id FROM cmap.process_flow "
+                "WHERE sources && %s::uuid[]",
+                (source_ids,),
+            ).fetchall()
+        ],
+    )
+    ids: list[str] = []
+
+    def find() -> None:
+        ids.extend(_names_as_spelled_in(conn, _passages(conn, source_ids, RESPELL_PASSAGES)))
+
+    deadline = time.monotonic() + AT_ONCE_MS / 1000
+    if not within_limit(conn, AT_ONCE_MS, find):
+        return False
+    for start in range(0, len(ids), RESPELL_SLICE):
+        left = math.floor((deadline - time.monotonic()) * 1000)
+        part = ids[start : start + RESPELL_SLICE]
+        correct = partial(_name_as_open_documents_do, conn, part)
+        if left <= 0 or not within_limit(conn, left, correct):
+            return False
+    more = conn.execute(
+        "SELECT 1 FROM cmap.chunk WHERE source_id = ANY(%s::uuid[]) OFFSET %s LIMIT 1",
+        (source_ids, RESPELL_PASSAGES),
+    ).fetchone()
+    return more is None
+
+
+def _passages(conn: Any, source_ids: list[str], first: int | None = None) -> list[str]:
+    rows = conn.execute(
+        "SELECT id::text FROM cmap.chunk WHERE source_id = ANY(%s::uuid[]) "
+        "ORDER BY ordinal LIMIT %s",
+        (source_ids, first),
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def _names_as_spelled_in(conn: Any, passages: list[str]) -> list[str]:
+    """The entities shown as these passages spell them.
+
+    In slices: a file of 13,000 passages takes about a minute from disk.
+    """
+    names: dict[str, None] = {}
+    for start in range(0, len(passages), CHUNK_SLICE):
+        rows = conn.execute(
+            # The passages apart: joined at once, PostgreSQL reads every name there is.
+            "WITH said AS MATERIALIZED (SELECT DISTINCT m.entity_id, m.surface_name "
+            "  FROM cmap.mention m "
+            "  WHERE m.chunk_id = ANY(%s::uuid[]) AND m.entity_id IS NOT NULL) "
+            "SELECT DISTINCT e.id::text FROM said JOIN cmap.entity e ON e.id = said.entity_id "
+            "AND e.canonical_name = said.surface_name",
+            (passages[start : start + CHUNK_SLICE],),
+        ).fetchall()
+        names.update((row[0], None) for row in rows)
+    return list(names)
+
+
+def _not_given_by_staff(conn: Any, ids: list[str]) -> list[str]:
+    """Those whose shown name is not a spelling of the staff list or an administrator."""
+    rows = conn.execute(
+        "SELECT e.id::text, e.entity_type, e.canonical_name, ARRAY(SELECT a.normalized_name "
+        "FROM cmap.entity_alias a WHERE a.entity_id = e.id AND a.entity_type = e.entity_type "
+        "AND a.source IS NOT NULL AND a.source <> 'resolve') "
+        "FROM cmap.entity e WHERE e.id = ANY(%s::uuid[])",
+        (ids,),
+    ).fetchall()
+    return [i for i, etype, name, given in rows if normalize_name(name, etype) not in given]
+
+
+def _finish_closed(conn: Any, source_id: str, *, roles: bool) -> None:
+    """What the closing of this source had no time for: its names, or its roles (#3173).
+
+    Never both for one of them: a role taken at once may be back from an open document.
+    """
+    from brain.visibility import forget_read_roles
+
+    if conn.execute(
+        f"SELECT 1 FROM cmap.source s WHERE s.id = %s::uuid AND {SHARED_SOURCE_SQL}",
+        (source_id,),
+    ).fetchone():
+        return  # open again
+    if roles:
+        forget_read_roles(conn, source_id)
+        conn.commit()
+        return
+    ids = _names_as_spelled_in(conn, _passages(conn, [source_id]))
+    for start in range(0, len(ids), RESPELL_SLICE):
+        _name_as_open_documents_do(conn, ids[start : start + RESPELL_SLICE])
+        conn.commit()
 
 
 def handle_entity_orphans(job: dict[str, Any]) -> None:
@@ -770,9 +976,19 @@ def handle_entity_orphans(job: dict[str, Any]) -> None:
     payload = job.get("payload") or {}
     sources = [str(s) for s in payload.get("source_ids") or []]
     ids = [str(s) for s in payload.get("entity_ids") or []]
-    if not (sources or ids):
+    names_of, roles_of = payload.get("names_of_source"), payload.get("roles_of_source")
+    erased = [str(s) for s in payload.get("erased_name_ids") or []]
+    if not (sources or ids or names_of or roles_of or erased):
         return
     with get_pool().connection() as conn:
+        if names_of:
+            _finish_closed(conn, str(names_of), roles=False)
+        if roles_of:
+            _finish_closed(conn, str(roles_of), roles=True)
+        for start in range(0, len(erased), RESPELL_SLICE):
+            part = erased[start : start + RESPELL_SLICE]
+            _name_as_open_documents_do(conn, _not_given_by_staff(conn, part), erased=True)
+            conn.commit()
         if sources:
             # A whole cleanup by source, which queues its own check by entity.
             _clear_orphan_entities(conn, sources)
@@ -797,4 +1013,5 @@ def handle_entity_orphans(job: dict[str, Any]) -> None:
             """,
             {"ids": ids},
         )
+        _name_as_open_documents_do(conn, ids)
         conn.commit()

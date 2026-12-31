@@ -39,6 +39,7 @@ from brain.intake.retract import (
 from brain.intake.sizing import CLICKUP
 from brain.read.attachment_relevance import queue_unread
 from brain.visibility import (
+    narrow_source,
     normalize_visibility,
     restrict_parent_files,
     upsert_provider_source,
@@ -785,22 +786,382 @@ def _withdraw_missing_docs(
     return withdrawn
 
 
+def _page_scopes(
+    conn: Any, workspace_id: str, doc_id: str
+) -> dict[str, tuple[str, str]]:
+    """The live pages of one Doc: ``{page key: (source id, scope)}``."""
+    return {
+        str(key): (source_id, str(scope))
+        for key, source_id, scope in conn.execute(
+            "SELECT provider_item_id, id::text, visibility_scope FROM cmap.source "
+            "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+            "AND provider_item_type = 'doc_page' "
+            "AND starts_with(provider_item_id, %s) AND retracted_at IS NULL",
+            (workspace_id, f"{doc_id}:"),
+        ).fetchall()
+    }
+
+
+def _follow_scope_changes(
+    conn: Any,
+    workspace_id: str,
+    doc_id: str,
+    before: dict[str, tuple[str, str]],
+    stats: dict[str, int],
+    *,
+    enqueue_reads: bool,
+) -> None:
+    """Count pages that opened or closed, and read the names in opened ones.
+
+    A page that is not open to everyone gives no names or facts, and unchanged
+    text is not read again, so an opened page would stay without them.
+    """
+    for key, (source_id, scope) in _page_scopes(conn, workspace_id, doc_id).items():
+        old_id, old_scope = before.get(key, (source_id, scope))
+        if (scope == "workspace") == (old_scope == "workspace"):
+            continue
+        if scope != "workspace":
+            stats["pages_limited"] += 1
+            continue
+        stats["pages_opened"] += 1
+        if enqueue_reads and old_id == source_id and conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM cmap.chunk WHERE source_id = %s::uuid)",
+            (source_id,),
+        ).fetchone()[0]:
+            insert_job(
+                conn, "classify_extract", {"source_id": source_id}, lane=MAIN_LANE
+            )
+            stats["jobs_queued"] += 1
+
+
+def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
+    conn: Any,
+    client: httpx.Client,
+    workspace_id: str,
+    doc: dict[str, Any],
+    visibility: tuple[str, list[str], str | None],
+    *,
+    stats: dict[str, int],
+    discovered_media: list[dict[str, Any]],
+    enqueue_reads: bool,
+) -> None:
+    """Collect one Doc with its pages; commits when it is complete."""
+    storage = storage_mod.get_storage()
+    doc_id = str(doc["id"])
+    doc_name = str(doc.get("name") or f"Doc {doc_id}")
+    parent = doc.get("parent") if isinstance(doc.get("parent"), dict) else {}
+    doc_parent_type = str(parent.get("type") or "workspace")
+    doc_parent_id = str(parent.get("id") or workspace_id)
+    vis, allowed, qreason = visibility
+    before = _page_scopes(conn, workspace_id, doc_id)
+
+    tree = collect_doc_tree(client, workspace_id, doc)
+    if (tree.listing_error == 403 and tree.pages_error in (403, None)) or (
+        tree.pages_error == 403 and not tree.pages
+    ):
+        stats["docs_quarantined"] += 1
+        _quarantine_doc(
+            conn,
+            workspace_id,
+            doc_id,
+            "http_403_denied",
+            parent_type=doc_parent_type,
+            parent_id=doc_parent_id,
+            version_key=str(doc.get("date_updated") or ""),
+        )
+        _follow_scope_changes(
+            conn, workspace_id, doc_id, before, stats, enqueue_reads=enqueue_reads
+        )
+        conn.commit()
+        return
+
+    _upsert_content_item(
+        conn,
+        workspace_id=workspace_id,
+        item_type="doc",
+        provider_id=doc_id,
+        parent_type=doc_parent_type,
+        parent_id=doc_parent_id,
+        version_key=str(doc.get("date_updated") or ""),
+        content_sha256=None,
+        visibility_scope=vis,
+        allowed_employee_ids=allowed,
+        quarantine_reason=qreason,
+        status="quarantined" if vis == "quarantined" else "ready",
+        status_reason=qreason,
+    )
+
+    # A page withdrawal can take the intake lock and prevent a large
+    # attachment from clearing its descriptions on a separate connection.
+    page_files = {
+        (c.surface, c.parent_id, c.provider_id)
+        for page in tree.pages
+        for c in candidates_from_doc_media(workspace_id, page.referenced_media)
+    }
+    if tree.listing_error is None and tree.pages_error is None:
+        reconcile_file_links(
+            conn, workspace_id, seen=page_files, doc_id=doc_id, preclear_only=True
+        )
+
+    # Quarantine any denied individual child pages without touching siblings.
+    denied_pids = {str(d["page_id"]) for d in tree.denied_pages}
+    for denied in tree.denied_pages:
+        pid = str(denied["page_id"])
+        pkey = f"{doc_id}:{pid}"
+        stats["pages_quarantined"] += 1
+        reason = f"http_{denied['status']}_denied"
+        _upsert_content_item(
+            conn,
+            workspace_id=workspace_id,
+            item_type="doc_page",
+            provider_id=pkey,
+            parent_type="doc",
+            parent_id=doc_id,
+            version_key=None,
+            content_sha256=None,
+            visibility_scope="quarantined",
+            allowed_employee_ids=[],
+            quarantine_reason=reason,
+            status="quarantined",
+            status_reason=reason,
+        )
+        _quarantine_doc_sources(conn, workspace_id, [pkey], reason)
+        restrict_parent_files(
+            conn, workspace_id, "doc_page", pkey, ("quarantined", [], reason)
+        )
+
+    for page in tree.pages:
+        pkey = f"{doc_id}:{page.page_id}"
+        page_vis, page_allowed, page_reason = (
+            ("quarantined", [], "page_protected")
+            if page.protected
+            else (vis, list(allowed), qreason)
+        )
+        if page_vis != "workspace":
+            # Files are read in a later step that may be off or fail.
+            restrict_parent_files(
+                conn,
+                workspace_id,
+                "doc_page",
+                pkey,
+                (page_vis, page_allowed, page_reason),
+            )
+        for media in page.referenced_media:
+            m_copy = dict(media)
+            m_copy["visibility_scope"] = page_vis
+            m_copy["allowed_employee_ids"] = list(page_allowed)
+            m_copy["quarantine_reason"] = page_reason
+            m_copy["doc_title"] = doc_name
+            m_copy["page_title"] = page.name
+            discovered_media.append(m_copy)
+
+        if not page.content.strip():
+            stats["pages_skipped_blank"] += 1
+            reason = (
+                "blank_container_page"
+                if page.has_nonblank_descendant
+                else "blank_page"
+            )
+            _upsert_content_item(
+                conn,
+                workspace_id=workspace_id,
+                item_type="doc_page",
+                provider_id=pkey,
+                parent_type="doc_page" if page.parent_page_id else "doc",
+                parent_id=(
+                    f"{doc_id}:{page.parent_page_id}"
+                    if page.parent_page_id
+                    else doc_id
+                ),
+                version_key=str(page.date_edited or page.date_updated or ""),
+                content_sha256=None,
+                visibility_scope=page_vis,
+                allowed_employee_ids=page_allowed,
+                quarantine_reason=page_reason,
+                status="skipped",
+                status_reason=reason,
+                locator_meta={
+                    "breadcrumb": list(page.breadcrumb),
+                    "has_nonblank_descendant": page.has_nonblank_descendant,
+                },
+            )
+            # A page cleared in ClickUp no longer says what we indexed.
+            cleared = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT id::text FROM cmap.source "
+                    "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+                    "AND provider_item_type = 'doc_page' "
+                    "AND provider_item_id = %s AND retracted_at IS NULL",
+                    (workspace_id, pkey),
+                ).fetchall()
+            ]
+            if cleared:
+                retract_or_delete_source_data(conn, cleared)
+                stats["pages_retracted"] += len(cleared)
+            continue
+
+        md_bytes = _render_doc_page_markdown(doc, page)
+        sha = hashlib.sha256(md_bytes).hexdigest()
+        version_key = str(page.date_edited or page.date_updated or sha[:12])
+        storage_path = (
+            f"clickup/docs/{workspace_id}/{doc_id}/{page.page_id}/{sha}.md"
+        )
+        existing_src = conn.execute(
+            "SELECT 1 FROM cmap.source "
+            "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+            "AND provider_item_type = 'doc_page' AND provider_item_id = %s "
+            "AND sha256 = %s AND storage_path = %s AND retracted_at IS NULL "
+            "LIMIT 1",
+            (workspace_id, pkey, sha, storage_path),
+        ).fetchone()
+        if existing_src is None:
+            storage.upload(storage_path, md_bytes, "text/markdown; charset=utf-8")
+
+        eff_date = _ms_to_date(page.date_edited or page.date_updated)
+        outcome, source_id = upsert_provider_source(
+            conn,
+            origin="clickup",
+            workspace_id=workspace_id,
+            item_type="doc_page",
+            provider_id=pkey,
+            provider_version=version_key,
+            kind="text",
+            title=f"{doc_name} / {' / '.join(page.breadcrumb)}"[:240],
+            original_filename=f"{page.page_id}.md",
+            storage_path=storage_path,
+            sha256=sha,
+            size_bytes=len(md_bytes),
+            effective_date=eff_date,
+            date_origin="file_metadata" if eff_date else None,
+            source_role="reference",
+            map_eligible=(page_vis == "workspace"),
+            visibility_scope=page_vis,
+            allowed_employee_ids=page_allowed,
+            quarantine_reason=page_reason,
+            parent_type="doc_page" if page.parent_page_id else "doc",
+            parent_id=(
+                f"{doc_id}:{page.parent_page_id}" if page.parent_page_id else doc_id
+            ),
+            surface="doc_page",
+            locator={
+                "doc_id": doc_id,
+                "page_id": page.page_id,
+                "parent_page_id": page.parent_page_id,
+                "breadcrumb": list(page.breadcrumb),
+                "depth": page.depth,
+            },
+        )
+        _upsert_content_item(
+            conn,
+            workspace_id=workspace_id,
+            item_type="doc_page",
+            provider_id=pkey,
+            parent_type="doc_page" if page.parent_page_id else "doc",
+            parent_id=(
+                f"{doc_id}:{page.parent_page_id}" if page.parent_page_id else doc_id
+            ),
+            version_key=version_key,
+            content_sha256=sha,
+            visibility_scope=page_vis,
+            allowed_employee_ids=page_allowed,
+            quarantine_reason=page_reason,
+            status="quarantined" if page_vis == "quarantined" else "ready",
+            status_reason=page_reason,
+            source_id=source_id,
+            locator_meta={
+                "breadcrumb": list(page.breadcrumb),
+                "depth": page.depth,
+            },
+        )
+        if outcome == "created":
+            stats["pages_created"] += 1
+        elif outcome in ("versioned",):
+            stats["pages_versioned"] += 1
+        else:
+            stats["pages_unchanged"] += 1
+
+        if (
+            enqueue_reads
+            and outcome in ("created", "versioned")
+            and page_vis != "quarantined"
+        ):
+            insert_job(conn, "read_source", {"source_id": source_id}, lane=MAIN_LANE)
+            stats["jobs_queued"] += 1
+        elif enqueue_reads and queue_unread(conn, source_id):
+            stats["jobs_queued"] += 1
+
+    # Clean missing-page retraction ONLY when page_listing returned HTTP 200.
+    if tree.listing_error is None:
+        active_pids = (
+            set(tree.listing_ids) | denied_pids | {p.page_id for p in tree.pages}
+        )
+        stored = conn.execute(
+            "SELECT id::text, provider_item_id FROM cmap.source "
+            "WHERE origin = 'clickup' AND provider_workspace_id = %s "
+            "AND provider_item_type = 'doc_page' "
+            "AND provider_item_id LIKE %s AND retracted_at IS NULL",
+            (workspace_id, f"{doc_id}:%"),
+        ).fetchall()
+        for sid, prov_id in stored:
+            pid = str(prov_id).split(":", 1)[1] if ":" in str(prov_id) else ""
+            if pid and pid not in active_pids:
+                retract_or_delete_source_data(conn, [sid])
+                conn.execute(
+                    "UPDATE cmap.clickup_content_item "
+                    "SET status = 'retracted', status_reason = 'missing_from_clean_listing', "
+                    "updated_at = now() "
+                    "WHERE workspace_id = %s AND item_type = 'doc_page' AND provider_id = %s",
+                    (workspace_id, str(prov_id)),
+                )
+                stats["pages_retracted"] += 1
+        if tree.pages_error is None:
+            stats["files_unlinked"] += reconcile_file_links(
+                conn, workspace_id, seen=page_files, doc_id=doc_id
+            )
+    _follow_scope_changes(
+        conn, workspace_id, doc_id, before, stats, enqueue_reads=enqueue_reads
+    )
+    # One Doc at a time: a later failure keeps the Docs already collected.
+    conn.commit()
+
+
+def _narrow_unread_doc(
+    conn: Any,
+    workspace_id: str,
+    doc_id: str,
+    visibility: tuple[str, list[str], str | None],
+) -> None:
+    """Take wider access from the stored pages of a Doc that could not be read now.
+
+    The permission comes from the Doc's place, which was read, so it does not
+    wait for the text. It never widens anything.
+    """
+    for page_key, (source_id, _) in _page_scopes(conn, workspace_id, doc_id).items():
+        narrowed = narrow_source(conn, source_id, visibility)
+        restrict_parent_files(conn, workspace_id, "doc_page", page_key, narrowed)
+
+
 def sync_workspace_docs(
     conn: Any,
     client: httpx.Client,
     workspace_id: str,
     *,
     enqueue_reads: bool = True,
+    only: set[str] | None = None,
+    unread: dict[str, Exception] | None = None,
 ) -> dict[str, Any]:
     """Collect and persist all accessible ClickUp Docs and nested pages.
 
     Returns counts and the list of referenced Doc media descriptors so Step 4
     attachment recovery can fetch and link them under identical ACLs.
+
+    ``only`` limits the reading to these Docs and withdraws no missing one. A
+    Doc that fails does not stop the others: it is put in ``unread``, or without
+    that the run ends with its error.
     """
     acl = resolve_workspace_acl(client, conn, workspace_id)
     docs, list_meta = list_workspace_docs(client, workspace_id)
-    storage = storage_mod.get_storage()
-    lane = MAIN_LANE
 
     stats: dict[str, int] = {
         "docs_listed": len(docs),
@@ -811,289 +1172,48 @@ def sync_workspace_docs(
         "pages_skipped_blank": 0,
         "pages_quarantined": 0,
         "pages_retracted": 0,
+        "pages_limited": 0,
+        "pages_opened": 0,
         "files_unlinked": 0,
         "docs_withdrawn": 0,
         "jobs_queued": 0,
     }
     discovered_media: list[dict[str, Any]] = []
 
+    failure: Exception | None = None
     for doc in docs:
-        doc_id = str(doc["id"])
-        doc_name = str(doc.get("name") or f"Doc {doc_id}")
-        parent = doc.get("parent") if isinstance(doc.get("parent"), dict) else {}
-        doc_parent_type = str(parent.get("type") or "workspace")
-        doc_parent_id = str(parent.get("id") or workspace_id)
-        vis, allowed, qreason = acl.resolve_doc_visibility(doc)
-
-        tree = collect_doc_tree(client, workspace_id, doc)
-        if (tree.listing_error == 403 and tree.pages_error in (403, None)) or (
-            tree.pages_error == 403 and not tree.pages
-        ):
-            stats["docs_quarantined"] += 1
-            _quarantine_doc(
-                conn,
-                workspace_id,
-                doc_id,
-                "http_403_denied",
-                parent_type=doc_parent_type,
-                parent_id=doc_parent_id,
-                version_key=str(doc.get("date_updated") or ""),
-            )
-            conn.commit()
+        if only is not None and str(doc["id"]) not in only:
             continue
-
-        _upsert_content_item(
-            conn,
-            workspace_id=workspace_id,
-            item_type="doc",
-            provider_id=doc_id,
-            parent_type=doc_parent_type,
-            parent_id=doc_parent_id,
-            version_key=str(doc.get("date_updated") or ""),
-            content_sha256=None,
-            visibility_scope=vis,
-            allowed_employee_ids=allowed,
-            quarantine_reason=qreason,
-            status="quarantined" if vis == "quarantined" else "ready",
-            status_reason=qreason,
-        )
-
-        # A page withdrawal can take the intake lock and prevent a large
-        # attachment from clearing its descriptions on a separate connection.
-        page_files = {
-            (c.surface, c.parent_id, c.provider_id)
-            for page in tree.pages
-            for c in candidates_from_doc_media(workspace_id, page.referenced_media)
-        }
-        if tree.listing_error is None and tree.pages_error is None:
-            reconcile_file_links(
-                conn, workspace_id, seen=page_files, doc_id=doc_id, preclear_only=True
-            )
-
-        # Quarantine any denied individual child pages without touching siblings.
-        denied_pids = {str(d["page_id"]) for d in tree.denied_pages}
-        for denied in tree.denied_pages:
-            pid = str(denied["page_id"])
-            pkey = f"{doc_id}:{pid}"
-            stats["pages_quarantined"] += 1
-            reason = f"http_{denied['status']}_denied"
-            _upsert_content_item(
+        visibility = acl.resolve_doc_visibility(doc)
+        try:
+            _sync_doc(
                 conn,
-                workspace_id=workspace_id,
-                item_type="doc_page",
-                provider_id=pkey,
-                parent_type="doc",
-                parent_id=doc_id,
-                version_key=None,
-                content_sha256=None,
-                visibility_scope="quarantined",
-                allowed_employee_ids=[],
-                quarantine_reason=reason,
-                status="quarantined",
-                status_reason=reason,
+                client,
+                workspace_id,
+                doc,
+                visibility,
+                stats=stats,
+                discovered_media=discovered_media,
+                enqueue_reads=enqueue_reads,
             )
-            _quarantine_doc_sources(conn, workspace_id, [pkey], reason)
-            restrict_parent_files(
-                conn, workspace_id, "doc_page", pkey, ("quarantined", [], reason)
-            )
-
-        for page in tree.pages:
-            pkey = f"{doc_id}:{page.page_id}"
-            page_vis, page_allowed, page_reason = (
-                ("quarantined", [], "page_protected")
-                if page.protected
-                else (vis, list(allowed), qreason)
-            )
-            if page_vis != "workspace":
-                # Files are read in a later step that may be off or fail.
-                restrict_parent_files(
-                    conn,
-                    workspace_id,
-                    "doc_page",
-                    pkey,
-                    (page_vis, page_allowed, page_reason),
-                )
-            for media in page.referenced_media:
-                m_copy = dict(media)
-                m_copy["visibility_scope"] = page_vis
-                m_copy["allowed_employee_ids"] = list(page_allowed)
-                m_copy["quarantine_reason"] = page_reason
-                m_copy["doc_title"] = doc_name
-                m_copy["page_title"] = page.name
-                discovered_media.append(m_copy)
-
-            if not page.content.strip():
-                stats["pages_skipped_blank"] += 1
-                reason = (
-                    "blank_container_page"
-                    if page.has_nonblank_descendant
-                    else "blank_page"
-                )
-                _upsert_content_item(
-                    conn,
-                    workspace_id=workspace_id,
-                    item_type="doc_page",
-                    provider_id=pkey,
-                    parent_type="doc_page" if page.parent_page_id else "doc",
-                    parent_id=(
-                        f"{doc_id}:{page.parent_page_id}"
-                        if page.parent_page_id
-                        else doc_id
-                    ),
-                    version_key=str(page.date_edited or page.date_updated or ""),
-                    content_sha256=None,
-                    visibility_scope=page_vis,
-                    allowed_employee_ids=page_allowed,
-                    quarantine_reason=page_reason,
-                    status="skipped",
-                    status_reason=reason,
-                    locator_meta={
-                        "breadcrumb": list(page.breadcrumb),
-                        "has_nonblank_descendant": page.has_nonblank_descendant,
-                    },
-                )
-                # A page cleared in ClickUp no longer says what we indexed.
-                cleared = [
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT id::text FROM cmap.source "
-                        "WHERE origin = 'clickup' AND provider_workspace_id = %s "
-                        "AND provider_item_type = 'doc_page' "
-                        "AND provider_item_id = %s AND retracted_at IS NULL",
-                        (workspace_id, pkey),
-                    ).fetchall()
-                ]
-                if cleared:
-                    retract_or_delete_source_data(conn, cleared)
-                    stats["pages_retracted"] += len(cleared)
-                continue
-
-            md_bytes = _render_doc_page_markdown(doc, page)
-            sha = hashlib.sha256(md_bytes).hexdigest()
-            version_key = str(page.date_edited or page.date_updated or sha[:12])
-            storage_path = (
-                f"clickup/docs/{workspace_id}/{doc_id}/{page.page_id}/{sha}.md"
-            )
-            existing_src = conn.execute(
-                "SELECT 1 FROM cmap.source "
-                "WHERE origin = 'clickup' AND provider_workspace_id = %s "
-                "AND provider_item_type = 'doc_page' AND provider_item_id = %s "
-                "AND sha256 = %s AND storage_path = %s AND retracted_at IS NULL "
-                "LIMIT 1",
-                (workspace_id, pkey, sha, storage_path),
-            ).fetchone()
-            if existing_src is None:
-                storage.upload(storage_path, md_bytes, "text/markdown; charset=utf-8")
-
-            eff_date = _ms_to_date(page.date_edited or page.date_updated)
-            outcome, source_id = upsert_provider_source(
-                conn,
-                origin="clickup",
-                workspace_id=workspace_id,
-                item_type="doc_page",
-                provider_id=pkey,
-                provider_version=version_key,
-                kind="text",
-                title=f"{doc_name} / {' / '.join(page.breadcrumb)}"[:240],
-                original_filename=f"{page.page_id}.md",
-                storage_path=storage_path,
-                sha256=sha,
-                size_bytes=len(md_bytes),
-                effective_date=eff_date,
-                date_origin="file_metadata" if eff_date else None,
-                source_role="reference",
-                map_eligible=(page_vis == "workspace"),
-                visibility_scope=page_vis,
-                allowed_employee_ids=page_allowed,
-                quarantine_reason=page_reason,
-                parent_type="doc_page" if page.parent_page_id else "doc",
-                parent_id=(
-                    f"{doc_id}:{page.parent_page_id}" if page.parent_page_id else doc_id
-                ),
-                surface="doc_page",
-                locator={
-                    "doc_id": doc_id,
-                    "page_id": page.page_id,
-                    "parent_page_id": page.parent_page_id,
-                    "breadcrumb": list(page.breadcrumb),
-                    "depth": page.depth,
-                },
-            )
-            _upsert_content_item(
-                conn,
-                workspace_id=workspace_id,
-                item_type="doc_page",
-                provider_id=pkey,
-                parent_type="doc_page" if page.parent_page_id else "doc",
-                parent_id=(
-                    f"{doc_id}:{page.parent_page_id}" if page.parent_page_id else doc_id
-                ),
-                version_key=version_key,
-                content_sha256=sha,
-                visibility_scope=page_vis,
-                allowed_employee_ids=page_allowed,
-                quarantine_reason=page_reason,
-                status="quarantined" if page_vis == "quarantined" else "ready",
-                status_reason=page_reason,
-                source_id=source_id,
-                locator_meta={
-                    "breadcrumb": list(page.breadcrumb),
-                    "depth": page.depth,
-                },
-            )
-            if outcome == "created":
-                stats["pages_created"] += 1
-            elif outcome in ("versioned",):
-                stats["pages_versioned"] += 1
+        except Exception as exc:  # noqa: BLE001 - raised again after the last Doc
+            conn.rollback()
+            logger.warning("clickup doc not read: %s", type(exc).__name__)
+            if unread is None:
+                failure = failure or exc
             else:
-                stats["pages_unchanged"] += 1
+                unread[str(doc["id"])] = exc
+            if visibility[0] != "workspace":
+                _narrow_unread_doc(conn, workspace_id, str(doc["id"]), visibility)
+                conn.commit()
 
-            if (
-                enqueue_reads
-                and outcome in ("created", "versioned")
-                and page_vis != "quarantined"
-            ):
-                insert_job(conn, "read_source", {"source_id": source_id}, lane=lane)
-                stats["jobs_queued"] += 1
-            elif enqueue_reads and queue_unread(conn, source_id):
-                stats["jobs_queued"] += 1
-
-        # Clean missing-page retraction ONLY when page_listing returned HTTP 200.
-        if tree.listing_error is None:
-            active_pids = (
-                set(tree.listing_ids) | denied_pids | {p.page_id for p in tree.pages}
-            )
-            stored = conn.execute(
-                "SELECT id::text, provider_item_id FROM cmap.source "
-                "WHERE origin = 'clickup' AND provider_workspace_id = %s "
-                "AND provider_item_type = 'doc_page' "
-                "AND provider_item_id LIKE %s AND retracted_at IS NULL",
-                (workspace_id, f"{doc_id}:%"),
-            ).fetchall()
-            for sid, prov_id in stored:
-                pid = str(prov_id).split(":", 1)[1] if ":" in str(prov_id) else ""
-                if pid and pid not in active_pids:
-                    retract_or_delete_source_data(conn, [sid])
-                    conn.execute(
-                        "UPDATE cmap.clickup_content_item "
-                        "SET status = 'retracted', status_reason = 'missing_from_clean_listing', "
-                        "updated_at = now() "
-                        "WHERE workspace_id = %s AND item_type = 'doc_page' AND provider_id = %s",
-                        (workspace_id, str(prov_id)),
-                    )
-                    stats["pages_retracted"] += 1
-            if tree.pages_error is None:
-                stats["files_unlinked"] += reconcile_file_links(
-                    conn, workspace_id, seen=page_files, doc_id=doc_id
-                )
-        # One Doc at a time: a later failure keeps the Docs already collected.
-        conn.commit()
-
-    if not list_meta.get("error_details"):
+    if only is None and not list_meta.get("error_details"):
         stats["docs_withdrawn"] = _withdraw_missing_docs(
             conn, client, workspace_id, {str(d["id"]) for d in docs}
         )
 
+    if failure is not None:
+        raise failure
     return {
         **stats,
         "media_links": discovered_media,

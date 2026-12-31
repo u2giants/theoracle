@@ -13,7 +13,8 @@ step:
 * a finished ``resolve`` newer than the last function assignment (repair C2);
 * a finished ``resolve`` newer than the last process pass (repair E2);
 * a finished ``resolve`` newer than the last contradiction scan (repair D3);
-* a finished projection newer than the last summary build.
+* a finished projection newer than the last summary build, once a full build
+  is due again (one a day, at night, #3070).
 
 A step whose job failed for good in the last few hours is left alone, so a
 permanent fault is retried a few times a day, not every hour.
@@ -21,6 +22,7 @@ permanent fault is retried a few times a day, not every hour.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -28,10 +30,11 @@ import psycopg
 
 from brain.config import get_settings
 from brain.db import get_pool
-from brain.function_assign import function_assign_prompt_hash
+from brain.function_assign import function_assign_prompt_hash, queue_weekly_recount
 from brain.interview.conversation import awaits_reply
 from brain.process_pass import queue_next_sweep
 from brain.read.state import set_read_state
+from brain.relation_quality import queue_weekly_count
 from brain.resolve.waiting import names_are_due
 
 logger = logging.getLogger(__name__)
@@ -61,6 +64,15 @@ OVERDUE_HOURS = 24
 # A full scan takes about an hour and read the map nine times a day for 0 to 6
 # conflicts a run (#3004).
 SCAN_EVERY_HOURS = 12
+# One full report build a day: five a day wrote 350 of 355 reports again (#3070).
+# A night (New York) takes it; after ``BUILD_LATE_HOURS`` any hour does.
+BUILD_EVERY_HOURS = 20
+BUILD_LATE_HOURS = 30
+NIGHT_STARTS, NIGHT_ENDS = 22, 4
+# A build and the advice that follows it run once a day, so a day is not late.
+DAILY_LATE_HOURS = 36
+# A repair run is a ``communities`` job that is no build.
+_REPAIR = "COALESCE(payload ? 'repair', false)"
 
 
 def maybe_queue_ensure_chain() -> bool:
@@ -104,7 +116,8 @@ def _rag_fa_probe(conn: Any, prompt_hash: str) -> Any:
 def _recently_failed(conn: Any, kind: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'failed' "
-        f"AND {_LINKING} AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
+        f"AND {_LINKING} AND NOT {_REPAIR} "
+        "AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
         (kind, FAILED_COOLDOWN_SECONDS),
     ).fetchone()
     return row is not None
@@ -263,16 +276,89 @@ def _scanned_lately(conn: Any) -> bool:
     )
 
 
+# A build that finished and wrote texts; an older job row carries no counts.
+_WROTE = (
+    "state = 'done' AND COALESCE((payload#>>'{usage,l0_deferred}')::int, 0) = 0 "
+    "AND COALESCE((payload#>>'{usage,reports}')::int, 1) > 0"
+)
+
+
+def build_due(conn: Any) -> bool:
+    """Whether a new full report build may start now.
+
+    A build that failed, was left unfinished or wrote nothing goes on at once.
+    After one that finished with texts, the next waits for the following night.
+    """
+    row = conn.execute(
+        f"SELECT {_WROTE}, "
+        "extract(epoch FROM now() - finished_at) / 3600, "
+        "extract(hour FROM now() AT TIME ZONE 'America/New_York') "
+        "FROM cmap.job WHERE kind = 'communities' AND state IN ('done', 'failed') "
+        f"AND NOT {_REPAIR} ORDER BY finished_at DESC NULLS LAST LIMIT 1"
+    ).fetchone()
+    if row is None or not row[0] or row[1] is None:
+        return True
+    age, hour = float(row[1]), int(row[2])
+    if age >= BUILD_LATE_HOURS:
+        return True
+    return age >= BUILD_EVERY_HOURS and (hour >= NIGHT_STARTS or hour < NIGHT_ENDS)
+
+
+def _queue_build(conn: Any, stats: dict[str, int]) -> None:
+    """Queue the daily build, on its own so the other steps cannot crowd it out.
+
+    One worker runs it, the roll-up of functions and the contradiction scan one
+    at a time, so it waits for neither: the roll-up returns too often.
+    """
+    behind = conn.execute(
+        "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = 'project' "
+        f"AND state = 'done' AND {_GRAPH_CHANGE}) "
+        "> COALESCE((SELECT max(started_at) FROM cmap.job "
+        f"            WHERE kind = 'communities' AND {_WROTE} "
+        f"            AND NOT {_REPAIR}), '-infinity'::timestamptz)"
+    ).fetchone()[0]
+    if (
+        behind
+        and not _active(conn, "communities")
+        and not _recently_failed(conn, "communities")
+        and build_due(conn)
+    ):
+        _queue(conn, "communities")
+        stats["communities"] += 1
+        conn.commit()
+
+
+def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
+    """Queue a run that writes only the reports left without text (#3070).
+
+    A withdrawal or a failed check must not leave a gap until the night. How
+    often is limited: see ``repair_allowed``.
+    """
+    from brain.graph.communities import (  # noqa: PLC0415
+        blank_reports,
+        repair_allowed,
+    )
+
+    if _active(conn, "communities"):  # one run at a time
+        return
+    targets = blank_reports(conn)
+    if targets and repair_allowed(conn):
+        _queue(conn, "communities", json.dumps({"repair": True, "targets": targets}))
+        stats["report_repair"] += 1
+        conn.commit()
+
+
 def steps_without_success(conn: Any) -> list[dict[str, Any]]:
     """Whole-company steps with no success in the last day, for the health page."""
     kinds = ["resolve", *(kind for kind, _ in GRAPH_STEPS), "recommend"]
     rows = conn.execute(
         "SELECT k.kind, max(j.finished_at) FROM unnest(%s::text[]) WITH ORDINALITY k(kind, n) "
         f"LEFT JOIN cmap.job j ON j.kind = k.kind AND j.state = 'done' AND {_WHOLE} "
-        f"AND {_LINKING} GROUP BY k.kind, k.n "
-        "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => %s) "
+        f"AND {_LINKING} AND NOT COALESCE(j.payload ? 'repair', false) GROUP BY k.kind, k.n "
+        "HAVING COALESCE(max(j.finished_at), '-infinity') < now() - make_interval(hours => "
+        "CASE WHEN k.kind IN ('communities', 'recommend') THEN %s ELSE %s END) "
         "ORDER BY k.n",
-        (kinds, OVERDUE_HOURS),
+        (kinds, DAILY_LATE_HOURS, OVERDUE_HOURS),
     ).fetchall()
     return [
         {"stage": str(kind), "last_success_at": at.isoformat() if at else None}
@@ -284,7 +370,8 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
     # A step normally waits until the one before it is idle. Linking hardly ever
     # is, so no process pass started for three days (#520): after a day a step
     # goes ahead with what is there.
-    for kind, before in GRAPH_STEPS:
+    steps = [step for step in GRAPH_STEPS if step[0] != "communities"]
+    for kind, before in steps:
         if (
             _overdue(conn, kind, before)
             and not _active(conn, kind, whole=True)
@@ -311,7 +398,7 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         stats["resolve"] += 1
         conn.commit()
         return
-    for kind, before in GRAPH_STEPS:
+    for kind, before in steps:
         behind = conn.execute(
             "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = %s AND state = 'done' "
             f"AND {_GRAPH_CHANGE}) "
@@ -374,19 +461,41 @@ def run_ensure_chain() -> dict[str, int]:
         "process_pass": 0,
         "contradictions": 0,
         "communities": 0,
+        "report_repair": 0,
         "decisions": 0,
     }
     with get_pool().connection() as conn:
         _heal_sources(conn, stats)
         _heal_graph(conn, stats)
+        _queue_build(conn, stats)
+        _queue_repair(conn, stats)
         _heal_decisions(conn, stats)
         conn.commit()
     return stats
 
 
+def _drop_dead_report_text() -> None:
+    """Hourly, what each build also does first: no report keeps a retracted source.
+
+    A withdrawal blanks its reports itself. This is the backstop, which ran five
+    times a day while builds did (#3070).
+    """
+    from brain.graph.communities import _repair_reports  # noqa: PLC0415
+
+    try:
+        with get_pool().connection() as conn:
+            _repair_reports(conn)
+    except Exception as exc:  # noqa: BLE001 - the next hour tries again
+        logger.warning("ensure_chain: reports not checked: %s", type(exc).__name__)
+
+
 def handle_ensure_chain(job: dict[str, Any]) -> None:
-    """Job ``ensure_chain``: heal a stalled pipeline."""
+    """Job ``ensure_chain``: heal a stalled pipeline, and queue the weekly counts."""
     del job
     stats = run_ensure_chain()
     if any(stats.values()):
         logger.warning("ensure_chain healed stalled work: %s", stats)
+    _drop_dead_report_text()
+    with get_pool().connection() as conn:
+        queue_weekly_count(conn)
+        queue_weekly_recount(conn)

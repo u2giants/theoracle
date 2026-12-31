@@ -14,8 +14,6 @@ refuses any seat that resolves to the frontier model (#607 L9).
 from __future__ import annotations
 
 import logging
-import re
-import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +23,7 @@ from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply
 from brain.seats import frontier_model, stage_model
 from brain.stage_chat import stage_chat
+from brain.standard_terms import normalize_term
 from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
@@ -41,11 +40,6 @@ MAX_TOKENS = 3000
 
 class GlossaryError(RuntimeError):
     """Raised when the glossary stage cannot finish."""
-
-
-def normalize_term(term: str) -> str:
-    folded = unicodedata.normalize("NFKC", term or "").casefold()
-    return re.sub(r"\s+", " ", re.sub(r"[^\w\s/&+-]", " ", folded)).strip()
 
 
 def glossary_seat(settings: Settings) -> tuple[str, str] | None:

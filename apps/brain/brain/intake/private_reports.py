@@ -41,7 +41,7 @@ from brain import ai_cost
 from brain import storage as storage_mod
 from brain.config import Settings, get_settings
 from brain.db import get_pool, insert_job
-from brain.intake import private_talk
+from brain.intake import first_look, private_talk
 from brain.intake.private_talk import (
     MONTHLY_USD,
     SEAT,
@@ -66,6 +66,7 @@ CONFIRM_PATH = PROMPT_PATH.with_name("confirm_line.md")
 REPEAT_PATH = PROMPT_PATH.with_name("confirm_repeat.md")
 PLACE_PATH = PROMPT_PATH.with_name("confirm_place.md")
 PLACE_WORDS = 30  # a longer line says for itself what it is about
+HEADED_WORDS = 8  # so short a line is shown to the first question with its heading
 # Removed lines shown in one question; more than this takes further questions.
 LINE_CHARS = 40_000
 # Asked about a whole report at once, the model missed lines it repeated word for
@@ -402,6 +403,31 @@ def _questions(texts: list[str], gone: set[int]) -> list[tuple[list[int], list[s
     return out
 
 
+def _headed(report_md: str, lines: list[str]) -> list[str]:
+    """``lines`` as the first question sees them: a short one with what heads it.
+
+    A bare name in a list says nothing until its heading does (#2992).
+    """
+    heads: dict[str, dict[str, None]] = {}
+    over = ""
+    for row in report_md.split("\n"):
+        if _OVER.match(row):
+            over = row.strip(" #*:\t\r")
+        elif row.strip() and over:
+            heads.setdefault(row, {})[over] = None
+    return [
+        f"{' / '.join(heads[line])}: {line}"
+        if line in heads and count_units(_plain(line)) <= HEADED_WORDS
+        else line
+        for line in lines
+    ]
+
+
+def _times(report: str, line: str) -> int:
+    """How often ``report`` repeats the removed sentence of ``line``."""
+    return _plain(report).count(_sentence(line))
+
+
 def _rests_on_deleted(
     cfg: Settings,
     texts: list[str],
@@ -429,7 +455,9 @@ def _rests_on_deleted(
     if asks:
         with ThreadPoolExecutor(min(PIECE_THREADS, len(asks))) as pool:
             answers = list(
-                pool.map(lambda a: _asked(cfg, a[1], a[2], stored, DELETED_PATH), asks)
+                pool.map(
+                    lambda a: _asked(cfg, _headed(report_md, a[1]), a[2], stored, DELETED_PATH), asks
+                )
             )
         for (numbers, _, stretch), found in zip(asks, answers, strict=True):
             if found is None:
@@ -604,7 +632,18 @@ def _judged(
     ]
     if asks or named:
         with ThreadPoolExecutor(PIECE_THREADS) as pool:
-            answers = list(pool.map(lambda a: _asked(cfg, a[1], a[2], stored), asks))
+            answers = list(
+                pool.map(
+                    lambda a: _asked(
+                        cfg,
+                        _headed(report_md, a[1]),
+                        a[2],
+                        stored,
+                        look=whole.isdisjoint(a[2]),
+                    ),
+                    asks,
+                )
+            )
             for (numbers, shown, stretch), found in zip(asks, answers, strict=True):
                 if found is None:
                     return _blank(why, "unreadable")
@@ -633,8 +672,8 @@ def _judged(
     for first, second in pairwise(left):
         both = f"{first}\n{second}"
         for line in _named(both, short):
-            # One inside either line was asked about above.
-            if _named(first, [line]) or _named(second, [line]):
+            # One inside either line was asked about above, unless another runs over both.
+            if _times(both, line) <= _times(first, line) + _times(second, line):
                 continue
             around = _around(report_md, first, second)
             if _confirmed(cfg, line, both, stored, REPEAT_PATH, around):
@@ -744,12 +783,16 @@ def names(
     return sorted(found), usd
 
 
+def _sha(parts: list[str]) -> str:
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
 def _cached(parts: list[str], stored: bool, ask: Callable[[], tuple[Any, float]]) -> Any:
     """``ask``'s answer, kept under a hash of the question, within the money limits.
 
     Raises when no money is left.
     """
-    sha = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+    sha = _sha(parts)
     with get_pool().connection() as conn:
         kept = conn.execute(
             "SELECT marks->'found' FROM cmap.private_check "
@@ -771,15 +814,40 @@ def _cached(parts: list[str], stored: bool, ask: Callable[[], tuple[Any, float]]
 
 
 def _asked(
-    cfg: Settings, report: list[str], lines: list[str], stored: bool, path: Path = PROMPT_PATH
+    cfg: Settings,
+    report: list[str],
+    lines: list[str],
+    stored: bool,
+    path: Path = PROMPT_PATH,
+    look: bool = True,
 ) -> list[tuple[int, int]] | None:
-    """``names``, within the money limits."""
+    """``names``, within the money limits; a decision model looks first at private lines.
+
+    No ``look`` at lines of a source closed as private: all it says is removed,
+    not only what is about a person, and nothing asks a second time (Q126).
+    """
+    # "pairs" is the shape of the answer: one saved as line numbers alone is
+    # not read, and code from before this reads none saved since.
+    parts = ["pairs", path.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)]
+    if path != PROMPT_PATH:  # the look was not tested on the deleted-mail question
+        return _cached(parts, stored, lambda: names(cfg, report, lines, path))
+    if not look:
+        if first_look.cleared(_sha(parts)):  # before the source was closed
+            parts.append("closed")
+        return _cached(parts, stored, lambda: names(cfg, report, lines, path))
+    none: list[tuple[int, int]] | None = []
     return _cached(
-        # "pairs" is the shape of the answer: one saved as line numbers alone is
-        # not read, and code from before this reads none saved since.
-        ["pairs", path.read_text(encoding="utf-8"), _numbered(lines), _numbered(report)],
+        parts,
         stored,
-        lambda: names(cfg, report, lines, path),
+        lambda: first_look.read(
+            cfg,
+            first_look.REPORT,
+            first_look.report_text(lines, report),
+            first_look.ABOUT_REPORT,
+            _sha(parts),
+            none,
+            lambda: names(cfg, report, lines, path),
+        ),
     )
 
 

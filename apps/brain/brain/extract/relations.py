@@ -48,11 +48,12 @@ from brain.contradictions import after_source_relations
 from brain.db import PASSAGE_KIND_SQL, current_lane, get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
-from brain.extract.normalize import normalize_name
+from brain.extract.normalize import is_picture_code, normalize_name
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
 from brain.intake import email_files
 from brain.intake.private_papers import CHECKED_ORIGINS, closed_as_private
+from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.interview.conversation import awaits_reply, source_chain_ended
 from brain.job_usage import record_job_usage
 from brain.llm import (
@@ -443,7 +444,7 @@ def _prior_map_contexts(
             "JOIN cmap.chunk c ON c.id = r.chunk_id "
             "JOIN cmap.source s ON s.id = c.source_id "
             "WHERE r.status = 'current' AND r.valid_to IS NULL "
-            "AND r.retracted_at IS NULL AND s.retracted_at IS NULL"
+            f"AND r.retracted_at IS NULL AND {SHARED_SOURCE_SQL}"
             "), ranked AS ("
             "SELECT *, row_number() OVER (PARTITION BY window_id "
             "ORDER BY source_name, rel_type, target_name) AS position FROM edges"
@@ -637,6 +638,8 @@ def validate_response(
             continue
         if not name or not quote:
             drops["truncation"] += 1
+            continue
+        if is_picture_code(name):  # its links go with it: their key is unknown
             continue
         quote_chunk = find_quote(window, quote)
         if quote_chunk is None:

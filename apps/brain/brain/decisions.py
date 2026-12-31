@@ -72,8 +72,12 @@ def post_decision(
     model: str | None = None,
     task_scopes: tuple[str, ...] = ("text",),
     before_send: Callable[[dict[str, Any]], None] | None = None,
+    backup_model: str | None = None,
 ) -> dict[str, Any]:
-    """POST one payload to OpenRouter ``/api/alpha/decisions`` and validate ``answers``."""
+    """POST one payload to OpenRouter ``/api/alpha/decisions`` and validate ``answers``.
+
+    ``backup_model`` is what the caller asks next; it only words the billing alert.
+    """
     chosen = (model or decision_model(settings) or "").strip()
     if not chosen:
         raise error_cls(f"{label}: BRAIN_DECISION_MODEL is not configured")
@@ -144,7 +148,9 @@ def post_decision(
                 f"HTTP {response.status_code}: {response.text[:200]}"
             )
             if response.status_code == 402 or is_billing_refusal(error_cls(msg)):
-                report_billing_refusal("openrouter", error_cls(msg), settings)
+                report_billing_refusal(
+                    "openrouter", error_cls(msg), settings, fallback_model=backup_model
+                )
             if response.status_code in _RETRYABLE_STATUSES and attempt == 0:
                 last_exc = error_cls(msg)
                 time.sleep(_RETRY_BACKOFF_SECONDS)

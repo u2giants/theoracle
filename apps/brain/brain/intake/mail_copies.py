@@ -216,23 +216,27 @@ def _document(url: str) -> tuple[Any, ...] | None:
         fields = parse_qsl(parts.query)
     except ValueError:
         return None
-    for _, value in fields:  # a mail filter's wrapper carries the real address
-        if re.match(r"https?://", value, re.I):
-            return _document(value)
     path = [unquote(part) for part in parts.path.split("/") if part]
     named = sorted((k.lower(), v) for k, v in fields if _DOCUMENT.fullmatch(k.replace("-", "_")))
     if any(_DOCUMENT.fullmatch(part.replace("-", "_")) for part in path):
         return tuple(path), named
-    return ((), named) if named else None
+    if named:
+        return (), named
+    # Only unwrap when the link itself names no document. A return_url
+    # on an invoice says where to go afterwards.
+    for _, value in fields:
+        if re.match(r"https?://", value, re.I):
+            return _document(value)
+    return None
 
 
 def other_document(a: str | None, b: str | None) -> bool:
     """True when a link of one copy names another invoice, payment or document (#2395).
 
-    DO NOT call this from ``same_text`` or ``record_occurrence``, and do not widen
-    ``_DOCUMENT``, before the count of ordinary emails it would hide is written on
-    #2395. Comparing addresses there hid ordinary emails and had to be taken out twice
-    (#2809, #2972). It only counts, and keeps a hidden email from being restored.
+    Such an email is held at intake. Counted first over 1,720 hidden emails: none met
+    it. DO NOT widen ``_DOCUMENT`` or put this in ``same_text`` before a new count is on
+    #2395: comparing addresses hid ordinary emails and was taken out twice
+    (#2809, #2972).
 
     A tracking address names none, so it never counts. Texts with another number
     of links are for ``same_text`` to tell apart.
@@ -242,6 +246,11 @@ def other_document(a: str | None, b: str | None) -> bool:
         None not in (one := _document(x), two := _document(y)) and one != two
         for x, y in zip(first, second, strict=True)
     )
+
+
+def _differs(a: str | None, b: str | None) -> bool:
+    """True when two mailbox copies are not one email: other words, or another document."""
+    return not same_text(a, b) or other_document(a, b)
 
 
 def record_occurrence(
@@ -300,12 +309,12 @@ def record_occurrence(
     # Contradictory sender or material body variant: keep, but restricted review.
     # Cleaning may have shortened body_text. Compare provider replies when available.
     different_text = (
-        not same_text(original, body_text) if original is not None else have_hash != digest
+        _differs(original, body_text) if original is not None else have_hash != digest
     )
     different_history = (
         history is not None
         and raw.get("body") is not None
-        and not same_text(history.get("content"), raw["body"].get("content"))
+        and _differs(history.get("content"), raw["body"].get("content"))
     )
     conflict = different_history or different_text or (
         sender and have_sender and have_sender != sender.lower()

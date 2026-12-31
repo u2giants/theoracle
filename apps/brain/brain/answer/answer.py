@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import hashlib
 import json
 import logging
@@ -66,7 +67,7 @@ from psycopg.errors import QueryCanceled
 from psycopg_pool import PoolTimeout
 
 from brain import entity_vector, passage_index
-from brain.answer import calc, lexical, tidy
+from brain.answer import calc, check_backup, lexical, tidy
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.answer.numbers import (
@@ -77,7 +78,7 @@ from brain.answer.numbers import (
 from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
-from brain.constitution import framing_block, framing_used
+from brain.constitution import framing_block, framing_used, say_in_pop_words
 from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
     _RENAME_ALIAS_SOURCE,
@@ -90,7 +91,13 @@ from brain.db import get_pool, page_connections
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.feedback import disputed_statements, same_statement
-from brain.flow_understanding import STALE_DAYS, load_main_flows, main_flow_lines
+from brain.flow_understanding import (
+    STALE_DAYS,
+    closed_steps,
+    flow_named_by_open,
+    load_main_flows,
+    main_flow_lines,
+)
 from brain.function_assign import (
     _call_decision_classify,
     load_functions,
@@ -116,7 +123,7 @@ from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
 from brain.own_words import Texts, codes, copies, folded, withheld_texts
 from brain.questions import answering
-from brain.read.writer import MAX_BEFORE, certain_locator
+from brain.read.writer import MAX_BEFORE, certain_locator, messages_of
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
@@ -127,7 +134,12 @@ from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import count_units, fold_key, sentence_slices
 from brain.versions import superseded_source_ids
-from brain.visibility import source_visible_sql
+from brain.visibility import (
+    alias_visible_sql,
+    shown_descriptions,
+    source_visible_sql,
+    visible_names,
+)
 
 _EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
 _ASK_FAILURES: ContextVar[list[str] | None] = ContextVar("_ASK_FAILURES", default=None)
@@ -617,8 +629,13 @@ _EMPTY_REPLIES: contextvars.ContextVar[list[str] | None] = contextvars.ContextVa
 )
 
 
-def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, int]:
-    """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure."""
+def _flat_ask(
+    prompt: str, settings: Settings, field: str, *, stop_on_failure: bool = False
+) -> tuple[str | None, int]:
+    """One flat-seat JSON reply after retries; ``(value, tokens)``, value None on failure.
+
+    ``stop_on_failure`` gives up at the first failed call, for a caller with a backup.
+    """
     total = 0
     empty = _EMPTY_REPLIES.get()
     for _attempt in range(SUPPORT_ATTEMPTS):
@@ -628,6 +645,8 @@ def _flat_ask(prompt: str, settings: Settings, field: str) -> tuple[str | None, 
             body = _post_flat([{"role": "user", "content": prompt}], settings)
         except (AnswerError, httpx.HTTPError) as exc:
             logger.warning("flat support call failed: %s", exc)
+            if stop_on_failure:
+                break
             continue
         tokens = (body.get("usage") or {}).get("total_tokens")
         if isinstance(tokens, int):
@@ -724,7 +743,12 @@ _SPEAKER = re.compile(
     rf"\b(?:(?:[Hh]e|[Ss]he|[Tt]hey|message|reply|e-?mail)\b[^.;]{{0,40}}?|[A-Z]\w+\s+){_SAYS}\b"
 )
 _NAMES = re.compile(r"\b[A-Z][\w'’&]*(?:[ -][A-Z][\w'’&]*)*")
-_LEAD_IN = re.compile(r"\s*(?:[-*+]\s+)?")
+# A label counts only with its colon: "**Only sourcing** sees it" is no lead-in.
+# One that limits the sentence ("Except for Ross:") stays; ", not measured" does not.
+_LEAD_IN = re.compile(
+    r"\s*(?:[-*+]\s+)?(?:(?![^:]*(?<!, )\b(?i:only|except\w*|unless|if|not|before|after|until|when|once|without)\b[^:]*:)"
+    r"(?:\*\*[^*]+(?:\*\*:|:\*\*)|[A-Z][\w -]{1,30}:)\s*)?"
+)
 
 
 def _lost_limit(
@@ -751,19 +775,20 @@ def _lost_limit(
     speaker = _SPEAKER.search(before)
     if speaker and not re.search(rf"\b(?:{_SAYS}|reply|message|e-?mail|according)\b", after):
         return "speaker"
-    # Per-unit wording already rules out doing the whole lot at once.
-    before = re.sub(
-        r"(\bper \w+), not the whole \w+ at once[.!]?\s*$", r"\1", before, flags=re.I
-    )
-    # Check a closing exclusion separately so "except" can stand for "not" here.
-    contrast = re.search(r",(?: and)? (?:not|rather than)\b(?=[^,;]*$)", before, re.I)
+    # A closing contrast only stresses what was said ("per line, not the whole order"),
+    # unless it takes something out ("all samples, not ..."; "not those on hold").
+    # There "except" can stand for "not".
+    contrast = re.search(r",(?: and)? (?:not|rather than)\b[^,;]*$", before, re.I)
     if contrast:
-        if not re.search(
+        takes_out = re.search(r"\b(?:all|every|any|each)\b", before[:contrast.start()], re.I) or re.search(
+            r"\b(?:not|than) (?:those|the ones|any|if|when)\b", contrast[0], re.I
+        )
+        if takes_out and not re.search(
             r"\b(?:not|rather than|except\w*|exclud\w*|other than|without|instead of)\b",
             f"{after}\n{seen}", re.I,
         ):
             return "contrast"
-        before = before[:contrast.start()] + "," + before[contrast.end():]
+        before = before[:contrast.start()]
     if any(
         said.search(before) and not kept.search(after) and not kept.search(seen)
         for said, kept in _LIMITS
@@ -872,11 +897,24 @@ def _support_verdict(
     prompt = _render_support(
         SUPPORT_CHECK_PROMPT_PATH.read_text(encoding="utf-8"), sentence, quotes
     )
+    used = 0
+    if _ALLOW_MODEL_FALLBACK.get() and check_backup.available(settings):
+        # Q168: the flat model first, then the decision model, then the usual backup.
+        token = _ALLOW_MODEL_FALLBACK.set(False)
+        try:
+            raw, used = _flat_ask(prompt, settings, "support", stop_on_failure=True)
+        finally:
+            _ALLOW_MODEL_FALLBACK.reset(token)
+        verdict = (raw or "").strip().casefold()
+        if verdict in SUPPORT_VERDICTS:
+            return verdict, used
+        backup, tokens = check_backup.ask(sentence, quotes, settings, time_left=_time_left())
+        used += tokens
+        if backup:
+            return backup, used
     raw, tokens = _flat_ask(prompt, settings, "support")
     verdict = (raw or "").strip().casefold()
-    if verdict in SUPPORT_VERDICTS:
-        return verdict, tokens
-    return None, tokens
+    return (verdict if verdict in SUPPORT_VERDICTS else None), used + tokens
 
 
 def _rewrite_sentence(
@@ -899,7 +937,7 @@ _HEADING_NUMBER = (
 )
 _BLOCK_PREFIX = re.compile(rf"{_HEADING_NUMBER}|{_LIST_MARKER}", re.MULTILINE)
 # The break before a table row; _rejoined takes it back under a header's divider line.
-_ROW_BREAK = r"\r?\n(?=[ \t]*\|)(?![ \t]*\|[ \t]*:?-)"
+_ROW_BREAK = rf"\r?\n(?=[ \t]*\|)(?!{tidy.TABLE_DIVIDER}\r?$)"
 _MARKDOWN_BOUNDARY = re.compile(
     rf"(\r?\n(?:[ \t]*\r?\n)+|\r?\n(?={_HEADING_NUMBER}|{_LIST_MARKER})|{_ROW_BREAK})",
     re.MULTILINE,
@@ -907,7 +945,7 @@ _MARKDOWN_BOUNDARY = re.compile(
 # "| 10." at the start of a table cell is its number, not a sentence.
 _CELL_NUMBER = re.compile(r"\|[ \t]*(?:\*\*)?\d{1,3}\.$")
 # A table's divider line: the header above it stays with the first row under it.
-_DIVIDER_END = re.compile(r"(?:^|\n)(?=[^\n]*\|)[ \t]*\|?[ \t]*:?-+[-:| \t]*$")
+_DIVIDER_END = re.compile(rf"(?:^|\n){tidy.TABLE_DIVIDER}$")
 
 
 def _has_factual_content(text: str) -> bool:
@@ -1530,6 +1568,89 @@ def _check_and_rewrite(
     return verdicts, adopted, tokens, failed, rechecks
 
 
+def _shown_calculations(
+    slices: list[tuple[str, str]],
+    calc_ok: set[int],
+    calc_failed: set[int],
+    verified_at: str,
+) -> tuple[dict[str, dict[str, Any]], dict[int, str], list[str], set[int]]:
+    """The references to show, the sentences worked out again, and their ids.
+
+    The last value holds the places that would only say one of them a second time.
+
+    A source hidden while the answer is checked takes its calculation with it. That
+    calculation is worked out again from what the reader may still see (#1921); the
+    new sentence passes the same check and reference build, or stays out. Indexes
+    move between ``calc_ok`` and ``calc_failed``.
+    """
+
+    def build(ids: list[str]) -> dict[str, dict[str, Any]]:
+        if not ids:
+            return {}
+        visible = calc.visible_source_ids(_EMPLOYEE_ID.get())
+        shown = _build_calculation_references(ids, verified_at, visible)
+        return {item["id"]: item for item in shown}
+
+    # A calculation whose sources cannot be shown takes its sentence with it.
+    calc_ids = {index: calc.CALC_MARKER.findall(slices[index][0]) for index in sorted(calc_ok)}
+    references = build([cid for ids in calc_ids.values() for cid in ids])
+    unshown = {index for index, ids in calc_ids.items() if not references.keys() >= set(ids)}
+    calc_ok -= unshown
+    calc_failed |= unshown
+    reworked: dict[int, str] = {}
+    ids_again: list[str] = []
+    done: set[str] = set()  # the lost calculations already said again
+    said_again: set[int] = set()
+    for index in sorted(calc_failed):
+        named = calc.CALC_MARKER.findall(slices[index][0])
+        if len(named) == 1 and named[0] in done:
+            said_again.add(index)
+            continue
+        try:
+            again = _reworked_sentence(slices[index][0])
+            if again is None:
+                continue
+            sentence, calc_id = again
+            shown = build([calc_id])
+        except Exception as exc:  # noqa: BLE001 - the sentence stays out, as before
+            logger.warning("a calculation could not be worked out again: %s", type(exc).__name__)
+            break  # a slow database must not be waited for once per calculation
+        if calc_id in shown:
+            references |= shown
+            reworked[index] = calc.CALC_MARKER.sub(calc.CALC_TAG, sentence)
+            ids_again.append(calc_id)
+            done.add(named[0])
+    calc_failed.difference_update(reworked.keys() | said_again)
+    calc_ok.update(reworked)
+    if reworked:
+        logger.info("calculations worked out again: %d", len(reworked))
+    return references, reworked, ids_again, said_again
+
+
+def _reworked_sentence(sentence: str) -> tuple[str, str] | None:
+    """The sentence and id of a calculation that lost a source, worked out again.
+
+    ``None`` when it stated no single calculation, lost no source, or cannot be
+    worked out from what the reader may see.
+    """
+    ids = calc.CALC_MARKER.findall(sentence)
+    old = calc.registered().get(ids[0]) if len(ids) == 1 else None
+    if old is None or old.rework is None:
+        return None
+    visible = calc.visible_source_ids(_EMPLOYEE_ID.get())
+    if visible(old.source_ids()) == old.source_ids():
+        return None  # it failed for another reason
+    new = old.rework()
+    if new is None:
+        return None
+    marker = calc.register(new)
+    lead = re.match(r"(?:[-*+] |[0-9]+[.)] )?", sentence)
+    again = f"{lead[0] if lead else ''}{calc.claim(new)} {marker}."
+    if calc.check_computed_claim(again, new, visible) is not None:
+        return None
+    return again, new.id
+
+
 def _verify_support_inner(
     result: dict[str, Any], settings: Settings, usage: dict[str, int]
 ) -> dict[str, Any]:
@@ -1622,24 +1743,10 @@ def _verify_support_inner(
             quotes_of[index] = [str(citations[n - 1]["quote"]) for n in found]
     out: dict[int, str] = {}  # what is shown of each sentence, by its place
     lost = uncited = 0
-    kept_calc_ids: list[str] = []
-    # A calculation whose sources cannot be shown takes its sentence with it.
-    calc_ids = {index: calc.CALC_MARKER.findall(slices[index][0]) for index in sorted(calc_ok)}
-    references = (
-        {
-            item["id"]: item
-            for item in _build_calculation_references(
-                [cid for ids in calc_ids.values() for cid in ids],
-                verified_at,
-                calc.visible_source_ids(_EMPLOYEE_ID.get()),
-            )
-        }
-        if calc_ids
-        else {}
+    references, reworked, kept_calc_ids, said_again = _shown_calculations(
+        slices, calc_ok, calc_failed, verified_at
     )
-    unshown = {index for index, ids in calc_ids.items() if not references.keys() >= set(ids)}
-    calc_ok -= unshown
-    calc_failed |= unshown
+    adopted = {index: text for index, text in adopted.items() if index not in reworked}
     unknowns = list(result.get("unknowns") or [])
     if calc_failed:
         unknowns = ["Could not verify a calculation."]
@@ -1656,6 +1763,9 @@ def _verify_support_inner(
         quotes_of,
         set(adopted),
     )
+    # A sentence worked out again takes its place, and is no one's repeat.
+    adopted.update(reworked)
+    repeats |= said_again
     before_cut = False  # the sentence before this one, in its paragraph, was left out
     for index, (sentence, separator) in enumerate(slices):
         if re.fullmatch(r"[\s.,;:!?]+", sentence):
@@ -1794,6 +1904,14 @@ def _build_calculation_references(
     for item in calculations:
         item_sources = item.source_ids()
         if item_sources and not (item_sources <= visible_ids and item_sources <= titles.keys()):
+            # The sentence goes without a failed check to show why. Numbers only.
+            logger.warning(
+                "calculation left out: kind=%s sources=%d not_visible=%d no_title=%d",
+                item.kind,
+                len(item_sources),
+                len(item_sources - visible_ids),
+                len((item_sources & visible_ids) - titles.keys()),
+            )
             continue
         permitted = sorted(
             (
@@ -2074,7 +2192,10 @@ def _shown_finding(finding: str, shown: list[str]) -> str:
 
 
 def _name_only_sure_writers(
-    conn: Any, citations: list[dict[str, Any]], chunks: dict[str, dict[str, Any]]
+    conn: Any,
+    citations: list[dict[str, Any]],
+    chunks: dict[str, dict[str, Any]],
+    employee_id: str | None,
 ) -> None:
     """Leave out of each citation a speaker or time that may not be the quote's (#2764)."""
     named = [
@@ -2093,10 +2214,15 @@ def _name_only_sure_writers(
         (MAX_BEFORE + 1, [cite["chunk_id"] for cite in named]),
     ).fetchall()
     before = {str(row[0]): row[1] for row in rows}
+    messages = messages_of(conn, [cite["source_id"] for cite in named], employee_id)
     for cite in named:
         key = cite["chunk_id"]
         cite["locator"] = certain_locator(
-            cite["locator"], chunks[key]["text"], cite["quote"], before.get(key, ())
+            cite["locator"],
+            chunks[key]["text"],
+            cite["quote"],
+            before.get(key, ()),
+            messages.get(cite["source_id"]),
         )
 
 
@@ -2231,7 +2357,9 @@ def _finalize_citations(
         for cite in kept
     ):
         with get_pool().connection() as conn:
-            _name_only_sure_writers(conn, kept, by_id)
+            _name_only_sure_writers(
+                conn, kept, by_id, employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+            )
     marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
     answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
     if bind_findings:
@@ -2662,13 +2790,14 @@ def _select_entities(
         selected_ids = {str(row[0]) for row in (*rows, *lexical_rows)}
         # Only an alias that appears in the question can match it, so the
         # database drops the rest before the word-boundary check below.
+        spelled_sql, spelled_params = alias_visible_sql("a", _EMPLOYEE_ID.get())
         alias_sql = (
             "SELECT a.entity_id::text, a.normalized_name FROM cmap.entity_alias a "
             "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
             "AND strpos(%s, a.normalized_name) > 0 "
-            "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
+            f"AND a.source IS DISTINCT FROM 'directory_employee_identity' AND {spelled_sql}"
         )
-        alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question)]
+        alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question), *spelled_params]
         if function_ids is not None:
             alias_sql += (
                 " AND EXISTS (SELECT 1 FROM cmap.entity_function ef "
@@ -2796,11 +2925,115 @@ ENTITY_STAGE_TIMEOUT_S = 30.0
 _ARM_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="answer-arm")
 
 
+# The records are the model's reading, right about 86 times in 100, so every count
+# says so. It ends in "about": the number check then refuses a count stated as exact.
+_ROLLUP_COUNT = "Read by Oracle as exceptions or overrides, not confirmed: about"
+
 _ROLLUP_QUESTION = re.compile(
     r"\b(exceptions?|overrides?|where should we (start|focus)|what should we fix first|"
     r"biggest (problem|bottleneck)s?|prioriti[sz]e)\b",
     re.I,
 )
+
+
+_FIRST_ACTION = ("first_action", "")
+
+
+def _ranked_actions(found: dict[tuple[str, str], calc.Calculation]) -> list[calc.Action]:
+    """The candidate first actions, from the counts alone."""
+    return calc.rollup_actions(
+        {
+            "cells": [
+                {"function": name, "exceptions": item.result}
+                for (kind, name), item in found.items()
+                if kind == "count"
+            ],
+            "undated_exceptions": int(("undated", "") in found),
+        }
+    )
+
+
+def _rollup_calculations(
+    rows: list[tuple[Any, ...]], period: str
+) -> dict[tuple[str, str], calc.Calculation]:
+    """The roll-up's counts, largest first, then the undated one and the first action."""
+    from brain.api.decisions import ROLLUP_KINDS  # noqa: PLC0415
+
+    by_function: dict[str, list[calc.Input]] = {}
+    undated: list[calc.Input] = []
+    for record_id, source_id, name, kind, missing_date in rows:
+        if missing_date:
+            undated.append(calc.Input(record_id, 1.0, (source_id,)))
+            continue
+        by_function.setdefault(str(name), []).append(
+            calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
+        )
+    counts = {
+        name: calc.Calculation(
+            "count",
+            "records",
+            f"recorded in {name} {period} among {len(inputs):,} decisions",
+            inputs,
+            numerator_ids=tuple(item.record_id for item in inputs if item.value),
+            label=_ROLLUP_COUNT,
+        )
+        for name, inputs in by_function.items()
+    }
+    found = {
+        ("count", name): counts[name]
+        for name in sorted(counts, key=lambda name: (-(counts[name].result or 0), name))
+    }
+    if undated:
+        found["undated", ""] = calc.Calculation(
+            "count", "records", "with no decision date", undated, label=_ROLLUP_COUNT
+        )
+    actions = _ranked_actions(found)
+    if not actions:
+        return found
+    first = calc.Calculation(
+        "first_action",
+        "actions",
+        f"exception roll-up {period}",
+        [item for c in counts.values() for item in c.inputs] + list(undated),
+        label=(
+            "Recommended first next check, not confirmed"
+            if actions[0].next_check
+            else "Recommended first action by evidenced count, not confirmed"
+        ),
+        action_groups=tuple(
+            (name, tuple(item.record_id for item in c.inputs if item.value))
+            for name, c in sorted(counts.items())
+        ),
+        undated_ids=tuple(item.record_id for item in undated),
+    )
+    if first.expected_action:
+        found[_FIRST_ACTION] = first
+    return found
+
+
+def _read_again_with(
+    read: Callable[[], list[tuple[Any, ...]]], period: str
+) -> Callable[[], dict[tuple[str, str], calc.Calculation]]:
+    """A roll-up reader whose calculations can check and rework themselves."""
+
+    def wired(rows: list[tuple[Any, ...]]) -> dict[tuple[str, str], calc.Calculation]:
+        found = _rollup_calculations(rows, period)
+        # One new reading serves every calculation that lost a source.
+        reread = functools.cache(lambda: wired(read()))
+        for key, item in found.items():
+            item.rework = lambda key=key: reread().get(key)
+        first = found.get(_FIRST_ACTION)
+        if first is not None:
+            expected = first.expected_action
+
+            def current() -> bool:
+                now = _rollup_calculations(read(), period).get(_FIRST_ACTION)
+                return now is not None and now.expected_action == expected
+
+            first.inputs_current = current
+        return found
+
+    return wired
 
 
 def _exception_rollup_lines(
@@ -2877,122 +3110,29 @@ def _exception_rollup_lines(
         rollup_params = (*vis_params, list(ROLLUP_KINDS), *([scope] if scope else []))
         rows = conn.execute(rollup_sql, rollup_params).fetchall()
 
-    def _current_first_action() -> str | None:
+    def read_again() -> list[tuple[Any, ...]]:
         with get_pool().connection() as check_conn, check_conn.transaction():
             check_conn.execute("SET LOCAL statement_timeout = '5s'")
             check_conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
-            latest = check_conn.execute(rollup_sql, rollup_params).fetchall()
-        cur_by_fn: dict[str, list[calc.Input]] = {}
-        cur_undated: list[calc.Input] = []
-        for record_id, source_id, name, kind, missing_date in latest:
-            if missing_date:
-                cur_undated.append(calc.Input(record_id, 1.0, (source_id,)))
-                continue
-            cur_by_fn.setdefault(str(name), []).append(
-                calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
-            )
-        cur_inputs = calc.dedupe_inputs(
-            [item for group in cur_by_fn.values() for item in group] + cur_undated
-        )
-        cur_groups = tuple(
-            (name, tuple(item.record_id for item in group if item.value))
-            for name, group in sorted(cur_by_fn.items())
-        )
-        cur_action, _cur_impact, _cur_denom = calc._compute_first_action(
-            cur_inputs,
-            cur_groups,
-            tuple(item.record_id for item in cur_undated),
-        )
-        return cur_action
-    by_function: dict[str, list[calc.Input]] = {}
-    undated: list[calc.Input] = []
-    for record_id, source_id, name, kind, missing_date in rows:
-        if missing_date:
-            undated.append(calc.Input(record_id, 1.0, (source_id,)))
-            continue
-        by_function.setdefault(str(name), []).append(
-            calc.Input(record_id, float(kind in ROLLUP_KINDS), (source_id,))
-        )
-    if not by_function and not undated:
+            return check_conn.execute(rollup_sql, rollup_params).fetchall()
+
+    found = _read_again_with(read_again, period)(rows)
+    if not found:
         return []
     lines = [
-        f"Exception roll-up, {period}, records this reader may see "
-        "(counts show concentration, not cause):"
+        f"Exception roll-up, {period}, records this reader may see. These are counts of "
+        "what Oracle read as exceptions or overrides, not confirmed by a person. State "
+        "each count as 'about N' and say once that it is not confirmed. Counts show "
+        "concentration, not cause:"
     ]
-    counts = {
-        name: calc.Calculation(
-            "count",
-            "records",
-            f"recorded in {name} {period} among {len(inputs):,} decisions",
-            inputs,
-            numerator_ids=tuple(item.record_id for item in inputs if item.value),
-            label="Exceptions or overrides",
-        )
-        for name, inputs in by_function.items()
-    }
-    ordered = [
-        counts[name]
-        for name in sorted(counts, key=lambda name: (-(counts[name].result or 0), name))
-    ]
-    if undated:
-        ordered.append(
-            calc.Calculation(
-                "count",
-                "records",
-                "with no decision date",
-                undated,
-                label="Exceptions or overrides",
-            )
-        )
-    for count in ordered:
-        marker = calc.register(count)
-        lines.append(
-            f"VERIFIED CALCULATION {marker}: Exceptions or overrides: "
-            f"{int(count.result or 0):,} {count.population} {marker}."
-        )
-    actions = calc.rollup_actions(
-        {
-            "cells": [
-                {"function": name, "exceptions": count.result}
-                for name, count in counts.items()
-            ],
-            "undated_exceptions": len(undated),
-        }
-    )
+    for item in found.values():
+        marker = calc.register(item)
+        lines.append(f"VERIFIED CALCULATION {marker}: {calc.claim(item)} {marker}.")
+    actions = _ranked_actions(found)
     if actions:
-        all_inputs = [item for c in counts.values() for item in c.inputs] + list(undated)
-        action_groups = tuple(
-            (name, tuple(item.record_id for item in c.inputs if item.value))
-            for name, c in sorted(counts.items())
-        )
-        undated_ids = tuple(item.record_id for item in undated)
-        first_label = (
-            "Recommended first next check"
-            if actions[0].next_check
-            else "Recommended first action by evidenced count"
-        )
-        first_calc = calc.Calculation(
-            "first_action",
-            "actions",
-            f"exception roll-up {period}",
-            all_inputs,
-            label=first_label,
-            action_groups=action_groups,
-            undated_ids=undated_ids,
-        )
-        expected = first_calc.expected_action
-        first_calc.inputs_current = lambda: _current_first_action() == expected
-        if first_calc.expected_action:
-            first_marker = calc.register(first_calc)
-            lines.append(
-                f"VERIFIED CALCULATION {first_marker}: {first_label}: "
-                f"{first_calc.expected_action} {first_marker}."
-            )
         lines.append(
             "Ranked candidate first actions by evidenced count: "
-            + "; ".join(
-                f"{i}. {a.id}" for i, a in enumerate(actions, 1)
-            )
+            + "; ".join(f"{i}. {a.id}" for i, a in enumerate(actions, 1))
         )
     return lines
 
@@ -3199,6 +3339,15 @@ def _graph_context(
                 "description": str(description or ""),
             }
         )
+    with get_pool().connection() as conn:
+        shown = shown_descriptions(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
+        # The graph keeps a name until it is rebuilt after its page closed (#2263).
+        named = visible_names(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
+    # ... and an old spelling, so the name comes from the database.
+    nodes = [{**node, "name": named[node["id"]]} for node in nodes if node["id"] in named]
+    for node in nodes:
+        if node["id"] not in shown:
+            node["description"] = ""
     node_ids = [node["id"] for node in nodes]
     edge_rows = graph.query(
         "MATCH (a:Entity)-[r]->(b:Entity) "
@@ -5064,6 +5213,9 @@ def _flow_items(
 
     #768 Step 3.2: deprecated and superseded flows are left out of current
     answers; a history question keeps them, labelled.
+
+    #2263: a step, and the title, trigger and outcome, are given only when this
+    reader may open the document the words come from.
     """
     lifecycle = (
         ""
@@ -5107,15 +5259,20 @@ def _flow_items(
             if flow_id in main or (flow_id in single_jobs and not include_history):
                 continue
             label = _FLOW_LIFECYCLE_LABELS.get(str(state or ""), "")
+            if not flow_named_by_open(conn, flow_id, _EMPLOYEE_ID.get()):
+                title, trigger, outcome = "(name not shown)", None, None
             items.append(
                 f"{label}FLOW {title} (trigger: {trigger or '?'} → outcome: {outcome or '?'})"
             )
             steps = conn.execute(
-                "SELECT ordinal, input, output, decision FROM cmap.flow_step "
-                "WHERE flow_id = %s ORDER BY ordinal",
+                "SELECT ordinal, input, output, decision, evidence_relation_ids::text[] "
+                "FROM cmap.flow_step WHERE flow_id = %s ORDER BY ordinal",
                 (flow_id,),
             ).fetchall()
-            for ordinal, step_input, step_output, decision in steps:
+            closed = closed_steps(conn, {s[0]: s[4] for s in steps}, _EMPLOYEE_ID.get())
+            for ordinal, step_input, step_output, decision, _ in steps:
+                if ordinal in closed:
+                    continue
                 line = f"  {ordinal}. in: {step_input or '?'} out: {step_output or '?'}"
                 if decision:
                     line += f" decision: {decision}"
@@ -6719,6 +6876,11 @@ def _answer_question_inner(
             text, mode, turns, cfg, counters, lens, employee_id=employee_id
         )
         result = _say_search_cut(_state_offered_numbers(text, turns, result, cfg, counters))
+        # Last, so the checks above compared the words the model wrote (shared-db#8064).
+        if "answer_md" in result:
+            result["answer_md"] = say_in_pop_words(result["answer_md"])
+        if "unknowns" in result:
+            result["unknowns"] = [say_in_pop_words(item) for item in result["unknowns"]]
     finally:
         _EMPLOYEE_ID.reset(emp_token)
         _LENS.reset(token)

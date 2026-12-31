@@ -1,7 +1,7 @@
 """Decision precedent ledger API (#768 Step 4.2).
 
 ``GET /decisions`` lists decisions, approvals, exceptions and overrides (any
-signed-in employee), filterable by ``function_id``, ``kind`` and
+signed-in employee), and standing rules, filterable by ``function_id``, ``kind`` and
 ``lifecycle_state``. Each row carries its verbatim quote, the source it came
 from and a deterministic ``policy_stale`` flag: true when the policy source in
 force at decision time has since been superseded (``cmap.source_version``).
@@ -18,13 +18,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from brain.api.deps import User, current_user, require_admin
+from brain.api.deps import User, admin_or_service, current_user, require_admin
 from brain.db import get_pool
-from brain.visibility import source_visible_sql
+from brain.extract import standing_rules
+from brain.visibility import source_visible_sql, visible_names
 
 router = APIRouter()
 
-Kind = Literal["decision", "approval", "exception", "override"]
+Kind = Literal["decision", "approval", "exception", "override", "rule"]
 Lifecycle = Literal["active", "superseded", "reverted"]
 
 # A record's policy is stale when a supersession was confirmed after the decision.
@@ -96,7 +97,7 @@ def list_decisions(
         "d.subject_entity_id::text, coalesce(se.canonical_name, nullif(d.subject_text, '')) AS subject_name, "
         "d.decider_person_entity_id::text, coalesce(pe.canonical_name, nullif(d.decider_text, '')) AS decider_name, "
         "d.decider_role_entity_id::text, re.canonical_name AS decider_role_name, "
-        "ps.id::text AS policy_source_id, ps.title AS policy_title, "
+        "ps.id::text AS policy_source_id, ps.title AS policy_title, d.standing_rule_id::text, "
         f"{POLICY_STALE_SQL} AS policy_stale "
         "FROM cmap.decision_record d "
         "JOIN cmap.source s ON s.id = d.source_id "
@@ -124,8 +125,24 @@ def list_decisions(
         cur = conn.execute(sql, params)
         names = [d.name for d in cur.description]
         rows = [_row(names, r) for r in cur.fetchall()]
+        # The role comes from the staff list or another document, not this one.
+        roles = visible_names(conn, {r["decider_role_entity_id"] for r in rows}, user.employee_id)
+        for r in rows:
+            if r["decider_role_entity_id"] not in roles:
+                r["decider_role_entity_id"] = r["decider_role_name"] = None
+        rules = [r["standing_rule_id"] for r in rows if r["kind"] == "rule"]
+        repeats = standing_rules.repeats(conn, rules, user.employee_id) if rules else {}
+        for r in rows:
+            r["repeats"] = repeats.get(r["standing_rule_id"]) if r["kind"] == "rule" else None
         stale = stale_precedent_count(conn, user.employee_id)
     return {"decisions": rows, "stale_precedents": stale}
+
+
+@router.get("/decisions/rule-proposals")
+def rule_proposals(_: Annotated[User | None, Depends(admin_or_service)]) -> dict[str, Any]:
+    """Repeated wordings an AI chat should decide on; ids and counts, no text."""
+    with get_pool().connection() as conn:
+        return {"proposals": standing_rules.propose(conn)}
 
 
 ROLLUP_KINDS = ("exception", "override")
@@ -157,13 +174,14 @@ def distinct_decisions_sql(vis_sql: str) -> str:
     them. The same words in another thread, or about another known subject,
     stay a separate decision. Callers filter by date outside
     this, so a late copy never moves an old decision into a new period.
+    A standing rule and the copies it replaced are no decisions.
     """
     return (
         f"(SELECT DISTINCT ON ({_STATEMENT_KEY}) "
         "d.id, d.source_id, d.function_id, d.kind, d.decided_at, d.decided_at_precision "
         "FROM cmap.decision_record d JOIN cmap.source s ON s.id = d.source_id "
         f"WHERE d.retracted_at IS NULL AND s.retracted_at IS NULL AND {vis_sql} "
-        "AND d.lifecycle_state <> 'reverted' "
+        "AND d.lifecycle_state <> 'reverted' AND d.standing_rule_id IS NULL "
         f"ORDER BY {_STATEMENT_KEY}, d.decided_at NULLS LAST, d.created_at, d.id) d"
     )
 

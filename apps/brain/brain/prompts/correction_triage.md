@@ -9,7 +9,7 @@ Return JSON only:
  "reason": "<1 concise plain-English sentence explaining why you suggest this action>"}
 
 Choose `suggested_action` using these rules:
-- `apply_ideal_policy`: clear, actionable correction describing an intended rule, policy, sign-off owner, or official process.
+- `apply_ideal_policy`: clear, actionable correction describing an intended rule, policy, approval owner, or official process.
 - `apply_observed_practice`: clear, actionable correction describing how work actually happens day-to-day in reality (exceptions, workarounds, real bottlenecks) rather than an official rule.
 - `needs_clarification`: vague, ambiguous, missing who/what/when, or raises a question without enough detail to update the map safely.
 - `dismiss`: spam, duplicate/test noise, off-topic remark, or no real factual change to how the company works.

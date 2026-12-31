@@ -35,7 +35,12 @@ from brain.graph.version import current_graph_version
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.visibility import source_visible_sql, written_from_visible_sql
+from brain.visibility import (
+    shown_descriptions,
+    source_visible_sql,
+    visible_names,
+    written_from_visible_sql,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +114,7 @@ class StepFacts:
 
     people: dict[str, str] = field(default_factory=dict)
     step_entities: set[str] = field(default_factory=set)
+    unnamed: set[str] = field(default_factory=set)  # seen doing it only where not all may read
 
 
 def _step_facts(conn: Any, flows: list[dict[str, Any]]) -> dict[tuple[str, int], StepFacts]:
@@ -161,17 +167,20 @@ def _step_facts(conn: Any, flows: list[dict[str, Any]]) -> dict[tuple[str, int],
     for facts in out.values():
         for entity_id in facts.step_entities:
             doing[entity_id].append(facts)
-    for step_id, person_id, name in conn.execute(
-        "SELECT DISTINCT tm.entity_id::text, pe.id::text, pe.canonical_name "
+    for step_id, person_id, name, open_to_all in conn.execute(
+        f"SELECT tm.entity_id::text, pe.id::text, pe.canonical_name, bool_or({vis_sql}) "
         "FROM cmap.mention tm "
         "JOIN cmap.relation r ON r.to_mention_id = tm.id AND r.rel_type = 'PERFORMS' "
         " AND r.retracted_at IS NULL "
         "JOIN cmap.mention pm ON pm.id = r.from_mention_id "
         "JOIN cmap.entity pe ON pe.id = pm.entity_id AND pe.entity_type = 'Person' "
-        "WHERE tm.entity_id = ANY(%s::uuid[])",
-        (sorted(doing),),
+        "JOIN cmap.chunk c ON c.id = r.chunk_id JOIN cmap.source src ON src.id = c.source_id "
+        "WHERE tm.entity_id = ANY(%s::uuid[]) GROUP BY 1, 2, 3",
+        [*vis_params, sorted(doing)],
     ).fetchall():
         for facts in doing[step_id]:
+            if not open_to_all and person_id not in facts.people:
+                facts.unnamed.add(person_id)
             facts.people[person_id] = str(name)
     return out
 
@@ -206,8 +215,9 @@ def _key_people(
     found: dict[str, Insight] = {}
     for flow in flows:
         for step in flow["steps"]:
-            people = facts[(flow["id"], step["n"])].people
-            if len(people) != 1 or len(step["sources"]) < MIN_STEP_SOURCES:
+            seen = facts[(flow["id"], step["n"])]
+            people = seen.people
+            if len(people) != 1 or seen.unnamed or len(step["sources"]) < MIN_STEP_SOURCES:
                 continue
             ((person_id, name),) = people.items()
             insight = found.setdefault(
@@ -521,8 +531,9 @@ def _top_issues(conn: Any) -> list[dict[str, Any]]:
         "ORDER BY t.source_count DESC, t.id",
         [MAX_ISSUES, *vis_params],
     ).fetchall()
+    shown = shown_descriptions(conn, [r[0] for r in rows])
     return [
-        {"id": r[0], "name": str(r[1]), "about": str(r[2]), "function_id": r[3],
+        {"id": r[0], "name": str(r[1]), "about": str(r[2]) if r[0] in shown else "", "function_id": r[3],
          "function": str(r[4]), "sources": set(r[5])}
         for r in rows
         if r[5]
@@ -622,7 +633,7 @@ def load_insights(
     shown_sql, shown_params = written_from_visible_sql("i", employee_id)
     rows = conn.execute(
         "SELECT i.id::text, i.kind, i.title, i.detail, i.score, i.evidence, "
-        "i.first_seen_at, i.function_ids::text[], found.sources "
+        "i.first_seen_at, i.function_ids::text[], found.sources, i.entity_ids::text[] "
         "FROM cmap.insight i JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object("
         "  'id', src.id, 'title', src.title, 'kind', src.kind, 'origin', src.origin) "
         "  ORDER BY src.title, src.id) AS sources FROM cmap.source src "
@@ -632,6 +643,10 @@ def load_insights(
         "ORDER BY i.score DESC, i.key",
         [*shown_params, function_ids, function_ids],
     ).fetchall()
+    # The names in it can stand in other documents than its own (#2263).
+    named = visible_names(
+        conn, {e for r in rows for e in r[9] or []}, employee_id, unchecked_files=True
+    )
     return [
         {
             "id": r[0], "kind": r[1], "title": r[2], "detail": r[3], "score": float(r[4]),
@@ -640,4 +655,5 @@ def load_insights(
             "sources": r[8],
         }
         for r in rows
+        if named.keys() >= set(r[9] or [])
     ]

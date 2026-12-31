@@ -36,7 +36,7 @@ from brain.db import get_pool
 from brain.llm import message_content, parse_json_reply
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.visibility import source_visible_sql
+from brain.visibility import source_visible_sql, visible_names
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +355,35 @@ def evidence_sources(
     return out
 
 
+def closed_steps(
+    conn: Any, evidence: dict[Any, list[str] | None], employee_id: str | None = None
+) -> set[Any]:
+    """The steps, by key, whose words this employee may not read (#2263).
+
+    A step's words come from its first evidence; the rest only confirms them.
+    A step without evidence holds no document's words.
+    """
+    first = {key: ids[0] for key, ids in evidence.items() if ids}
+    may_read = evidence_sources(conn, set(first.values()), employee_id)
+    return {key for key, evidence_id in first.items() if evidence_id not in may_read}
+
+
+def flow_named_by_open(conn: Any, flow_id: str, employee_id: str | None = None) -> bool:
+    """Whether this employee may read a process's own title, trigger and outcome.
+
+    They come from its first document. A process without documents is nobody's words.
+    """
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
+    return bool(
+        conn.execute(
+            "SELECT NOT EXISTS (SELECT 1 FROM cmap.process_flow f WHERE f.id = %s "
+            "AND f.sources[1] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cmap.source s "
+            f"WHERE s.id = f.sources[1] AND {vis_sql}))",
+            [flow_id, *vis_params],
+        ).fetchone()[0]
+    )
+
+
 def load_main_flows(
     conn: Any,
     employee_id: str | None = None,
@@ -393,12 +422,13 @@ def load_main_flows(
         unchecked_files=unchecked_files,
     )
     entity_ids = {s[k] for s in all_steps for k in ("performer_id", "system_id")} - {None}
+    shown = visible_names(conn, entity_ids, employee_id, unchecked_files=unchecked_files)
     entities = {
         r[0]: {"id": r[0], "name": str(r[1]), "type": str(r[2])}
         for r in conn.execute(
             "SELECT id::text, canonical_name, entity_type FROM cmap.entity "
             "WHERE id = ANY(%s::uuid[])",
-            (sorted(entity_ids),),
+            (sorted(shown),),
         ).fetchall()
     }
     flows: list[dict[str, Any]] = []

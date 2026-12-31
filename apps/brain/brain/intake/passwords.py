@@ -41,7 +41,7 @@ MIN_CHARS, MAX_CHARS = 4, 200
 COMMON_CHARS = 6  # a shorter value may be ordinary text elsewhere
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "passwords.md"
 
-_WORD = re.compile(
+CREDENTIAL_WORD = re.compile(
     r"pass\s?word|\bpass[ :=]+(?=\S*\d)|pass\s?code|passwd|\bpwd?\b"
     r"|\blog[ -]?in\b|\bsign[ -]?in\b|\bauthentication\b|credential|user\s?name"
     r"|(?<![A-Za-z])(api|access|secret|security|license|product|activation|private|system)[ _-]?keys?\b"
@@ -133,7 +133,7 @@ def _worth_asking(lines: list[str], lone: Iterable[str] = ()) -> list[int]:
     shown: set[int] = set()
     for i, line in enumerate(lines):
         if (
-            _WORD.search(line)
+            CREDENTIAL_WORD.search(line)
             or _LABEL.search(line)
             or line.strip() in lone
             or _SHAPE.search(line)
@@ -182,7 +182,7 @@ def _goes(value: str, line: str, before: str, near: str, *, alone: bool) -> bool
     lead = line[: line.find(value)].strip()
     return bool(
         alone
-        or _WORD.search(near)
+        or CREDENTIAL_WORD.search(near)
         or _LABEL.search(line)
         or _ADDRESS_LAST.search(lead or before)
         or any(
@@ -212,7 +212,7 @@ def _suspects(lines: tuple[str, ...]) -> list[tuple[int, str]]:
             if len(value) > MAX_CHARS:
                 value = value.split(maxsplit=1)[0]
             out.append((n, value))
-        if any(_WORD.search(near) for near in lines[max(0, n - 2) : n + 1]):
+        if any(CREDENTIAL_WORD.search(near) for near in lines[max(0, n - 2) : n + 1]):
             out += [(n, word) for word in _HAS_DIGIT.findall(line)]
         elif _CODE_ALONE.fullmatch(line):
             out.append((n, line.strip()))
@@ -555,7 +555,7 @@ def strip_passwords(
             # the two are checked together.
             asked = (
                 not {"raw", "passage"} & records[mine].keys()
-                or _WORD.search(conversation)
+                or CREDENTIAL_WORD.search(conversation)
                 or not re.search(r"\w", _own_text(records[mine]).replace(secret, ""))
             )
             if not _goes(secret, lines[at], before, near, alone=alone) and (

@@ -34,7 +34,7 @@ from brain.config import Settings, get_settings
 from brain.db import enqueue_job, get_pool, lock_entity_writes
 from brain.decisions import decision_model, decisions_available, post_decision
 from brain.embed import embed_texts, vector_literal
-from brain.extract.normalize import normalize_name
+from brain.extract.normalize import is_picture_code, normalize_name
 from brain.extract.structured import (
     extract_clickup_header,
     map_tabular_source,
@@ -350,6 +350,8 @@ def mentions_from_entities(
         except (TypeError, ValueError):
             continue
         if confidence < MIN_MENTION_CONFIDENCE:
+            continue
+        if is_picture_code(str(item.get("text") or "")):
             continue
         span = _locate_span(chunk_text, item)
         if span is None:
