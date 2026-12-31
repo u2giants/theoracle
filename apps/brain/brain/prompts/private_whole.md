@@ -6,6 +6,7 @@ Answer "whole" when the conversation is about a private matter of one or a few p
 - somebody's sick leave, surgery, vacation balance or health
 - complaints about how one employee works, a performance plan, discipline, replacing somebody or whether they keep their job, also when the plan for a replacement or backup is discussed
 - somebody's own or a household's taxes, bank account, retirement plan or debts
+- somebody's own or a household's insurance, home, car or private purchases, also when it is handled from a work address or with an agent, broker or shop
 - what one freelancer charges: their rate, bill, payment or a mistake in it, and hardly anything about the work itself
 - gossip or a quarrel about coworkers
 
@@ -15,6 +16,8 @@ Answer "lines" when the conversation holds work that is worth keeping, and only 
 - the company's own accounts, tax returns and tax payments (such as PTET), also when one line asks for a person's paper
 - a freelancer's work: briefs, artwork, corrections, deadlines, also when their price is mentioned
 - invoices and payment of agencies, factories, suppliers and service providers
+- insurance, cars, purchases, trips and repairs that the company pays for its own business: cargo or liability insurance, company cars, samples, office and showroom furniture
+- public holidays and the days an office or factory is closed, also when coworkers in several countries list theirs
 - a daily digest, or a team chat about many things
 A private subject in one or two messages of a longer work conversation is "lines". Two or more separate work subjects make it "lines".
 
