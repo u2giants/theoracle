@@ -8,6 +8,9 @@ names. Queued by hand as a
 - ``"step": "join", "report": <count job>``: double entries become one;
 - ``"step": "join", "pairs": [[<goes>, <stays>], ...]``: the same for pairs someone
   read that no count finds, as one person's nickname and full name;
+- ``"step": "split", "splits": [[<entry>, <name it keeps>, [[<new name>, [<learned
+  spelling>, ...]], ...]], ...]``: an entry that holds several things keeps one and
+  gives each other thing an entry of its own, with the spellings named here;
 - ``"step": "move", "report": <count job>, "after": <name>``: a first name goes
   to the person its document names in full;
 - ``"step": "numbers"``: short bare numbers leave the entries they joined
@@ -32,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from typing import Any
 
 from fastapi import HTTPException
@@ -39,12 +43,14 @@ from psycopg.types.json import Json
 
 from brain.corrections import invalidate_function_counts, load_corrections
 from brain.db import get_pool, lock_entity_writes
+from brain.extract.normalize import normalize_name
 from brain.resolve.number_cleanup import clean_numbers, put_numbers_back
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_LIMIT = 5
 BATCH = 500
+SPLIT = "split"  # a row per new entry, with the old and new name of the split one
 KEEP_DAYS = 14
 FORGET_EVERY_SECONDS = 3600.0
 _last_forget = float("-inf")
@@ -236,6 +242,97 @@ def move_first_name(
     return done
 
 
+def split(
+    conn: Any, job_id: str, entry: str, keeps: str, parts: list[tuple[str, list[str]]]
+) -> dict[str, int] | None:
+    """Give the things ``entry`` wrongly holds their own entries, by spelling.
+
+    Returns the mentions each new entry got, or None when the entry is gone. A
+    stopped job goes on: its new entries have the same ids again.
+
+    Relations hang on the mentions and go with them. Departments, relation facts,
+    counts and the graph are worked out again from the mentions. A decision goes
+    to the entry its own subject names; one that names several things stays.
+    """
+    from brain.resolve.resolve import mark_for_recount
+
+    given: dict[str, int] = {}
+    for name, spellings in parts:
+        new = str(uuid.uuid5(uuid.UUID(job_id), f"{entry} {name}"))
+        lock_entity_writes(conn)
+        row = conn.execute(
+            "SELECT entity_type, canonical_name FROM cmap.entity WHERE id = %s", (entry,)
+        ).fetchone()
+        if row is None:
+            conn.commit()
+            return None
+        made = conn.execute(
+            "INSERT INTO cmap.entity (id, entity_type, canonical_name, embedding) "
+            "VALUES (%s, %s, %s, (SELECT embedding FROM cmap.mention WHERE entity_id = %s "
+            "AND normalized_name = ANY(%s) AND embedding IS NOT NULL LIMIT 1)) "
+            "ON CONFLICT (id) DO NOTHING",
+            (new, row[0], name, entry, spellings),
+        ).rowcount
+        if made:
+            conn.execute(
+                "INSERT INTO cmap.entity_repair (job_id, table_name, from_id, to_id, old_row) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (job_id, SPLIT, entry, new, Json({"old": row[1], "new": keeps})),
+            )
+            conn.execute(
+                "UPDATE cmap.entity SET canonical_name = %s WHERE id = %s", (keeps, entry)
+            )
+            # First, so that a mention resolved between two batches goes right.
+            _move(
+                conn, job_id, "entity_alias", "entity_id", entry, new,
+                "AND t.entity_type = %s AND t.normalized_name = ANY(%s)", (row[0], spellings),
+            )
+            about = [
+                decision
+                for decision, subject in conn.execute(
+                    "SELECT id::text, subject_text FROM cmap.decision_record "
+                    "WHERE subject_entity_id = %s",
+                    (entry,),
+                ).fetchall()
+                if normalize_name(subject or "", row[0]) in spellings
+            ]
+            _move(
+                conn, job_id, "decision_record", "subject_entity_id", entry, new,
+                "AND t.id = ANY(%s::uuid[])", (about,),
+            )
+        given[new] = 0
+        while True:
+            moved = _move(
+                conn, job_id, "mention", "entity_id", entry, new,
+                "AND t.id IN (SELECT id FROM cmap.mention WHERE entity_id = %s "
+                "AND normalized_name = ANY(%s) LIMIT %s)", (entry, spellings, BATCH),
+            )
+            given[new] += moved
+            _forget_description(conn, entry)
+            mark_for_recount(conn, {entry, new})
+            conn.commit()
+            if moved < BATCH:
+                break
+            lock_entity_writes(conn)
+    return given
+
+
+def _undo_split_names(conn: Any, of: str) -> set[str]:
+    """Give split entries their old name back. Returns the entries the split made."""
+    made = conn.execute(
+        "DELETE FROM cmap.entity_repair WHERE job_id = %s AND table_name = %s "
+        "RETURNING id, from_id::text, to_id::text, old_row",
+        (of, SPLIT),
+    ).fetchall()
+    # Newest first; a name changed since then, by a person or the describer, stays.
+    for _, entry, _, names in sorted(made, reverse=True, key=lambda row: row[0]):
+        conn.execute(
+            "UPDATE cmap.entity SET canonical_name = %s WHERE id = %s AND canonical_name = %s",
+            (names["old"], entry, names["new"]),
+        )
+    return {row[2] for row in made}
+
+
 def _put_rows_back(conn: Any, table: str, rows: list[Any]) -> None:
     columns = ", ".join(
         row[0]
@@ -357,8 +454,9 @@ def undo(conn: Any, of: str) -> int:
         lock_entity_writes(conn)
         rows = conn.execute(
             "SELECT id, table_name, column_name, from_id::text, to_id::text "
-            "FROM cmap.entity_repair WHERE job_id = %s ORDER BY id DESC LIMIT %s",
-            (of, BATCH),
+            "FROM cmap.entity_repair WHERE job_id = %s AND table_name <> %s "
+            "ORDER BY id DESC LIMIT %s",
+            (of, SPLIT, BATCH),
         ).fetchall()
         if not rows:
             break
@@ -382,6 +480,12 @@ def undo(conn: Any, of: str) -> int:
         mark_for_recount(conn, touched)
         conn.execute("DELETE FROM cmap.entity_repair WHERE id = ANY(%s)", (ids,))
         conn.commit()
+    lock_entity_writes(conn)
+    made = _undo_split_names(conn, of)
+    if made:
+        from brain.read.cleanup import drop_orphaned
+
+        drop_orphaned(conn, made)  # one that got other mentions since then stays
     conn.commit()
     return back
 
@@ -428,6 +532,29 @@ def _join_step(conn: Any, job_id: str, payload: dict[str, Any], report: Any) -> 
             refused[old] = reason
     return {"joined": len(todo[:limit]) - len(refused), "refused": refused,
             "left": len(todo[limit:])}
+
+
+def _split_step(conn: Any, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    splits = sorted(payload["splits"], key=lambda one: str(one[0]))
+    if len({entry for entry, _, _ in splits}) != len(splits):
+        raise ValueError("an entry is named twice")
+    for _, _, parts in splits:
+        spellings = [spelling for _, group in parts for spelling in group]
+        if not all(group for _, group in parts) or len(set(spellings)) != len(spellings):
+            raise ValueError("a new entry has no spelling, or two have the same one")
+    after = str(payload.get("after") or "")
+    todo = [one for one in splits if str(one[0]) > after]
+    limit = int(payload.get("limit") or DEFAULT_LIMIT)
+    moved: dict[str, dict[str, int]] = {}
+    gone: list[str] = []
+    for entry, keeps, parts in todo[:limit]:
+        given = split(conn, job_id, str(entry), keeps, [(name, list(g)) for name, g in parts])
+        if given is None:
+            gone.append(str(entry))
+        else:
+            moved[str(entry)] = given
+        after = str(entry)
+    return {"split": moved, "gone": gone, "last_entry": after, "left": len(todo[limit:])}
 
 
 def _move_step(conn: Any, job_id: str, payload: dict[str, Any], report: Any) -> dict[str, Any]:
@@ -517,6 +644,8 @@ def handle_step(job: dict[str, Any]) -> None:
             }
         elif step == "numbers":
             result = clean_numbers(conn, job_id, payload)
+        elif step == "split":
+            result = _split_step(conn, job_id, payload)
         elif step == "join" and "pairs" in payload:
             result = _join_step(conn, job_id, payload, None)
         elif step in ("join", "move"):

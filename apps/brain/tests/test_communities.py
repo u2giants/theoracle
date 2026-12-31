@@ -495,7 +495,8 @@ def _locked_source_map(monkeypatch: pytest.MonkeyPatch, db: Any) -> str:
     monkeypatch.setattr(communities_mod, "_ask_with_retry", numbered)
     run_communities()
     built.append(1)
-    db.execute("UPDATE cmap.community SET content_hash = 'old', incomplete = false")
+    db.execute("UPDATE cmap.community SET content_hash = 'old', input_key = 'old', "
+               "incomplete = false")
     source = db.execute(
         "SELECT source_ids[1]::text FROM cmap.community c "
         "JOIN cmap.entity e ON e.id = ANY(c.entity_ids) "
@@ -641,6 +642,99 @@ def test_second_pass_reuses_stored_reports(
     assert second["reports_reused"] == second["reports"]
     assert second["reports_failed"] == 0
     assert second.get("frontier_calls", 0) == 0
+
+
+def _topic_asks(fake: FakeReport) -> int:
+    return sum(communities_mod.SCOPE_L0 in prompt for prompt in fake.prompts)
+
+
+@pytest.mark.parametrize(
+    ("change", "kept"),
+    [
+        ("SELECT 1", True),
+        # Read by the writer: a description, a name, a check rule.
+        ("UPDATE cmap.entity SET description = 'something new was learned'", False),
+        ("UPDATE cmap.entity SET canonical_name = canonical_name || ' two'", False),
+        ("RULES", False),
+        # Text that may not be carried on, though its input is the same.
+        ("UPDATE cmap.community SET rewrite_sources = source_ids WHERE level = 0", False),
+        ("UPDATE cmap.community SET source_ids = source_ids || gen_random_uuid() "
+         "WHERE level = 0", False),
+        ("UPDATE cmap.community SET incomplete = true WHERE level = 0", False),
+        ("UPDATE cmap.community SET input_key = NULL WHERE level = 0", False),
+        ("BLANK", False),
+    ],
+)
+def test_a_topic_whose_input_is_the_same_is_not_written_again(
+    monkeypatch: pytest.MonkeyPatch, db: Any, change: str, kept: bool
+) -> None:
+    """#3254: a name that was only counted again had its reports rewritten."""
+    _seed_approval_map(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    run_communities()
+    query = (
+        "SELECT id, title, report_md, findings, entity_ids, input_key "
+        "FROM cmap.community WHERE level = 0 ORDER BY id"
+    )
+    before = db.execute(query).fetchall()
+    asked = _topic_asks(fake)
+    assert asked and all(row[5] for row in before)
+    # What a recount does: only the time mark moves, so the quick test fails.
+    db.execute("UPDATE cmap.entity SET updated_at = now() + interval '1 minute'")
+    if change == "BLANK":
+        mail_copies._clear_reports(db, " AND level = 0")
+        assert not db.execute(
+            "SELECT 1 FROM cmap.community WHERE level = 0 AND input_key IS NOT NULL"
+        ).fetchone()
+    elif change == "RULES":
+        monkeypatch.setattr(communities_mod, "REPORT_RULES", 0)
+    else:
+        db.execute(change)
+    db.commit()
+    again = run_communities()
+    assert (_topic_asks(fake) == asked) is kept
+    assert again["reports_same_input"] == (len(before) if kept else 0)
+    if kept:
+        assert db.execute(query).fetchall() == before
+
+
+def test_changed_rules_alone_write_every_topic_again(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#3254: nothing on the map changed, only how a report is written."""
+    _seed_approval_map(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    run_communities()
+    asked = _topic_asks(fake)
+    monkeypatch.setattr(communities_mod, "REPORT_RULES", 0)
+    run_communities()
+    assert _topic_asks(fake) == 2 * asked
+
+
+def test_a_topic_with_a_withdrawn_source_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """#3254: the same words never carry a report past a withdrawal."""
+    _seed_approval_map(db)
+    run_project()
+    _fake(monkeypatch)
+    run_communities()
+    db.execute("UPDATE cmap.entity SET updated_at = now() + interval '1 minute'")
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (_first_source(db),))
+    db.commit()
+    assert run_communities().get("reports_same_input", 0) == 0
+
+
+def test_the_input_key_ignores_order_and_the_daily_score() -> None:
+    rules = communities_mod._rules_key(get_settings())
+    lines = ["ENTITIES:", "- a -[PRECEDES]-> b weight=2 score=1.52 stances={} x"]
+    key = communities_mod._input_key(lines, rules)
+    aged = [lines[1].replace("1.52", "1.49"), lines[0]]
+    assert communities_mod._input_key(aged, rules) == key
+    more = [lines[0], lines[1].replace("weight=2", "weight=3")]
+    assert communities_mod._input_key(more, rules) != key
 
 
 def test_small_communities_merged(monkeypatch: pytest.MonkeyPatch, db: Any) -> None:

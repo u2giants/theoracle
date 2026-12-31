@@ -10,8 +10,10 @@ from psycopg.types.json import Json
 from brain import worker
 from brain.corrections import record_correction
 from brain.extract.normalize import normalize_name
+from brain.function_assign import _roll_up_entities
 from brain.resolve import repair, repair_write, waiting
 from brain.resolve.resolve import handle_resolve
+from brain.versions import recompute_relation_status
 from brain.visibility import _set_visibility
 from tests.test_resolve import _admin_entity, _mention, _seed_text, _unit
 from tests.test_resolve_repair import _alias, _named, _person
@@ -602,3 +604,131 @@ def test_a_named_entry_cannot_both_go_and_stay(db: Any) -> None:
     with pytest.raises(ValueError, match="both go and stay"):
         _run(db, job_id)
     assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 3
+
+
+def _two_products(db: Any) -> str:
+    """One Product that wrongly holds two SKUs."""
+    both = str(_admin_entity(db, "Product", "AAW62NBCK01 / MFW62NBCK01", _unit("AAW62NBCK01")))
+    source = _seed_text(db, "AAW62NBCK01, MFW62NBCK01 and MFW62NBCK01 art.", "two SKUs")
+    for name in ("aaw62nbck01", "mfw62nbck01", "mfw62nbck01 art"):
+        db.execute(
+            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, lang, source) "
+            "VALUES (%s, 'Product', %s, 'en', 'resolve')",
+            (both, name),
+        )
+        db.execute(
+            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, "
+            "entity_id) SELECT id, 'Product', %s, %s, %s, %s FROM cmap.chunk WHERE source_id = %s",
+            (name, name, name, both, source),
+        )
+    db.commit()
+    return both
+
+
+def test_a_split_gives_each_sku_its_entry_and_can_be_put_back(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(repair_write, "BATCH", 1)
+    both = _two_products(db)
+    before = _state(db)
+    job_id = _job(db, step="split", splits=[
+        [both, "AAW62NBCK01", [["MFW62NBCK01", ["mfw62nbck01", "mfw62nbck01 art"]]]],
+    ])
+    result = _run(db, job_id)
+    (new,) = result["split"][both]
+    assert result == {"split": {both: {new: 2}}, "gone": [], "last_entry": both, "left": 0}
+    names = db.execute("SELECT id::text, canonical_name FROM cmap.entity").fetchall()
+    assert dict(names) == {both: "AAW62NBCK01", new: "MFW62NBCK01"}
+    for table in ("mention", "entity_alias"):
+        held = db.execute(
+            f"SELECT entity_id::text, count(*) FROM cmap.{table} GROUP BY 1"
+        ).fetchall()
+        assert dict(held) == {both: 1, new: 2}
+    after = _state(db)
+    _run(db, job_id)  # a stopped job runs again: nothing doubles
+    assert _state(db) == after
+    assert _run(db, _job(db, step="undo", of=job_id)) == {"put_back": 2}
+    assert _state(db) == before
+
+
+@pytest.mark.parametrize("parts", [[["B", []]], [["B", ["x"]], ["C", ["x"]]]])
+def test_an_unclear_split_is_refused(db: Any, parts: list[Any]) -> None:
+    both = _two_products(db)
+    before = _state(db)
+    with pytest.raises(ValueError, match="a new entry has no spelling"):
+        _run(db, _job(db, step="split", splits=[[both, "A", parts]]))
+    db.rollback()
+    assert _state(db) == before
+
+
+def test_what_is_said_of_a_sku_goes_with_it(db: Any) -> None:
+    """Relations, decisions and departments of the split SKU, and all of it back."""
+    both = _two_products(db)
+    customer = str(_admin_entity(db, "Customer", "Ross", _unit("Ross")))
+    chunk, source = db.execute("SELECT id, source_id FROM cmap.chunk").fetchone()
+    skus = ("aaw62nbck01", "mfw62nbck01")
+    ross = db.execute(
+        "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, normalized_name, quote, "
+        "entity_id) VALUES (%s, 'Customer', 'Ross', 'ross', 'Ross', %s) RETURNING id",
+        (chunk, customer),
+    ).fetchone()[0]
+    for sku in skus:
+        db.execute(
+            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, rel_type, "
+            "description, stance, confidence, quote) SELECT %s, id, %s, 'SOLD_TO', %s, "
+            "'practice', 0.9, 'q' FROM cmap.mention WHERE normalized_name = %s",
+            (chunk, ross, sku, sku),
+        )
+    subjects = ("AAW62NBCK01", "MFW62NBCK01", "AAW62NBCK01/MFW62NBCK01")
+    for subject in subjects:
+        db.execute(
+            "INSERT INTO cmap.decision_record (kind, title, summary, subject_entity_id, "
+            "subject_text, source_id, chunk_id, quote, confidence) "
+            "VALUES ('decision', %s, 's', %s, %s, %s, %s, %s, 0.9)",
+            (subject, both, subject, source, chunk, subject),
+        )
+    function = db.execute(
+        "INSERT INTO cmap.function (key, name) VALUES ('sales', 'Sales') RETURNING id"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.chunk_function (chunk_id, function_id, weight, origin) "
+        "VALUES (%s, %s, 0.8, 'auto')", (chunk, function),
+    )
+
+    def held() -> tuple[dict[str, str], dict[str, str], set[str], set[str]]:
+        """After the project job and the department job have done their part."""
+        recompute_relation_status(db)
+        _roll_up_entities(db)
+        relations = db.execute(
+            "SELECT r.description, m.entity_id::text, f.from_key FROM cmap.relation r "
+            "JOIN cmap.mention m ON m.id = r.from_mention_id "
+            "JOIN cmap.relation_fact f ON f.relation_id = r.id"
+        ).fetchall()
+        assert all(owner in key for _, owner, key in relations)
+        decisions = db.execute(
+            "SELECT subject_text, subject_entity_id::text FROM cmap.decision_record"
+        ).fetchall()
+        departments = db.execute("SELECT entity_id::text FROM cmap.entity_function").fetchall()
+        entries = db.execute("SELECT id::text FROM cmap.entity").fetchall()
+        db.commit()
+        return (
+            {sku: owner for sku, owner, _ in relations}, dict(decisions),
+            {row[0] for row in departments}, {row[0] for row in entries},
+        )
+
+    before = held()
+    assert before == (
+        dict.fromkeys(skus, both), dict.fromkeys(subjects, both),
+        {both, customer}, {both, customer},
+    )
+    job_id = _job(db, step="split", splits=[
+        [both, "AAW62NBCK01", [["MFW62NBCK01", ["mfw62nbck01", "mfw62nbck01 art"]]]],
+    ])
+    (new,) = _run(db, job_id)["split"][both]
+    assert held() == (
+        dict(zip(skus, (both, new), strict=True)),
+        dict(zip(subjects, (both, new, both), strict=True)),
+        {both, new, customer}, {both, new, customer},
+    )
+    _run(db, _job(db, step="undo", of=job_id))
+    assert held() == before

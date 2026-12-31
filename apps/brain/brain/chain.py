@@ -67,7 +67,9 @@ OVERDUE_HOURS = 24
 SCAN_EVERY_HOURS = 12
 # One full report build a day: five a day wrote 350 of 355 reports again (#3070).
 # A night (New York) takes it; after ``BUILD_LATE_HOURS`` any hour does.
-BUILD_EVERY_HOURS = 20
+# Half a day: a build that ran into the morning is due the whole next night
+# (#3254), and none is due twice in one night.
+BUILD_EVERY_HOURS = 12
 BUILD_LATE_HOURS = 30
 NIGHT_STARTS, NIGHT_ENDS = 22, 4
 # A build and the advice that follows it run once a day, so a day is not late.
