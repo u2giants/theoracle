@@ -35,6 +35,7 @@ Action contracts:
 from __future__ import annotations
 
 import logging
+import time
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -52,7 +53,7 @@ from brain.corrections import (
     mention_key,
     record_correction,
 )
-from brain.db import get_pool
+from brain.db import ENTITY_WRITE_LOCK, get_pool
 from brain.extract.flat import ENTITY_TYPES
 from brain.extract.normalize import normalize_name
 from brain.resolve.resolve import _refresh_counts, mark_for_recount
@@ -62,6 +63,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _RENAME_ALIAS_SOURCE = "correction"
+LOCK_WAIT_SECONDS = 5.0
 
 
 class MergeBody(BaseModel):
@@ -135,6 +137,29 @@ def _entity_row(conn: Any, entity_id: str) -> tuple[str, str]:
     if row is None:
         raise HTTPException(status_code=404, detail="entity not found")
     return str(row[0]), str(row[1])
+
+
+def _lock_or_try_later(conn: Any) -> None:
+    """Take the entity-write lock until this transaction ends, or answer 409.
+
+    A name run links mentions under this lock and a mention's entry has no foreign
+    key, so an edit beside it could leave mentions on a deleted entry. Each batch
+    holds it for a moment only, so a few seconds pass that; a person is waiting, so
+    the request never waits longer.
+    """
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        (got,) = conn.execute(
+            "SELECT pg_try_advisory_xact_lock(%s)", (ENTITY_WRITE_LOCK,)
+        ).fetchone()
+        if got:
+            return
+        if time.monotonic() >= deadline:
+            raise HTTPException(
+                status_code=409,
+                detail="names are being matched right now; try again in a few minutes",
+            )
+        time.sleep(0.25)
 
 
 def _entity_brief(conn: Any, entity_id: str) -> dict[str, str]:
@@ -376,6 +401,7 @@ def merge_entity(
         )
     reason = (body.reason or "").strip() or None
     with get_pool().connection() as conn:
+        _lock_or_try_later(conn)
         # Serialize merges that share either entity, including merges into the same target.
         conn.execute(
             "SELECT id FROM cmap.entity WHERE id = ANY(%s::uuid[]) ORDER BY id FOR UPDATE",
@@ -462,6 +488,7 @@ def split_entity(
     if len(set(wanted)) != len(wanted):
         raise HTTPException(status_code=400, detail="mention_ids must be unique")
     with get_pool().connection() as conn:
+        _lock_or_try_later(conn)
         src_name, src_type = _entity_row(conn, key)
         src_key = entity_key(src_name, src_type)
         rows = conn.execute(
@@ -579,6 +606,7 @@ def rename_entity(
     if not new_name:
         raise HTTPException(status_code=400, detail="name must not be empty")
     with get_pool().connection() as conn:
+        _lock_or_try_later(conn)
         old_name, etype = _entity_row(conn, key)
         correction = record_correction(
             conn,
@@ -617,6 +645,7 @@ def change_entity_type(
             status_code=400, detail="entity_type must be one of the entity types"
         )
     with get_pool().connection() as conn:
+        _lock_or_try_later(conn)
         name, etype = _entity_row(conn, key)
         edit_target, payload = _merged_edit_payload(
             conn, key, entity_key(name, etype), {"entity_type": new_type}
@@ -658,6 +687,7 @@ def edit_entity_alias(
         raise HTTPException(status_code=400, detail="alias must not be empty")
     reason = (body.reason or "").strip() or None
     with get_pool().connection() as conn:
+        _lock_or_try_later(conn)
         name, etype = _entity_row(conn, key)
         norm = normalize_name(raw, etype)
         if not norm:
