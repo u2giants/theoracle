@@ -10,9 +10,8 @@ questions become ``cmap.open_question`` rows.
 
 Stable identities (repair C3): a level-0 cluster continues the previous
 build's cluster with the highest Jaccard overlap (≥ 0.5) inside the same
-function, reusing that row's id and title; a report is regenerated when its
-content hash (sorted entity ids + relation ids with their updated-at) changes,
-not only when its entity set changes. Rows are updated in place under their
+function, reusing that row's id and title. Topic text is reused only when
+the writer's inputs and rules match. Rows are updated in place under their
 stable id, so recommendation and review-flag references survive every rebuild.
 A report written while a child report failed is stored ``incomplete`` so the
 next run regenerates it instead of caching it without the child. Over-budget
@@ -3105,9 +3104,8 @@ def _previous_l0_rows(conn: psycopg.Connection) -> list[dict[str, Any]]:
     """Level-0 rows as stored, for Jaccard identity matching and reuse.
 
     A rerun over the same graph matches each new cluster to these rows,
-    reusing the matched row's id and title (and its whole report when the
-    content hash is unchanged), so a pass stopped partway continues where it
-    died.
+    reusing the matched row's id and title. The writer's input key decides
+    whether the text can also be kept.
     """
     rows = conn.execute(
         f"SELECT {_ROW_COLUMNS}, function_id::text, read_record "
@@ -3737,9 +3735,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
     """Detect communities and write their reports at levels 0, 1 and 2.
 
     Level 0 is Leiden per function bucket, level 1 is one report per function
-    (row id = the function's id), level 2 is the company report. A report is
-    reused only while its content hash is unchanged and every child report is
-    present; otherwise it is regenerated in place under its stable id.
+    (row id = the function's id), level 2 is the company report. Topics check
+    the writer's input key. Parents check their content hash and children.
 
     ``only`` makes this a repair run of those reports (#3070): each with no text
     of its own is written from sources everyone may read now. The topics stay as
@@ -3788,7 +3785,6 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             report_source_ids: Sequence[str] | None = None,
             *,
             row_id: str | None = None,
-            batch: bool = False,
             cleared: Iterable[str] = (),
         ) -> bool:
             """Lock a report's sources, or roll back if one was withdrawn.
@@ -3798,8 +3794,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
 
             Sources someone else keeps locked are asked for again. Then this one
             report is left as it is and ``row_id`` is marked for rewriting. With
-            no single report to leave out (``batch``, or no sources), the error
-            ends the build.
+            no report sources to leave out, the error ends the build.
             """
             for tries_left in reversed(range(LOCK_TRIES)):
                 # A failed try must not undo what the transaction already holds.
@@ -3823,7 +3818,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     conn.execute("ROLLBACK TO SAVEPOINT report_inputs")
                     if tries_left:
                         time.sleep(LOCK_RETRY_SECONDS)
-                    elif batch or not report_source_ids:
+                    elif not report_source_ids:
                         raise
             conn.rollback()
             if row_id:
@@ -3841,12 +3836,11 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             report_source_ids: Sequence[str] | None = None,
             *,
             row_id: str | None = None,
-            batch: bool = False,
             cleared: Iterable[str] = (),
         ) -> bool:
             """Commit, or roll back and return False (see ``hold_inputs``)."""
             if not hold_inputs(
-                report_source_ids, row_id=row_id, batch=batch, cleared=cleared
+                report_source_ids, row_id=row_id, cleared=cleared
             ):
                 return False
             conn.commit()
@@ -4032,62 +4026,19 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 cluster["title_override"] = (
                     (previous["title"] or None) if covered else None
                 )
-                cluster["reuse"] = (
-                    covered
-                    and not previous["incomplete"]
-                    and bool(previous["title"])
-                    and previous["content_hash"] == cluster["content_hash"]
-                )
+                # Only a blank-report repair skips existing text. Normal builds
+                # must check the input key even when no entity changed (#3271).
+                cluster["reuse"] = repair and previous["has_text"]
                 if repair:
-                    # A repair writes no stored text again. A topic it reads
-                    # adds its own lineage below; one it does not adds nothing.
-                    cluster["reuse"] = previous["has_text"]
                     cluster["title_override"] = previous["title"] or None
+                    if cluster["reuse"]:
+                        cluster["summary"] = _summary_of(previous)
+                        cluster["kept"] = True
                 stats["cluster_ids_reused"] += 1
 
-        # Ask level 0 only where the content hash changed or the row is new,
-        # committing chunk by chunk so progress survives restarts and memory
-        # stays bounded.
         departments = _departments(conn)
-        for cluster in clusters:
-            if not cluster["reuse"]:
-                continue
-            cluster["summary"] = _summary_of(cluster["previous"])
-            cluster["kept"] = True
-            if repair:
-                continue
-            cluster["source_ids"] = sorted(
-                set(cluster["source_ids"])
-                | {
-                    str(source_id)
-                    for finding in cluster["previous"].get("findings") or []
-                    for source_id in finding.get("source_ids") or []
-                    if str(source_id) in valid_sources
-                }
-            )
-            conn.execute(
-                "UPDATE cmap.community SET graph_version = %s, function_id = %s, "
-                "source_ids = %s::uuid[] WHERE id = %s",
-                (
-                    graph_version,
-                    cluster["function_id"],
-                    cluster["source_ids"],
-                    cluster["row_id"],
-                ),
-            )
-            kept_sets.add(frozenset(cluster["member_ids"]))
-            stats["reports_reused"] += 1
-            stats["reports"] += 1
         _show_parents(conn, graph_version)
-        commit_report(
-            [
-                source_id
-                for cluster in clusters
-                if cluster["reuse"] and not repair
-                for source_id in cluster["source_ids"]
-            ],
-            batch=True,
-        )
+        commit_report([])
 
         # #1921: rank by importance (distinct sources, then size) and report the
         # top topics of each area. Topics with no text go first, then rank order
@@ -4220,8 +4171,6 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                 )
                 break
             before_step()
-            if not report_check.can_ask():
-                _wait_for_check(stats)
             chunk = ask_items[start : start + size]
             step = len(chunk)
             chunk_eids = sorted(
@@ -4336,6 +4285,8 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
             if not chunk:
                 start += step
                 continue
+            if not report_check.can_ask():
+                _wait_for_check(stats)
             fit_results: list[tuple[str, bool]] = [("", False)] * len(chunk)
             if len(chunk) == 1:
                 fit_results[0] = _fit(raw_lines_list[0], frontier)

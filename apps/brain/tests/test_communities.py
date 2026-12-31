@@ -655,6 +655,7 @@ def _topic_asks(fake: FakeReport) -> int:
         ("UPDATE cmap.entity SET description = 'something new was learned'", False),
         ("UPDATE cmap.entity SET canonical_name = canonical_name || ' two'", False),
         ("RULES", False),
+        ("RULES_ONLY", False),
         # Text that may not be carried on, though its input is the same.
         ("UPDATE cmap.community SET rewrite_sources = source_ids WHERE level = 0", False),
         ("UPDATE cmap.community SET source_ids = source_ids || gen_random_uuid() "
@@ -679,14 +680,15 @@ def test_a_topic_whose_input_is_the_same_is_not_written_again(
     before = db.execute(query).fetchall()
     asked = _topic_asks(fake)
     assert asked and all(row[5] for row in before)
-    # What a recount does: only the time mark moves, so the quick test fails.
-    db.execute("UPDATE cmap.entity SET updated_at = now() + interval '1 minute'")
+    # #3271: also change the rules without a recount or any graph edits.
+    if change != "RULES_ONLY":
+        db.execute("UPDATE cmap.entity SET updated_at = now() + interval '1 minute'")
     if change == "BLANK":
         mail_copies._clear_reports(db, " AND level = 0")
         assert not db.execute(
             "SELECT 1 FROM cmap.community WHERE level = 0 AND input_key IS NOT NULL"
         ).fetchone()
-    elif change == "RULES":
+    elif change in {"RULES", "RULES_ONLY"}:
         monkeypatch.setattr(communities_mod, "REPORT_RULES", 0)
     else:
         db.execute(change)
