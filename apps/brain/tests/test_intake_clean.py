@@ -510,17 +510,14 @@ def test_safe_spans_and_short_replies() -> None:
 
 def test_full_body_redaction_before_store() -> None:
     from brain.intake.graph_mail import _item
-    from brain.intake.screen import screen
+    from brain.intake.screen import REDACTED_CREDENTIAL, screen
 
     cred = "password: " + "hunter" + "22"
     fwd = f"FYI\n\nFrom: Boss\nSent: Tue\nTo: Me\nSubject: PO 4471\n{APPROVAL}\n{cred}"
     it = _item(_msg("FYI", fwd))
     body, raw, _, drop = screen(it.body_text, it.raw, it.content_hash)
-    assert drop == "secret" and body == "" and "hunter22" not in str(raw)
-    # Without the credential the forwarded approval (absent from uniqueBody) survives.
-    it = _item(_msg("FYI", fwd.replace(cred, "")))
-    body, raw, _, drop = screen(it.body_text, it.raw, it.content_hash)
-    assert drop is None
+    assert drop is None and body == "FYI"
+    assert "hunter22" not in str(raw) and REDACTED_CREDENTIAL in str(raw)
     text, _ = clean.thread_evidence([_row(body, raw)])[0]
     assert APPROVAL in text and text.startswith("FYI")
 

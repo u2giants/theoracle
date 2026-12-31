@@ -589,7 +589,31 @@ def _stored(conn: Any) -> dict[int, tuple[str, Reading]]:
     return out
 
 
+def purge_withdrawn_sources(conn: Any, source_ids: list[str]) -> None:
+    """Forget readings whose lineage or stored proof names a withdrawn source."""
+    conn.execute(
+        "DELETE FROM cmap.sample_delay d WHERE d.source_ids && %(ids)s::uuid[] "
+        "OR d.reading->>'source_id' = ANY(%(ids)s::text[]) "
+        "OR EXISTS (SELECT 1 FROM jsonb_path_query(d.reading->'proof', "
+        "'lax $.**.source_id') AS evidence(id) "
+        "WHERE evidence.id #>> '{}' = ANY(%(ids)s::text[]))",
+        {"ids": source_ids},
+    )
+
+
 def _save(conn: Any, sample: Sample, reading: Reading, verdict: Verdict, read_hash: str) -> None:
+    source_ids = sorted({p["source_id"] for p in reading.proof.values()})
+    if source_ids:
+        # A refresh may finish reading after a withdrawal. Hold the source
+        # rows through the write so a concurrent withdrawal must purge it.
+        visible, params = source_visible_sql("s")
+        live = conn.execute(
+            f"SELECT s.id FROM cmap.source s WHERE s.id = ANY(%s::uuid[]) AND {visible} "
+            "ORDER BY s.id FOR SHARE",
+            [source_ids, *params],
+        ).fetchall()
+        if len(live) != len(source_ids):
+            return
     raw = {
         "product_type": reading.product_type,
         "files_recorded": (sample.files_sent or sample.requested) is not None,
@@ -610,7 +634,7 @@ def _save(conn: Any, sample: Sample, reading: Reading, verdict: Verdict, read_ha
             sample.item_id, sample.sku, sample.licensor, reading.product_type, sample.factory,
             sample.approved, sample.photos, verdict.step, verdict.late_days, reading.reason,
             Json(verdict.spans), Json(raw), read_hash,
-            sorted({p["source_id"] for p in reading.proof.values()}),
+            source_ids,
         ),
     )
 

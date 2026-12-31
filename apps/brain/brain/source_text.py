@@ -45,6 +45,14 @@ _RETRACT = "brain.intake.retract:retract_or_delete_source_data"
 
 REGISTER: dict[str, Rule] = {
     # ---- text written from several documents
+    "sample_delay": Rule(
+        "on_withdrawal", "The reading holds dated proof from mail; withdrawn proof goes at once.",
+        "brain.late_samples:purge_withdrawn_sources",
+    ),
+    "intake_item_revision": Rule(
+        "on_withdrawal", "Prior sanitized mail is held for collection; mandatory erasure clears it.",
+        "brain.intake.retract:erase_intake_item_revisions",
+    ),
     "community": Rule(
         "on_withdrawal", "A report mixes its sources, so it is blanked and written again.",
         "brain.intake.mail_copies:drop_reports_for_sources",
@@ -201,7 +209,7 @@ REGISTER: dict[str, Rule] = {
             ),
             "Item numbers, stages and counts.": (
                 "metric_value", "process_coverage", "process_event_object", "process_object",
-                "sample_delay", "stage_timing_finding", "function_coverage", "question_list_key", "question_list_before_names",
+                "stage_timing_finding", "function_coverage", "question_list_key", "question_list_before_names",
             ),
             "Settings, positions and states of jobs and collectors.": (
                 "ai_cost_daily", "clickup_webhook", "colab_lease", "community_clustering", "connector_state",
