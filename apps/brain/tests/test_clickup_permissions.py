@@ -890,9 +890,10 @@ class _Sweep:
         from brain.intake import collect
 
         def record(request: httpx.Request) -> httpx.Response:
-            self.asked.append(request.url.path)
+            if request.method == "GET":
+                self.asked.append(request.url.path)
             with _client(self.routes) as inner:
-                return inner.get(request.url)
+                return inner.request(request.method, request.url)
 
         with httpx.Client(transport=httpx.MockTransport(record)) as cli:
             return collect.run_clickup_content(
@@ -1165,7 +1166,11 @@ def _collect_tasks(
     from brain.intake import clickup, collect
 
     listed = [
-        ({"id": tid, "name": tid, "date_created": "1790000000000", "date_updated": at}, [])
+        (
+            {"id": tid, "name": tid, "team_id": "W1", "date_created": "1790000000000",
+             "date_updated": at},
+            [],
+        )
         for tid, at in tasks
     ]
     settings = SimpleNamespace(clickup_api_token="synthetic")
@@ -1189,6 +1194,33 @@ def _file_jobs(db: Any) -> list[list[str]]:
             "SELECT payload FROM cmap.job WHERE payload->>'mode' = 'clickup_content' "
             "ORDER BY created_at, payload->'task_ids'->>0"
         ).fetchall()
+    ]
+
+
+def test_file_jobs_keep_each_workspace_through_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+    from unittest.mock import MagicMock
+
+    from brain.intake import clickup, collect
+
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = None
+    tasks = [({"id": "T1", "team_id": 1}, []), ({"id": "T2", "team_id": 2}, [])]
+    monkeypatch.setattr(clickup, "collect", lambda *a, **kw: iter(tasks))
+    monkeypatch.setattr(clickup, "store_task", lambda *a: None)
+    monkeypatch.setattr(clickup, "gone_comments", lambda *a: [])
+    monkeypatch.setattr(clickup_docs, "refresh_spaces", lambda *a: None)
+    monkeypatch.setattr(collect, "get_settings", lambda: SimpleNamespace(clickup_api_token="test"))
+    monkeypatch.setattr(collect.httpx, "Client", lambda **kw: MagicMock())
+    reader = MagicMock(return_value={})
+    monkeypatch.setattr(collect, "run_clickup_content", reader)
+    person = SimpleNamespace(email="test@example.invalid", display_name="Test")
+    collect._fetch_clickup(conn, person, datetime.now(UTC))
+    for sql, params in (call.args for call in conn.execute.call_args_list):
+        if sql.startswith("INSERT INTO cmap.job"):
+            collect.handle_intake_collect({"payload": params[0].obj})
+    assert [(c.kwargs["workspace_id"], c.kwargs["task_ids"]) for c in reader.call_args_list] == [
+        ("1", ["T1"]), ("2", ["T2"])
     ]
 
 
@@ -1260,6 +1292,33 @@ def test_unchanged_file_is_not_downloaded_again(sweep: _Sweep) -> None:
     sweep.task("T1", "a1")
     sweep.run(task_ids=["T1"])
     assert sweep.live() == ["a1"]
+
+
+def test_file_access_probe_refreshes_before_reporting_denial() -> None:
+    methods = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        assert "authorization" not in request.headers
+        methods.append((request.method, request.url.path))
+        return httpx.Response(403)
+
+    with httpx.Client(transport=httpx.MockTransport(refuse), headers={"Authorization": "test"}) as cli:
+        with pytest.raises(clickup_files.AttachmentAccessError) as error:
+            clickup_files.safe_download_attachment(
+                cli, f"{CDN}/old", check_only=True, resolver=_public_dns,
+                refresh_url=lambda _: f"{CDN}/fresh",
+            )
+    assert error.value.status_code == 403
+    assert methods == [("HEAD", "/old"), ("GET", "/old"), ("GET", "/fresh")]
+
+
+def test_unchanged_file_refused_on_revisit_leaves_answers(sweep: _Sweep) -> None:
+    sweep.task("T1", "a1")
+    sweep.run(task_ids=["T1"])
+    assert sweep.live() == ["a1"]
+    sweep.routes["/a1.pdf"] = (403, {})
+    sweep.run(task_ids=["T1"])
+    assert sweep.live() == []
 
 
 def test_unsupported_file_is_not_downloaded_again(sweep: _Sweep) -> None:

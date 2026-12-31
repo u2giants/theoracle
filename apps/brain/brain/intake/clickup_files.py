@@ -211,8 +211,8 @@ def validate_attachment_url(
     return url.strip()
 
 
-def _build_sanitized_request(client: httpx.Client, url: str) -> httpx.Request:
-    req = client.build_request("GET", url)
+def _build_sanitized_request(client: httpx.Client, url: str, method: str) -> httpx.Request:
+    req = client.build_request(method, url)
     for key in list(req.headers.keys()):
         if key.lower() == "authorization":
             del req.headers[key]
@@ -227,6 +227,7 @@ def safe_download_attachment(
     max_bytes: int = MAX_ATTACHMENT_BYTES,
     allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS,
     max_redirects: int = MAX_REDIRECTS,
+    check_only: bool = False,
     resolver: Callable[[str, int], list[str]] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Safely download attachment bytes without leaking API credentials or SSRF."""
@@ -234,12 +235,13 @@ def safe_download_attachment(
         url, allowed_hosts=allowed_hosts, resolver=resolver
     )
     refreshed = False
+    method = "HEAD" if check_only else "GET"
 
     while True:
         redirects = 0
         hop_url = current_url
         while True:
-            req = _build_sanitized_request(client, hop_url)
+            req = _build_sanitized_request(client, hop_url, method)
             # Never let the client follow a redirect before it is checked here.
             resp = client.send(req, stream=True, follow_redirects=False)
             try:
@@ -260,6 +262,11 @@ def safe_download_attachment(
                     )
                     continue
 
+                # Signed URLs can be valid for GET only. Check the response
+                # headers in that case and close without reading the body.
+                if method == "HEAD" and resp.status_code in (401, 403, 405, 501):
+                    method = "GET"
+                    continue
                 if resp.status_code in (401, 403, 410):
                     if not refreshed and refresh_url is not None:
                         refreshed = True
@@ -279,6 +286,9 @@ def safe_download_attachment(
                 if resp.status_code == 404:
                     raise AttachmentAccessError(404, "attachment not found (HTTP 404)")
                 resp.raise_for_status()
+
+                if check_only:
+                    return b"", {}
 
                 declared_len = resp.headers.get("content-length")
                 if (declared_len or "").isdigit() and int(declared_len) > max_bytes:
@@ -1074,14 +1084,6 @@ def ingest_attachment_candidate(
         if status == "skipped":
             outcome = next(o for r, o in _SETTLED_SKIPS.items() if reason.startswith(r))
             return _skip(outcome, reason, sha)
-        conn.execute(
-            "UPDATE cmap.clickup_content_item SET last_seen_at = now() "
-            "WHERE workspace_id = %s AND item_type = 'attachment' AND provider_id = %s",
-            (cand.workspace_id, cand.provider_id),
-        )
-        _queue_read(source_id, stored_kind, new=False)
-        return {"status": "unchanged", "source_id": source_id, "sha256": sha}
-
     try:
         raw_bytes, dl_meta = safe_download_attachment(
             client,
@@ -1090,6 +1092,7 @@ def ingest_attachment_candidate(
             max_bytes=max_bytes,
             allowed_hosts=allowed_hosts,
             resolver=resolver,
+            check_only=known is not None,
         )
     except AttachmentAccessError as exc:
         reason = f"http_{exc.status_code}_denied"
@@ -1132,6 +1135,15 @@ def ingest_attachment_candidate(
         return {"status": "quarantined", "reason": reason}
     except UnsafeDownloadError as exc:
         return _skip("rejected_unsafe", str(exc), placeholder=str(exc)[:200])
+
+    if known is not None:
+        conn.execute(
+            "UPDATE cmap.clickup_content_item SET last_seen_at = now() "
+            "WHERE workspace_id = %s AND item_type = 'attachment' AND provider_id = %s",
+            (cand.workspace_id, cand.provider_id),
+        )
+        _queue_read(source_id, stored_kind, new=False)
+        return {"status": "unchanged", "source_id": source_id, "sha256": sha}
 
     try:
         kind = detect_kind(cand.filename, raw_bytes[:4096])
