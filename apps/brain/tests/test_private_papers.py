@@ -741,6 +741,7 @@ WITHOUT_RULE = {
         "_lexical_arms", "_named_document_hits", "_select_chunks", "_select_operational",
         "_quotes_for", "_indexed_rules",  # these six take the rule from _retrieval_filters
         "_origin_passage_ids",  # ids only; the search on them applies the rule
+        "_code_spread",  # how many passages hold a code, a number only (cost of searching it)
         "_load_reports",  # which department reports exist; reports stay visible
         "_write_trace",  # keeps a record of an answer
         "_name_only_sure_writers",  # only removes a name from a quote already shown
