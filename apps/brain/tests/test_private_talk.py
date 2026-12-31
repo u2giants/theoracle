@@ -232,6 +232,31 @@ def test_what_a_freelancer_charges_goes_in_every_copy() -> None:
     assert _marked(text, *[text] * 12, marks=marks) == [text] * 12
 
 
+def test_an_amount_a_freelancer_charges_goes_whatever_stands_around_it() -> None:
+    mail = "I can draw it for $85 an hour.\nOk"
+    copies = "$85/hour\nUSD 85\nMy rate is $85\n85.00 USD\n85 per hour is fine"
+    others = "Please generate us 85 images.\nPO 85\n85 pcs\n$850\n$85.50 per carton\n85% now"
+    assert _marked(mail, copies, others, marks={"I can draw": "freelance"}) == ["Ok", others]
+    # The same amount beside another private matter is no charge of a freelancer.
+    leave = "Kim is ill and paid $85 for it."
+    assert _marked(leave, "The sample costs $85.", marks={"Kim is ill": "health"}) == [
+        "The sample costs $85."
+    ]
+
+
+def test_a_bare_number_of_a_freelancer_goes_only_beside_a_copy() -> None:
+    said = "The drawings for the new box cost this much:"
+    mail = f"{said}\n120000\nOk"
+    marks = {said: "freelance", "120000": "freelance"}
+    order = "Order quantity:\n120000"
+    # The sentence is marked in one of two places, so its copy goes with the number below it.
+    texts = (mail, order, f"PO 4471\n{said} 7\n120000")
+    assert _marked(*texts, marks={"120000": "freelance"}) == [f"{said}\nOk", *texts[1:]]
+    said = "The 3 drawings for the new box cost this much:"
+    mail, marks = f"{said}\n120000\nOk", {said: "freelance", "120000": "freelance"}
+    assert _marked(mail, order, f"PO 4471\n{said}\n120000", marks=marks) == ["Ok", order, "PO 4471"]
+
+
 def test_a_private_telephone_number_goes_in_every_copy() -> None:
     mail = "5 Invented Street\nKim\n13800001234"
     replies = ["Ship it here:\nKim\n13800001234", "PO 4471\nKim, +86 138-0000-1234 is new"]
