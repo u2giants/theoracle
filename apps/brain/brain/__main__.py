@@ -21,7 +21,7 @@ from brain.db import (
 from brain.entity_vector import run_backfill as run_entity_vector_backfill
 from brain.main import app
 from brain.migrate import after_start_up, migrate
-from brain.passage_index import keep_signatures_cached, run_backfill
+from brain.passage_index import keep_signatures_cached
 from brain.worker import (
     CLASSIFY_READER_KINDS,
     FRESH_READER_KINDS,
@@ -170,15 +170,6 @@ def main() -> None:
             target=run_worker,
             args=(stop, MAIN_LANE, WHOLE_MAP_KINDS),
             name="brain-rebuild",
-            daemon=True,
-        )
-    )
-    # The one-time fill of the passage search tables (#1920).
-    workers.append(
-        threading.Thread(
-            target=run_backfill,
-            args=(stop, is_draining),
-            name="brain-passage-index",
             daemon=True,
         )
     )
