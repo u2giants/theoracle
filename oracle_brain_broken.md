@@ -87,6 +87,8 @@ Albert, December 30: three simple questions should be answered by decision model
 | Is it about the work? | New conversations: a normal model (GPT-6 Luna) chooses one of four groups. Each passage: a decision model labels it, but only "chatter" is skipped. A passage is never asked whether it is about POP's operations |
 | Which domain? | A decision model (D1.3 Ultra) does choose up to 3 of 13 business areas for each passage. But this runs after the names were read and matched, so all the expensive work is already done |
 
+*Update, December 31.* Since this morning's release a decision model (D1.3 Ultra) looks first at emails, chats, ClickUp and reports. Muse Ember reads what is not clearly free of private talk, and one in ten of the clear answers as a check. (Chat "Test decision models on three costly Oracle jobs".)
+
 So the sorting does not steer the reading: a licensing passage and a freight passage get the same instruction, and neither is told what matters in its area. The areas serve later steps, such as answers, reports and decisions. (Chat "Coordinate theoracle handoff tasks", December 30.)
 
 Machine-made mail comes in through the same door as people's mail. In one group of 1,500 hidden emails, 332 (22%) were error logs, booking notices, calendar replies or automatic meeting recaps. That is one group, not a sample of all mail. (Chat "Task 3: hidden emails come back (#2271, #2395)", December 31.)
@@ -162,6 +164,8 @@ In a blind grade of 153 decisions, 15 of the 83 with a named decider had the wro
 
 *What the repair of December 31 does not reach.* The sender and time of each message are now stored for 81,337 conversations. Only quotes in answers, the source page and the sorting by department use them. The step that compares statements and the preference for recent sources still use the one day of the whole conversation. Proven in the code. And even one message is not one voice: 184 of 423 decision quotes (43%) stand in forwarded text or dated notes, where the sender is often not the person who said it. Oracle has no place for "said by one, passed on by another" ([#3159](https://github.com/u2giants/theoracle/issues/3159)). (Chat "Task 1: right speaker on decisions (#2764, #2042)", December 31.)
 
+*Update, December 31.* 81,349 conversations are filled now, 114 are left empty. Staff see little of it: for email, Teams and private ClickUp the privacy step removes sender, quote and title before an answer is shown. (Chat "Task 1: right speaker on decisions (#2764, #2042)".)
+
 **34. It takes its own conclusions as evidence, so one mistake speaks for the next. The design and the counts are proven; that earlier mistakes caused later ones is my reading.**
 To decide whether a name belongs to a thing, the matching step is shown that thing's name and description, both written by Oracle, and quotes that Oracle itself put there ([resolve.py](apps/brain/brain/resolve/resolve.py), `match_question`). It is not told so, and nothing outside Oracle is asked. After one wrong match the wrong text is part of the thing and argues for the next one.
 
@@ -188,6 +192,8 @@ A link stores two names, a kind, a free sentence and a quote, with dates and a m
 - The check can only match words. On 274 saved rewordings the stricter version refused 135 and the looser one 103, and nearly all the extra refusals were right sentences ([record](evals/bakeoffs/2026-12-26-rewrite-keeps-limits.md)).
 
 Two statements that are both true under different conditions then look like a change or a disagreement, and a proposal can be passed on as a decision (my reading). (Chat "Task 11: judge the 18 held automatic fixes", December 31.)
+
+*A limit, December 31.* This is true for links, not for decisions. A decision has its own fields for condition, reason and result, and 78% of the decisions that are not copies of a notice hold a condition. So the place can be built, and one part of Oracle has it. (Chat "Task 10: late samples and the nightly sheet copy".)
 
 ### C. How it learns, and how we build it
 
@@ -226,12 +232,16 @@ Even a full list would reach 4 of the 58 instructions: two for answers, one for 
 
 [#3043](https://github.com/u2giants/theoracle/pull/3043), not live yet, fills the list from POP's page and adds reports. It does not reach reading, matching or describing. (Chat "Make The Oracle use the company glossary", December 30.)
 
+*Update, December 31.* #3043 is live since 12:43 AM EST. The list now holds 90 approved terms from POP's page and 19 of Oracle's own drafts, so the place is no longer empty. What remains: reading, matching and describing still do not see the list, and Oracle still cannot learn POP's words from use, because its drafts wait for an approval that nothing asks for. (Chat "Make The Oracle use the company glossary".)
+
 ### D. Found in the second search (December 30, code and live counts; chat "Overspending Oracle job misunderstanding, issues 3070 and 3071")
 
 **22. It guesses who and what things are, although POP's records already say so. Proven.**
 A "thing" has a kind, a name and a description, but no field for the item number, customer code or employee record it stands for. So a match can never be checked, only guessed better. Oracle holds 21,457 "customers", 16,838 "licensors" and 105,413 "products"; the orders it reads name 29 customer codes. One of POP's largest customers is two things with the same name, seen 87,812 and 45,716 times. The records of orders, tasks and licensing are read, but none of their roughly 200,000 event entries points to a thing in the map. The table meant to load master lists is empty. Kinds are off as well: a licensed character is a "Licensor", beside the company that owns it.
 *Against:* emails also name people and companies on no list, and most mentions belong to a few well-known names.
 *More proof, for people:* most mail says exactly who somebody is, because one address belongs to one person. Oracle keeps that list: 4,564 people and mailboxes by address. Only 9 of them lead to a person in the map, and the step that matches names ([resolve.py](apps/brain/brain/resolve/resolve.py)) never looks at it. Five people checked by hand on December 30 stand in the map twice, and each time both entries hold the same address. *(Task 7: double names and misplaced first names, December 30, 2026)*
+
+*A limit, December 31.* An address says who wrote a mail, not who is meant by a first name inside it. For two of the four mixed first names the address was known, and still only 70 and 77% of the mentions were that person. So the address list cures the sender, not the bare first name. (Chat "Task 7: double names and misplaced first names".)
 
 *More proof, for products and customers.* 349 item codes had been joined to the entry of another item; 30 read at random against DesignFlow were all different items. DesignFlow's list of 13,176 item codes takes 0.3 seconds to read, and other steps of the brain already read that table, but until December 31 matching never looked at it. Matching also knows only "same" or "not the same". POP's records know "same company, separate customers": the stores, the website and the marketplace of one retailer are three customers in ColdLion. They had run into each other and were separated by hand. How many others have this is not counted. (Chats "Task 7: double names and misplaced first names", "Task 8: name linking after the release (#768)" and "Gemini Decision 2 matches names in Oracle", December 31.)
 
@@ -266,6 +276,8 @@ More proof, from decisions: half of the 45,403 active ones (22,632) are copies o
 
 *Recounted December 31:* the "11 standing notices" are 14 wordings that make up 6 rules, 22,442 of 45,582 decisions. Descriptions follow the same pattern: a name is described again when it was seen more often, not when something new was learned. About 49,000 of the 79,137 descriptions of December 28 were rewrites (estimate from a sample). (Chats "Task 10: late samples and the nightly sheet copy" and "Task 6: AI spending and the held jobs".)
 
+*The big picture is chosen by volume too, December 31.* Each department gets reports on only its 24 topics with the most sources. The stored topics hold about 33,300 of some 552,700 names (6%). What is outside is not marked as left out, neither in the report nor for its writer. That something important is among it is my reading; much of it is noise. (Chat "Task 6: AI spending and the held jobs".)
+
 **30. Its knowledge hangs on copies of the text, not on the message. Proven.**
 One new reply makes the whole conversation a new document, which is read again. A change can rebuild the whole map, then the groups and the reports. One private line cut from one email makes Oracle check 119 to 201 reports again, because each report lists thousands of sources ([#3085](https://github.com/u2giants/theoracle/issues/3085)).
 This is the cause behind the January 10 limit in section 3.
@@ -288,6 +300,8 @@ A hole looks the same as "there is nothing". A collection counts as good when it
 
 Problem 28 is about the answer. Here the material never arrived or was put aside, so even a perfect search would say "not found". It weakens everything that rests on counting or on silence: trends over years, "how often", "nobody replied". Problem 2 is its sister: there is no list of what Oracle must know, and none of what it should hold. *Against:* the ClickUp Docs reading now reports when it is late. That notices a stop, not a hole. (Chats "Task 5: older ClickUp tasks (#2555)" and "Task 3: hidden emails come back (#2271, #2395)", December 31.)
 
+*A hole it makes itself.* When private lines are cut, nothing is left in the text to say so. The cut is on record (`cmap.source.private_cut`), but no step that reads facts or writes answers looks at it, so the rest looks complete: "nobody replied", "no number was given". One instruction does it right, the one for promises in meetings, which says that some replies are missing. The missing notice is proven in the code; no wrong conclusion from it is known. (Chat "Task 2: private talk out, lost numbers back", December 31.)
+
 **31. It waits to be asked. Proven.**
 Insights, gaps and recommendations fill pages. The answer step does not read them, and no step decides who must know something now. Contacting staff is on hold by Albert's order; that does not explain why the owner is not told either.
 
@@ -302,6 +316,8 @@ Insights, gaps and recommendations fill pages. The answer step does not read the
 
 **17. The heavy upkeep and the live answers share one machine, and upkeep starts from the whole pile. The set-up is proven; that it is why searches are lost is my reading.**
 Questions and all background work run in one program on one server, against one database with 2 GB of memory of its own for about 121 GB of data (December 26). The background work does not start from what changed: each report build reads all links and mentions again to see which reports to keep (about 17 GB a build, 9.5 GB after the change of December 30), and name matching loads 535,000 name fingerprints. On December 30, with both running, the program went from 1 GB of memory after a restart to 12 GB within 20 minutes ([#2901](https://github.com/u2giants/theoracle/issues/2901)).
+
+*Sharper, December 31.* The 17 GB (now 9.5) is one step of a build. Estimated from one window of 77 minutes, a whole build reads about 52 GB, and the largest repeat reader is another step: the check for withdrawn and expired facts after every name run and map build, about 200 GB a day. [#3245](https://github.com/u2giants/theoracle/pull/3245) reduces it; the effect is not measured yet. (Chat "Fix Oracle search timeouts (#1920)".)
 
 Search then does its work at question time: who may see a passage, whether it was withdrawn and whether a newer version replaced it are checked match by match. Its cost therefore depends on how much matches and on what is still in memory. One exact word lookup took 0.1 to 0.4 seconds with the data in memory, on words with up to about 20,000 matching passages. Read for the first time it took 0.3 seconds at 1,244 matches, 9.6 at 20,292 and over 30 at 96,548, against a limit of 8. The four searches lost in one run on December 30 were all this lookup running out of time ([#1920](https://github.com/u2giants/theoracle/issues/1920)).
 
@@ -329,6 +345,10 @@ The same holds for what Oracle concludes. A stored disagreement or loop does not
 
 **19. It decides once, at first sight, for the whole company, and does not look again. Proven.**
 The first decision about a spelling becomes the rule for every later message ([resolve.py](apps/brain/brain/resolve/resolve.py), rules 1 and 2). A bare first name went to the first person found with it, and then followed that person everywhere, also in a message that names someone else with that first name in full. The count of December 26 found 183 such first names with 98,949 mentions in the wrong place, and 101 things that stand in the map twice. What Oracle learns later changes nothing by itself: the count ([repair.py](apps/brain/brain/resolve/repair.py)) and the repair are started by hand, a few names at a time. So the map does not get more right as it reads more; an early mistake grows with it. *(Task 7, December 30, 2026)*
+
+*Correction, December 31.* "98,949 mentions in the wrong place" says too much. That is the number the count would move; about 7,700 of them are unclear, and in a newer count the largest cases read were one person standing in the map twice. How many mentions are really on the wrong person is not measured. (Chat "Task 7: double names and misplaced first names", which wrote the first text.)
+
+*More proof, December 31.* Ten bare first names were drawn at random, one passage per document. Six stood for one person. Four stood for several: of 170 documents, only 70 to 83% for each name were the main person, the rest colleagues, buyers and suppliers' staff ([#520](https://github.com/u2giants/theoracle/issues/520#issuecomment-8260127980)). The conversation often knows better: where exactly one person with that first name takes part (75 documents), the result always agreed with the reading. *Against:* one AI read short excerpts, and many documents are replies in the same threads. (Chats "Task 7: double names and misplaced first names" and "Task 8: name linking after the release (#768)".)
 
 *It cannot even store the better answer. Proven.* The list of learned spellings allows one owner for each spelling and kind (the key of `cmap.entity_alias`), so "it depends on who is talking" has no place, and a known spelling is no longer judged by the message around it. A better matching model does not change that. One bare first name has 49,472 mentions on one person; in 950 of its 1,480 documents somebody else with that first name is written in full. One customer's web address, learned once from a product link, took about 3,700 mentions to the wrong entry. (Chats "Task 7: double names and misplaced first names" and "Gemini Decision 2 matches names in Oracle", December 31.)
 
@@ -365,6 +385,78 @@ The steps stand in a row: link the names, then compare, group and report. Each s
 
 No step can say "I know enough about this matter to conclude". Problem 17 is about load and problem 33 about which work goes first; this is about when Oracle may think a thing is settled. (Chat "Task 8: name linking after the release (#768)", December 31.)
 
+### F. How it thinks: what it does with its own doubts, questions and conclusions
+
+Found by asking every chat that works on the brain, December 31, on Albert's order: "see if any of them found any more foundational problems with the core logic of the Brain and how it thinks". Gathered and checked by chat "Company brain architecture review"; each problem names the chats it came from.
+
+**What joins these eight (my reading).** Oracle keeps *statements*. It keeps almost nothing of its own *thinking*: what it is unsure of, what it wanted to find out, what it concluded last month, what turned out wrong, how a matter ended. Somebody who runs a company works mostly with those. A better reader or a better model would not add them, because there is no place to put them.
+
+**40. It has no place for doubt. The design and the counts are proven; that one missing idea lies behind them is my reading.**
+Whatever Oracle meets must become a decision at once: this person or a new one, same or not, yes or no. "I am not sure, and this would settle it" has no place. So doubt disappears, and every later step sees only certainty.
+
+- The step that matches names is told: "If unsure, return null". That is the same answer as "none of these" ([resolve_judge.md](apps/brain/brain/prompts/resolve_judge.md)). The model does say how sure it is. The code uses that once, as a cut-off, and drops it: `cmap.resolve_decision` stores yes or no, a reason and a time.
+- One bare first name has 49,472 mentions on one person. A careful rule that may say "undecided" leaves 95 of 170 sample documents of four such names undecided ([#520](https://github.com/u2giants/theoracle/issues/520)).
+- A name run once made an entry for "one person or the other", as if it were one person.
+- *A question that could not be asked can count as answered.* When the check of a report fails or its money is used up, the line is cut or the report blanked, as if it had been judged ([private_reports.py](apps/brain/brain/intake/private_reports.py), [#3285](https://github.com/u2giants/theoracle/issues/3285)). How often is not counted.
+
+Problem 19 is about deciding too early, and problem 28 about the answer. Here a second look would not help either, because nothing says where to look. *Against:* links keep a certainty, an answer can say that it could not verify something, and for private text hiding is the safe choice on purpose. (Chats "Coordinate theoracle handoff tasks", "Fix Oracle blank reports (#1921)" and "Task 7: double names and misplaced first names", December 31.)
+
+**41. It does not pursue its own questions. The design and the counts are proven; that this keeps it from learning is my reading.**
+Whoever wants to understand a company keeps a list of what they do not know yet, and works on it. Oracle throws its list away and thinks up a new one.
+
+- Since October 30 it wrote 166,879 questions of all kinds: 166,150 are dismissed, 701 open, 28 answered (December 31, 12:13 PM EST).
+- When the report of an area is written again, its waiting questions are dropped and the writer invents new ones ([communities.py](apps/brain/brain/graph/communities.py), `_refresh_open_questions`). The writer is not shown the old ones. In a sample of 24 new questions, 13 had been asked in the build before, in other words.
+- No question keeps what was tried or found on the way to an answer, nor why it was dismissed.
+- One open matter becomes several questions, because a disagreement is stored as a pair of sentences. Three questions written within a minute on December 31 are about one point: which of two approvals comes first. Nothing stands for the point itself, so the proof for each side is never weighed together.
+
+*Against:* some questions are dropped because a check finds them answered or unimportant, and since the reason is not stored, nobody can say how many. Staff are not contacted, by Albert's order, so few answers are expected; that does not explain the throwing away. (Chats "Oracle pays for useless names (#3070)" and "Make The Oracle use the company glossary", December 31.)
+
+**42. It does not remember what it thought before. Proven for the topic, department and company reports; that it holds beyond them is my reading.**
+A new report replaces the old one. Its writer is not told that there was an earlier report and is not asked what changed ([community_report.md](apps/brain/brain/prompts/community_report.md)). Older reports are deleted after a build or two, except a few that something still points to (`prune_old_versions`). Only 4 of the 229 topics with a text are older than 3 days.
+
+So Oracle cannot say "last month I thought approvals were the bottleneck, now it is sampling, and this is why". It has no opinion that grows; it forms a fresh one at each build. Steadier groups (problem 9) would make a comparison possible, but would not make one. *Against:* single statements are kept with their dates. (Chat "Task 6: AI spending and the held jobs", December 31.)
+
+**43. It never learns how things turned out. The design and the counts are proven; the effect is my reading.**
+A decision is stored as it stood in the passage where it was made. No step asks later whether it was carried out, changed or dropped, or whether it worked.
+
+- Of 50,606 stored decisions (copies of notices included), none is marked replaced or reverted. Only an administrator can set that, by hand ([decisions.py](apps/brain/brain/api/decisions.py)).
+- 6,200 (12%) hold a result, and that comes from the same passage.
+- It does the same with its own advice: all 302 recommendations still stand as "proposed" (problem 9).
+- *It knows who decided and does not use it.* 63% of the decisions have a decider, but the step that writes answers is not given that field, so it cannot weigh whether the person had the authority, or say whom to ask ([#3259](https://github.com/u2giants/theoracle/issues/3259)). Whether names may appear in answers is a separate question, and the stored decider is itself not safe yet (problem 13).
+
+Without this, Oracle can offer a choice as an example although it failed, and cannot learn which choices work. *Against:* single decisions are switched off in answers today, so nobody has been misled yet, and for many decisions nobody ever writes down the result. (Chats "Task 10: late samples and the nightly sheet copy" and "Task 1: right speaker on decisions (#2764, #2042)", December 31.)
+
+**44. It adds statements up without checking that they are about the same thing. Proven for the order of steps; that it holds for other conclusions is my reading.**
+Three sentences can each be right and their sum still wrong, because they speak of different moments or different acts.
+
+- Oracle had stored 371 "loops": A before B, B before C, C before A. New rules closed 130. A model that read the sentences of the other 241 found no disagreement in 228. Of the 13 left, a chat read 5 as real, 5 as wrong and 3 as unclear. So about 5 of 371 were real, and they had put hundreds of questions to staff in line ([#2857](https://github.com/u2giants/theoracle/issues/2857)).
+- Many mix-ups come from one name for two moments (samples made, photographed, sent) or two acts (shipping samples, shipping goods). This is problem 23 at work.
+
+Problem 34 is about one mistake that supports the next; here every part can be right. *Against:* since [#3257](https://github.com/u2giants/theoracle/pull/3257), merged but not live yet, the sentences are read before a loop is stored, and many of the 371 were simply one bad link. (Chat "Task 8: name linking after the release (#768)", December 31.)
+
+**45. It counts one event told twice as two witnesses. The double storage is proven; that it made a conclusion wrong is my reading.**
+Oracle judges a message by the way it came in and does not recognize the same message when it arrives another way.
+
+- Of 1,488 stored Teams notice emails, 1,162 repeat a Teams message already in use. 319 of 362 reports rested on at least one such notice.
+- A judgment does not cross over. About 78 notices repeat a message whose conversation Oracle had left out as not about business; its opening was open again through the email.
+
+Links and problems are ranked by how many sources mention them (problem 29), so a thing that is reported automatically looks better proven than one that somebody wrote once. Problem 30 is about copies of a text and what they cost. *Against:* a notice holds at most 136 characters, and [#3284](https://github.com/u2giants/theoracle/pull/3284) stops new ones from chats. That closes one way in; nothing recognizes an event in general. (Chat "Task 3: hidden emails come back (#2271, #2395)", December 31.)
+
+**46. It takes a name to mean the same thing forever. The design is proven; the effect is my reading.**
+A learned spelling has one owner for each kind, with no "from" and no "until" (`cmap.entity_alias`). The step that matches names uses no date. But codes, job titles and short names get new meanings: POP's merch group codes were rebuilt, so the same code on an older paper can mean something else, and all 60 items sampled in one older list carry the old codes ([#2586](https://github.com/u2giants/theoracle/issues/2586)). Oracle cannot say "this meant X until then".
+
+Tying names to POP's own records (problem 22) would not cure this by itself: today's list would give an old paper the new meaning. *Against:* links do carry dates, most names never change meaning, and no wrong match from this cause has been counted. (Chat "Task 4: files in emails and Teams (#2047, #2586)", December 31.)
+
+**47. It can add, but it cannot unlearn. The cases are proven; the one cause is my reading.**
+This joins the storage side of problems 15, 19, 21 and 27: there is a general way to take back a whole document, and none to take back a belief.
+
+- Every kind of mistake needs its own tool, with its own saved copy and undo. In two days at least five were built: for names from spreadsheets ([#3185](https://github.com/u2giants/theoracle/pull/3185)), a wrong join ([#3208](https://github.com/u2giants/theoracle/pull/3208)), mixed products ([#3275](https://github.com/u2giants/theoracle/pull/3275)), picture codes ([#3291](https://github.com/u2giants/theoracle/pull/3291)) and copied decisions ([#3228](https://github.com/u2giants/theoracle/pull/3228)).
+- *A rejection belongs to one copy, not to the content.* A file closed because it was wrong stays closed, but the same file on a new message is opened and read as new (shown in a test, December 31, [#2586](https://github.com/u2giants/theoracle/issues/2586)).
+- *It cannot say what a reading mistake touched.* From December 21 to 25 at least 838 conversations were read in groups in which the list of people could be another conversation's. The question that was sent is not stored. So it took a search by time stamps to find them, and for none of their roughly 10,050 facts can anybody tell which list was used ([#3273](https://github.com/u2giants/theoracle/issues/3273)).
+- *It cannot tell tidying up from taking back.* When somebody deletes an email, what rests on it goes, whether they meant "this is wrong" or were only cleaning up. One deleted notice took 81 reports off view. Nobody has counted which is meant more often. Respecting a deletion is a deliberate privacy choice.
+
+*Against:* an administrator's "mark wrong" on a single fact does last. (Chats "Coordinate theoracle handoff tasks", "Task 9: process steps from documents (#520, #2263)", "Task 3: hidden emails come back (#2271, #2395)" and "Company brain architecture review", December 31.)
+
 ## 3. Known faults that are only symptoms
 
 Repairing these can save money or trouble. None of it makes Oracle understand more. The right-hand column is my reading.
@@ -380,7 +472,7 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | The search for contradictions never ends | 6 |
 | Decisions dated weeks late, or stored under the name of another person ([#2764](https://github.com/u2giants/theoracle/issues/2764)) | 13 |
 | Double names, wrong first names, wrong joins | 1, 3, 22, 19 |
-| Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5 |
+| Loops in the order of steps: 17 of 20 longer ones read by hand were wrong links; of all 371 stored by December 31 about 5 were real ([#2857](https://github.com/u2giants/theoracle/issues/2857)) | 5, 23, 44 |
 | Slow answers (about 72 seconds), and 17 of 40 lost part of their search | the size of the pile: 1, 2, 5; and 17 |
 | The same step stored twice in one process, and the repairs that join them | 3 |
 | 251 picture codes stored as names, and 2,268 web addresses stored as companies | 1, 3 |
@@ -388,6 +480,8 @@ Repairing these can save money or trouble. None of it makes Oracle understand mo
 | Which AI model matches names (Q215) | 1, 2: many of these names should not exist |
 
 **One symptom has a date.** The checks for private talk share a limit of $30 a month. At today's pace January needs $80 to $100, so the money runs out about January 10. New conversations then wait unread and reports held for a check stay hidden. This needs a decision before then, whatever happens to the causes.
+
+*Update, December 31.* That was the pace before this morning's release, which puts a cheaper decision model first. A new January figure is due on January 1. (Chat "Test decision models on three costly Oracle jobs".)
 
 ## 4. What works and must be kept
 
