@@ -22,7 +22,8 @@ line goes when it rests on a deleted line and neither the rebuilt conversation n
 another source it cites says it. Until then the report stays off view. After a
 deletion, no money or no answer is not a verdict: the report goes on waiting and
 a later run asks again, and without money one is queued for the new month. A reply
-that cannot be read is asked for once more.
+that cannot be read is asked for once more. The full build also queues one check
+when reports wait and there is money, and the check counts why each still waits.
 
 A conversation with no message left is never rebuilt (``_emptied``). The same
 question is asked at once, with every line of it as deleted and nothing of it
@@ -201,6 +202,16 @@ def _queue(conn: Any) -> None:
         (KIND,),
     ).fetchone():
         insert_job(conn, KIND, {})
+
+
+def queue_nightly(conn: Any) -> None:
+    """The full build's one check for waiting reports, while there is money (#520).
+
+    Nothing else starts one again after no money or no answer.
+    """
+    kinds = conn.execute("SELECT DISTINCT stored FROM cmap.held_report").fetchall()
+    if any(_money_left(conn, stored) for (stored,) in kinds):
+        _queue(conn)
 
 
 def _queue_new_month(conn: Any) -> None:
@@ -1202,7 +1213,7 @@ def _check(cfg: Settings, community_id: str) -> str:
                 "AND h.community_id = %s AND c.content_hash IS NOT NULL RETURNING 1",
                 (community_id,),
             ).fetchone()
-        return "gone" if moot else "waiting"
+        return "gone" if moot else "waiting_rebuild"
     lost = emptied | {old for old, new in final.items() if new in emptied}
     # Nothing is left of what it read: there is nothing to ask.
     alone = bool(lost) and {final.get(s, s) for s in source_ids} <= lost
@@ -1283,7 +1294,8 @@ def _check(cfg: Settings, community_id: str) -> str:
     # After a deletion that is not an answer: a later run asks again.
     if gone is None and removed & set(final) and why and why[0] in ("money", "error"):
         logger.info("%s: %s goes on waiting: %s", KIND, community_id, why[0])
-        return f"waiting_{why[0]}"  # counted apart in the job's report
+        # Counted apart in the job's report, so a lasting fault is seen.
+        return "waiting_money" if why[0] == "money" else "waiting_answer"
     with get_pool().connection() as conn:
         held = conn.execute(_HELD_SQL + " FOR UPDATE", (community_id,)).fetchone()
         if held is None:

@@ -308,7 +308,7 @@ def test_an_unanswered_check_waits_and_is_asked_again(
     report = _report(db, STAYS)
     _junk(db, key, "1")
     _rebuild(db, key)
-    assert _run(db) == {"waiting_error": 1}
+    assert _run(db) == {"waiting_answer": 1}
     assert _shown(db, report) is None and _waiting(db) == 1
     monkeypatch.setattr(private_reports, "stage_chat", known)
     db.execute("INSERT INTO cmap.job (kind, payload) VALUES ('check_held_reports', '{}')")
@@ -469,7 +469,7 @@ def test_every_message_deleted_one_after_the_other_ends_the_same_way(
         _rebuild(db, key)
     else:
         db.execute("INSERT INTO cmap.job (kind, payload) VALUES ('check_held_reports', '{}')")
-        assert _run(db) == {"waiting": 1}
+        assert _run(db) == {"waiting_rebuild": 1}
     _junk(db, key, "1")
 
     assert _run(db) == {"cut": 1}
@@ -494,7 +494,7 @@ def test_a_report_also_waiting_for_a_rebuild_still_waits_for_that_one(
 
     _junk(db, emptied, "0")
 
-    assert _run(db) == {"waiting": 1}
+    assert _run(db) == {"waiting_rebuild": 1}
     assert _shown(db, report) is None and not judge
     _rebuild(db, kept)
     assert _run(db) == {"cut": 1}
@@ -511,7 +511,7 @@ def test_a_rebuilt_version_deleted_from_again_waits_for_the_next(
     _junk(db, key, "1")
     _rebuild(db, key)
     _junk(db, key, "2")
-    assert _run(db) == {"waiting": 1}
+    assert _run(db) == {"waiting_rebuild": 1}
     assert _shown(db, report) is None and not judge
 
     _rebuild(db, key)
@@ -702,3 +702,24 @@ def test_mailbox_denial_discards_a_report_waiting_on_an_earlier_deletion(
     assert _waiting(db) == 1
     mail_copies.record_failure(db, TENANT, BOX_A, kind="grant_lost", at=T0)
     assert _shown(db, report) is None and _waiting(db) == 0
+
+
+@pytest.mark.parametrize("money,queued", [(True, 1), (False, 0)])
+def test_the_full_build_queues_one_check_for_waiting_reports(
+    db: Any, store: None, monkeypatch: pytest.MonkeyPatch, money: bool, queued: int
+) -> None:
+    jobs = "SELECT count(*) FROM cmap.job WHERE kind = 'check_held_reports' AND state = 'queued'"
+    private_reports.queue_nightly(db)
+    assert db.execute(jobs).fetchone() == (0,)  # nothing waits
+
+    key = _conversation(db, f"{ONLY} {uuid4()}")
+    other = _other_source(db, STAYS)
+    _report(db, STAYS, others={STAYS: other})
+    _junk(db, key, "0")
+    db.execute("DELETE FROM cmap.job WHERE kind = 'check_held_reports'")
+    monkeypatch.setattr(private_reports, "_money_left", lambda *_: money)
+
+    private_reports.queue_nightly(db)
+    private_reports.queue_nightly(db)
+
+    assert db.execute(jobs).fetchone() == (queued,)
