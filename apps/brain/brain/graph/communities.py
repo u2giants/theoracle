@@ -2938,21 +2938,27 @@ def _insert_open_questions(
     """Write one report's prepared questions; the caller commits.
 
     ``source_ids`` (``_question_sources``) decide who is shown a question.
+    A question lists only the members its own words name (sql/203). Which
+    report it belongs to is the fingerprint of all of them, written with it.
     """
     for question, verdict in questions:
         conn.execute(
-            "INSERT INTO cmap.open_question "
+            "WITH q AS (INSERT INTO cmap.open_question "
             "(question, why, entity_ids, state, priority, suggested_person, department, "
-            "source_ids) VALUES (%s, %s, %s, 'open', %s, %s, %s, %s::uuid[])",
-            (
-                question,
-                report["title"],
-                entity_ids,
-                verdict["importance"],
-                verdict["person"] or None,
-                verdict["department"],
-                source_ids,
-            ),
+            "source_ids) VALUES (%(question)s, %(why)s, "
+            "cmap.named_in(%(question)s, %(members)s::uuid[]), 'open', %(priority)s, "
+            "%(person)s, %(department)s, %(sources)s::uuid[]) RETURNING id) "
+            "INSERT INTO cmap.question_list_key (question_id, list_key) "
+            "SELECT id, md5((%(members)s::uuid[])::text)::uuid FROM q",
+            {
+                "question": question,
+                "why": report["title"],
+                "members": entity_ids,
+                "priority": verdict["importance"],
+                "person": verdict["person"] or None,
+                "department": verdict["department"],
+                "sources": source_ids,
+            },
         )
     return len(questions)
 
@@ -2960,7 +2966,7 @@ def _insert_open_questions(
 def _refresh_open_questions(
     conn: psycopg.Connection,
     run_started: Any,
-    kept_sets: set[frozenset[str]],
+    kept_rows: set[str],
     frontier: _Frontier,
     settings: Settings,
     *,
@@ -2979,28 +2985,41 @@ def _refresh_open_questions(
     shown_sql, _ = question_shown_sql("q")
     rows = conn.execute(
         "SELECT id::text, question, entity_ids, starts_with(why, %s), skipped_by, "
-        f"{shown_sql} FROM cmap.open_question q "
+        f"{shown_sql}, ({private_reports.QUESTION_KEY})::text FROM cmap.open_question q "
         "WHERE state = 'open' AND target_employee_id IS NULL AND created_at < %s "
         "ORDER BY created_at, id",
         (GAP_WHY_PREFIX, run_started),
     ).fetchall()
+    # A report's question is its report's by the fingerprint of the report's
+    # members (sql/197); its own list only names what it is about.
+    members_by_key = {
+        key: [str(item) for item in ids]
+        for key, ids in conn.execute(
+            "SELECT md5(entity_ids::text)::uuid::text, entity_ids FROM cmap.community "
+            "WHERE id = ANY(%s::uuid[]) "
+            "AND md5(entity_ids::text)::uuid::text = ANY(%s::text[])",
+            (sorted(kept_rows), sorted({row[-1] for row in rows})),
+        ).fetchall()
+    }
     retire: list[str] = []
-    areas: dict[tuple[frozenset[str], bool], list[tuple[str, str, list[str]]]] = {}
+    areas: dict[tuple[str, bool], list[tuple[str, str, list[str]]]] = {}
     gap_targets: dict[str, tuple[str | None, str | None, str]] = {}
-    for qid, question, ids, is_gap, skipped_by, shown in rows:
+    for qid, question, ids, is_gap, skipped_by, shown, list_key in rows:
         entity_ids = [str(item) for item in (ids or [])]
-        key = frozenset(entity_ids)
-        if not shown and (is_gap or key in kept_sets):
+        if not shown and (is_gap or list_key in members_by_key):
             continue
         if is_gap:
             department, person, target = gap_target(conn, entity_ids, [])
             if target is None or target in {str(item) for item in skipped_by}:
                 continue
             gap_targets[qid] = (department, person, target)
-        elif key not in kept_sets:
+            area, about = " ".join(sorted(set(entity_ids))), entity_ids
+        elif list_key not in members_by_key:
             retire.append(str(qid))
             continue
-        areas.setdefault((key, is_gap), []).append((qid, str(question), entity_ids))
+        else:
+            area, about = list_key, members_by_key[list_key]
+        areas.setdefault((area, is_gap), []).append((qid, str(question), about))
     dept_list = _departments(conn) if departments is None else departments
     area_values = list(areas.values())
     for start in range(0, len(area_values), 64):
@@ -3784,7 +3803,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         "unassigned_entities": 0,
     }
     seen_questions: set[str] = set()
-    kept_sets: set[frozenset[str]] = set()
+    kept_rows: set[str] = set()
     with get_pool().connection() as conn:
         start_versions = current_map_rights_versions(conn)
         # Each model step is checked against the versions read just before it,
@@ -4084,7 +4103,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     cluster["row_id"],
                 ),
             )
-            kept_sets.add(frozenset(cluster["member_ids"]))
+            kept_rows.add(str(cluster["row_id"]))
             stats["reports_reused"] += 1
             stats["reports"] += 1
         _show_parents(conn, graph_version)
@@ -4332,7 +4351,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     ):
                         cluster["summary"] = _summary_of(same)
                         cluster["kept"] = True
-                        kept_sets.add(frozenset(cluster["member_ids"]))
+                        kept_rows.add(str(cluster["row_id"]))
                         for key in (
                             "l0_completed",
                             "reports",
@@ -4653,7 +4672,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     conn.commit()
                     partial_function = True
                     continue
-                kept_sets.add(frozenset(member_ids))
+                kept_rows.add(str(function_id))
                 reused_summary = _summary_of(existing)
                 reused_summary["title"] = function_name
                 reused_summary["row_id"] = function_id
@@ -4885,7 +4904,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     }
                 )
                 company_row = existing_company["row_id"]
-                kept_sets.add(frozenset(entity_ids))
+                kept_rows.add(str(company_row))
                 conn.execute(
                     "UPDATE cmap.community SET graph_version = %s, source_ids = %s::uuid[], "
                     "cleared_ids = %s::uuid[] WHERE id = %s",
@@ -5070,7 +5089,7 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
         conn.commit()  # a rolled-back question refresh must not undo them
         try:
             stats["open_questions_retired"] = _refresh_open_questions(
-                conn, run_started, kept_sets, frontier, cfg, departments=departments
+                conn, run_started, kept_rows, frontier, cfg, departments=departments
             )
         except FrontierCapReached as exc:
             conn.rollback()

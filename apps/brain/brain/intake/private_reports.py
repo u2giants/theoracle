@@ -214,18 +214,19 @@ def queue_nightly(conn: Any) -> None:
         _queue(conn)
 
 
-# A report's questions carry its title as their ``why`` and its entities. Lists
-# run to 400,000 ids, and comparing them unpacked both for every pair of question
-# and report (#1920). Fingerprints are compared instead: a question's is stored
-# (sql/197), a report's is made once, in the materialized ``r``. A question with
-# none yet is still read from its list, so that it can never be missed. ``why``
-# has a hash index (sql/178): it is free text with no length limit.
+# A report's questions carry its title as their ``why`` and the fingerprint of
+# its members (sql/197). Lists run to 400,000 ids, so only fingerprints are
+# compared (#1920): a report's is made once, in the materialized ``r``, and a
+# question's is stored as it is written. Its own list only names what it is about
+# (sql/203), so never match a report by that list. One with no stored
+# fingerprint was written the old way and is read from its list, so that it can
+# never be missed. ``why`` has a hash index (sql/178): free text, no limit.
 _REPORT_KEY = "md5({}entity_ids::text)::uuid AS list_key"
-_QUESTION_KEY = (
+QUESTION_KEY = (
     "COALESCE((SELECT k.list_key FROM cmap.question_list_key k "
     "WHERE k.question_id = q.id), md5(q.entity_ids::text)::uuid)"
 )
-_SAME_ENTITIES = f"{_QUESTION_KEY} = r.list_key"
+_SAME_ENTITIES = f"{QUESTION_KEY} = r.list_key"
 _ASKED = (
     f"WITH r AS MATERIALIZED (SELECT title, {_REPORT_KEY.format('')} "
     "FROM cmap.held_report WHERE community_id = %s) "
@@ -1128,7 +1129,7 @@ def _put_back(
     for old, new in final.items():
         conn.execute(
             "UPDATE cmap.open_question q SET source_ids = array_replace(source_ids, %s::uuid, "
-            f"%s::uuid) WHERE why = %s AND {_QUESTION_KEY} = %s AND %s::uuid = ANY(source_ids) "
+            f"%s::uuid) WHERE why = %s AND {QUESTION_KEY} = %s AND %s::uuid = ANY(source_ids) "
             "AND NOT question = ANY(%s)",
             (old, new, title, list_key, old, hidden),
         )
@@ -1136,7 +1137,7 @@ def _put_back(
         # A question nothing else backs stays hidden.
         conn.execute(
             "UPDATE cmap.open_question q SET source_ids = array_remove(source_ids, %s::uuid) "
-            f"WHERE why = %s AND {_QUESTION_KEY} = %s AND %s::uuid = ANY(source_ids) "
+            f"WHERE why = %s AND {QUESTION_KEY} = %s AND %s::uuid = ANY(source_ids) "
             "AND cardinality(array_remove(source_ids, %s::uuid)) > 0 "
             "AND NOT question = ANY(%s)",
             (one, title, list_key, one, one, hidden),
