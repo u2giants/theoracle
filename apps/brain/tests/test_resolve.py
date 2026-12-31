@@ -553,6 +553,9 @@ def test_a_description_an_incomplete_report_waits_on_is_written_first(
         row[0] for row in db.execute("SELECT id FROM cmap.entity ORDER BY id").fetchall()
     ]
     db.execute("UPDATE cmap.entity SET description = NULL, described_at_count = 0")
+    stamp = db.execute(
+        "SELECT updated_at FROM cmap.entity WHERE id = %s", (last,)
+    ).fetchone()[0]
     # A build is writing version 3: the report that waits is still in version 2.
     # Version 1 is older than both and no longer counts.
     for version, entity_id, waits in ((1, first, True), (2, last, True), (3, last, False)):
@@ -568,9 +571,10 @@ def test_a_description_an_incomplete_report_waits_on_is_written_first(
     run_resolve()
 
     described = db.execute(
-        "SELECT id FROM cmap.entity WHERE described_at_count > 0"
+        "SELECT id, updated_at FROM cmap.entity WHERE described_at_count > 0"
     ).fetchall()
     assert [row[0] for row in described] == [last]
+    assert described[0][1] > stamp  # Department and company hashes must change.
 
 
 @pytest.mark.parametrize("answer", ["not json", '{"canonical_name": "", "description": ""}'])
