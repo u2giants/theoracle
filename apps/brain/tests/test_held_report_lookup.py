@@ -1,11 +1,11 @@
 """#1920: a report's questions are found by ``why`` (sql/178), then by a
-fingerprint of their entity list (sql/197, 198), never by comparing the lists."""
+fingerprint of the report's members (sql/197, 198), never by comparing the lists."""
 
 from typing import Any
 from uuid import uuid4
 
 from brain.intake import private_reports
-from brain.migrate import SQL_DIR, build_concurrent_indexes
+from brain.migrate import build_concurrent_indexes
 
 
 def _question(db: Any, question: str, why: str, entity: str, source: str) -> None:
@@ -70,26 +70,6 @@ def _report(db: Any, title: str, entity: str, source: str) -> str:
         (report, title, [entity], [source]),
     )
     return report
-
-
-def _stale_keys(db: Any) -> int:
-    return db.execute(
-        "SELECT count(*) FROM cmap.open_question q LEFT JOIN cmap.question_list_key k "
-        "ON k.question_id = q.id "
-        "WHERE k.list_key IS DISTINCT FROM md5(q.entity_ids::text)::uuid"
-    ).fetchone()[0]
-
-
-def test_every_question_keeps_the_fingerprint_of_its_list(db: Any) -> None:
-    _question(db, "Kept?", "Title", str(uuid4()), str(uuid4()))
-    assert _stale_keys(db) == 0
-    db.execute(
-        "UPDATE cmap.open_question SET entity_ids = %s::uuid[]", ([str(uuid4())],)
-    )
-    assert _stale_keys(db) == 0
-    db.execute("DELETE FROM cmap.question_list_key")
-    db.execute((SQL_DIR / "198_question_list_key_fill.sql").read_text(encoding="utf-8"))
-    assert _stale_keys(db) == 0
 
 
 def test_a_question_without_a_fingerprint_is_still_held_with_its_report(

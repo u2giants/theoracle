@@ -295,9 +295,9 @@ _ENTITY_REF_COLUMNS = _TYPED_ENTITY_REF_COLUMNS + (
 )
 
 
-# Which questions follow a merge. A dismissed one is never asked again, and one
-# about a whole area lists up to 330,000 entities: the next build replaces it,
-# because the area's members change. Rewriting those lists for one person came
+# Which questions follow a merge. A dismissed one is never asked again, and a
+# closed one written before sql/203 may list up to 330,000 entities: the next
+# build replaces it, because the area's members change. Rewriting those lists for one person came
 # to 49 million ids on 2026-12-26 (#520).
 QUESTION_LIST_MOVES = "state <> 'dismissed' AND cardinality(entity_ids) <= 1000"
 

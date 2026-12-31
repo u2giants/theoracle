@@ -81,6 +81,9 @@ def test_content_refusal_is_persisted_latched_and_notifies_once(
             fallback_model=EMBER,
         )
         assert result["model"] == EMBER
+        # What counts as "answers now" follows the same guard.
+        assert llm.model_now(settings, "relations_messages", LUNA) == EMBER
+        assert llm.model_now(settings, "decisions", LUNA) == LUNA
     assert len([url for url in calls if "straitly.ai" in url]) == 1
     db.commit()
     rows = db.execute("SELECT stage, reason, request_id, hit_count, notified_at FROM cmap.model_route_guard").fetchall()

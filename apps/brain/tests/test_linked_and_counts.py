@@ -14,7 +14,7 @@ from brain.answer import answer
 from brain.config import get_settings
 from brain.db import ENTITY_WRITE_LOCK
 from brain.graph.project import run_project
-from brain.read.cleanup import drop_orphaned
+from brain.read.cleanup import UNSUPPORTED_SQL, drop_orphaned
 from brain.resolve import resolve
 
 
@@ -178,3 +178,50 @@ def test_cleanup_counts_later_and_a_change_during_a_count_is_not_lost(
     waiting.join(10)
     assert not waiting.is_alive()
     assert db.execute("SELECT count(*) FROM cmap.entity_recount").fetchone()[0] == 0
+
+
+def test_unused_names_go_without_reading_every_mention_of_the_entry(db: Any) -> None:
+    """#2586: a common entry with many recorded names stopped the clean-up at the time limit."""
+    entity, other = (
+        str(
+            db.execute(
+                "INSERT INTO cmap.entity (entity_type, canonical_name) "
+                "VALUES ('System', %s) RETURNING id",
+                (name,),
+            ).fetchone()[0]
+        )
+        for name in ("Main", "Other")
+    )
+    for owner, name in ((entity, "used"), (other, "elsewhere")):
+        source = _mention(db, owner)
+        db.execute(
+            "UPDATE cmap.mention SET entity_type = 'System', normalized_name = %s "
+            "WHERE chunk_id IN (SELECT id FROM cmap.chunk WHERE source_id = %s)",
+            (name, source),
+        )
+    for name, origin in (
+        ("main", "resolve"),  # its own name
+        ("used", "resolve"),
+        ("elsewhere", "resolve"),  # only another entry is still called this
+        ("unused", "resolve"),
+        ("translated", "translation"),
+    ):
+        db.execute(
+            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
+            "VALUES (%s, 'System', %s, %s)",
+            (entity, name, origin),
+        )
+    # What it costs: the mentions are found by name, never through the entry.
+    db.execute("SET LOCAL enable_seqscan = off")
+    plan = "\n".join(
+        row[0] for row in db.execute("EXPLAIN " + UNSUPPORTED_SQL, ([entity],)).fetchall()
+    )
+    assert "mention_norm_idx" in plan
+    assert "mention_entity_chunk_idx" not in plan
+
+    assert drop_orphaned(db, {entity}) == {"entities": 0, "aliases": 2}
+    left = db.execute(
+        "SELECT normalized_name FROM cmap.entity_alias WHERE entity_id = %s ORDER BY 1", (entity,)
+    ).fetchall()
+    assert [row[0] for row in left] == ["main", "translated", "used"]
+    db.commit()

@@ -206,7 +206,8 @@ def test_the_disagreements_page_reads_all_names_at_once(
     conn = MagicMock(wraps=db)
     rows = cx.list_rows(conn)
     assert rows and rows[0]["entities"]
-    assert conn.execute.call_count == 2
+    # The rows, their names, and the other documents that say the same (#3256).
+    assert conn.execute.call_count == 3
 
 
 def test_the_real_conflicts_can_be_read_without_the_history(

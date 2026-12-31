@@ -584,7 +584,7 @@ def test_blocked_email_sibling_is_closed_before_reopening(monkeypatch: pytest.Mo
     monkeypatch.setattr(rel.email_files, "skip_unless_allowed", check)
     monkeypatch.setattr(rel, "reopen_failed_source", reopen)
     monkeypatch.setattr(rel, "_finish_sibling_job", finish)
-    bundle = rel._Bundle([], {}, {})
+    bundle = rel._Bundle([], {}, {}, {})
     unsettled = {"job": "job"}
 
     rel._add_siblings(Mock(), bundle, [("job", "attachment", "first")], unsettled, None)
@@ -613,6 +613,104 @@ def test_sibling_is_read_with_the_job(job: Job) -> None:
     assert job.jobs() == [("running", 1), ("done", 1)]
     assert job.calls() == 9
     assert job.learned() == "abc"
+
+
+PEOPLE = ("- Ann Reed: buyer at a customer", "- Bo Lind: our designer", "")
+
+
+@pytest.fixture()
+def lists(job: Job, monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
+    """The people list of every first question, by passage; each source has its own."""
+    seen: dict[str, list[str]] = {}
+    before, after = rel.load_message_relations_prompt().split("{{people_context}}")
+    before, after = before[-60:], after[:60]
+
+    def note(prompt: str) -> None:
+        if _round_of(prompt) == 1:
+            seen.setdefault(_label_of(prompt), []).append(
+                prompt.split(before, 1)[1].split(after, 1)[0]
+            )
+
+    flex, chat = job._flex, job._chat
+
+    def noted_flex(model: str, items: list[BatchItem], **more: Any) -> dict[str, BatchResult]:
+        for item in items:
+            note(item.prompt)
+        return flex(model, items, **more)
+
+    def noted_chat(messages: list[dict[str, Any]], *more: Any) -> dict[str, Any]:
+        note(messages[0]["content"])
+        return chat(messages, *more)
+
+    monkeypatch.setattr(rel, "run_flex", noted_flex)
+    monkeypatch.setattr(rel, "_post_chat", noted_chat)
+    monkeypatch.setattr(rel, "_people_context", lambda s: PEOPLE[job.source_ids.index(s)])
+    return seen
+
+
+@pytest.mark.parametrize("retried", [False, True], ids=["bundle", "asked again one by one"])
+def test_each_window_is_asked_with_its_own_conversations_people(
+    job: Job, lists: dict[str, list[str]], retried: bool
+) -> None:
+    """A borrowed conversation without a list gets none, not its neighbour's (#3273)."""
+    for letters in ("ab", "cd", "e"):
+        job.add(letters)
+    job.batch_error = lambda n, _label, _part: UNREADABLE if retried and n == 1 else None
+    job.run()
+    assert job.rounds()[0] == "round 1: a b c d e"
+    times = 2 if retried else 1
+    assert lists == {
+        **{label: [PEOPLE[0]] * times for label in "ab"},
+        **{label: [PEOPLE[1]] * times for label in "cd"},
+        "e": ["(not known)"] * times,
+    }
+
+
+@pytest.mark.parametrize("path", ["single calls", "failed bundle"])
+def test_a_conversation_read_with_single_calls_has_its_own_people(
+    job: Job,
+    lists: dict[str, list[str]],
+    backup: None,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    job.add("a")
+    job.add("c")
+    if path == "single calls":
+        monkeypatch.setattr(rel, "credit_breaker_open", lambda _url: True)
+    else:
+        job.round_error[1] = BatchError("batch expired")
+    job.run()
+    assert {tuple(set(seen)) for label, seen in lists.items() if label == "a"} == {(PEOPLE[0],)}
+    lists.clear()
+    job.db.execute("UPDATE cmap.job SET state = 'running' WHERE id = %s", (job.job_ids[1],))
+    job.db.commit()
+    rel.handle_relations({"id": job.job_ids[1], "payload": {"source_id": job.source_ids[1]}})
+    assert set(lists["c"]) == {PEOPLE[1]}
+
+
+def test_a_borrowed_window_has_the_fingerprint_of_one_read_alone(
+    job: Job, lists: dict[str, list[str]]
+) -> None:
+    job.add("a")
+    job.add("c")
+
+    def question() -> str:
+        [[found]] = job._rows(
+            "SELECT e.payload->>'question' FROM cmap.extraction e JOIN cmap.chunk c "
+            "ON c.id = e.chunk_id WHERE c.source_id = %s AND e.stage = 'relations'",
+            (job.source_ids[1],),
+        )
+        return found
+
+    job.run()
+    borrowed = question()
+    job.db.execute("DELETE FROM cmap.extraction")
+    job.db.execute("DELETE FROM cmap.mention")
+    job.db.commit()
+    rel.handle_relations({"payload": {"source_id": job.source_ids[1]}})
+    assert job.rounds()[0] == "round 1: a c" and job.rounds()[3] == "round 1: c"
+    assert borrowed and question() == borrowed
 
 
 def test_sibling_with_a_failed_passage_is_still_settled(job: Job) -> None:

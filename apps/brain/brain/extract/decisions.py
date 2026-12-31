@@ -54,6 +54,7 @@ from brain.llm import (
     is_non_retryable_exception,
     mark_non_retryable,
     message_content,
+    model_now,
     parse_json_reply,
 )
 from brain.read.transcript import EASTERN
@@ -157,11 +158,15 @@ def _post_chat(
 
 
 def call_model(
-    chunk_text: str, settings: Settings, stage: str, reply: dict[str, Any] | None = None
+    chunk_text: str,
+    settings: Settings,
+    stage: str,
+    reply: dict[str, Any] | None = None,
+    now: str = "",
 ) -> tuple[list[Any], str]:
     """Return the raw ``decisions`` list and the model id used.
 
-    ``reply`` gets what a later version needs to use a whole answer again.
+    ``reply`` gets what a later version needs to use a whole answer of ``now`` again.
     """
     messages = [{"role": "user", "content": build_prompt(chunk_text)}]
     body = _post_chat(messages, settings, stage)
@@ -171,8 +176,8 @@ def call_model(
         raise DecisionsError(f"decisions reply not JSON: {exc}") from exc
     items = parsed.get("decisions") if isinstance(parsed, dict) else None
     model = stage_model(settings, stage) or ""
-    if reply is not None and isinstance(items, list) and reuse.is_whole(body, model):
-        reply.update(question=reuse.question(model, messages), answer=items)
+    if reply is not None and isinstance(items, list) and reuse.is_whole(body, model, now):
+        reply.update(question=reuse.question(now, messages), answer=items)
     return (items if isinstance(items, list) else []), str(body.get("model") or stage_model(settings, stage))
 
 
@@ -952,15 +957,16 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
 
     donors: dict[str, reuse.Donor] = {}
     seat = stage_model(cfg, stage)
+    now = model_now(cfg, stage, seat) if seat else ""  # once for the whole source
     if seat and src.external_ref:
         asked_now = {
             c.chunk_id: (
-                c.text, reuse.question(seat, [{"role": "user", "content": build_prompt(c.text)}])
+                c.text, reuse.question(now, [{"role": "user", "content": build_prompt(c.text)}])
             )
             for c in chunks
         }
         with pool.connection() as conn:
-            donors = reuse.find(conn, "decision", p_hash, asked_now, made)
+            donors = reuse.find(conn, "decision", p_hash, now, asked_now, made)
     drops = dict.fromkeys(DROP_REASONS, 0)
     written = 0
     repeated = 0
@@ -974,7 +980,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         reply: dict[str, Any] = {}
         try:
             if donor is None:
-                items, model = call_model(chunk.text, cfg, stage, reply)
+                items, model = call_model(chunk.text, cfg, stage, reply, now)
             else:
                 items, model, reply = donor.answer, donor.model, donor.reply()
         except (DecisionsError, httpx.HTTPError) as exc:
@@ -1043,8 +1049,8 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         if gone:
             del donors[chunk.chunk_id]
             with pool.connection() as conn:
-                now = reuse.words_now(conn, chunk.chunk_id)
-            chunks.append(replace(chunk, text=now))  # asked at the end of this loop
+                words = reuse.words_now(conn, chunk.chunk_id)
+            chunks.append(replace(chunk, text=words))  # asked at the end of this loop
             continue
         written += saved
         asked += donor is None

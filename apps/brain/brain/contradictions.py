@@ -22,6 +22,9 @@ each pair on the frontier seat (``prompts/contradiction_compare.md``, stage
   writes an interview gap for the report rebuild to vet before assigning it
   to an eligible evidence contributor in the relevant function.
 
+Two sentences already found in other documents are no new finding: the row points to
+the first one (``repeats``), nobody is asked, and its documents are shown there (#3256).
+
 A PRECEDES cycle (entity-level, current relations only) is flagged as a
 ``precedes_cycle`` contradiction once a model has read its sentences
 (``prompts/loop_check.md``) and finds that they exclude each other; a "no" is
@@ -721,6 +724,202 @@ def _write_gap(
     return True
 
 
+REPEATED = "the same two sentences are already a disagreement"
+_SHORT_QUOTE_WORDS = 5
+# With one of these in the rest of the sentence, a part of it may say something
+# else than the whole. "t" is what is left of "don't".
+_TURNING_WORDS = frozenset(
+    "not no never nor neither none t dont doesnt cant wont cannot without except unless if "
+    "only until till but however instead rather stop avoid before after otherwise".split()
+)
+
+
+def _side(rel: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "text": " ".join(re.findall(r"\w+", rel["quote"].lower())),
+        "things": (rel["from_entity"], rel["to_entity"]),
+    }
+
+
+def _said_the_same(one: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Whether two quotes are one sentence, or a sentence and a part of it.
+
+    A few words ("9/22/2026") say something only about the same two things, and
+    "do not ship on Friday" is not "ship on Friday"."""
+    short, long = sorted((one["text"], other["text"]), key=len)
+    if len(short.split()) < _SHORT_QUOTE_WORDS:
+        return bool(short) and short == long and one["things"] == other["things"]
+    head, part, tail = f" {long} ".partition(f" {short} ")
+    return bool(part) and _TURNING_WORDS.isdisjoint(f"{head} {tail}".split())
+
+
+def _known_as(
+    findings: list[dict[str, Any]], a: dict[str, Any], b: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The first finding made of these two sentences, whatever their copies (#3256)."""
+    for known in findings:
+        if (_said_the_same(known["a"], a) and _said_the_same(known["b"], b)) or (
+            _said_the_same(known["a"], b) and _said_the_same(known["b"], a)
+        ):
+            return known
+    return None
+
+
+def _findings(conn: Any) -> list[dict[str, Any]]:
+    """The disagreements found by comparing two sentences, oldest first.
+
+    Not those of the resolver and of the process pass, which are about a name or
+    a step and not about what the sentences say, and not a fact staff dispute."""
+    rows = conn.execute(
+        "SELECT ct.id::text, ct.kind, ct.summary, ct.status, ct.repeats::text, "
+        "ct.resolution IS NOT DISTINCT FROM %s, "
+        "ra.quote, fa.entity_id::text, ta.entity_id::text, "
+        "rb.quote, fb.entity_id::text, tb.entity_id::text, "
+        "ra.description, rb.description, sa.id::text, sb.id::text, "
+        f"({_LIVE_CONFLICT_EVIDENCE} AND ra.status = 'current' AND rb.status = 'current' "
+        "AND sa.visibility_scope = 'workspace' AND sb.visibility_scope = 'workspace') "
+        "FROM cmap.contradiction ct "
+        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
+        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
+        "JOIN cmap.mention fa ON fa.id = ra.from_mention_id "
+        "JOIN cmap.mention ta ON ta.id = ra.to_mention_id "
+        "JOIN cmap.mention fb ON fb.id = rb.from_mention_id "
+        "JOIN cmap.mention tb ON tb.id = rb.to_mention_id "
+        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
+        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
+        "JOIN cmap.source sa ON sa.id = ca.source_id "
+        "JOIN cmap.source sb ON sb.id = cb.source_id "
+        "WHERE ct.kind = ANY(%s) AND ct.relation_a <> ct.relation_b "
+        "AND NOT starts_with(ct.summary, 'Sources disagree on ') "
+        "AND NOT starts_with(ct.summary, 'Sources name different ') "
+        "ORDER BY ct.detected_at NULLS FIRST, ct.id",
+        (REPEATED, [KIND_TRUE, KIND_POLICY_PRACTICE]),
+    ).fetchall()
+    return [
+        {
+            "id": row[0],
+            "kind": str(row[1]),
+            "summary": str(row[2]),
+            "status": str(row[3]),
+            "repeats": row[4],
+            "marked": bool(row[5]),
+            "a": _side({"quote": str(row[6]), "from_entity": row[7], "to_entity": row[8]}),
+            "b": _side({"quote": str(row[9]), "from_entity": row[10], "to_entity": row[11]}),
+            "descriptions": (str(row[12]), str(row[13])),
+            "sources": [row[14], row[15]],
+            "live": bool(row[16]),
+        }
+        for row in rows
+    ]
+
+
+def _heads(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Findings another one can repeat: open and still said, or settled by someone."""
+    return [f for f in findings if f["status"] == "resolved" or f["status"] == "open" and f["live"]]
+
+
+_REPEAT_NOTE = f" [{REPEATED}]"
+
+
+def _why(finding: dict[str, Any]) -> str:
+    return GAP_WHY_PREFIX + say_in_pop_words(finding["summary"])
+
+
+def _close_question(conn: Any, finding: dict[str, Any], known: dict[str, Any]) -> int:
+    """Close the waiting question of a repeat, if the first finding has its own.
+
+    A question is a finding's by its reason and its two documents: two findings
+    can have the same summary."""
+    return int(
+        conn.execute(
+            "UPDATE cmap.open_question q SET state = 'dismissed', why = q.why || %s "
+            "WHERE q.why = %s AND q.source_ids @> %s::uuid[] AND q.state = 'open' "
+            "AND (%s OR EXISTS (SELECT 1 FROM cmap.open_question k WHERE k.id <> q.id "
+            "AND k.why = %s AND k.source_ids @> %s::uuid[] "
+            "AND k.state IN ('open', 'asked', 'answered')))",
+            (
+                _REPEAT_NOTE,
+                _why(finding),
+                finding["sources"],
+                known["status"] == "resolved",
+                _why(known),
+                known["sources"],
+            ),
+        ).rowcount
+    )
+
+
+def _ask_again(conn: Any, finding: dict[str, Any]) -> None:
+    """Give a repeat that stands alone again its question: its old one, or a new one."""
+    why = _why(finding)
+    back = conn.execute(
+        "UPDATE cmap.open_question SET state = 'open', why = %s "
+        "WHERE state = 'dismissed' AND why = %s AND source_ids @> %s::uuid[]",
+        (why, why + _REPEAT_NOTE, finding["sources"]),
+    ).rowcount
+    if back:
+        return
+    settled = conn.execute(
+        "SELECT 1 FROM cmap.open_question WHERE why = %s AND source_ids @> %s::uuid[] LIMIT 1",
+        (why, finding["sources"]),
+    ).fetchone()
+    if settled is None:
+        rel_a, rel_b = ({"description": text} for text in finding["descriptions"])
+        things = {thing for side in "ab" for thing in finding[side]["things"] if thing}
+        _write_gap(
+            conn,
+            _gap_question(finding["kind"], rel_a, rel_b),
+            finding["summary"],
+            sorted(things),
+            finding["sources"],
+        )
+
+
+def _settle_repeats(conn: Any) -> dict[str, int]:
+    """Point each stored disagreement to the first one with the same sentences.
+
+    A repeat is marked, never deleted, and opens again when the first one goes.
+    Its waiting question closes only if the first one has its own."""
+    heads: list[dict[str, Any]] = []
+    mark: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    reopen: list[dict[str, Any]] = []
+    for finding in _findings(conn):
+        if finding["status"] == "resolved":
+            heads.append(finding)
+            continue
+        if finding["status"] != "open" and not finding["marked"]:
+            continue
+        known = _known_as(heads, finding["a"], finding["b"])
+        if known is None:
+            if finding["marked"]:
+                reopen.append(finding)
+            if finding["live"]:
+                heads.append(finding)
+        elif finding["status"] == "open" or finding["repeats"] != known["id"]:
+            mark.append((finding, known))
+    for finding, known in mark:
+        conn.execute(
+            "UPDATE cmap.contradiction SET status = 'explained', resolution = %s, "
+            "repeats = %s::uuid WHERE id = %s::uuid AND (status = 'open' OR resolution = %s)",
+            (REPEATED, known["id"], finding["id"], REPEATED),
+        )
+    conn.execute(
+        "UPDATE cmap.contradiction SET status = 'open', resolution = NULL, repeats = NULL "
+        "WHERE id = ANY(%s::uuid[]) AND resolution = %s",
+        ([finding["id"] for finding in reopen], REPEATED),
+    )
+    closed = sum(_close_question(conn, finding, known) for finding, known in mark)
+    for finding in reopen:
+        if finding["live"]:
+            _ask_again(conn, finding)
+    conn.commit()
+    return {
+        "repeats_marked": len(mark),
+        "repeats_reopened": len(reopen),
+        "repeat_questions_closed": closed,
+    }
+
+
 def _gap_question(kind: str, rel_a: dict[str, Any], rel_b: dict[str, Any]) -> str:
     if kind == KIND_POLICY_PRACTICE:
         return (
@@ -739,6 +938,7 @@ def _store_verdict(
     rel_b: dict[str, Any],
     kind: str,
     summary: str,
+    repeats: str | None = None,
 ) -> tuple[bool, bool]:
     """Atomically store one pair verdict if not already seen.
 
@@ -753,6 +953,15 @@ def _store_verdict(
     )
     if _already_seen(conn, first_id, second_id):
         return False, False
+    if repeats is not None:
+        conn.execute(
+            "INSERT INTO cmap.contradiction "
+            "(relation_a, relation_b, kind, summary, status, resolution, repeats) "
+            "VALUES (%s::uuid, %s::uuid, %s, %s, 'explained', %s, "
+            "(SELECT id FROM cmap.contradiction WHERE id = %s::uuid))",
+            (rel_a["id"], rel_b["id"], kind, summary, REPEATED, repeats),
+        )
+        return True, False
     if kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
         conn.execute(
             "INSERT INTO cmap.contradiction "
@@ -783,6 +992,19 @@ def _store_verdict(
     return True, False
 
 
+def _store_repeat(
+    heads: list[dict[str, Any]], rel_a: dict[str, Any], rel_b: dict[str, Any]
+) -> bool | None:
+    """Store a pair whose two sentences are a finding already; None when they are not."""
+    known = _known_as(heads, _side(rel_a), _side(rel_b))
+    if known is None:
+        return None
+    with get_pool().connection() as conn:
+        return _store_verdict(
+            conn, rel_a, rel_b, known["kind"], known["summary"], known["id"]
+        )[0]
+
+
 # --------------------------------------------------------------------- job
 
 
@@ -808,6 +1030,7 @@ def run_contradictions(
         "left_for_next_run": 0,
         "compared": 0,
         "conflicts": 0,
+        "repeats": 0,
         "changed_over_time": 0,
         "same_or_refinement": 0,
         "cycles": 0,
@@ -821,10 +1044,13 @@ def run_contradictions(
         with get_pool().connection() as conn:
             _load_relations(conn, scan, source_id)
             _load_seen_pairs(conn, scan)
+            heads = _heads(_findings(conn))
+            conn.commit()
         stats["pairs_seen"] = scan.find_pairs(source_id)
         steps = scan.step_orders()
         for rel_a, rel_b, group_kind in scan.pairs():
-            if not _changed_over_time(rel_a, rel_b):
+            by_model = not _changed_over_time(rel_a, rel_b)
+            if by_model:
                 if asked >= MAX_MODEL_PAIRS_PER_RUN:
                     stats["left_for_next_run"] += 1
                     continue
@@ -834,6 +1060,10 @@ def run_contradictions(
             if worded is None:
                 continue
             rel_a, rel_b = worded
+            if by_model and (repeats := _store_repeat(heads, rel_a, rel_b)) is not None:
+                asked -= 1
+                stats["repeats"] += repeats
+                continue
             classification, summary = classify_pair(rel_a, rel_b, cfg)
             kind = _CLASS_TO_KIND[classification]
             with get_pool().connection() as conn:
@@ -842,9 +1072,10 @@ def run_contradictions(
             if not stored:
                 continue
             if kind in (KIND_TRUE, KIND_POLICY_PRACTICE):
-                if wrote_gap:
-                    stats["gaps"] += 1
+                stats["gaps"] += wrote_gap
                 stats["conflicts"] += 1
+                with get_pool().connection() as conn:
+                    heads = _heads(_findings(conn))
             elif kind == KIND_CHANGED:
                 stats["changed_over_time"] += 1
             else:
@@ -961,6 +1192,7 @@ def run_contradictions(
     if source_id is None:
         with get_pool().connection() as conn:
             stats |= _rejudge_loops(conn, steps)
+            stats |= _settle_repeats(conn)
     logger.info("contradictions %s", stats)
     return stats
 
@@ -1196,7 +1428,7 @@ def list_rows(
         "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
         "JOIN cmap.source sa ON sa.id = ca.source_id "
         "JOIN cmap.source sb ON sb.id = cb.source_id "
-        f"WHERE ct.kind NOT IN ('same', 'refinement') {part}"
+        f"WHERE ct.kind NOT IN ('same', 'refinement') AND ct.repeats IS NULL {part}"
         f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) AND {visible} "
         "ORDER BY ct.status, ct.kind, sa.title",
         visible_params,
@@ -1215,6 +1447,23 @@ def list_rows(
         members.setdefault(rel_id, []).append(
             {"id": entity_id, "name": str(name), "type": str(entity_type)}
         )
+    # The other documents that say it too (#3256).
+    also: dict[str, list[dict[str, str]]] = {}
+    for known_id, source_id, title in conn.execute(
+        "SELECT DISTINCT ct.repeats::text, s.id::text, s.title "
+        "FROM cmap.contradiction ct "
+        "JOIN cmap.relation ra ON ra.id = ct.relation_a "
+        "JOIN cmap.relation rb ON rb.id = ct.relation_b "
+        "JOIN cmap.chunk ca ON ca.id = ra.chunk_id "
+        "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
+        "JOIN cmap.source sa ON sa.id = ca.source_id "
+        "JOIN cmap.source sb ON sb.id = cb.source_id "
+        "JOIN cmap.source s ON s.id IN (sa.id, sb.id) "
+        f"WHERE ct.repeats = ANY(%s::uuid[]) AND {_LIVE_CONFLICT_EVIDENCE} AND {visible} "
+        "ORDER BY 1, 3, 2",
+        [[row[0] for row in rows if row[1] != KIND_CHANGED], *visible_params],
+    ).fetchall():
+        also.setdefault(known_id, []).append({"id": source_id, "title": str(title)})
     items: list[dict[str, Any]] = []
     for row in rows:
         entities = list(
@@ -1258,6 +1507,9 @@ def list_rows(
                 },
                 "entity_ids": [entity["id"] for entity in entities],
                 "entities": entities,
+                "also_said_in": [
+                    source for source in also.get(row[0], []) if source["id"] not in (row[11], row[19])
+                ],
             }
         )
     return items
@@ -1286,7 +1538,7 @@ def _entity_contradictions_query(
         "JOIN cmap.chunk cb ON cb.id = rb.chunk_id "
         "JOIN cmap.source sa ON sa.id = ca.source_id "
         "JOIN cmap.source sb ON sb.id = cb.source_id "
-        "WHERE ct.status <> 'resolved' "
+        "WHERE ct.status <> 'resolved' AND ct.repeats IS NULL "
         "AND ct.kind NOT IN ('same', 'refinement') "
         f"AND (ct.status <> 'open' OR ({_LIVE_CONFLICT_EVIDENCE})) AND {visible} "
         "ORDER BY ct.kind, sa.title"
