@@ -273,6 +273,27 @@ def test_a_removed_password_leaves_the_names_too(
     assert not db.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (only,)).fetchone()
 
 
+def test_the_mentions_of_an_entry_that_keeps_its_name_are_not_counted(
+    db: Any, boxes: dict[str, Any], storage: Any
+) -> None:
+    """Counting those of a large entry took over a minute, with the intake lock held (#520)."""
+    chunk = _read_conversation(db)
+    keeps, loses = _entry(db, "Login", "login"), _entry(db, "Zebra7", "portal", "zebra7")
+    _mention(db, chunk, "Login", "Login is Zebra7", keeps)
+    _mention(db, chunk, "Portal", "The Portal is up", loses)
+    _mention(db, chunk, "Zebra7", "Login is Zebra7", loses)
+    looked_up: dict[Any, Any] = {}
+
+    class Conn:
+        def execute(self, sql: str, *args: Any) -> Any:
+            if "SELECT e.id, e.canonical_name" in sql:
+                looked_up.update((row[0], row[3]) for row in db.execute(sql, *args).fetchall())
+            return db.execute(sql, *args)
+
+    ingest._clean_versions(Conn(), "email", "m", Removed(1, False, ("Zebra7",)))
+    assert looked_up == {keeps: None, loses: "Portal"}
+
+
 def test_an_ordinary_name_that_is_also_a_password_stays(
     db: Any, boxes: dict[str, Any], storage: Any
 ) -> None:
