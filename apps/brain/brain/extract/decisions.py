@@ -11,6 +11,7 @@ decisions, approvals, exceptions and overrides, then:
   (``find_quote``), counting drops in ``read_notes['decisions']``;
 * empties a decider or subject the passage does not bear out
   (``decision_check``);
+* keeps a copy of a standing notice as a repeat of its rule (``standing_rules``);
 * never names a decider for routine approvals, automated senders, portal
   templates or the literal ``ClickUp`` author;
 * builds ``context_snapshot`` in Python/SQL with zero model tokens, from state
@@ -42,7 +43,7 @@ from brain import ai_cost
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
-from brain.extract import decision_check
+from brain.extract import decision_check, standing_rules
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import _QUOTE_FOLD, _normalize_quote, find_quote
 from brain.intake import email_files
@@ -658,8 +659,12 @@ def write_chunk(
     vectors: list[list[float]],
     p_hash: str,
     model: str,
+    copies: Sequence[tuple[str, Candidate]] = (),
 ) -> int:
-    """Replace this chunk's generated active records and mark it done."""
+    """Replace this chunk's generated active records and mark it done.
+
+    ``copies`` are ``(standing rule, candidate)``: noted as repeats, never as decisions.
+    """
     # Serialize concurrent writes for a source and avoid reviving retracted data.
     if conn.execute(
         "SELECT 1 FROM cmap.source WHERE id = %s AND retracted_at IS NULL FOR UPDATE",
@@ -687,7 +692,17 @@ def write_chunk(
         ).fetchall()
     )
     function_id = _function_for_chunk(conn, chunk.chunk_id, src.source_id)
-    before = earlier_passages(conn, [chunk.chunk_id]).get(chunk.chunk_id, []) if kept else []
+    before = (
+        earlier_passages(conn, [chunk.chunk_id]).get(chunk.chunk_id, [])
+        if kept or copies
+        else []
+    )
+    conn.execute("DELETE FROM cmap.decision_repeat WHERE chunk_id = %s", (chunk.chunk_id,))
+    for rule_id, cand in copies:
+        _, seen_at, precision = said_when(conn, src, chunk, before, cand.quote)
+        standing_rules.record_repeat(
+            conn, rule_id, chunk.chunk_id, src.source_id, cand.quote, seen_at, precision
+        )
     written = 0
     for cand, vector in zip(kept, vectors, strict=True):
         if (cand.kind, cand.quote) in preserved:
@@ -774,7 +789,7 @@ def write_chunk(
             chunk.chunk_id,
             p_hash,
             model,
-            Json({"decisions": [c.__dict__ for c in kept]}),
+            Json({"decisions": [c.__dict__ for c in (*kept, *(c for _, c in copies))]}),
         ),
     )
     return written
@@ -840,7 +855,7 @@ def redate(conn: Any, after: str, limit: int) -> str | None:
         " d.decider_text, d.decider_person_entity_id::text, d.decider_role_entity_id::text "
         "FROM cmap.decision_record d JOIN cmap.chunk c ON c.id = d.chunk_id "
         "JOIN cmap.source s ON s.id = d.source_id "
-        "WHERE d.id > %s::uuid AND d.retracted_at IS NULL "
+        "WHERE d.id > %s::uuid AND d.retracted_at IS NULL AND d.kind <> 'rule' "
         "ORDER BY d.id LIMIT %s FOR UPDATE OF d",
         (after, limit),
     ).fetchall()
@@ -925,9 +940,11 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
     with pool.connection() as conn:
         chunks = eligible_chunks(conn, source_id, p_hash)
         notices = standing_notices(conn) if chunks else frozenset()
+        rules = standing_rules.load(conn) if chunks else {}
     stage = seat_for(src.origin)
     drops = dict.fromkeys(DROP_REASONS, 0)
     written = 0
+    repeated = 0
     asked = 0
     failed = 0
     non_retryable_failed = 0
@@ -961,27 +978,37 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         result = validate(chunk.chunk_id, chunk.text, items, notices)
         for reason, count in result.drops.items():
             drops[reason] += count
+        kept: list[Candidate] = []
+        copies: list[tuple[str, Candidate]] = []
+        for cand in result.kept:
+            rule_id = standing_rules.rule_of(cand.kind, cand.quote, chunk.text, rules)
+            if rule_id is None:
+                kept.append(cand)
+            else:
+                copies.append((rule_id, cand))
         vectors: list[list[float]] = []
-        if result.kept:
+        if kept:
             try:
-                vectors = embed_texts([embed_text(c) for c in result.kept], cfg)
+                vectors = embed_texts([embed_text(c) for c in kept], cfg)
             except (EmbedError, ValueError) as exc:
                 # Keep the quoted record without a vector: it is still listed
                 # and audited; vector retrieval simply skips it.
                 logger.warning("decisions embed failed for %s: %s", chunk.chunk_id, exc)
-                embed_failed += len(result.kept)
-                vectors = [[] for _ in result.kept]
+                embed_failed += len(kept)
+                vectors = [[] for _ in kept]
         with pool.connection() as conn:
             written += write_chunk(
-                conn, src, chunk, result.kept, vectors, p_hash, model
+                conn, src, chunk, kept, vectors, p_hash, model, copies
             )
             conn.commit()
+        repeated += len(copies)
     with pool.connection() as conn:
         _record_drops(conn, source_id, drops, written)
         conn.commit()
     stats = {
         "asked": asked,
         "written": written,
+        "repeated": repeated,
         "failed": failed,
         "retryable_failed": failed - non_retryable_failed,
         "embed_failed": embed_failed,
@@ -1016,11 +1043,26 @@ def handle_decisions(job: dict[str, Any]) -> None:
     ``{"function_id": ..., "limit": N}`` is the single-function pilot backfill
     Step 4.2 samples before decisions may reach answers.
     ``{"redate": true}`` corrects the dates of all saved records, without a model.
+    ``{"standing_rule": {"records": [ids]}}`` makes the words of these records one
+    rule; with ``"rule"`` they are added to that rule, with ``"decline": true`` they
+    are no rule and are not proposed again.
     """
+    payload = job.get("payload") or {}
     with get_pool().connection() as conn:
         fill_names(conn)
+        if chosen := payload.get("standing_rule"):
+            standing_rules.decide(
+                conn,
+                [str(r) for r in chosen.get("records") or []],
+                rule_id=chosen.get("rule"),
+                decline=bool(chosen.get("decline")),
+            )
+        standing_rules.settle(conn)
         conn.commit()
-    payload = job.get("payload") or {}
+        standing_rules.embed_missing(conn, get_settings())
+        conn.commit()
+    if chosen:
+        return
     if payload.get("redate"):
         after: str | None = "00000000-0000-0000-0000-000000000000"
         while after:

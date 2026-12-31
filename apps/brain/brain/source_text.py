@@ -133,6 +133,7 @@ REGISTER: dict[str, Rule] = {
     "relation": Rule("evidence_row", "A quote from one passage."),
     "extraction": Rule("evidence_row", "What a model read in one passage."),
     "decision_record": Rule("evidence_row", "One quoted decision; also retired on withdrawal."),
+    "decision_repeat": Rule("evidence_row", "Where one message repeats a standing rule."),
     "process_event": Rule("evidence_row", "One quoted event; also deleted on withdrawal."),
     "process_object_link": Rule("evidence_row", "One quoted link; also retired on withdrawal."),
     "commitment": Rule(
@@ -147,6 +148,9 @@ REGISTER: dict[str, Rule] = {
         "not_shown",
         "A report's text while it is off view and asked about cut or deleted lines; "
         "erasing or changing a source deletes it, except a mail deletion it waits out.",
+    ),
+    "standing_rule_text": Rule(
+        "not_shown", "Approved wordings of a notice, only compared with new messages."
     ),
     "intake_thread": Rule("not_shown", "Conversation titles and verdicts for administrators."),
     "clickup_task_event": Rule("not_shown", "Collected task history, used to rebuild events."),
@@ -200,7 +204,7 @@ REGISTER: dict[str, Rule] = {
                 "interview_setting", "mail_folder_cursor", "mail_occurrence",
                 "mailbox_freshness", "mcp_usage", "model_route_guard", "model_seat",
                 "openai_batch_item", "private_check", "proactive_job", "rights_version", "schema_file",
-                "spending_report",
+                "spending_report", "standing_rule",
                 "teams_conversation", "worker_process", "worker_setting",
             ),
         }.items()

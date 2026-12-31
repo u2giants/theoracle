@@ -405,6 +405,10 @@ def retract_or_delete_source_data(
     )
     follow_flow_sources(conn, kept)
     forget_flow_words(conn, gone, live_threads)
+    if _exists(conn, "cmap.standing_rule"):
+        from brain.extract.standing_rules import settle
+
+        settle(conn)  # first: a rule moves on before this source's records go
     for regclass, sql in _LATER_INVALIDATIONS:
         if _exists(conn, regclass):
             if hard_delete and sql is CLEAR_TRACE_SQL:

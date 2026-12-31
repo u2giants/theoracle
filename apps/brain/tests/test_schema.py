@@ -130,6 +130,9 @@ EXPECTED_TABLES = {
     "answer_feedback",  # added by #520 G4 (sql/120_answer_feedback.sql)
     "rollup_change",  # added by #1920 (sql/190_rollup_change.sql)
     "conversation_messages",  # added by #3159 (sql/191_conversation_messages.sql)
+    "standing_rule",  # added by #768 (sql/192_standing_rule.sql)
+    "standing_rule_text",  # added by #768 (sql/192_standing_rule.sql)
+    "decision_repeat",  # added by #768 (sql/192_standing_rule.sql)
 }
 
 
