@@ -111,11 +111,62 @@ def test_a_conversation_about_a_private_matter_is_left_out_whole(
         assert calls == []
     else:
         assert f"Subject: Next week\nNext week\n[private] {PRIVATE}\nSee you" in calls[0]
-        asks = 2 if said == "no answer" else 1  # an unusable reply is tried twice, not kept
+        asks = 2 if said == "no answer" else 3  # an unusable reply is tried twice, not kept
         assert len(calls) == asks
         assert drop_private(db, turns, origin) == result
-        assert len(calls) == (4 if said == "no answer" else 1)
+        assert len(calls) == (4 if said == "no answer" else 3)
     db.rollback()
+
+
+@pytest.mark.parametrize(
+    ("said", "stays"),
+    [
+        ("lines whole lines", True),
+        ("unsure lines lines", True),
+        ("whole lines whole", False),
+        ("lines unsure unsure", False),
+        ("lines whole unsure", False),
+    ],
+)
+def test_most_of_three_answers_decide_and_a_split_is_listed(
+    db: Any,
+    asked: list[str],
+    chat: tuple[str, list[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+    said: str,
+    stays: bool,
+) -> None:
+    line_check = private_talk.stage_chat
+    left = said.split()
+
+    def replies(stage: str, messages: list[dict[str, Any]], *a: Any, **k: Any) -> dict[str, Any]:
+        if WHOLE not in messages[0]["content"]:
+            return line_check(stage, messages, *a, **k)
+        return {"choices": [{"message": {"content": json.dumps({"answer": left.pop(0)})}}]}
+
+    key, _ = chat
+    _since(db, "infinity")
+    ingest.ingest_thread(db, "teams_chat", key, "t", T0)
+    title = "UPDATE cmap.intake_thread SET title = %s WHERE thread_key = %s RETURNING id::text"
+    thread = db.execute(title, (f"Week {uuid4()}", key)).fetchone()[0]
+    db.commit()
+    monkeypatch.setattr(private_talk, "stage_chat", replies)
+    cfg = ingest.get_settings()
+    try:
+        for _ in range(2):  # the second run asks nothing and lists it again
+            report = private_talk.check_stored(
+                cfg,
+                {"max_usd": 1, "threads": [thread]},
+                lambda conn, origin, k: ingest.stored_turns(conn, origin, k, T0),
+                lambda turns, tier: ingest.reread_price(cfg, turns, tier),
+            )
+            assert left == []
+            assert report["split_threads"] == report["cut_threads"] == [thread]
+            assert report["counts"]["left_out"] == (0 if stays else 1)
+    finally:
+        db.execute("DELETE FROM cmap.intake_item WHERE thread_key = %s", (key,))
+        db.execute("DELETE FROM cmap.intake_thread WHERE thread_key = %s", (key,))
+        db.commit()
 
 
 def test_a_conversation_without_a_private_line_is_not_asked_about(
@@ -546,6 +597,7 @@ def test_the_stored_job_lists_the_conversations_it_would_leave_out(
         )
         listed = "whole" if answered else "unsure"
         assert report[f"{listed}_threads"] == report["cut_threads"] == [thread]
+        assert report["split_threads"] == []
         assert report["counts"][listed] == report["counts"]["left_out"] == 1
         assert report["counts"]["reread_passages"] == 0
     finally:
