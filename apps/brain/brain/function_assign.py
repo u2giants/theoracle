@@ -893,6 +893,8 @@ def _classify_and_write(
             conn.commit()
     except reuse.DonorGoneError:
         item["donor"] = None  # also for the caller's count
+        with pool.connection() as conn:
+            item["text"] = reuse.words_now(conn, item["chunk_id"])
         return _classify_and_write(item, functions, known, prompt_hash, cfg)
     return written
 

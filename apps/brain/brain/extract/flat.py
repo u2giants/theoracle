@@ -890,6 +890,8 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
         except reuse.DonorGoneError:
             for prompt_hash in outcome.donors:
                 counters.donors.pop((prompt_hash, chunk_id), None)
+            with get_pool().connection() as conn:
+                text = reuse.words_now(conn, chunk_id)
             return _one(chunk_id, text, classify_done)
         for prompt_hash in outcome.donors:
             names = prompt_hash == frontier_prompt_hash()

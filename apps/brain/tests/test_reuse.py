@@ -551,34 +551,60 @@ def test_a_version_withdrawn_before_the_writing_leaves_nothing(
     assert [len(made[k]) for k in ("names", "labels", "decisions", "answers")] == [1, 1, 1, 4]
 
 
+@pytest.mark.parametrize("stage", ["flat", "function", "decision"])
 @pytest.mark.parametrize("where", ["both", "the old", "the new"])
-def test_words_taken_out_during_the_reading_do_not_stay(
-    db: Any, models: Models, monkeypatch: pytest.MonkeyPatch, where: str
+def test_words_taken_out_during_the_reading_are_not_asked_about(
+    db: Any, models: Models, monkeypatch: pytest.MonkeyPatch, where: str, stage: str
 ) -> None:
     """Also when the two passages still agree: the quotes at hand are from before."""
     old = _version(db, [LATE])
     _read(old)
     models.take()
     new = _version(db, [LATE], old)
+    clean = LATE.replace("garden", "[removed]")
+    models.passages.append(clean)
     real = reuse.confirm
     refused: list[str] = []
 
-    def clean_both_first(conn: Any, stage: str, *args: Any) -> None:
-        conn.execute(
-            "UPDATE cmap.chunk SET text = replace(text, 'garden', '[removed]') "
-            "WHERE source_id = ANY(%s::uuid[])",
-            ({"both": [old, new], "the old": [old], "the new": [new]}[where],),
-        )
+    def clean_first(conn: Any, step: str, *args: Any) -> None:
+        if step == stage and not refused:
+            db.execute(
+                "UPDATE cmap.chunk SET text = %s WHERE source_id = ANY(%s::uuid[])",
+                (clean, {"both": [old, new], "the old": [old], "the new": [new]}[where]),
+            )
+            db.commit()
         try:
-            real(conn, stage, *args)
+            real(conn, step, *args)
         except reuse.DonorGoneError:
-            refused.append(stage)
+            refused.append(step)
             raise
 
-    monkeypatch.setattr(reuse, "confirm", clean_both_first)
+    monkeypatch.setattr(reuse, "confirm", clean_first)
     _read(new)
-    assert refused == ["flat", "function", "decision"]
-    assert models.take() == _all(LATE)
+    assert refused == [stage]
+    now = LATE if where == "the old" else clean
+    later = {"flat": STEPS, "function": ("area", "decisions"), "decision": ("decisions",)}[stage]
+    assert models.take() == {(step, now) for step in later}
+
+
+def test_a_failed_new_passage_is_not_hidden_by_reused_ones(
+    db: Any, models: Models, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _version(db, [LATE])
+    _read(old)
+    new = _version(db, [REPLY, LATE], old)
+
+    def down(*_: Any) -> Any:
+        raise dec.DecisionsError("the provider is down")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(dec, "_post_chat", down)
+        with pytest.raises(dec.DecisionsError):
+            dec.extract_source(new)
+    models.take()
+    # Tried again, the job asks only for what is still missing.
+    assert dec.extract_source(new)["asked"] == 1
+    assert models.take() == {("decisions", REPLY)}
 
 
 def test_a_removed_password_does_not_come_back(db: Any, models: Models) -> None:

@@ -30,7 +30,7 @@ import json
 import logging
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
@@ -1038,7 +1038,9 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             break
         if gone:
             del donors[chunk.chunk_id]
-            chunks.append(chunk)  # asked afresh at the end of this loop
+            with pool.connection() as conn:
+                now = reuse.words_now(conn, chunk.chunk_id)
+            chunks.append(replace(chunk, text=now))  # asked at the end of this loop
             continue
         written += saved
         asked += donor is None
@@ -1061,9 +1063,9 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         "drops": drops,
         "seat": stage,
     }
-    if failed and not (asked or reused) and non_retryable_failed == failed:
+    if failed and not asked and non_retryable_failed == failed:
         raise mark_non_retryable(DecisionsError(f"every decisions call failed for source {source_id} with non-retryable errors"))
-    if failed and not (asked or reused):
+    if failed and not asked:
         raise DecisionsError(f"every decisions call failed for source {source_id}")
     logger.info("decisions source=%s %s", source_id, json.dumps(stats))
     return stats

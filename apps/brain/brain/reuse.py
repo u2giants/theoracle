@@ -200,3 +200,16 @@ def confirm(
         or find(conn, stage, prompt_hash, asked, results).get(chunk_id) != donor
     ):
         raise DonorGoneError(chunk_id)
+
+
+def words_now(conn: Any, chunk_id: str) -> str:
+    """The passage as it stands, once whoever is changing it is done.
+
+    The words at hand may just have lost a password, so they are not asked about again.
+    """
+    row = conn.execute(
+        "SELECT text FROM cmap.chunk WHERE id = %s FOR SHARE", (chunk_id,)
+    ).fetchone()
+    if row is None:
+        raise LookupError(f"passage {chunk_id} is gone")
+    return row[0]
