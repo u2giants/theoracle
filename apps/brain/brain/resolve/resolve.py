@@ -1680,6 +1680,10 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                     "UPDATE cmap.entity AS e SET "
                     "canonical_name = COALESCE(NULLIF(v.name, ''), e.canonical_name), "
                     "description = COALESCE(NULLIF(v.descr, ''), e.description), "
+                    # A cleared description coming back is new input to every
+                    # report naming the entity: their stamps read this (#1921).
+                    "updated_at = CASE WHEN e.described_at_count = 0 AND v.descr <> '' "
+                    "THEN now() ELSE e.updated_at END, "
                     # An empty answer leaves a cleared entity waiting.
                     "described_at_count = CASE WHEN e.described_at_count = 0 "
                     "AND v.descr = '' THEN 0 ELSE GREATEST(v.mcount, 1) END, "

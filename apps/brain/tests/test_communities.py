@@ -2292,6 +2292,21 @@ def test_a_waiting_name_leaves_its_department_and_company_complete(
     ).fetchall()
     assert dict(marks) == {0: True, 1: False, 2: False}
 
+    # The description comes back: the department and the company are written again.
+    above = "SELECT level, content_hash FROM cmap.community WHERE level > 0"
+    before = dict(db.execute(above).fetchall())
+    db.commit()
+    _fake_resolve(monkeypatch)
+    fake_embeddings(monkeypatch)
+    frontier = resolve_mod._Frontier(resolve_mod.get_settings())
+    assert resolve_mod._describe(db, frontier, only_marked=True) == 1
+    db.commit()
+    _fake(monkeypatch)
+    run_communities()
+    after = dict(db.execute(above).fetchall())
+    assert after[1] != before[1]
+    assert after[2] != before[2]
+
 
 def test_a_report_uses_the_description_as_it_is_when_written(
     monkeypatch: pytest.MonkeyPatch, db: Any
