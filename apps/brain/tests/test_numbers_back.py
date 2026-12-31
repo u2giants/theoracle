@@ -105,6 +105,16 @@ X = PASSWORD_REMOVED
         (f"shop.test/\nme@pop.test<mailto:me@pop.test>\n{X}", "shop.test/\nme@pop.test<mailto:me@pop.test>\nGarden",
          {"Garden"}),
         (f"me@pop.test\n{X}", "me@pop.test\n2AB345", set()),
+        *(
+            (f"{label}: {X}", f"{label}: 7325538", {"7325538"})
+            for label in (
+                "Last digits of your ID card", "Identity number", "身份证号码", "Passport",
+                "Social Security", "SSN", "Tax ID", "Taxpayer number", "EIN", "TIN", "税号",
+                "Bank account", "Account number", "Routing", "IBAN", "SWIFT", "银行",
+            )
+        ),
+        # A tin sign is a product, not a tax number.
+        (f"license tin sign\n{X}", "license tin sign\n7325538", set()),
         # A mark is no word for a password itself, nor is one that stands far above.
         (f"PO {X} and {X}", "PO 2AB345 and AB12CDEF01", set()),
         (f"Password help\na\nb\nc\n{X}", "Password help\na\nb\nc\n2AB345", set()),

@@ -99,13 +99,21 @@ _WORDS = re.compile(r"(?=.*[^\W\d_])\D{2,60}", re.DOTALL)
 PAY_WINDOW = 300
 PAY_BLOCK = 3500
 MAX_PAY_BLOCKS = 40  # a raw export can repeat such a word thousands of times
-_CUE = re.compile(
+PRIVATE_CUE = re.compile(
     r"social security|\bssn\b|net pay|gross pay|gross wages|pay ?stub|payroll|salary|"
     r"direct deposit|form 1040|\bw-?2\b|schedule k-1|taxpayer|spouse|dependent|"
     r"date of birth|\bdob\b|passport|driver'?s licen[sc]e|patient|diagnosis|physician|"
     r"medical|401 ?\(?k|retirement|beneficiary|participant|rollover|routing n|mortgage|"
     r"borrower|password|passcode|\bpwd\b|passwd|user ?name|log ?in\b|api key|"
     r"contraseña|工资|身份证|护照|密码",
+    re.IGNORECASE,
+)
+# Beside these a number is a person's or a bank's own, in an email as in a paper.
+PRIVATE_NUMBER = re.compile(
+    rf"{PRIVATE_CUE.pattern}|\btax(?:payer)? ?(?:id|identification|payer)|\b(?:itin|ein)\b|\btin ?(?:number|no\b|#|:)|"
+    r"\b(?:national |personal )?(?:id|identity|identification) (?:card|number|no\b)|"
+    r"\bbank (?:account|details)|\b(?:account|acct|a/c) ?(?:number|no\b|n[o°]\.|#)|"
+    r"\brouting\b|\b(?:iban|swift)\b|税号|账号|账户|银行",
     re.IGNORECASE,
 )
 
@@ -245,7 +253,7 @@ def excerpt(texts: list[str]) -> str:
     """The start, the places that use a private paper's words, some of the middle, the end."""
     text = "\n".join(texts)
     places: list[int] = []
-    for match in _CUE.finditer(text, HEAD_CHARS):
+    for match in PRIVATE_CUE.finditer(text, HEAD_CHARS):
         if len(places) == MAX_WINDOWS:
             break
         if not places or match.start() >= places[-1] + WINDOW_CHARS:
