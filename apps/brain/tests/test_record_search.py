@@ -147,19 +147,21 @@ def test_a_copy_someone_may_not_see_does_not_lend_its_text(db: Any) -> None:
     assert _search(db) == ({public}, {public})
 
 
-def _codes_searched(db: Any, question: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def _codes_searched(
+    db: Any, question: str, monkeypatch: pytest.MonkeyPatch, employee: str | None = None
+) -> list[str]:
     """The codes that got a search of their own."""
     searched: list[str] = []
     real = A._bounded_rows
 
     def watch(conn: Any, name: str, sql: str, params: Any, **kwargs: Any) -> list[Any]:
         if name == "lexical_simple":
-            searched.extend(p for p in params if isinstance(p, str) and p[-1:].isdigit())
+            searched.extend(p for p in params if isinstance(p, str) and p[-1:].isdigit() and p != ALICE)
         return real(conn, name, sql, params, **kwargs)
 
     monkeypatch.setattr(A, "_bounded_rows", watch)
     monkeypatch.setattr(A, "LEXICAL_COMMON_CODE", 2)
-    superseded, where, params = A._retrieval_filters(False, None, None)
+    superseded, where, params = A._retrieval_filters(False, None, employee)
     A._lexical_arms(db, question, superseded, where, params, vec=vector_literal(_direction(0.0)))
     db.rollback()
     return sorted(set(searched))
@@ -178,6 +180,34 @@ def test_a_common_code_is_dropped_only_beside_a_rarer_one(
     # A number nothing holds is not a rarer record to lead with.
     unknown = "Which MG06 does QQ1NONE99 have?"
     assert _codes_searched(db, unknown, monkeypatch) == ["mg06", "qq1none99"]
+
+
+def test_a_rarer_code_the_person_may_not_see_takes_no_search_away(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for number in range(4):
+        _passage(db, f"label{number}", text=f"MG06 field, row {number}.", ingest_tier="full")
+    _passage(
+        db,
+        "hidden",
+        text="Item ZZ9HIDE01 carries MG06.",
+        ingest_tier="full",
+        visibility_scope="restricted",
+        allowed_employee_ids=[ALICE],
+    )
+    gone = _passage(db, "gone", text="Item ZZ9GONE01 carries MG06.", ingest_tier="full")
+    db.execute(
+        "UPDATE cmap.source SET retracted_at = now() "
+        "WHERE id = (SELECT source_id FROM cmap.chunk WHERE id = %s)",
+        (gone,),
+    )
+    db.commit()
+
+    hidden = "Which MG06 does ZZ9HIDE01 have?"
+    assert _codes_searched(db, hidden, monkeypatch) == ["mg06", "zz9hide01"]
+    assert _codes_searched(db, hidden, monkeypatch, employee=ALICE) == ["zz9hide01"]
+    withdrawn = "Which MG06 does ZZ9GONE01 have?"
+    assert _codes_searched(db, withdrawn, monkeypatch) == ["mg06", "zz9gone01"]
 
 
 def test_a_common_code_alone_is_found_through_the_small_index(

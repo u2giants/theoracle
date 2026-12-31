@@ -3582,12 +3582,19 @@ def _retrieval_filters(
 
 
 def _code_spread(
-    conn: Any, codes: list[str], *, deadline: float | None = None
+    conn: Any,
+    codes: list[str],
+    where: str,
+    params: list[Any],
+    *,
+    deadline: float | None = None,
 ) -> tuple[set[str], set[str]]:
     """Which of the question's codes are very common, and which are rare.
 
-    A code no passage holds is neither. A count that does not finish leaves the
-    code out of both, so it is searched as before.
+    Common is a matter of cost: every passage counts, whoever may see it. Rare
+    needs one that passes the search's own filters (``where``), so a passage
+    the person may not see never takes a search away from them. A code with
+    neither is left out of both, as is one whose statement does not finish.
     """
     common: set[str] = set()
     rare: set[str] = set()
@@ -3603,7 +3610,20 @@ def _code_spread(
         held = int(rows[0][0]) if rows else 0
         if held > LEXICAL_COMMON_CODE:
             common.add(code)
-        elif held:
+        elif held and _bounded_rows(
+            conn,
+            "code_seen",
+            # The holders first, by the word index: LIMIT 1 over the whole
+            # table could be planned as a scan of it.
+            "WITH holds AS MATERIALIZED (SELECT id FROM cmap.chunk WHERE "
+            "fts_simple @@ plainto_tsquery('simple', %s) LIMIT %s) "
+            "SELECT 1 FROM holds h JOIN cmap.chunk c ON c.id = h.id "
+            "JOIN cmap.source s ON s.id = c.source_id WHERE TRUE"
+            + where
+            + " LIMIT 1",
+            [code, LEXICAL_COMMON_CODE, *params],
+            deadline=deadline,
+        ):
             rare.add(code)
     return common, rare
 
@@ -3646,8 +3666,8 @@ def _lexical_arms(
     besides their tier (their origin, or none).
 
     A code in more than ``LEXICAL_COMMON_CODE`` passages is not searched on its
-    own when the question also names a rarer one; alone, it is looked for among
-    the closest texts like a word (#1920).
+    own when the question also names a rarer one the person may see; alone, it
+    is looked for among the closest texts like a word (#1920).
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -3661,7 +3681,9 @@ def _lexical_arms(
     codes = lexical.code_tokens(question)
     # One code with no small index to turn to is searched as it stands.
     weigh = len(codes) > 1 or (bool(codes) and by_text is not None)
-    common, rare = _code_spread(conn, codes if weigh else [], deadline=deadline)
+    common, rare = _code_spread(
+        conn, codes if weigh else [], where, params, deadline=deadline
+    )
     for query_sql, query_params in lexical.simple_queries(question):
         if rare and query_params[0] in common:
             continue
