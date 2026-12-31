@@ -25,6 +25,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY brain ./brain
+COPY ops ./ops
 COPY eval ./eval
 RUN uv sync --frozen --no-dev
 

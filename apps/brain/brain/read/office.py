@@ -24,7 +24,7 @@ import shutil
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Iterator, Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import partial
 from itertools import groupby
 from threading import BoundedSemaphore
@@ -811,21 +811,71 @@ def _cell_value(
     return value
 
 
+type SheetValue = str | int | float | bool | dict[str, str] | None
+_TABULAR_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _tabular_value(value: str, kind: str | None = None) -> SheetValue:
+    """Keep cell types native and tag formulas and dates for JSON storage."""
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if stripped.startswith(("=", "@")) or (
+        stripped.startswith(("+", "-")) and _TABULAR_NUMBER.fullmatch(stripped) is None
+    ):
+        return {"type": "formula", "value": value}
+    if kind in (None, "b") and stripped.lower() in ("true", "false"):
+        return stripped.lower() == "true"
+    if kind in (None, "d", "n") and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}(?:T.+)?", stripped
+    ):
+        try:
+            if "T" in stripped:
+                return {"type": "datetime", "value": datetime.fromisoformat(stripped).isoformat()}
+            return {"type": "date", "value": date.fromisoformat(stripped).isoformat()}
+        except ValueError:
+            return value
+    if kind in (None, "n"):
+        if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,37})", stripped):
+            return int(stripped)
+        if any(marker in stripped for marker in ".eE") and _TABULAR_NUMBER.fullmatch(stripped):
+            number = float(stripped)
+            if math.isfinite(number):
+                return number
+    return value
+
+
+def _typed_xlsx_value(cell: ET.Element, value: str) -> SheetValue:
+    formula = cell.find("s:f", NS)
+    if formula is not None:
+        return {"type": "formula", "value": "=" + (formula.text or "")}
+    return _tabular_value(value, cell.get("t", "n"))
+
+
 def _sheet_rows(
+    package: _Package, part: str, shared: list[str], date_styles: list[bool],
+    date1904: bool, text_budget: _XlsxTextBudget | None,
+) -> tuple[list[dict[int, str]], list[int]]:
+    rows = list(_iter_sheet_rows(
+        package, part, shared, date_styles, date1904, text_budget, lambda _cell, text: text
+    ))
+    return [cells for _, cells in rows], [number for number, _ in rows]
+
+
+def _iter_sheet_rows[T](
     package: _Package,
     part: str,
     shared: list[str],
     date_styles: list[bool],
     date1904: bool,
     text_budget: _XlsxTextBudget | None,
-) -> tuple[list[dict[int, str]], list[int]]:
-    """Stream one sheet: its non-empty rows as ``{column: text}`` and row numbers.
+    decode: Callable[[ET.Element, str], T],
+) -> Iterator[tuple[int, dict[int, T]]]:
+    """Stream one sheet as numbered rows keyed by column.
 
     Rows are taken from the parser one at a time and dropped from the tree
     once read, so a large sheet is bounded by its bytes, not its node count.
     """
-    rows: list[dict[int, str]] = []
-    row_numbers: list[int] = []
     stack: list[ET.Element] = []
     position = 0
     for event, node in package.events(part, MAX_EXPANDED_BYTES):
@@ -836,7 +886,7 @@ def _sheet_rows(
         if node.tag != _S_ROW or not stack or stack[-1].tag != _S_SHEET_DATA:
             continue
         position += 1
-        cells: dict[int, str] = {}
+        cells: dict[int, T] = {}
         column = row_chars = 0
         for cell in node.findall("s:c", NS):
             ref = cell.get("r")
@@ -863,16 +913,14 @@ def _sheet_rows(
                 row_chars += len(value) + escapes
                 if row_chars > MAX_COMPACTED_XLSX_ROW_CHARS:
                     raise OfficeReadError("compacted worksheet row exceeds reader text limit")
-            if value.strip():
-                cells[column] = value
+            decoded = decode(cell, value)
+            if decoded is not None and decoded != "":
+                if not isinstance(decoded, str) or decoded.strip():
+                    cells[column] = decoded
         if cells:
             declared = node.get("r")
-            rows.append(cells)
-            row_numbers.append(
-                int(declared) if declared and declared.isdigit() else position
-            )
+            yield int(declared) if declared and declared.isdigit() else position, cells
         stack[-1].remove(node)
-    return rows, row_numbers
 
 
 def _compact_xlsx_package(data: bytes) -> bytes:
@@ -974,6 +1022,44 @@ def validate_xlsx(data: bytes) -> None:
     _read_xlsx(data, render=False)
 
 
+def _workbook_sheets(
+    package: _Package,
+) -> Iterator[tuple[str, str, list[str], list[bool], bool]]:
+    package.require_type(
+        "xl/workbook.xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+    )
+    workbook = package.xml("xl/workbook.xml")
+    properties = workbook.find("s:workbookPr", NS)
+    date1904 = properties is not None and properties.get("date1904", "0") in (
+        "1",
+        "true",
+    )
+    shared = _shared_strings(package)
+    date_styles = _date_styles(package)
+    seen: set[str] = set()
+    for sheet in workbook.findall("s:sheets/s:sheet", NS):
+        part = package.target("xl/workbook.xml", sheet.get(_R_ID, ""))
+        if part in seen:
+            raise OfficeReadError("duplicate worksheet target")
+        seen.add(part)
+        yield sheet.get("name", ""), part, shared, date_styles, date1904
+
+
+def iter_xlsx_rows(data: bytes) -> Iterator[tuple[str, int, dict[int, SheetValue]]]:
+    """Read typed spreadsheet rows under the package budget before rendering."""
+    package = _Package(data)
+    budget = _XlsxTextBudget()
+    try:
+        for name, part, shared, date_styles, date1904 in _workbook_sheets(package):
+            for number, cells in _iter_sheet_rows(
+                package, part, shared, date_styles, date1904, budget, _typed_xlsx_value
+            ):
+                yield name, number, cells
+    finally:
+        package.zip.close()
+
+
 def _read_xlsx(data: bytes, *, render: bool) -> list[Chunk]:
     text_budget = output_budget = None
     try:
@@ -983,25 +1069,8 @@ def _read_xlsx(data: bytes, *, render: bool) -> list[Chunk]:
         text_budget = _XlsxTextBudget()
         output_budget = _XlsxTextBudget()
     try:
-        package.require_type(
-            "xl/workbook.xml",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
-        )
-        workbook = package.xml("xl/workbook.xml")
-        properties = workbook.find("s:workbookPr", NS)
-        date1904 = properties is not None and properties.get("date1904", "0") in (
-            "1",
-            "true",
-        )
-        shared = _shared_strings(package)
-        date_styles = _date_styles(package)
-        seen: set[str] = set()
         chunks: list[Chunk] = []
-        for sheet in workbook.findall("s:sheets/s:sheet", NS):
-            part = package.target("xl/workbook.xml", sheet.get(_R_ID, ""))
-            if part in seen:
-                raise OfficeReadError("duplicate worksheet target")
-            seen.add(part)
+        for name, part, shared, date_styles, date1904 in _workbook_sheets(package):
             rows, row_numbers = _sheet_rows(
                 package, part, shared, date_styles, date1904, text_budget
             )
@@ -1015,7 +1084,6 @@ def _read_xlsx(data: bytes, *, render: bool) -> list[Chunk]:
                 continue
             grid = [[row.get(column, "") for column in columns] for row in rows]
             letters = [_column_letters(column) for column in columns]
-            name = sheet.get("name", "")
             chunks.extend(
                 _grid_chunks(
                     grid,
@@ -1048,24 +1116,35 @@ def _delimiter(text: str, kind: str) -> str:
     return ","
 
 
+def _delimited_rows(text: str, kind: str) -> Iterator[tuple[int, list[str]]]:
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=_delimiter(text, kind))
+        for number, record in enumerate(reader, start=1):
+            if any(cell.strip() for cell in record):
+                yield number, record
+    except csv.Error as exc:
+        raise OfficeReadError("malformed delimited text") from exc
+
+
+def iter_delimited_rows(text: str, kind: str) -> Iterator[tuple[str, int, dict[int, SheetValue]]]:
+    """Read typed CSV or TSV records before rendering."""
+    if len(text.encode("utf-8")) > MAX_EXPANDED_BYTES:
+        raise OfficeReadError("delimited file exceeds reader byte limit")
+    for number, record in _delimited_rows(text, kind):
+        yield "Sheet1", number, {
+            column: _tabular_value(value) for column, value in enumerate(record, start=1)
+        }
+
+
 def read_delimited(text: str, kind: str) -> list[Chunk]:
     """Read CSV or TSV text into Markdown-table chunks, like a sheet.
 
     The first non-empty record is the header, repeated in every chunk;
     records are never split and short records are padded so columns line up.
     """
-    rows: list[list[str]] = []
-    numbers: list[int] = []
-    try:
-        reader = csv.reader(
-            io.StringIO(text, newline=""), delimiter=_delimiter(text, kind)
-        )
-        for number, record in enumerate(reader, start=1):
-            if any(cell.strip() for cell in record):
-                rows.append(record)
-                numbers.append(number)
-    except csv.Error as exc:
-        raise OfficeReadError("malformed delimited text") from exc
+    records = list(_delimited_rows(text, kind))
+    rows = [row for _, row in records]
+    numbers = [number for number, _ in records]
     if not rows:
         return []
     width = max(len(row) for row in rows)
