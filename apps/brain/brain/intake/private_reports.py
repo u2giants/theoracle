@@ -1104,11 +1104,11 @@ def _put_back(
     for one in sorted(lost):
         # A question nothing else backs stays hidden.
         conn.execute(
-            "UPDATE cmap.open_question SET source_ids = array_remove(source_ids, %s::uuid) "
-            "WHERE why = %s AND entity_ids = %s AND %s::uuid = ANY(source_ids) "
+            "UPDATE cmap.open_question q SET source_ids = array_remove(source_ids, %s::uuid) "
+            f"WHERE why = %s AND {_QUESTION_KEY} = %s AND %s::uuid = ANY(source_ids) "
             "AND cardinality(array_remove(source_ids, %s::uuid)) > 0 "
             "AND NOT question = ANY(%s)",
-            (one, title, entity_ids, one, one, hidden),
+            (one, title, list_key, one, one, hidden),
         )
     if gone:
         report_check.dismiss_questions(conn, gone)
