@@ -223,8 +223,8 @@ def _save(conn: Any, table: str, where: str, params: dict[str, Any]) -> None:
     of_file = table == "mention"
     conn.execute(
         sql.SQL(
-            f"INSERT INTO cmap.{{saved}} ({{columns}}{', source_id' if of_file else ''}) "
-            f"SELECT {{columns}}{', %(source)s' if of_file else ''} "
+            f"INSERT INTO cmap.{{saved}} ({{columns}}{', source_id, cleanup' if of_file else ''}) "
+            f"SELECT {{columns}}{', %(source)s, %(cleanup)s' if of_file else ''} "
             f"FROM cmap.{{live}} t WHERE {where} ON CONFLICT DO NOTHING"
         ).format(
             saved=sql.Identifier(f"removed_{table}"),
@@ -244,7 +244,8 @@ def _hold_open(conn: Any, source_id: str) -> None:
 
 
 def _clean_part(
-    conn: Any, source_id: str, keep: frozenset[str], wanted: list[str]
+    conn: Any, source_id: str, keep: frozenset[str], wanted: list[str],
+    *, cleanup: str = "table",
 ) -> Counter[str]:
     """Save and remove these mentions, except what must stay. The caller commits."""
     # The file and its passages first, as whoever closes a file does. Held, so that no
@@ -275,7 +276,10 @@ def _clean_part(
     ids = [row[0] for row in rows]
     touched = {row[1] for row in rows if row[1]}
     going = [entity_id for entity_id in last if entity_id not in stay]
-    params = {"source": source_id, "ids": ids, "going": going, "touched": sorted(touched)}
+    params = {
+        "source": source_id, "ids": ids, "going": going, "touched": sorted(touched),
+        "cleanup": cleanup,
+    }
 
     _save(conn, "mention", "t.id = ANY(%(ids)s::uuid[])", params)
     _save(conn, "entity", "t.id = ANY(%(going)s::uuid[])", params)
@@ -451,7 +455,7 @@ def act(
         read_only(conn)
         saved = conn.execute(
             "SELECT count(*), COALESCE(sum(pg_column_size(r.*)), 0) "
-            "FROM cmap.removed_mention r WHERE r.source_id = %s",
+            "FROM cmap.removed_mention r WHERE r.source_id = %s AND r.cleanup = 'table'",
             (source_id,),
         ).fetchall()[0]
         conn.rollback()
@@ -553,11 +557,24 @@ def _put_aliases_back(conn: Any, names: list[str]) -> int:
     return done
 
 
-def _undo_part(conn: Any, source_id: str, ids: list[str]) -> Counter[str]:
+def _undo_part(
+    conn: Any, source_id: str, ids: list[str], *, cleanup: str = "table"
+) -> Counter[str]:
     from brain.resolve.resolve import mark_for_recount  # as in brain.read.cleanup
 
     _hold_open(conn, source_id)
     lock_entity_writes(conn, "5min")
+    # Another undo and cleanup could have reused these IDs since the initial read.
+    ids = [
+        row[0]
+        for row in conn.execute(
+            "SELECT id::text FROM cmap.removed_mention WHERE source_id = %s "
+            "AND cleanup = %s AND id = ANY(%s::uuid[]) FOR UPDATE",
+            (source_id, cleanup, ids),
+        ).fetchall()
+    ]
+    if not ids:
+        return Counter()
     # Emptying the saved copy here is not forgetting (sql/193).
     conn.execute("SELECT set_config('brain.undo_removed', 'on', true)")
     params: dict[str, Any] = {"ids": ids}
@@ -601,7 +618,8 @@ def undo(source_id: str) -> dict[str, Any]:
         ids = [
             row[0]
             for row in conn.execute(
-                "SELECT id::text FROM cmap.removed_mention WHERE source_id = %s ORDER BY id",
+                "SELECT id::text FROM cmap.removed_mention WHERE source_id = %s "
+                "AND cleanup = 'table' ORDER BY id",
                 (source_id,),
             ).fetchall()
         ]

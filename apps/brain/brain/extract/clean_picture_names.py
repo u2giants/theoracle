@@ -27,17 +27,18 @@ from brain.extract.old_table_names import pieces, read_only
 
 Files = list[tuple[str, list[str]]]  # (file, its picture codes), the largest first
 
-# Learned names have no punctuation. A wide net: ``is_picture_code`` decides.
-_LEARNED = r"^(cid|(image)?\d+(png|jpe?g|gif|bmp|emz|wmz|tiff?|svg))"
-_STORED_SQL = """
-WITH a AS MATERIALIZED (
-  SELECT entity_type, normalized_name FROM cmap.entity_alias WHERE normalized_name ~ %s)
+# Match the stored text even before resolution. is_picture_code makes the final decision.
+_STORED_SQL = r"""
 SELECT m.id::text, m.surface_name, s.id::text,
        s.retracted_at IS NULL AND s.visibility_scope = 'workspace'
-FROM a JOIN cmap.mention m USING (entity_type, normalized_name)
+FROM cmap.mention m
 JOIN cmap.chunk c ON c.id = m.chunk_id JOIN cmap.source s ON s.id = c.source_id
+WHERE m.surface_name ~* 'cid:|image\d+\.|\d\.\w+@[0-9a-f]{8}\.'
 """
-_SAVED_SQL = "SELECT id::text, surface_name, source_id::text, true FROM cmap.removed_mention"
+_SAVED_SQL = """
+SELECT id::text, surface_name, source_id::text, true FROM cmap.removed_mention
+WHERE cleanup = 'picture'
+"""
 
 
 def _by_file(rows: list[Any]) -> tuple[Files, int]:
@@ -56,7 +57,7 @@ def _by_file(rows: list[Any]) -> tuple[Files, int]:
 
 def _stored(conn: Any) -> tuple[Files, int]:
     """The codes that may go; those with a link are left out here already."""
-    files, closed = _by_file(conn.execute(_STORED_SQL, (_LEARNED,)).fetchall())
+    files, closed = _by_file(conn.execute(_STORED_SQL).fetchall())
     every = [mention_id for _, ids in files for mention_id in ids]
     free = {row[0] for piece in pieces(every) for row in tool._removable(conn, piece, "id")}
     kept = [(source_id, [i for i in ids if i in free]) for source_id, ids in files]
@@ -112,7 +113,9 @@ def count() -> dict[str, int]:
 def act(*, rehearse: bool = False) -> dict[str, Any]:
     done = _run(
         _read(_stored)[0],
-        lambda conn, source_id, ids: tool._clean_part(conn, source_id, frozenset(), ids),
+        lambda conn, source_id, ids: tool._clean_part(
+            conn, source_id, frozenset(), ids, cleanup="picture"
+        ),
         rehearse=rehearse,
     )
     return {"taken_back": True, **done} if rehearse else done
@@ -120,7 +123,10 @@ def act(*, rehearse: bool = False) -> dict[str, Any]:
 
 def undo() -> dict[str, Any]:
     """Put the picture codes back; what the table clean-up saved stays saved."""
-    return _run(_read(_saved)[0], tool._undo_part)
+    return _run(
+        _read(_saved)[0],
+        lambda conn, source_id, ids: tool._undo_part(conn, source_id, ids, cleanup="picture"),
+    )
 
 
 def main() -> None:

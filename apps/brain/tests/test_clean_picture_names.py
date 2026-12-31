@@ -108,3 +108,44 @@ def test_a_file_closed_meanwhile_does_not_stop_the_others(
     monkeypatch.setattr(clean_table_names, "_hold_open", refuse_one)
     done = act()
     assert (done["files_closed_meanwhile"], done["mentions"]) == (1, 1)
+
+
+def test_unresolved_code_without_an_alias(db: Any) -> None:
+    _, chunk = _file(db, "picture-unresolved", ["Mail"])
+    _mention(db, chunk, "Artifact", CODE)
+    db.commit()
+    before = _state(db)
+
+    assert count()["mentions_that_may_go"] == 1
+    assert act()["mentions"] == 1
+    assert count()["mentions_that_may_go"] == 0
+    assert undo()["mentions"] == 1
+    assert _state(db) == before
+
+
+@pytest.mark.parametrize("picture_first", [True, False])
+def test_each_undo_restores_only_its_own_codes(db: Any, picture_first: bool) -> None:
+    source, first, second = _file(db, "picture-mixed", ["Table", "Mail"])
+    _stored(db, CODE, first, second)
+    db.commit()
+    before = _state(db)
+    mention = db.execute(
+        "SELECT id::text FROM cmap.mention WHERE chunk_id = %s", (first,)
+    ).fetchone()[0]
+    clean_table_names._clean_part(db, source, frozenset(), [mention])
+    db.commit()
+    assert undo()["parts"] == 0
+    assert act()["mentions"] == 1
+
+    if picture_first:
+        assert undo()["mentions"] == 1
+    else:
+        assert clean_table_names.undo(source)["mentions"] == 1
+    assert db.execute("SELECT chunk_id::text FROM cmap.mention").fetchall() == [
+        (second if picture_first else first,)
+    ]
+    if picture_first:
+        assert clean_table_names.undo(source)["mentions"] == 1
+    else:
+        assert undo()["mentions"] == 1
+    assert _state(db) == before and _saved(db) == [0, 0, 0, 0]
