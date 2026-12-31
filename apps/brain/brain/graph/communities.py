@@ -1930,8 +1930,10 @@ def _ask_report(
     if not isinstance(open_questions, list):
         open_questions = []
     return {
-        "title": str(result.get("title") or "").strip() or "Untitled area",
-        "title_en": str(result.get("title_en") or "").strip(),
+        # Staff see the title beside each question.
+        "title": say_in_pop_words(str(result.get("title") or "").strip())
+        or "Untitled area",
+        "title_en": say_in_pop_words(str(result.get("title_en") or "").strip()),
         "summary": str(result.get("summary") or "").strip(),
         "summary_en": str(result.get("summary_en") or "").strip(),
         "findings": [item for item in findings if isinstance(item, dict)],
@@ -4319,7 +4321,9 @@ def run_communities(  # noqa: C901 - over the limit before the check existed
                     # for its description is rewritten once it has one.
                     incomplete=cluster["awaiting"],
                     cut=cluster["context_incomplete"],
-                    title_override=cluster["title_override"],
+                    # A title carried over may be older than POP's glossary.
+                    title_override=say_in_pop_words(cluster["title_override"] or "")
+                    or None,
                     source_ids=cluster["source_ids"],
                     waiting=cluster["waiting"],
                     read_record=cluster["read_record"],

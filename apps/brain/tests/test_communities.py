@@ -23,9 +23,10 @@ from conftest import fake_embeddings, fake_relations, fake_scaledown
 from test_flat import PDF_FIXTURE, TRANSCRIPT_FIXTURE, _seed_fixture, _seed_text
 from test_project import _entity, _mention, _relation, _seed_approval_map
 from test_resolve import _fake as _fake_resolve
+from test_standard_terms import PAGE
 
+from brain import constitution, standard_terms, worker
 from brain import db as db_mod
-from brain import worker
 from brain.config import get_settings
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
@@ -1152,6 +1153,40 @@ def test_cluster_id_reused_on_small_change(
         db.execute("SELECT count(*) FROM cmap.community WHERE level = 0").fetchone()[0]
         == 1
     )
+
+
+def test_a_carried_over_title_is_put_in_pop_words(
+    monkeypatch: pytest.MonkeyPatch, db: Any
+) -> None:
+    """A rewritten report keeps its title, which may be older than the glossary."""
+    entities = _seed_approval_map(db)
+    run_project()
+    fake = _fake(monkeypatch)
+    fake.title = "Sample sign-off and licensor release"
+    run_communities()
+    old = "SELECT title FROM cmap.community WHERE level = 0"
+    assert db.execute(old).fetchall() == [(fake.title,)]  # no glossary yet
+    standard_terms.sync_page(db, PAGE)
+    db.commit()
+    constitution.clear_cache()
+    _relation(
+        db,
+        _first_source(db),
+        _mention_id(db, entities["jessica"]),
+        _mention_id(db, entities["issue"]),
+        "HANDS_OFF_TO",
+        "a new hand-off link",
+    )
+    run_project()
+    fake.title = "A different title entirely"
+    run_communities()
+    said = ("Sample approval and licensor release",)
+    assert db.execute(old).fetchall() == [said]
+    beside = db.execute(
+        "SELECT DISTINCT why FROM cmap.open_question WHERE state = 'open'"
+    ).fetchall()
+    assert said in beside
+    assert ("Sample sign-off and licensor release",) not in beside
 
 
 def test_new_relation_regenerates_report(
