@@ -2,8 +2,10 @@
 -- Comparing the lists unpacked both for every pair (some hold 400,000 ids), and a
 -- withdrawal passed the statement limit. A fingerprint of each list is compared
 -- instead; this trigger keeps a question's.
+-- No foreign key: a fingerprint left by a deleted question is never matched, and a
+-- key would stop cmap.open_question being emptied on its own.
 CREATE TABLE IF NOT EXISTS cmap.question_list_key (
-  question_id uuid PRIMARY KEY REFERENCES cmap.open_question(id) ON DELETE CASCADE,
+  question_id uuid PRIMARY KEY,
   list_key uuid NOT NULL
 );
 ALTER TABLE cmap.question_list_key ENABLE ROW LEVEL SECURITY;
