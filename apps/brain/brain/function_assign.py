@@ -44,7 +44,7 @@ from brain.decisions import decision_model, decisions_available, post_decision
 from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
 from brain.graph.project import bulk_read
-from brain.llm import message_content
+from brain.llm import message_content, model_now
 from brain.read.writer import certain_locator, earlier_passages, messages_of
 from brain.route_guard import _norm_model
 from brain.seats import message_relations_chosen, screen_only, stage_model
@@ -341,15 +341,21 @@ def _parse_response(body: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _question(
-    chunk_text: str, functions: list[dict[str, Any]], settings: Settings, origin: str | None
-) -> str | None:
-    """The fingerprint of what the seat's own model is asked, departments included."""
+def _answers_now(settings: Settings) -> str:
+    """The model whose departments a later version of a conversation may use."""
     if decisions_available(settings):
-        sent = [chunk_text, _decision_questions(functions)]
-        return reuse.question(decision_model(settings) or "", sent)
-    model = message_function_model(settings) if origin else stage_model(settings, "flat")
-    return reuse.question(model, build_prompt(chunk_text, functions)) if model else None
+        return decision_model(settings) or ""
+    stage, model = message_function_seat(settings)
+    return model_now(settings, stage, model) if model else ""
+
+
+def _question(
+    chunk_text: str, functions: list[dict[str, Any]], settings: Settings, now: str
+) -> str:
+    """The fingerprint of what ``now`` is asked, departments included."""
+    if decisions_available(settings):
+        return reuse.question(now, [chunk_text, _decision_questions(functions)])
+    return reuse.question(now, build_prompt(chunk_text, functions))
 
 
 def _evidence(
@@ -372,17 +378,17 @@ def _with_donors(
 ) -> list[dict[str, Any]]:
     """The passages, each with the answer an earlier version of its conversation has."""
     known = {item["key"]: item["id"] for item in functions}
+    now = _answers_now(settings)  # once for the whole run
     asked = {
-        item["chunk_id"]: (item["text"], asked_now)
+        item["chunk_id"]: (item["text"], _question(item["text"], functions, settings, now))
         for item in pending
-        if item["origin"] and item["origin"] != DESIGNFLOW_LICENSING_ORIGIN
-        and (asked_now := _question(item["text"], functions, settings, item["origin"]))
+        if now and item["origin"] and item["origin"] != DESIGNFLOW_LICENSING_ORIGIN
     }
     donors = reuse.find(
-        conn, "function", prompt_hash, asked,
+        conn, "function", prompt_hash, now, asked,
         lambda donor: set(_evidence(donor.answer, known, settings)),
     )
-    return [{**item, "donor": donors.get(item["chunk_id"])} for item in pending]
+    return [{**item, "donor": donors.get(item["chunk_id"]), "now": now} for item in pending]
 
 
 def _classify_chunk_with_model(
@@ -393,10 +399,11 @@ def _classify_chunk_with_model(
     *,
     origin: str | None = None,
     reply: dict[str, Any] | None = None,
+    now: str = "",
 ) -> tuple[dict[str, float], str]:
     """The passage's departments and the model that named them.
 
-    ``reply`` gets what a later version needs to use a whole answer again.
+    ``reply`` gets what a later version needs to use a whole answer of ``now`` again.
     """
     known = {item["key"]: item["id"] for item in functions}
     if not known:
@@ -411,7 +418,7 @@ def _classify_chunk_with_model(
         scores, used_model = decision_res
         answer: dict[str, Any] = {"scores": scores}
         if reply is not None and scores:
-            reply.update(question=_question(chunk_text, functions, settings, origin), answer=answer)
+            reply.update(question=_question(chunk_text, functions, settings, now), answer=answer)
         return merge_priors(_evidence(answer, known, settings), priors), used_model
 
     stage, chosen_model = (
@@ -434,10 +441,10 @@ def _classify_chunk_with_model(
         reply is not None
         and not decisions_available(settings)  # else this model only stood in
         and isinstance(answer.get("functions"), list)
-        and reuse.is_whole(body, chosen_model)
+        and reuse.is_whole(body, chosen_model, now)
     ):
         reply.update(
-            question=_question(chunk_text, functions, settings, origin),
+            question=_question(chunk_text, functions, settings, now),
             answer={"functions": answer["functions"]},
         )
     evidence = validate_response(answer, known)
@@ -866,6 +873,7 @@ def _classify_and_write(
             cfg,
             origin=item.get("origin"),
             reply=reply,
+            now=item.get("now") or "",
         )
     else:
         weights = merge_priors(_evidence(donor.answer, known, cfg), priors)

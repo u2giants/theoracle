@@ -11,7 +11,7 @@ import pytest
 from conftest import fake_embeddings, reseed
 
 from brain import function_assign as fa
-from brain import reuse
+from brain import llm, reuse, route_guard
 from brain.config import get_settings
 from brain.extract import decisions as dec
 from brain.extract import flat
@@ -97,6 +97,20 @@ def models(db: Any, storage: Any, monkeypatch: pytest.MonkeyPatch) -> Models:
     reseed()
     yield fake
     get_settings.cache_clear()
+
+
+def guard(db: Any, stage: str | None, model: str = "", provider: str | None = None) -> None:
+    """Set the lasting guard that sends ``model`` to test/stand-in, or clear all."""
+    db.execute("UPDATE cmap.model_route_guard SET active = false")
+    if stage:
+        [(url, _key), *_] = llm.provider_chain(model, get_settings())
+        db.execute(
+            "INSERT INTO cmap.model_route_guard (stage, provider, primary_model, fallback_model, "
+            "reason, error_message) VALUES (%s, %s, %s, 'test/stand-in', 'content_refusal', 'x')",
+            (stage, provider or llm.provider_name(url), model),
+        )
+    db.commit()
+    route_guard.clear_cache()
 
 
 def _version(
@@ -411,6 +425,55 @@ def test_a_stand_in_for_the_department_model_is_not_reused(
     assert fa.assign_sources_functions([_version(db, [LATE], new)])["reused"] == 1
 
 
+@pytest.mark.parametrize(
+    ("stage", "seat", "step"),
+    [("flat", "test/flat", "names"), ("relations_messages", "test/messages", "decisions")],
+)
+def test_the_stand_in_of_a_lasting_guard_is_reused_while_it_lasts(
+    db: Any, models: Models, stage: str, seat: str, step: str
+) -> None:
+    guard(db, stage, seat)
+    models.answered_by = "test/stand-in"
+    second = _version(db, [LATE])
+    _read(second)
+    models.take()
+    third = _version(db, [LATE], second)
+    _read(third)
+    assert (step, LATE) not in models.take()
+    written_by = db.execute(
+        "SELECT e.model FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
+        "WHERE c.source_id = %s AND e.payload->>'reused_from' IS NOT NULL", (third,)
+    ).fetchall()
+    assert ("test/stand-in",) in written_by
+    guard(db, None)
+    models.answered_by = None
+    _read(_version(db, [LATE], third))
+    assert (step, LATE) in models.take()
+
+
+def test_the_guard_of_the_department_model_counts_too(
+    db: Any, models: Models, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BRAIN_DECISION_MODEL", "")
+    get_settings.cache_clear()
+    calls: list[int] = []
+    reply = models._chat({"functions": [{"key": "licensing", "weight": 0.9}]})
+
+    def chat(*_: Any) -> dict[str, Any]:
+        calls.append(1)
+        return {**reply, "model": "test/stand-in"}
+
+    monkeypatch.setattr(fa, "_post_chat", chat)
+    source = None
+    # Without a guard the stand-in only passes; with one its answer serves until it ends.
+    for guarded, asked in ((False, 1), (False, 2), (True, 3), (True, 3), (False, 4)):
+        stage, seat = fa.message_function_seat(get_settings())
+        guard(db, stage if guarded else None, seat or "")
+        source = _version(db, [LATE], source)
+        fa.assign_sources_functions([source])
+        assert len(calls) == asked
+
+
 def test_answers_from_before_this_change_and_failed_ones_are_not_reused(
     db: Any, models: Models
 ) -> None:
@@ -457,10 +520,10 @@ def test_a_closed_version_takes_nothing(db: Any, models: Models, closed: str) ->
     db.execute(f"UPDATE cmap.source SET {closed} WHERE id = %s", (new,))
     db.commit()
     chunk = db.execute("SELECT id::text FROM cmap.chunk WHERE source_id = %s", (new,)).fetchone()[0]
-    for stage, prompt, asked in db.execute(
-        "SELECT e.stage, e.prompt_hash, e.payload->>'question' FROM cmap.extraction e"
+    for stage, prompt, model, asked in db.execute(
+        "SELECT e.stage, e.prompt_hash, e.model, e.payload->>'question' FROM cmap.extraction e"
     ).fetchall():
-        assert reuse.find(db, stage, prompt, {chunk: (LATE, asked)}, lambda _: set()) == {}
+        assert reuse.find(db, stage, prompt, model, {chunk: (LATE, asked)}, lambda _: set()) == {}
     db.commit()
 
 

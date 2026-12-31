@@ -42,7 +42,7 @@ from typing import Any
 import httpx
 from psycopg.types.json import Json
 
-from brain import heartbeat
+from brain import heartbeat, reuse
 from brain.config import Settings, get_settings
 from brain.contradictions import after_source_relations
 from brain.db import PASSAGE_KIND_SQL, current_lane, get_pool
@@ -64,6 +64,7 @@ from brain.llm import (
     is_credit_exhausted,
     is_non_retryable_exception,
     mark_non_retryable,
+    model_now,
 )
 from brain.llm_batch import (
     DEFAULT_POLL_DEADLINE_SECONDS,
@@ -90,6 +91,7 @@ from brain.read.state import (
     reopen_failed_source,
     with_retries,
 )
+from brain.route_guard import _norm_model
 from brain.seats import message_relations_chosen, stage_model
 from brain.stage_chat import stage_chat
 from brain.versions import skip_if_replaced
@@ -280,6 +282,11 @@ class ChunkResult:
     relations: list[Relation] = field(default_factory=list)
     new_mentions: list[NewMention] = field(default_factory=list)
     covered_chunk_ids: tuple[str, ...] = ()
+    model: str = ""  # who answered; empty: the seat's own model
+    # What a later version needs to use the answer again (``brain.reuse``).
+    reply: dict[str, Any] = field(default_factory=dict)
+    # Set when the answer is an earlier version's: checked once more before the commit.
+    confirm: Callable[[Any], None] | None = None
 
 
 # One entry of a window: ``(chunk_id, text, mentions)`` in reading order; the
@@ -708,6 +715,8 @@ class _Counters:
         self.lock = threading.Lock()
         self.usage: dict[str, int] = {}
         self.drops: dict[str, int] = dict.fromkeys(DROP_REASONS, 0)
+        # The model whose answers a later version may use (``llm.model_now``).
+        self.answers_now = ""
 
     def bump(self, key: str, amount: int = 1) -> None:
         with self.lock:
@@ -754,6 +763,11 @@ class _IdentityIndex:
             self._seen.add(identity)
             return True
 
+    def release(self, identities: list[tuple]) -> None:
+        """Take back claims whose rows were never committed."""
+        with self._lock:
+            self._seen.difference_update(identities)
+
 
 def _call_model(prompt: str, counters: _Counters) -> dict[str, Any]:
     """Run one relations prompt and return the parsed JSON object."""
@@ -787,7 +801,15 @@ def _call_model(prompt: str, counters: _Counters) -> dict[str, Any]:
     if _finish_reason(body) == "length":
         counters.bump("frontier_truncated")
     _bump_usage(body, counters)
-    return parse_relations_json(content)
+    parsed = parse_relations_json(content)
+    if not counters.answers_now:  # only message answers are used again
+        return parsed
+    seat = stage_model(counters.settings, _ACTIVE_RELATIONS_STAGE.get()) or ""
+    return reuse.Reply(
+        parsed,
+        reuse.answered_by(body, seat),
+        "truncated" not in parsed and reuse.is_whole(body, seat, counters.answers_now),
+    )
 
 
 def _finish_reason(body: dict[str, Any]) -> Any:
@@ -1078,6 +1100,29 @@ def _write_result(
     store one finding once. The covered chunks' relations from an earlier
     prompt go in the same transaction, never before (#1962).
     """
+    mine: list[tuple] = []
+
+    def claim(identity: tuple) -> bool:
+        if claimed.claim(identity):
+            mine.append(identity)
+            return True
+        return False
+
+    try:
+        _write_claimed(result, prompt_hash, model, claimed, claim)
+    except reuse.DonorGoneError:
+        claimed.release(mine)  # the fresh answer may find the same
+        raise
+
+
+def _write_claimed(
+    result: ChunkResult,
+    prompt_hash: str,
+    model: str,
+    claimed: _IdentityIndex,
+    claim: Callable[[tuple], bool],
+) -> None:
+    """``_write_result`` with the claims it makes counted by ``claim``."""
     ids = {key: item.mention_id for key, item in result.known.items()}
     by_key: dict[str, Any] = dict(result.known)
     with get_pool().connection() as conn:
@@ -1095,7 +1140,7 @@ def _write_result(
             )
         for mention in result.new_mentions:
             by_key[mention.key] = mention
-            if claimed.claim(_mention_identity(mention)):
+            if claim(_mention_identity(mention)):
                 row = conn.execute(
                     "INSERT INTO cmap.mention "
                     "(chunk_id, entity_type, surface_name, normalized_name, quote, embedding) "
@@ -1126,12 +1171,21 @@ def _write_result(
                 ).fetchone()
                 ids[mention.key] = str(existing[0]) if existing else None
         relation_ids: list[str] = []
+        # Every fact and name the answer stands on, also those another window wrote.
+        # One that cannot be named (its window is not saved yet) spoils the answer
+        # for later versions: nobody could see it was taken back.
+        facts: list[str | None] = []
+        names = [ids[mention.key] for mention in result.new_mentions]
         for relation in result.relations:
             from_id = ids.get(relation.from_key)
             to_id = ids.get(relation.to_key)
             if from_id is None or to_id is None:
+                facts.append(None)
                 continue
-            if not claimed.claim(_relation_identity(by_key, relation)):
+            identity = _relation_identity(by_key, relation)
+            if not claim(identity):
+                if result.reply:
+                    facts.append(_written_fact(conn, result.chunk_id, identity))
                 continue
             stored = conn.execute(
                 "INSERT INTO cmap.relation "
@@ -1151,10 +1205,14 @@ def _write_result(
             ).fetchone()
             assert stored is not None
             relation_ids.append(stored[0])
+            facts.append(stored[0])
+        reply = {}
+        if result.reply and None not in [*facts, *names]:
+            reply = {**result.reply, "passages": list(covered), "facts": facts, "names": names}
         for cid in covered:
             clear_chunk_failure(conn, cid, "relations")
             marker_payload = (
-                {**result.payload, "relation_ids": relation_ids}
+                {**result.payload, "relation_ids": relation_ids, **reply}
                 if cid == result.chunk_id
                 else {"grouped_into": result.chunk_id}
             )
@@ -1162,11 +1220,28 @@ def _write_result(
                 "INSERT INTO cmap.extraction (chunk_id, stage, prompt_hash, model, payload) "
                 "VALUES (%s, 'relations', %s, %s, %s) "
                 "ON CONFLICT (chunk_id, stage, prompt_hash) DO NOTHING",
-                (cid, prompt_hash, model, Json(marker_payload)),
+                (cid, prompt_hash, result.model or model, Json(marker_payload)),
             )
+        if result.confirm is not None:
+            result.confirm(conn)
         conn.commit()
     for cid in covered:
         claimed.stale.pop(cid, None)
+
+
+def _written_fact(conn: Any, chunk_id: str, identity: tuple) -> str | None:
+    """The id of a fact that this source already holds, or None while it is not saved."""
+    row = conn.execute(
+        "SELECT r.id::text FROM cmap.chunk n JOIN cmap.chunk c ON c.source_id = n.source_id "
+        "JOIN cmap.relation r ON r.chunk_id = c.id "
+        "JOIN cmap.mention f ON f.id = r.from_mention_id "
+        "JOIN cmap.mention t ON t.id = r.to_mention_id "
+        "WHERE n.id = %s AND f.entity_type = %s AND f.normalized_name = %s "
+        "AND t.entity_type = %s AND t.normalized_name = %s AND r.rel_type = %s "
+        "AND r.quote = %s LIMIT 1",
+        (chunk_id, *identity),
+    ).fetchone()
+    return row[0] if row else None
 
 
 def _embed_new_mentions(result: ChunkResult, counters: _Counters) -> None:
@@ -1431,7 +1506,6 @@ def _process_window(
     known = known_mentions(window)
     window_pairs = [(cid, text) for cid, text, _mentions in window]
     by_key = {item.key: item for item in known}
-    covered_ids = tuple(cid for cid, _text, _mentions in window)
     if message_mode:
         anchor_text = "\n\n".join(text for _cid, text, _mentions in window)
         previous_context = ""
@@ -1439,10 +1513,12 @@ def _process_window(
             anchor_text, known, previous_context, prior_context
         )
         first_payload = _call_with_retries(prompt, chunk_id, counters)
+        replies = [first_payload]
         audit_prompt = build_message_audit_prompt(
             anchor_text, previous_context, first_payload
         )
         audited = _call_with_retries(audit_prompt, chunk_id, counters)
+        replies.append(audited)
         audited_rels = list(audited.get("relations") or [])
         base_nms = _merge_message_new_mentions(
             first_payload.get("new_mentions"),
@@ -1460,6 +1536,7 @@ def _process_window(
                     anchor_text, previous_context, sub_audited
                 )
                 sub_gated = _call_with_retries(gate_prompt, chunk_id, counters)
+                replies.append(sub_gated)
                 gated_rels.extend(sub_gated.get("relations") or [])
                 slice_nms.extend(sub_gated.get("new_mentions") or [])
             gated = {
@@ -1468,8 +1545,10 @@ def _process_window(
             }
         else:
             gated = {"relations": [], "new_mentions": base_nms}
-        payload = _sanitize_message_payload(window_pairs, by_key, gated)
-        covered = covered_ids
+        return _message_result(
+            chunk_id, window_pairs, by_key, gated, counters,
+            model=_models(replies), reply=_kept_reply(prompt, gated, replies, counters),
+        )
     else:
         anchor_text = window[-1][1]
         previous_context = "\n\n".join(text for _cid, text, _mentions in window[:-1])
@@ -1487,6 +1566,58 @@ def _process_window(
         new_mentions=new_mentions,
         covered_chunk_ids=covered,
     )
+
+
+def _message_result(
+    chunk_id: str,
+    pairs: list[tuple[str, str]],
+    by_key: dict[str, KnownMention],
+    answer: dict[str, Any],
+    counters: _Counters,
+    **kept: Any,
+) -> ChunkResult:
+    """Check the final answer about one message window, new or stored."""
+    payload = _sanitize_message_payload(pairs, by_key, answer)
+    relations, new_mentions, drops = validate_response(pairs, by_key, payload)
+    for reason, amount in drops.items():
+        counters.drop(reason, amount)
+    return ChunkResult(
+        chunk_id=chunk_id,
+        known=by_key,
+        payload=payload,
+        relations=relations,
+        new_mentions=new_mentions,
+        covered_chunk_ids=tuple(cid for cid, _text in pairs),
+        **kept,
+    )
+
+
+def _message_question(prompt: str, now: str) -> str:
+    """The fingerprint of a message window: the first prompt holds all that is sent.
+
+    The later passes add only their instructions and the replies before them.
+    """
+    return reuse.question(
+        now,
+        [prompt, load_message_relations_audit_prompt(), load_message_relations_gate_prompt()],
+    )
+
+
+def _models(replies: list[Any]) -> str:
+    """Who answered the passes of one window; more than one when a stand-in helped."""
+    return " + ".join(dict.fromkeys(by for r in replies if (by := getattr(r, "by", ""))))
+
+
+def _kept_reply(
+    prompt: str, answer: dict[str, Any], replies: list[Any], counters: _Counters
+) -> dict[str, Any]:
+    """What a later version needs, or nothing when a pass was not whole."""
+    if not all(
+        getattr(reply, "whole", False) and isinstance(reply.get("relations"), list)
+        for reply in replies
+    ):
+        return {}
+    return {"question": _message_question(prompt, counters.answers_now), "answer": answer}
 
 
 def _bump_batch_usage(usage: dict[str, int], counters: _Counters) -> None:
@@ -1534,6 +1665,8 @@ class _PreparedWindow:
     known: list[KnownMention]
     pairs: list[tuple[str, str]]
     by_key: dict[str, KnownMention]
+    prompt: str = ""
+    replies: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -1566,9 +1699,14 @@ def _accept_reply(
     A refusal for credit is looked for first: it ends the job, whatever else is
     wrong with this passage.
     """
+    replies = run.prep[cid].replies
     if res is not None:
         if res.status == "ok" and res.payload is not None:
-            return res.payload
+            whole = "truncated" not in res.payload and (
+                _norm_model(run.model) == _norm_model(run.counters.answers_now)
+            )
+            replies.append(reuse.Reply(res.payload, run.model, whole))
+            return replies[-1]
         _raise_if_batch_billing_error(res, model=run.model, settings=run.settings)
         if (
             res.error
@@ -1582,7 +1720,8 @@ def _accept_reply(
         ):
             return None
     try:
-        return retry()
+        replies.append(retry())
+        return replies[-1]
     except FrontierCapReached as exc:
         run.cap_error = exc
     except Exception as exc:  # noqa: BLE001
@@ -1637,6 +1776,8 @@ def _draft_round(
         )
         for cid in active_ids
     ]
+    for item in items:
+        run.prep[item.custom_id].prompt = item.prompt
     try:
         out = _message_model_call(run.model, items, settings=run.settings)
         counters.bump("batch_rounds")
@@ -1821,22 +1962,18 @@ def _write_bundle(
     relation_count = 0
     for cid, payload in gated.items():
         prep = run.prep[cid]
-        sanitized = _sanitize_message_payload(prep.pairs, prep.by_key, payload)
-        rels, nms, drops = validate_response(prep.pairs, prep.by_key, sanitized)
-        for reason, amount in drops.items():
+        dropped = _Counters(counters.settings)
+        result = _message_result(
+            cid, prep.pairs, prep.by_key, payload, dropped,
+            model=_models(prep.replies),
+            reply=_kept_reply(prep.prompt, payload, prep.replies, counters),
+        )
+        for reason, amount in dropped.drops.items():
             counters.drop(reason, amount)
             if drops_by_chunk is not None and cid in drops_by_chunk:
                 drops_by_chunk[cid][reason] = (
                     drops_by_chunk[cid].get(reason, 0) + amount
                 )
-        result = ChunkResult(
-            chunk_id=cid,
-            known=prep.by_key,
-            payload=sanitized,
-            relations=rels,
-            new_mentions=nms,
-            covered_chunk_ids=tuple(c for c, _t, _m in run.windows[cid]),
-        )
         target_claimed = claimed[cid] if isinstance(claimed, dict) else claimed
         try:
             with_retries(
@@ -2093,6 +2230,8 @@ class _RelationsJob:
     model: str | None
     prompt_hash: str
     defer_to_colab: bool
+    # The model whose answers a later version may use, read once for the whole job.
+    answers_now: str
 
 
 @dataclass
@@ -2129,6 +2268,7 @@ def _describe_job(
     else:
         mode, prompt_hash = "plain", relations_prompt_hash()
     stage = "relations_messages" if mode == "messages" else "relations"
+    model = stage_model(settings, stage)
     return _RelationsJob(
         job_id=job.get("id"),
         source_id=source_id,
@@ -2137,9 +2277,10 @@ def _describe_job(
         settings=settings,
         mode=mode,
         stage=stage,
-        model=stage_model(settings, stage),
+        model=model,
         prompt_hash=prompt_hash,
         defer_to_colab=defer_to_colab,
+        answers_now=model_now(settings, stage, model) if model and mode == "messages" else "",
     )
 
 
@@ -2341,7 +2482,7 @@ def _read_bundle(
         str(job_id): job_id for job_id, _source_id, _first_chunk in sibling_jobs
     }
     try:
-        own_drops = dict.fromkeys(DROP_REASONS, 0)
+        own_drops = dict(counters.drops)  # those of the reused windows so far
         bundle = _Bundle(
             windows=list(pending),
             claimed={cid: claimed for cid, _w in pending},
@@ -2375,6 +2516,93 @@ def _read_bundle(
             except Exception:
                 logger.exception("failed to requeue unsettled sibling job %s", sib_jid)
     return [item for item in pending if item[0] in unread]
+
+
+def _reuse_answers(
+    this: _RelationsJob,
+    pending: list[tuple[str, list[WindowEntry]]],
+    claimed: _IdentityIndex,
+    counters: _Counters,
+) -> list[tuple[str, list[WindowEntry]]]:
+    """Write the windows an earlier version has the whole answer for (#3085).
+
+    Returns the windows that must be asked about, with their words as they are now.
+    """
+    if not pending or not counters.answers_now:
+        return pending
+    known = {cid: known_mentions(window) for cid, window in pending}
+    prior = _prior_map_contexts(known, this.settings)
+    pairs = {cid: [(c, text) for c, text, _m in window] for cid, window in pending}
+    asked = {
+        cid: (
+            window[-1][1],
+            _message_question(
+                build_message_prompt(
+                    "\n\n".join(text for _c, text in pairs[cid]), known[cid], "", prior.get(cid, "")
+                ),
+                counters.answers_now,
+            ),
+        )
+        for cid, window in pending
+    }
+
+    # Windows with the same question have the same words, names and results.
+    window_of = {question: cid for cid, (_text, question) in asked.items()}
+
+    def checked(cid: str, donor: reuse.Donor, drops: _Counters) -> ChunkResult:
+        return _message_result(
+            cid, pairs[cid], {item.key: item for item in known[cid]}, donor.answer, drops,
+            model=donor.model, reply=donor.reply(),
+        )
+
+    def stands_on(donor: reuse.Donor) -> set[str]:
+        """The words, names and facts of the answer, as ``brain.reuse`` finds them stored."""
+        cid = window_of[donor.payload["question"]]
+        result = checked(cid, donor, _Counters(this.settings))
+        by_key: dict[str, Any] = {**result.known, **{m.key: m for m in result.new_mentions}}
+        return {
+            "|".join(parts)
+            for parts in (
+                *(("words", str(n), text) for n, (_c, text) in enumerate(pairs[cid], 1)),
+                *(("name", *_mention_identity(m)[1:]) for m in result.new_mentions),
+                *(("fact", *_relation_identity(by_key, r)) for r in result.relations),
+            )
+        }
+
+    with get_pool().connection() as conn:
+        donors = reuse.find(
+            conn, "relations", this.prompt_hash, counters.answers_now, asked, stands_on
+        )
+    lost: list[str] = []
+    for cid, donor in donors.items():
+        dropped = _Counters(this.settings)
+        result = checked(cid, donor, dropped)
+        result.confirm = partial(
+            reuse.confirm, stage="relations", prompt_hash=this.prompt_hash, chunk_id=cid,
+            donor=donor, results=stands_on, passages=dict(pairs[cid]),
+        )
+        with_retries(
+            partial(_embed_new_mentions, result, counters), f"embedding new mentions of chunk {cid}"
+        )
+        try:
+            _write_result(result, this.prompt_hash, donor.model, claimed)
+        except reuse.DonorGoneError:
+            lost += [c for c, _text in pairs[cid]]
+            continue
+        counters.bump("windows_reused")
+        for reason, amount in dropped.drops.items():
+            counters.drop(reason, amount)
+    if not lost:
+        return [item for item in pending if item[0] not in donors]
+    # The words at hand may just have lost a password: wait for whoever is changing
+    # them, then load everything again.
+    with get_pool().connection() as conn:
+        for chunk_id in lost:
+            reuse.words_now(conn, chunk_id)
+    _kind, chunks = _load_chunks(this.source_id)
+    return _pending_windows(
+        this, chunks, _load_mentions(this.source_id), _load_done(this.source_id, this.prompt_hash)
+    )
 
 
 class _LazyIndex:
@@ -2597,6 +2825,9 @@ def handle_relations(job: dict[str, Any]) -> None:
         else _load_identity_index(source_id, done, this.prompt_hash)
     )
     index = _LazyIndex(this, done, claimed)
+    counters.answers_now = this.answers_now
+    if claimed is not None:
+        pending = _reuse_answers(this, pending, claimed, counters)
     route = _bundle_route(this, pending)
     # A long thread runs one bundle-sized slice per job and queues the rest, so
     # its finished windows are saved every few minutes and a restart loses one

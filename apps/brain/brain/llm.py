@@ -1194,6 +1194,38 @@ def _is_payload_too_large_error(exc: BaseException) -> bool:
 _GUARD_REASON = "rejection guard active"
 
 
+def _guard_backup(
+    guard: dict[str, Any], model: str, second_best: Callable[[], str | None]
+) -> str | None:
+    """The model that answers instead of ``model`` while ``guard`` is active."""
+    backup = second_best() if guard["stage"] == "*" else guard["fallback_model"]
+    if backup and _CLAUDE_VERSION_DOT.sub("-", bare_model_id(backup)) != (
+        _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model))
+    ):
+        return backup
+    return None
+
+
+def model_now(settings: Settings, stage: str, model: str) -> str:
+    """The model whose answers count for ``stage`` now: ``model``, or its stand-in under a guard.
+
+    Only a lasting guard (``cmap.model_route_guard``) counts, on any route of ``model``.
+    An outage, missing credit or one refused call passes, so it changes nothing here.
+    """
+    from brain import route_guard  # noqa: PLC0415
+    from brain.seats import stage_fallback_model  # noqa: PLC0415
+
+    for base_url, _key in provider_chain(model, settings):
+        guard = route_guard.active_guard(stage, provider_name(base_url), model)
+        if guard is not None and (
+            backup := _guard_backup(
+                guard, model, lambda: stage_fallback_model(settings, stage, primary_model=model)
+            )
+        ):
+            return backup
+    return model
+
+
 def post_chat_with_rescue(  # noqa: C901 - over the limit before the check existed
     payload: dict[str, Any],
     *,
@@ -1292,12 +1324,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                     error_code=guard["reason"],
                     provider=provider_name(base_url),
                 )
-            fb = _resolve_second_best() if guard["stage"] == "*" else guard["fallback_model"]
-            if (
-                fb
-                and _CLAUDE_VERSION_DOT.sub("-", bare_model_id(fb))
-                != _CLAUDE_VERSION_DOT.sub("-", bare_model_id(model))
-            ):
+            if fb := _guard_backup(guard, model, _resolve_second_best):
                 fallback_target = (fb, f"{_GUARD_REASON} ({guard['reason']})", provider_name(base_url))
                 break
             if not last_for_rate_limits:

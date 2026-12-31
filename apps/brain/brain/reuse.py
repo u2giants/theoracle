@@ -1,14 +1,16 @@
 """The stored answer about a passage serves its next copy (#3085).
 
 A reply makes a new version of the whole conversation: new passages, mostly with
-words a model has already read. For the steps whose question holds nothing but the
-passage and the instruction, the answer about the earlier version goes through the
-step's own checking and writing again. Derived rows are never copied, so sender,
-dates, access and withdrawal are those of the new version.
+words a model has already read. When the whole question is the same, the answer about
+the earlier version goes through the step's own checking and writing again. Derived rows
+are never copied, so sender, dates, access and withdrawal are those of the new version.
 
 ``question`` is a fingerprint of the model and everything it was sent, kept in the
-answer's payload, and only when the seat's own model gave a whole answer. An answer
-without one is never reused: it cannot show who gave it or whether it was cut off.
+answer's payload, and only when the model that is to answer now (``llm.model_now``) gave
+a whole answer. An answer without one is never reused: it cannot show who gave it or
+whether it was cut off.
+Message facts are asked about several passages at once. Their row, on the last of them,
+names them all (``passages``) and what the answer stands on (``facts``, ``names``).
 A passage changed after its answer (a password or a private line taken out) no longer
 matches the fingerprint. An answer is judged with the copies it came through, back to
 the fresh answer: when somebody has since removed a result from any of them, or one of
@@ -42,6 +44,29 @@ _STANDING = {
     "WHERE p.chunk_id = e.passage",
     "function": "SELECT f.key FROM cmap.chunk_function cf JOIN cmap.function f "
     "ON f.id = cf.function_id WHERE cf.chunk_id = e.passage AND cf.origin = 'auto'",
+    # The words of every passage asked about, then the names and facts still there. A
+    # fact in an open or decided dispute, or that somebody called wrong, does not stand.
+    "relations": "SELECT concat_ws('|', 'words', k.n, w.text) "
+    "FROM jsonb_array_elements_text(e.payload->'passages') WITH ORDINALITY k(id, n) "
+    "JOIN cmap.chunk w ON w.id = k.id::uuid "
+    "UNION ALL SELECT concat_ws('|', 'name', m.entity_type, m.normalized_name, m.quote) "
+    "FROM jsonb_array_elements_text(e.payload->'names') k(id) "
+    "JOIN cmap.mention m ON m.id = k.id::uuid "
+    "UNION ALL SELECT concat_ws('|', 'fact', f.entity_type, f.normalized_name, "
+    "t.entity_type, t.normalized_name, r.rel_type, r.quote) "
+    "FROM jsonb_array_elements_text(e.payload->'facts') k(id) "
+    "JOIN cmap.relation r ON r.id = k.id::uuid AND r.retracted_at IS NULL "
+    "JOIN cmap.mention f ON f.id = r.from_mention_id "
+    "JOIN cmap.mention t ON t.id = r.to_mention_id "
+    "WHERE NOT EXISTS (SELECT 1 FROM cmap.contradiction x WHERE r.id IN (x.relation_a, "
+    "x.relation_b) AND (x.status = 'open' OR x.resolved_by IS NOT NULL)) "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.review_flag x WHERE x.item_type = 'relation' "
+    "AND x.item_id = concat_ws(':', f.entity_id, t.entity_id, r.rel_type) "
+    "AND x.action IS DISTINCT FROM 'confirm') "
+    "AND NOT EXISTS (SELECT 1 FROM cmap.correction x WHERE x.active "
+    "AND x.target_kind = 'relation' AND x.action <> 'confirm' "
+    "AND x.target_key = concat_ws('|', f.normalized_name, f.entity_type, r.rel_type, "
+    "t.normalized_name, t.entity_type))",
 }
 # Conversations with equal text share one version, stored under the first one's name. A
 # link from this conversation's own version proves that it had that text; what lies behind
@@ -106,6 +131,10 @@ _LOCK_SQL = (
     " JOIN cmap.source ns ON ns.id = n.source_id"
     " WHERE e.id = %s AND n.id = %s FOR SHARE OF n, ns, d, ds SKIP LOCKED"
 )
+_LOCK_PASSAGES_SQL = (
+    "SELECT id::text, text FROM cmap.chunk WHERE id = ANY(%s::uuid[])"
+    " ORDER BY id FOR SHARE SKIP LOCKED"
+)
 
 
 class DonorGoneError(RuntimeError):
@@ -135,6 +164,15 @@ class Donor:
         }
 
 
+class Reply(dict[str, Any]):
+    """One parsed reply, with the model that gave it and whether it may be used again."""
+
+    def __init__(self, reply: Mapping[str, Any], by: str, whole: bool = False) -> None:
+        super().__init__(reply)
+        self.by = by
+        self.whole = whole
+
+
 # What an answer writes, in the words of ``_STANDING``.
 Results = Callable[[Donor], set[str]]
 
@@ -144,22 +182,32 @@ def question(model: str, sent: Any) -> str:
     return hashlib.sha256(json.dumps([model, sent], ensure_ascii=False).encode()).hexdigest()
 
 
-def is_whole(body: dict[str, Any], model: str) -> bool:
-    """Whether the seat's own model gave this chat reply and finished it."""
+def answered_by(body: dict[str, Any], seat: str) -> str:
+    """The model that gave this chat reply: ``seat`` under its own name, or its stand-in."""
+    model = str(body.get("model") or seat)
+    return seat if _norm_model(model) == _norm_model(seat) else model
+
+
+def is_whole(body: dict[str, Any], seat: str, now: str) -> bool:
+    """Whether ``now`` gave this reply to a call for ``seat``, and finished it."""
     choices = body.get("choices") or [{}]
     return choices[0].get("finish_reason") in ("stop", "end_turn") and _norm_model(
-        str(body.get("model") or model)
-    ) == _norm_model(model)
+        answered_by(body, seat)
+    ) == _norm_model(now)
 
 
 def find(
     conn: Any,
     stage: str,
     prompt_hash: str,
+    model: str,
     asked: Mapping[str, tuple[str, str]],
     results: Results,
 ) -> dict[str, Donor]:
-    """The newest usable answer for each passage id in ``asked`` (id -> text, question)."""
+    """The newest usable answer of ``model`` for each passage in ``asked``.
+
+    ``asked`` gives each passage id its text and its question.
+    """
     if not asked:
         return {}
     lines: dict[str, dict[str, tuple[Donor, set[str]]]] = {}
@@ -180,24 +228,40 @@ def find(
         copied = {donor.payload.get("reused_from") for donor, _ in line.values()}
         [newest] = [donor for donor, _ in line.values() if donor.extraction_id not in copied]
         # Every copy back to the fresh answer is there, and nothing was taken from any.
-        if copied <= {None, *line} and all(results(newest) <= left for _, left in line.values()):
+        if (
+            copied <= {None, *line}
+            and _norm_model(newest.model) == _norm_model(model)
+            and all(results(newest) <= left for _, left in line.values())
+        ):
             found[chunk_id] = newest
     return found
 
 
 def confirm(
-    conn: Any, stage: str, prompt_hash: str, chunk_id: str, donor: Donor, results: Results
+    conn: Any,
+    stage: str,
+    prompt_hash: str,
+    chunk_id: str,
+    donor: Donor,
+    results: Results,
+    passages: Mapping[str, str] | None = None,
 ) -> None:
     """Lock the answer's passage and check everything once more, last before the commit.
 
     Last, and without waiting, so that it can never block a withdrawal in a circle.
-    Both passages must still hold the words the results were made from.
+    Both passages must still hold the words the results were made from; so must all
+    ``passages`` (id -> text) of a question about several.
     """
+    if passages:
+        ids = {*passages, *donor.payload["passages"]}
+        words = dict(conn.execute(_LOCK_PASSAGES_SQL, (list(ids),)).fetchall())
+        if words.keys() != ids or any(words[i] != text for i, text in passages.items()):
+            raise DonorGoneError(chunk_id)
     held = conn.execute(_LOCK_SQL, (donor.extraction_id, chunk_id)).fetchone()
     asked = {chunk_id: (donor.text, str(donor.payload["question"]))}
     if (
         held is None
-        or find(conn, stage, prompt_hash, asked, results).get(chunk_id) != donor
+        or find(conn, stage, prompt_hash, donor.model, asked, results).get(chunk_id) != donor
     ):
         raise DonorGoneError(chunk_id)
 
