@@ -28,7 +28,7 @@ Model: GPT-6 Luna (`openai/gpt-6-luna`), the model of that seat, on OpenRouter w
 
 | Wording | Sample, 3 runs each | False loops rejected | Real loops kept |
 |---|---|---|---|
-| 1. Check each noted link | 28 | 63 of 63 | 5 of 21 |
+| 1. Check each noted link | 28 | 63 of 63 | 7 of 21 |
 | 2. Find one timeline that obeys every sentence | 28 | 63 of 63 | 11 of 21 |
 | 3. As 2, and invent no second act or round (**chosen**) | 28 | 62 of 63, 1 empty answer | 21 of 21 |
 | 3, on loops not used for the wording | 14 | 24 of 24 | 14 of 18 |
