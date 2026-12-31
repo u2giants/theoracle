@@ -427,7 +427,8 @@ reports and answering.
 WHAT IT IS FED (input)
 Judge: prompts/resolve_judge.md — mention {name,type,quote,source_title} + 5
 candidates (canonical name, description, 2 quotes). Describe:
-prompts/entity_describe.md — type, all names, up to 12 distinct quotes.
+prompts/entity_describe.md — type, all names with how often each is used,
+up to 12 distinct quotes.
 
 WHAT IS EXPECTED (output)
 Judge: {"same_as": id|null,"confidence","reason"} — applied only at confidence

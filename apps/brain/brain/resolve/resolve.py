@@ -41,7 +41,7 @@ import re
 import threading
 import time
 from bisect import bisect_right
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -1621,7 +1621,10 @@ def _describe(  # noqa: C901 - over the limit before the check existed
             mentions = by_eid.get(eid_s, [])
             if not mentions:
                 continue
-            names = sorted({s for s, _ in mentions})
+            # With how often each is used: from a bare list the model took "the best
+            # full name", also one that a single document gave to one kind of it (#520).
+            used = Counter(s for s, _ in mentions)
+            names = dict(sorted(used.items(), key=lambda n: (-n[1], n[0])))
             quotes = "\n".join(f"- {q}" for _, q in mentions[:DESCRIBE_MAX_QUOTES])
             prompt = (
                 template.replace("{{entity_type}}", str(etype))

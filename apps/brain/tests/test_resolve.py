@@ -1710,6 +1710,27 @@ def test_a_common_name_is_described_from_a_bounded_number_of_shared_mentions(
     ] == [str(shared)]
 
 
+def test_the_model_sees_how_often_each_name_is_used(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """From a bare list it renamed "swatch" to "Glitter and Foil Swatches", used once (#520)."""
+    fake = _fake(monkeypatch)
+    fake_embeddings(monkeypatch)
+    source = _seed_text(db, "artwork log", "name-counts")
+    entity = _admin_entity(db, "System", "artwork log", _unit("artwork log"))
+    names = ["artwork log for foil", "artwork log", "log", "artwork log"]
+    for index, name in enumerate(names):
+        mention = _mention(db, source, "System", name, None, f"quote {index}")
+        db.execute("UPDATE cmap.mention SET entity_id = %s WHERE id = %s", (entity, mention))
+    db.execute("UPDATE cmap.entity SET mention_count = 4, described_at_count = 0")
+    db.commit()
+
+    run_resolve()
+
+    (prompt,) = fake.describe_prompts
+    assert '{"artwork log": 2, "artwork log for foil": 1, "log": 1}' in prompt
+
+
 def test_new_names_get_in_when_restarts_keep_cutting_the_walk(
     db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
