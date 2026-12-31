@@ -1430,8 +1430,9 @@ def test_known_names_are_linked_without_waiting_for_a_batch(
     other = _admin_entity(db, "Person", "Avery Stone", _unit("avery"))
     for entity, name in ((smith, "Jessica Smith"), (other, "Avery Stone")):
         _alias(db, entity, "Person", normalize_name(name, "Person"))
+    db.execute("UPDATE cmap.entity SET canonical_name = 'Avery Rock' WHERE id = %s", (other,))
     known = [_mention(db, s, "Person", "Jessica Smith", None) for s in sources]
-    # Same name, other type; a name nobody knows; a name a person has corrected.
+    # Same name, other type; a name nobody knows; a name leading where a person forbade it.
     left = [
         _mention(db, sources[0], "Customer", "Jessica Smith", None),
         _mention(db, sources[0], "Person", "Robin Newname", None),
@@ -1522,12 +1523,49 @@ def test_the_walk_leaves_an_unclear_merge_to_the_batch(
     assert _walk_two_merged_names(db, stone_entity, *later)[0] == "waits"
 
 
-def test_the_walk_leaves_a_merged_name_that_is_also_kept_apart(
+def test_the_walk_links_a_merged_name_kept_apart_from_something_else(
     db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(resolve_mod, "_known_after", [])
     linked = _walk_two_merged_names(db, "same", ("reject", "avery rock|Person"))
-    assert linked == ["waits", "avery"]
+    assert linked == ["avery", "avery"]
+
+
+def test_a_correction_slows_only_the_names_it_concerns(
+    db: Any, frontier_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One product split off "Peanuts" made every mention of the licensor wait (#3071)."""
+    from brain.corrections import load_corrections, record_correction
+    from brain.resolve.index import EntityVectorCache
+
+    monkeypatch.setattr(resolve_mod, "_known_after", [])
+    source = _seed_text(db, "Peanuts approved the Peanuts Planter.", "walk-split")
+    licensor = _admin_entity(db, "Licensor", "Peanuts", _unit("peanuts"))
+    planter = _admin_entity(db, "Product", "Peanuts Planter", _unit("planter"))
+    name, thing = (normalize_name(n, "Licensor") for n in ("Peanuts", "Peanuts Planter"))
+    _alias(db, licensor, "Licensor", name)
+    record_correction(
+        db, target_kind="entity", target_key=f"{name}|Licensor", action="split",
+        payload={"pair": f"{thing}|Licensor"},
+    )
+    frequent = _mention(db, source, "Licensor", "Peanuts", None)
+    split_off = _mention(db, source, "Licensor", "Peanuts Planter", None)
+    db.commit()
+
+    def walk() -> list[str]:
+        resolve_mod._link_known_names(load_corrections(db), EntityVectorCache(), {})
+        return [_entity_of(db, m) for m in (frequent, split_off)]
+
+    # Even when the planter's name still leads to the licensor by mistake.
+    _alias(db, licensor, "Licensor", thing)
+    db.commit()
+    assert walk()[1] == "None"
+    # Once it leads to the product, both take the fast route.
+    db.execute(
+        "UPDATE cmap.entity_alias SET entity_id = %s WHERE normalized_name = %s", (planter, thing)
+    )
+    db.commit()
+    assert walk() == [licensor, planter]
 
 
 def test_known_names_are_linked_when_the_model_refuses(
@@ -2718,3 +2756,24 @@ def test_a_number_a_person_decided_about_is_linked(
     mention = _mention(db, source, "Artifact", "1513", _unit("n"))
     run_resolve()
     assert _entity_of(db, mention) == order
+
+
+def test_a_customer_number_keeps_a_name_from_the_entry_of_another(
+    monkeypatch: pytest.MonkeyPatch, db: Any, frontier_env
+) -> None:
+    """Even when the model takes Walmart.com for the Wal-Mart stores (#3071)."""
+    _fake(monkeypatch, same={"WAL060 WAL-MART": "WAL-MART STORES"})
+    fake_embeddings(monkeypatch)
+    stores = _admin_entity(db, "Customer", "WAL-MART STORES INC")
+    online = _admin_entity(db, "Customer", "WAL-MART.COM")
+    _alias(db, stores, "Customer", "wal010")
+    _alias(db, online, "Customer", "wal060")
+    name = "WAL060 WAL-MART"
+    mail = _mail(db, name, "customer-number")
+    mention = _mention(db, mail, "Customer", name, None)
+    blocked = resolve_mod._blocker(
+        db, resolve_mod.load_corrections(db), "wal060 walmart|Customer"
+    )
+    assert blocked(stores) and not blocked(online)
+    run_resolve()
+    assert _entity_of(db, mention) not in {"None", stores}

@@ -42,7 +42,7 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -79,6 +79,7 @@ from brain.intake.retract import SHARED_SOURCE_SQL
 from brain.lang import detect_language
 from brain.llm import is_non_retryable_exception
 from brain.questions import pause_job_thread
+from brain.resolve.customer_number import another_customer, customer_numbers
 from brain.resolve.index import (
     EntityVectorCache,
     ResolveIndex,
@@ -594,6 +595,34 @@ def _merged_elsewhere(corrections: Corrections, linked: dict[str, str]) -> set[s
     }
 
 
+def _forbidden(corrections: Corrections, linked: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """The (name key, entity) links that a never-merge or split correction forbids.
+
+    A correction on a frequent name forbids one other name, not the name itself:
+    the batch links it by its alias too, but one by one. After one product was
+    split off "Peanuts", 2,000 mentions of the licensor waited for that (#3071).
+    """
+    asked = {(key, eid) for key, eid in linked if corrections.has_blocking_pair(key)}
+    if not asked:
+        return set()
+    ids = sorted({eid for _, eid in asked})
+    with get_pool().connection() as conn:
+        keys = entity_key_sets(conn, ids)
+        canonical = {
+            str(eid): entity_key(str(name), str(etype))
+            for eid, name, etype in conn.execute(
+                "SELECT id::text, canonical_name, entity_type FROM cmap.entity "
+                "WHERE id = ANY(%s::uuid[])",
+                (ids,),
+            ).fetchall()
+        }
+    return {
+        (key, eid)
+        for key, eid in asked
+        if corrections.blocks_join(key, canonical.get(eid), keys.get(eid, set()))
+    }
+
+
 def _commit_known(
     rows: list[Any],
     corrections: Corrections,
@@ -603,19 +632,23 @@ def _commit_known(
     """Link (mention id, type, surface, name, entity) rows, ``KNOWN_LINK_BATCH``
     per commit.
 
-    Names a correction speaks about are left to the batch, except merged names
-    that already lead to one entity: the batch would link them the same way.
+    A name is left to the batch when a correction forbids the entity it leads to,
+    or merges it with a name that leads elsewhere. Otherwise the batch would link
+    it the same way.
     """
     elsewhere = _merged_elsewhere(
         corrections,
         {mention_key(name, etype): eid for _, etype, _, name, eid in rows if name},
+    )
+    forbidden = _forbidden(
+        corrections, {(mention_key(name, etype), eid) for _, etype, _, name, eid in rows if name}
     )
     known = [
         (Mention(mid, etype, surface, name, None, "", "", False), "alias", eid)
         for mid, etype, surface, name, eid in rows
         if name
         and (key := mention_key(name, etype)) not in elsewhere
-        and not corrections.has_blocking_pair(key)
+        and (key, eid) not in forbidden
     ]
     for first in range(0, len(known), KNOWN_LINK_BATCH):
         pause_job_thread()  # nothing is locked between commits
@@ -1124,8 +1157,26 @@ def _entity_by_key(conn: psycopg.Connection, key: str) -> str | None:
     return None
 
 
+def _names_another_customer(
+    name_key: str, entity_keys: set[str], known: Callable[[str], bool]
+) -> bool:
+    """Whether a name and an entry carry different customer numbers."""
+    name, _, etype = name_key.rpartition("|")
+    return etype == "Customer" and another_customer(
+        name, (key.rpartition("|")[0] for key in entity_keys), known
+    )
+
+
 def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) -> Any:
-    """``blocked(entity_id)`` honours never-merge / split pairs (G1)."""
+    """``blocked(entity_id)`` honours never-merge / split pairs (G1) and customer numbers."""
+
+    def known(number: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM cmap.entity_alias "
+            "WHERE entity_type = 'Customer' AND normalized_name = %s",
+            (number,),
+        ).fetchone() is not None
+
     cache: dict[str, bool] = {}
 
     def blocked(entity_id: str) -> bool:
@@ -1136,7 +1187,9 @@ def _blocker(conn: psycopg.Connection, corrections: Corrections, name_key: str) 
             ).fetchone()
             canonical = entity_key(str(row[0]), str(row[1])) if row else None
             keys = entity_key_sets(conn, [entity_id]).get(entity_id, set())
-            cache[entity_id] = corrections.blocks_join(name_key, canonical, keys)
+            cache[entity_id] = corrections.blocks_join(
+                name_key, canonical, keys
+            ) or _names_another_customer(name_key, keys, known)
         return cache[entity_id]
 
     return blocked
@@ -1752,7 +1805,13 @@ def _blocker_for(
     corrections: Corrections, name_key: str, index: ResolveIndex
 ) -> Any:
     """Zero-DB blocking predicate backed by ``ResolveIndex``."""
-    if not corrections.has_blocking_pair(name_key):
+
+    def known(number: str) -> bool:
+        return index.by_alias("Customer", number) is not None
+
+    name, _, etype = name_key.rpartition("|")
+    numbered = etype == "Customer" and bool(customer_numbers([name], known))
+    if not numbered and not corrections.has_blocking_pair(name_key):
         return lambda _eid: False
     cache: dict[str, bool] = {}
 
@@ -1761,7 +1820,9 @@ def _blocker_for(
             meta = index.entity_meta.get(entity_id)
             canonical = entity_key(meta[1], meta[0]) if meta else None
             keys = index.entity_keys.get(entity_id, set())
-            cache[entity_id] = corrections.blocks_join(name_key, canonical, keys)
+            cache[entity_id] = corrections.blocks_join(
+                name_key, canonical, keys
+            ) or _names_another_customer(name_key, keys, known)
         return cache[entity_id]
 
     return blocked

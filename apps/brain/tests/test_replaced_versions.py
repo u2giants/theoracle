@@ -98,13 +98,46 @@ def test_the_version_before_one_that_is_held_back_is_read(db: Any, held_back: st
     assert _state(db, old) == ("queued", None)
 
 
-def test_the_version_a_conversation_uses_is_always_read(db: Any) -> None:
-    """A conversation can return to an earlier version."""
+def _used_by(db: Any, key: str, source_id: str, *, messages: bool = True) -> None:
+    db.execute(
+        "INSERT INTO cmap.intake_thread (origin, thread_key, verdict, item_count, source_id) "
+        "VALUES ('email', %s, 'kept', 1, %s) ON CONFLICT (origin, thread_key) "
+        "DO UPDATE SET source_id = EXCLUDED.source_id",
+        (key, source_id),
+    )
+    if messages:
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, thread_key, external_id, body_text) "
+            "VALUES ('email', %s, %s, 'Jessica manages licensing proofs.')",
+            (key, f"replaced-{key}"),
+        )
+    db.commit()
+
+
+# 'talk' is the conversation the text was first stored for.
+@pytest.mark.parametrize("key", ["talk", "other"])
+def test_a_text_a_conversation_still_uses_is_read(db: Any, key: str) -> None:
+    """One conversation moved on; the text is still the newest of this one (#3209)."""
     old, new = _two_versions(db)
     assert not skip_if_replaced(new)
-    db.execute("UPDATE cmap.intake_thread SET source_id = %s WHERE thread_key = 'talk'", (old,))
-    db.commit()
+    assert skip_if_replaced(old)
+    _used_by(db, key, old)
     assert not skip_if_replaced(old)
+    run_ensure_chain()  # left unread before, it is due again
+    assert _state(db, old) == ("queued", None)
+    _used_by(db, key, new, messages=False)
+    assert skip_if_replaced(old)
+
+
+def test_an_emptied_conversation_keeps_no_text(db: Any) -> None:
+    """Its messages stand in another conversation, or were withdrawn."""
+    old, _new = _two_versions(db)
+    _used_by(db, "empty", old, messages=False)
+    assert skip_if_replaced(old)
+    _used_by(db, "gone", old)
+    db.execute("UPDATE cmap.intake_item SET retracted_at = now() WHERE thread_key = 'gone'")
+    db.commit()
+    assert skip_if_replaced(old)
 
 
 def test_names_of_a_replaced_version_are_not_matched(db: Any) -> None:

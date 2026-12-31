@@ -223,7 +223,8 @@ def test_new_questions_are_written_in_pop_words(db: Any) -> None:
         def ask(self, prompt: str) -> dict[str, Any]:
             self.prompt = prompt
             return {
-                "title": "Licensor concepts",
+                "title": "Licensor concept go-ahead and sample photos",
+                "title_en": "The “QC sign-off” column",
                 "summary": "s",
                 "findings": [],
                 "open_questions": ["Who gives the licensor concept go-ahead?"],
@@ -232,6 +233,8 @@ def test_new_questions_are_written_in_pop_words(db: Any) -> None:
     frontier = Frontier()
     report = communities._ask_report(frontier, "Licensing", "", "DATA")  # type: ignore[arg-type]
     assert report["open_questions"] == ["Who gives the licensor concept approval?"]
+    assert report["title"] == "Licensor concept approval and sample photos"
+    assert report["title_en"] == "The “QC sign-off” column"
     assert "- Concept approval; not:" in frontier.prompt
     assert "{{" not in frontier.prompt
     question = "Which is right: “go-ahead” or “no go-ahead”?"

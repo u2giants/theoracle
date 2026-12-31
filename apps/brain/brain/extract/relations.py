@@ -48,7 +48,7 @@ from brain.contradictions import after_source_relations
 from brain.db import PASSAGE_KIND_SQL, current_lane, get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
-from brain.extract.normalize import is_picture_code, normalize_name
+from brain.extract.normalize import is_picture_code, normalize_mention
 from brain.extract.structured import deterministic_relation_ids_sql
 from brain.extract.tables import plan_table
 from brain.intake import email_files
@@ -652,7 +652,7 @@ def validate_response(
                 key=key,
                 entity_type=entity_type,
                 surface_name=name,
-                normalized_name=normalize_name(name, entity_type),
+                normalized_name=normalize_mention(name, entity_type, quote),
                 quote=quote,
                 quote_chunk_id=quote_chunk,
             )
