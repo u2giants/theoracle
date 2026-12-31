@@ -95,6 +95,7 @@ from brain.questions import jobs_should_wait
 from brain.read.attachment_batch import POLL_SECONDS as ATTACHMENT_BATCH_POLL_SECONDS
 from brain.read.attachment_batch import AttachmentReadDeferred
 from brain.read.dates import handle_backfill_dates
+from brain.read.fill_messages import handle_fill_messages
 from brain.read.pipeline import handle_read_source
 from brain.read.state import SKIPPED_SUPERSEDED, lock_source_generation
 from brain.recommend.recommend import handle_recommend
@@ -114,6 +115,7 @@ Handler = Callable[[dict[str, Any]], None]
 HANDLERS: dict[str, Handler] = {
     "read_source": handle_read_source,
     "backfill_dates": handle_backfill_dates,
+    "fill_messages": handle_fill_messages,
     "classify_extract": handle_classify_extract,
     "relations": handle_relations,
     "decisions": handle_decisions,

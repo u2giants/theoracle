@@ -195,7 +195,7 @@ REGISTER: dict[str, Rule] = {
             ),
             "Settings, positions and states of jobs and collectors.": (
                 "ai_cost_daily", "clickup_webhook", "colab_lease", "community_clustering", "connector_state",
-                "conversation", "email_conversation_alias", "employee_flags", "eval_approver",
+                "conversation", "conversation_messages", "email_conversation_alias", "employee_flags", "eval_approver",
                 "google_free_day", "graph_version", "intake_roster", "interview_conversation", "interview_send",
                 "interview_setting", "mail_folder_cursor", "mail_occurrence",
                 "mailbox_freshness", "mcp_usage", "model_route_guard", "model_seat",

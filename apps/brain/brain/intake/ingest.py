@@ -67,6 +67,7 @@ from brain.intake.spend import RunBudget
 from brain.llm import is_billing_refusal
 from brain.llm_batch import is_openai_batch_model
 from brain.read.chunk import WINDOW_TOKENS, count_tokens
+from brain.read.fill_messages import messages_in, store_messages
 from brain.seats import message_relations_chosen, stage_model
 from brain.visibility import (
     PRIVATE_PAPER,
@@ -316,6 +317,11 @@ def screen_legacy_rows(conn: Any, page: int = 5000, storage: Any = None) -> int:
             "UPDATE cmap.chunk SET text = %s WHERE id = %s",
             (_redact_text(text), cid),
         )
+    # Written again by the next fill; today's careful rule until then (#3159).
+    conn.execute(
+        "DELETE FROM cmap.conversation_messages WHERE source_id = ANY(%s::uuid[])",
+        (sorted(sources),),
+    )
     for eid, payload in extractions:
         conn.execute(
             "UPDATE cmap.extraction SET payload = %s WHERE id = %s",
@@ -408,6 +414,10 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
     ).fetchall():
         if clean(text) != text:
             conn.execute("UPDATE cmap.chunk SET text = %s WHERE id = %s", (clean(text), cid))
+    # A sender's name may be the secret; the rows are written again below.
+    conn.execute(
+        "DELETE FROM cmap.conversation_messages WHERE source_id = ANY(%s::uuid[])", (ids,)
+    )
     for eid, payload in conn.execute(
         "SELECT e.id, e.payload FROM cmap.extraction e JOIN cmap.chunk c ON c.id = e.chunk_id "
         "WHERE c.source_id = ANY(%s::uuid[])",
@@ -419,8 +429,8 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
             )
     _clean_names(conn, ids, clean)
     store = storage_mod.get_storage()
-    for (path,) in conn.execute(
-        "SELECT storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
+    for source_id, path in conn.execute(
+        "SELECT id::text, storage_path FROM cmap.source WHERE id = ANY(%s::uuid[]) "
         "AND storage_path LIKE 'cmap/%%/thread.json'",
         (ids,),
     ).fetchall():
@@ -433,6 +443,7 @@ def _clean_versions(conn: Any, origin: str, key: str, removed: Removed) -> None:
         if clean(stored) != stored:
             data = json.dumps(clean(stored), ensure_ascii=False, indent=0).encode("utf-8")
             store.upload(path, data, "application/json")
+        store_messages(conn, source_id, messages_in(json.dumps(clean(stored)).encode()))
 
 
 def _clean_names(conn: Any, source_ids: list[str], clean: Callable[[Any], Any]) -> None:
