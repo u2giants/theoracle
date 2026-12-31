@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -288,7 +289,7 @@ def test_a_stopped_run_goes_on_and_a_failing_part_changes_nothing(
 
 
 def test_a_file_that_must_not_be_cleaned_is_refused(
-    db: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    db: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     bare, *_chunks = _file(
         db,
@@ -306,10 +307,47 @@ def test_a_file_that_must_not_be_cleaned_is_refused(
     with pytest.raises(Refused, match="job"):
         act(done)
     assert len(clean_table_names.NEVER) == 4
-    monkeypatch.setattr(sys, "argv", ["x", next(iter(clean_table_names.NEVER)), "--act"])
+    names = tmp_path / "names.txt"
+    names.write_text("\n".join(f"name {n}" for n in range(1000)), encoding="utf-8")
+    never = next(iter(clean_table_names.NEVER))
+    monkeypatch.setattr(sys, "argv", ["x", never, "--act", "--keep-names", str(names)])
     with pytest.raises(SystemExit):
         clean_table_names.main()
     assert "never cleaned" in json.loads(capsys.readouterr().out)["refused"]
+
+
+@pytest.mark.parametrize("how", [[], ["--rehearse"], ["--act"]])
+def test_nothing_runs_without_the_real_list_of_licensed_names(
+    how: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    def ran(*_args: Any, **_kw: Any) -> dict[str, Any]:
+        raise AssertionError("it ran")
+
+    monkeypatch.setattr(clean_table_names, "act", ran)
+    monkeypatch.setattr(clean_table_names, "count", ran)
+    names = tmp_path / "names.txt"
+    same_name_and_blanks = "Stitch\n\n" * 2000
+    for text, says in ((None, "missing"), ("", "0 names"), (same_name_and_blanks, "1 names")):
+        given: list[str] = []
+        if text is not None:
+            names.write_text(text, encoding="utf-8")
+            given = ["--keep-names", str(names)]
+        monkeypatch.setattr(sys, "argv", ["x", "some-file", *how, *given])
+        with pytest.raises(SystemExit):
+            clean_table_names.main()
+        assert says in json.loads(capsys.readouterr().out)["refused"]
+
+
+def test_the_undo_needs_no_list(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(clean_table_names, "undo", lambda _id: {"undone": True})
+    monkeypatch.setattr(sys, "argv", ["x", "some-file", "--undo"])
+    clean_table_names.main()
+    assert json.loads(capsys.readouterr().out)["undone"] is True
 
 
 def test_a_saved_name_goes_with_its_passage(db: Any) -> None:

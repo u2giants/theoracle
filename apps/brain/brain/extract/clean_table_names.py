@@ -16,12 +16,14 @@ saved from a passage when its text changes (triggers in sql/193).
 
 Run inside the brain container:
 
-    python -m brain.extract.clean_table_names ID          (counts, writes nothing)
-    python -m brain.extract.clean_table_names ID --rehearse  (one part, timed, taken back)
-    python -m brain.extract.clean_table_names ID --act
+    python -m brain.extract.clean_table_names ID --keep-names FILE   (counts, writes nothing)
+    python -m brain.extract.clean_table_names ID --keep-names FILE --rehearse   (one part, timed,
+                                                                                 taken back)
+    python -m brain.extract.clean_table_names ID --keep-names FILE --act
     python -m brain.extract.clean_table_names ID --undo
 
-``--keep-names FILE`` (one name a line) keeps the last places of these names as well.
+``--keep-names FILE`` (one licensed name a line) keeps the last places of these names as well.
+Only the undo runs without it.
 """
 
 from __future__ import annotations
@@ -63,6 +65,7 @@ PART = 2000  # mentions in one transaction
 BUSY = 6  # other statements running at once; above it the run waits
 WAIT_SECONDS = 15.0
 LONGEST_WAIT = 30 * 60.0
+FEWEST_NAMES = 1000  # a shorter list of licensed names is not the real one
 LICENSED = ("Licensor", "Property", "Character")
 
 _REMOVABLE_SQL = """
@@ -613,6 +616,15 @@ def undo(source_id: str) -> dict[str, Any]:
     )
 
 
+def _names_to_keep(file: Path | None) -> frozenset[str]:
+    if file is None:
+        raise Refused("the list of licensed names is missing: give it with --keep-names")
+    names = frozenset(map(_plain, file.read_text(encoding="utf-8").splitlines())) - {""}
+    if len(names) < FEWEST_NAMES:
+        raise Refused(f"the list has {len(names)} names; a real one has at least {FEWEST_NAMES}")
+    return names
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("source_id", metavar="ID")
@@ -622,16 +634,15 @@ def main() -> None:
     how.add_argument("--undo", action="store_true")
     parser.add_argument("--keep-names", type=Path, metavar="FILE")
     args = parser.parse_args()
-    keep: frozenset[str] = frozenset()
-    if args.keep_names:
-        keep = frozenset(map(_plain, args.keep_names.read_text(encoding="utf-8").splitlines()))
     try:
         if args.undo:
             found = undo(args.source_id)
-        elif args.act or args.rehearse:
-            found = act(args.source_id, keep, rehearse=args.rehearse)
         else:
-            found = count(args.source_id, keep)
+            keep = _names_to_keep(args.keep_names)
+            if args.act or args.rehearse:
+                found = act(args.source_id, keep, rehearse=args.rehearse)
+            else:
+                found = count(args.source_id, keep)
     except Refused as exc:
         print(json.dumps({"source_id": args.source_id, "refused": str(exc)}))
         raise SystemExit(1) from None
