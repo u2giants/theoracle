@@ -282,6 +282,9 @@ def get_function_overview(args: dict[str, Any]) -> dict[str, Any]:
         flows = conn.execute(
             "SELECT id::text, title, lifecycle_state FROM cmap.process_flow "
             "WHERE function_id = %s AND lifecycle_state IN ('active', 'provisional') "
+            # The title comes from the first document (``flow_named_by_open``).
+            "AND (sources[1] IS NULL OR EXISTS (SELECT 1 FROM cmap.source s "
+            f"WHERE s.id = sources[1] AND {LIVE_SOURCE_SQL})) "
             "ORDER BY title LIMIT %s",
             (fid, limit),
         ).fetchall()
@@ -289,6 +292,9 @@ def get_function_overview(args: dict[str, Any]) -> dict[str, Any]:
             "SELECT e.id::text, e.canonical_name, e.entity_type FROM cmap.entity e "
             "JOIN cmap.entity_function ef ON ef.entity_id = e.id "
             "WHERE ef.function_id = %s AND e.entity_type IN ('Person', 'Role') "
+            # As on the department page: no name that only a closed document mentions.
+            "AND EXISTS (SELECT 1 FROM cmap.mention m JOIN cmap.chunk ch ON ch.id = m.chunk_id "
+            f"JOIN cmap.source s ON s.id = ch.source_id WHERE m.entity_id = e.id AND {LIVE_SOURCE_SQL}) "
             "ORDER BY e.source_count DESC, e.canonical_name LIMIT %s",
             (fid, limit),
         ).fetchall()
