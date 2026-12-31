@@ -22,7 +22,7 @@ def _of(text: str, quote: str | None = None, before: tuple[str, ...] = ()) -> ob
 
 
 def test_a_plain_message_keeps_its_sender_and_time() -> None:
-    text = "Ann Lee: Hi all,\nplease note: the carton is 12 x 9.\nWe ship at 3:15 on 9/12."
+    text = "Ann Lee: Hi all,\nplease note that the carton is 12 x 9.\nWe ship at 3:15 on 9/12."
     assert _of(text, "the carton is 12 x 9") == LOCATOR
     assert _of(text) == LOCATOR
 
@@ -45,6 +45,13 @@ def test_a_plain_message_keeps_its_sender_and_time() -> None:
         "bo: next message",
         "bo@example.com: next message",
         "陈波: next message",
+        "bo chan: next message",
+        "Bo Chan (Some Trade Company Of Many Words): next message",
+        "ABC - Bo Chan (SH): next message",
+        "Chan, Bo [C]: next message",
+        "Bo（陈波）: next message",
+        "13800000000: next message",
+        "please note: it could be a name",
     ],
 )
 def test_words_after_somebody_elses_marker_carry_no_name(marker: str) -> None:
@@ -91,7 +98,7 @@ def test_other_places_stay_as_they_are(locator: object) -> None:
     assert certain_locator(locator, "Bo Chan: x", "x") == locator
 
 
-@pytest.mark.parametrize("sender", ["Bo Chan", "bob"])
+@pytest.mark.parametrize("sender", ["Bo Chan", "bob", "ABC | Bo (Tracker+)"])
 def test_packed_messages_name_only_the_first_senders_words(sender: str) -> None:
     turns = [Turn("Ann Lee", AT, "The carton is ready."), Turn(sender, AT, "It changed.")]
     [passage] = pack_turns(turns)
