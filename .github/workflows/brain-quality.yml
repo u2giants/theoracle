@@ -177,6 +177,42 @@ jobs:
             gh issue edit "$number" --body-file body.md
           fi
 
+  # #520: a reading that would have put a password or a private line back was stopped.
+  # The issue holds the count only, never an id.
+  kept-passages:
+    name: readings that were stopped
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask the brain and keep one issue
+        env:
+          BRAIN_SHARED_TOKEN: ${{ secrets.BRAIN_SHARED_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          status=$(curl -sS --max-time 120 -H "x-brain-token: $BRAIN_SHARED_TOKEN" -o found.json \
+            -w '%{http_code}' https://oracle-brain.designflow.app/sources/kept-passages)
+          if [ "$status" = 404 ]; then
+            echo "The brain now live does not have this check yet."
+            exit 0
+          fi
+          [ "$status" = 200 ] || { echo "::error::The brain answered $status."; exit 1; }
+          kept=$(jq -e '.kept' found.json)
+          label=reading-stopped
+          number=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
+          if [ "$kept" -eq 0 ]; then
+            [ -z "$number" ] || gh issue close "$number" --comment "No reading is stopped any more."
+            exit 0
+          fi
+          echo "For an AI chat, never staff: $kept source(s) kept their old passages, because their stored file still shows something that was taken out. How: docs/agents/11-intentional-quirks.md, \"A new reading never puts back what was taken out\". Never write an id or a text here. Part of #520." > body.md
+          gh label create "$label" --description "A stored file still shows something that was taken out" --color B60205 >/dev/null 2>&1 || true
+          if [ -z "$number" ]; then
+            gh issue create --title "Stored files to clean before they are read again" --label "$label" --body-file body.md
+          else
+            gh issue edit "$number" --body-file body.md
+          fi
+
   gate:
     name: live eval gate
     needs: measure
