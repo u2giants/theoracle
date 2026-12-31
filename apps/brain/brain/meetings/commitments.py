@@ -24,6 +24,7 @@ from brain.llm import message_content, parse_json_reply
 from brain.meetings.private import ORIGIN
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
+from brain.visibility import source_visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -220,17 +221,21 @@ def follow_pending(cfg: Settings) -> dict[str, int]:
     return counts
 
 
-def list_commitments(conn: Any, today: date) -> list[dict[str, Any]]:
+def list_commitments(
+    conn: Any, today: date, employee_id: str | None = None
+) -> list[dict[str, Any]]:
     """Open promises, the late and quiet ones first. Never the words of the call.
 
     Only calls are checked, so "overdue" and "quiet" mean no call said it was done.
     """
+    vis_sql, vis_params = source_visible_sql("s", employee_id)
     rows = conn.execute(
         "SELECT k.id::text, k.what, coalesce(e.canonical_name, nullif(k.owner_name, '')), "
         "k.due_on, k.said_on FROM cmap.commitment k "
-        "JOIN cmap.source s ON s.id = k.source_id AND s.retracted_at IS NULL "
+        f"JOIN cmap.source s ON s.id = k.source_id AND {vis_sql} "
         "LEFT JOIN cmap.entity e ON e.id = k.owner_entity_id "
-        "WHERE k.closed_source_id IS NULL"
+        "WHERE k.closed_source_id IS NULL",
+        vis_params,
     ).fetchall()
     out = []
     for key, what, owner, due_on, said_on in rows:

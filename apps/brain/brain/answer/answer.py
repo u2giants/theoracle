@@ -123,7 +123,7 @@ from brain.learnings import apply_learning_tiebreaker, authority_group
 from brain.llm import resolve_provider
 from brain.own_words import Texts, codes, copies, folded, withheld_texts
 from brain.questions import answering
-from brain.read.writer import MAX_BEFORE, certain_locator
+from brain.read.writer import MAX_BEFORE, certain_locator, messages_of
 from brain.scoring import (
     effective_authority_multiplier,
     format_source_tag,
@@ -134,7 +134,12 @@ from brain.seats import stage_model
 from brain.stage_chat import stage_chat
 from brain.text_util import count_units, fold_key, sentence_slices
 from brain.versions import superseded_source_ids
-from brain.visibility import shown_descriptions, source_visible_sql
+from brain.visibility import (
+    alias_visible_sql,
+    shown_descriptions,
+    source_visible_sql,
+    visible_names,
+)
 
 _EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
 _ASK_FAILURES: ContextVar[list[str] | None] = ContextVar("_ASK_FAILURES", default=None)
@@ -2187,7 +2192,10 @@ def _shown_finding(finding: str, shown: list[str]) -> str:
 
 
 def _name_only_sure_writers(
-    conn: Any, citations: list[dict[str, Any]], chunks: dict[str, dict[str, Any]]
+    conn: Any,
+    citations: list[dict[str, Any]],
+    chunks: dict[str, dict[str, Any]],
+    employee_id: str | None,
 ) -> None:
     """Leave out of each citation a speaker or time that may not be the quote's (#2764)."""
     named = [
@@ -2206,10 +2214,15 @@ def _name_only_sure_writers(
         (MAX_BEFORE + 1, [cite["chunk_id"] for cite in named]),
     ).fetchall()
     before = {str(row[0]): row[1] for row in rows}
+    messages = messages_of(conn, [cite["source_id"] for cite in named], employee_id)
     for cite in named:
         key = cite["chunk_id"]
         cite["locator"] = certain_locator(
-            cite["locator"], chunks[key]["text"], cite["quote"], before.get(key, ())
+            cite["locator"],
+            chunks[key]["text"],
+            cite["quote"],
+            before.get(key, ()),
+            messages.get(cite["source_id"]),
         )
 
 
@@ -2344,7 +2357,9 @@ def _finalize_citations(
         for cite in kept
     ):
         with get_pool().connection() as conn:
-            _name_only_sure_writers(conn, kept, by_id)
+            _name_only_sure_writers(
+                conn, kept, by_id, employee_id if employee_id is not None else _EMPLOYEE_ID.get()
+            )
     marker_limit = GLOBAL_CITATIONS_PER_SENTENCE if bind_findings else None
     answer_md = _renumber(answer_md, old_to_new, marker_limit=marker_limit)
     if bind_findings:
@@ -2775,13 +2790,14 @@ def _select_entities(
         selected_ids = {str(row[0]) for row in (*rows, *lexical_rows)}
         # Only an alias that appears in the question can match it, so the
         # database drops the rest before the word-boundary check below.
+        spelled_sql, spelled_params = alias_visible_sql("a", _EMPLOYEE_ID.get())
         alias_sql = (
             "SELECT a.entity_id::text, a.normalized_name FROM cmap.entity_alias a "
             "WHERE a.normalized_name <> '' AND length(a.normalized_name) >= %s "
             "AND strpos(%s, a.normalized_name) > 0 "
-            "AND a.source IS DISTINCT FROM 'directory_employee_identity'"
+            f"AND a.source IS DISTINCT FROM 'directory_employee_identity' AND {spelled_sql}"
         )
-        alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question)]
+        alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question), *spelled_params]
         if function_ids is not None:
             alias_sql += (
                 " AND EXISTS (SELECT 1 FROM cmap.entity_function ef "
@@ -3325,6 +3341,10 @@ def _graph_context(
         )
     with get_pool().connection() as conn:
         shown = shown_descriptions(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
+        # The graph keeps a name until it is rebuilt after its page closed (#2263).
+        named = visible_names(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
+    # ... and an old spelling, so the name comes from the database.
+    nodes = [{**node, "name": named[node["id"]]} for node in nodes if node["id"] in named]
     for node in nodes:
         if node["id"] not in shown:
             node["description"] = ""

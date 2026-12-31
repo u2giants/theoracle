@@ -44,7 +44,7 @@ from brain.extract.designflow_licensing import LICENSING_FUNCTION_KEY
 from brain.extract.designflow_licensing import ORIGIN as DESIGNFLOW_LICENSING_ORIGIN
 from brain.graph.project import bulk_read
 from brain.llm import message_content
-from brain.read.writer import certain_locator, earlier_passages
+from brain.read.writer import certain_locator, earlier_passages, messages_of
 from brain.route_guard import _norm_model
 from brain.seats import message_relations_chosen, screen_only, stage_model
 from brain.stage_chat import stage_chat
@@ -427,12 +427,16 @@ def _with_speakers(conn: Any, rows: list[Any]) -> list[dict[str, Any]]:
     person says nothing about what the others in it wrote (#2764).
     """
     before = earlier_passages(conn, [row[0] for row in rows]) if rows else {}
+    messages = messages_of(conn, [row[5] for row in rows]) if rows else {}
     return [
         {
             "chunk_id": row[0],
             "text": row[1],
             "speaker": (
-                certain_locator(row[2], row[1], before=before.get(row[0], ())) or {}
+                certain_locator(
+                    row[2], row[1], before=before.get(row[0], ()), messages=messages.get(row[5])
+                )
+                or {}
             ).get("speaker"),
             "department_hint": row[3],
             "origin": row[4],

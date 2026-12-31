@@ -60,7 +60,7 @@ def test_short_messages_packed_into_full_passages() -> None:
         for i in range(400)
     ]
     rendered = json.dumps(ingest._turns(rows, "teams_chat", NOW), ensure_ascii=False)
-    chunks = read_message_thread(rendered)
+    chunks, _ = read_message_thread(rendered)
     tokens = sum(c.token_count for c in chunks)
     assert len(chunks) <= tokens // 400 + 2
     assert all(c.token_count <= 400 for c in chunks)

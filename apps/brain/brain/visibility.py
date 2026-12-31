@@ -15,11 +15,14 @@ from psycopg.types.json import Jsonb
 
 from brain.db import checked_file_sql
 from brain.intake.retract import (
+    AT_ONCE_MS,
     _clear_orphan_entities,
     _queue_project,
     forget_replacements,
     preclear_descriptions,
+    respell_names,
     retract_or_delete_source_data,
+    within_limit,
 )
 
 VISIBILITY_SCOPES = frozenset({"workspace", "restricted", "quarantined"})
@@ -116,6 +119,62 @@ def shown_descriptions(
         [ids, *vis_params, *newer_params],
     ).fetchall()
     return {str(row[0]) for row in rows}
+
+
+def visible_names(
+    conn: Any,
+    entity_ids: Iterable[str | None],
+    employee_id: str | None = None,
+    *,
+    unchecked_files: bool = False,
+) -> dict[str, str]:
+    """Id and name of those this employee may see: an open document or the staff list has it.
+
+    A name that no document mentions holds no document's words, so it is shown too,
+    unless a spelling read from a document is left over: that document is deleted.
+    Every reader that shows a name by its id asks this (#2263), unless it comes
+    straight from a document it has just checked. ``unchecked_files`` as in
+    ``source_visible_sql``.
+    """
+    ids = sorted({str(i) for i in entity_ids if i})
+    if not ids:
+        return {}
+    vis_sql, vis_params = source_visible_sql("src", employee_id, unchecked_files=unchecked_files)
+    rows = conn.execute(
+        "SELECT e.id::text, e.canonical_name FROM cmap.entity e WHERE e.id = ANY(%s::uuid[]) "
+        "AND (EXISTS (SELECT 1 FROM cmap.mention m JOIN cmap.chunk c ON c.id = m.chunk_id "
+        f"JOIN cmap.source src ON src.id = c.source_id WHERE m.entity_id = e.id AND {vis_sql}) "
+        "OR EXISTS (SELECT 1 FROM cmap.entity_alias a WHERE a.entity_id = e.id "
+        "AND a.source IN ('directory', 'directory_employee_identity')) "
+        "OR NOT EXISTS (SELECT 1 FROM cmap.mention m WHERE m.entity_id = e.id) "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.entity_alias a "
+        "WHERE a.entity_id = e.id AND a.source = 'resolve'))",
+        [ids, *vis_params],
+    ).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def alias_visible_sql(alias: str, employee_id: str | None = None) -> tuple[str, list[Any]]:
+    """True for another spelling of a name that this employee may see (#2263).
+
+    When documents use it, this employee must be able to open one of them. One that
+    no document uses came from the staff list, an administrator or a merge, or
+    (source ``resolve``) from a document since deleted: that one is not shown.
+    """
+    vis_sql, vis_params = source_visible_sql("said", employee_id)
+    used = (
+        "SELECT 1 FROM cmap.mention spelled JOIN cmap.chunk said_in ON said_in.id = spelled.chunk_id "
+        "JOIN cmap.source said ON said.id = said_in.source_id "
+        f"WHERE spelled.entity_type = {alias}.entity_type "
+        f"AND spelled.normalized_name = {alias}.normalized_name "
+        # Not "=": PostgreSQL would read every mention of the name for each spelling.
+        f"AND spelled.entity_id IS NOT DISTINCT FROM {alias}.entity_id"
+    )
+    return (
+        f"(EXISTS ({used} AND {vis_sql}) "
+        f"OR {alias}.source IS DISTINCT FROM 'resolve' AND NOT EXISTS ({used}))",
+        vis_params,
+    )
 
 
 def replaced_visible_sql(
@@ -339,12 +398,43 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     from brain.flow_words import forget_flow_words, replaced_copies
     from brain.intake.mail_copies import drop_reports_for_sources
 
+    # First, because a process can take the name of what it is about.
+    respell_names(conn, [str(source_id)])
+    # The regular lift takes a role away too, when this runs out of time.
+    within_limit(conn, AT_ONCE_MS, lambda: _forget_read_roles(conn, source_id))
     forget_flow_words(conn, [source_id, *replaced_copies(conn, [source_id])])
     forget_replacements(conn, [str(source_id)])
     drop_reports_for_sources(conn, [source_id])
     _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
     _forget_shared_text(conn, source_id)
     _queue_project(conn, {"retracted_source_ids": [source_id]})
+
+
+def _forget_read_roles(conn: Any, source_id: str) -> None:
+    """Take the role this source may have given a person off them and their steps.
+
+    The next lift gives the person a role again if open documents state one.
+    """
+    conn.execute(
+        # Materialized: from the few people with a role, PostgreSQL would read
+        # all their mentions, 28 seconds (2026-12-30).
+        "WITH said AS MATERIALIZED (SELECT DISTINCT m.entity_id FROM cmap.chunk c "
+        "JOIN cmap.relation r ON r.chunk_id = c.id JOIN cmap.mention m ON m.id = r.from_mention_id "
+        "WHERE c.source_id = %s::uuid AND r.rel_type IN ('PERFORMS', 'OWNS')), "
+        "gone AS (DELETE FROM cmap.person_role_map WHERE origin = 'extracted' "
+        "AND person_entity_id IN (SELECT entity_id FROM said) "
+        "RETURNING person_entity_id AS person, role_entity_id AS role), "
+        "changed AS (UPDATE cmap.flow_step s SET performer_role_entity_id = NULL FROM gone "
+        "WHERE s.performer_role_entity_id = gone.role AND (s.performer_entity_id = gone.person "
+        # A step whose text names the role itself keeps it.
+        "OR gone.person = ANY(s.observed_person_entity_ids) "
+        "AND s.performer_entity_id IS DISTINCT FROM gone.role) RETURNING s.flow_id) "
+        # The summary was written with the role in view.
+        "UPDATE cmap.process_flow SET version = version + 1, scope = NULL, scope_reason = NULL, "
+        "main_steps = NULL, main_trigger = NULL, main_outcome = NULL, understood_hash = NULL, "
+        "understood_version = NULL, understood_at = NULL WHERE id IN (SELECT flow_id FROM changed)",
+        (source_id,),
+    )
 
 
 def _forget_shared_text(conn: Any, source_id: str) -> None:

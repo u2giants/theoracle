@@ -25,7 +25,7 @@ from brain.extract.normalize import normalize_name
 from brain.function_assign import function_for_label
 from brain.graph.communities import _split_report_md
 from brain.graph.version import current_graph_version
-from brain.visibility import source_visible_sql
+from brain.visibility import source_visible_sql, visible_names
 
 router = APIRouter()
 
@@ -56,7 +56,9 @@ def _employee(conn: Any, employee_id: str) -> dict[str, Any] | None:
     return {"id": row[0], "name": row[1], "email": row[2], "role": row[3], "department": row[4]}
 
 
-def _person_and_role(conn: Any, name: str) -> tuple[str | None, dict[str, Any] | None]:
+def _person_and_role(
+    conn: Any, name: str, reader_id: str
+) -> tuple[str | None, dict[str, Any] | None]:
     key = normalize_name(name, "Person")
     if not key:
         return None, None
@@ -73,6 +75,8 @@ def _person_and_role(conn: Any, name: str) -> tuple[str | None, dict[str, Any] |
         "JOIN cmap.entity r ON r.id = m.role_entity_id WHERE m.person_entity_id = %s",
         (person,),
     ).fetchone()
+    if role and role[0] not in visible_names(conn, [role[0]], reader_id):
+        role = None
     return person, ({"id": role[0], "name": role[1]} if role else None)
 
 
@@ -124,7 +128,7 @@ def _accounts(
 def _flows(
     conn: Any, function_id: str | None, role_id: str | None, reader_id: str
 ) -> list[dict[str, Any]]:
-    """Processes the reader can trace to at least one document they may open."""
+    """Processes whose name comes from a document the reader may open: the first one."""
     if function_id is None and role_id is None:
         return []
     vis_sql, vis_params = source_visible_sql("s", reader_id)
@@ -133,7 +137,7 @@ def _flows(
         "WHERE f.lifecycle_state NOT IN ('deprecated', 'superseded') "
         "AND (f.function_id = %s::uuid OR EXISTS (SELECT 1 FROM cmap.flow_step st "
         "  WHERE st.flow_id = f.id AND st.performer_role_entity_id = %s::uuid)) "
-        f"AND EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = ANY(f.sources) AND {vis_sql}) "
+        f"AND EXISTS (SELECT 1 FROM cmap.source s WHERE s.id = f.sources[1] AND {vis_sql}) "
         "ORDER BY cardinality(f.sources) DESC, f.title LIMIT %s",
         [function_id, role_id, *vis_params, MAX_FLOWS],
     ).fetchall()
@@ -257,7 +261,7 @@ def build_slice(
     employee = _employee(conn, employee_id)
     if employee is None:
         return None
-    person_id, role = _person_and_role(conn, employee["name"])
+    person_id, role = _person_and_role(conn, employee["name"], reader_id)
     function = function_for_label(conn, employee["department"] or "") if employee[
         "department"
     ] else None

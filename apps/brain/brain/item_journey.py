@@ -16,6 +16,7 @@ from typing import Any
 
 from brain.db import get_pool
 from brain.extract.designflow_journey import stage_source_ids
+from brain.visibility import source_visible_sql, visible_names
 
 JOURNEY_TITLE = "Item journey: idea to customer handover"
 
@@ -93,21 +94,31 @@ def is_journey_question(question: str) -> bool:
 
 
 def _stage_rows(conn: Any, stage: Stage) -> list[tuple[Any, ...]]:
-    return conn.execute(
+    # No employee is known here: only what everyone may read (#2263).
+    vis_sql, _ = source_visible_sql("src")
+    rows = conn.execute(
         "SELECT f.id::text, f.title, "
-        "  COALESCE(array_length(f.sources, 1), 0) AS n_sources, "
-        "  (SELECT array_agg(s::text) FROM unnest(f.sources) s) AS sources, "
-        "  (SELECT array_agg(DISTINCT r.canonical_name) FROM cmap.flow_step st "
-        "     JOIN cmap.entity r ON r.id = st.performer_role_entity_id "
-        "    WHERE st.flow_id = f.id) AS roles "
-        "FROM cmap.process_flow f "
+        "  COALESCE(cardinality(open.sources), 0) AS n_sources, open.sources, "
+        "  (SELECT array_agg(DISTINCT st.performer_role_entity_id::text) FROM cmap.flow_step st "
+        "    WHERE st.flow_id = f.id AND st.performer_role_entity_id IS NOT NULL) AS roles "
+        "FROM cmap.process_flow f CROSS JOIN LATERAL ("
+        "  SELECT array_agg(src.id::text ORDER BY used.n) AS sources "
+        "  FROM unnest(f.sources) WITH ORDINALITY used(id, n) "
+        f"  JOIN cmap.source src ON src.id = used.id AND {vis_sql}) open "
         "WHERE f.lifecycle_state NOT IN ('deprecated', 'superseded') "
+        # A process has its name from its first document.
+        "  AND (f.sources[1] IS NULL OR f.sources[1]::text = ANY(open.sources)) "
         "  AND (f.title ~* %(re)s OR EXISTS (SELECT 1 FROM cmap.flow_step st "
         "       WHERE st.flow_id = f.id "
         "         AND (COALESCE(st.input, '') || ' ' || COALESCE(st.output, '')) ~* %(re)s)) "
         "ORDER BY (f.title ~* %(re)s) DESC, n_sources DESC, f.title",
         {"re": stage.pattern},
     ).fetchall()
+    names = visible_names(conn, {role for row in rows for role in row[4] or []})
+    return [
+        (*row[:4], sorted({names[role] for role in row[4] or [] if role in names}) or None)
+        for row in rows
+    ]
 
 
 def build_journey(conn: Any | None = None) -> dict[str, Any]:

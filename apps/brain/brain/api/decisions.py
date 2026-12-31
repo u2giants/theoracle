@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from brain.api.deps import User, current_user, require_admin
 from brain.db import get_pool
-from brain.visibility import source_visible_sql
+from brain.visibility import source_visible_sql, visible_names
 
 router = APIRouter()
 
@@ -124,6 +124,11 @@ def list_decisions(
         cur = conn.execute(sql, params)
         names = [d.name for d in cur.description]
         rows = [_row(names, r) for r in cur.fetchall()]
+        # The role comes from the staff list or another document, not this one.
+        roles = visible_names(conn, {r["decider_role_entity_id"] for r in rows}, user.employee_id)
+        for r in rows:
+            if r["decider_role_entity_id"] not in roles:
+                r["decider_role_entity_id"] = r["decider_role_name"] = None
         stale = stale_precedent_count(conn, user.employee_id)
     return {"decisions": rows, "stale_precedents": stale}
 
