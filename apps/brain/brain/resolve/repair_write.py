@@ -242,6 +242,10 @@ def move_first_name(
     return done
 
 
+def _split_id(job_id: str, entry: str, name: str) -> str:
+    return str(uuid.uuid5(uuid.UUID(job_id), f"{entry} {name}"))
+
+
 def split(
     conn: Any, job_id: str, entry: str, keeps: str, parts: list[tuple[str, list[str]]]
 ) -> dict[str, int] | None:
@@ -258,7 +262,7 @@ def split(
 
     given: dict[str, int] = {}
     for name, spellings in parts:
-        new = str(uuid.uuid5(uuid.UUID(job_id), f"{entry} {name}"))
+        new = _split_id(job_id, entry, name)
         lock_entity_writes(conn)
         row = conn.execute(
             "SELECT entity_type, canonical_name FROM cmap.entity WHERE id = %s", (entry,)
@@ -539,12 +543,28 @@ def _split_step(conn: Any, job_id: str, payload: dict[str, Any]) -> dict[str, An
     if len({entry for entry, _, _ in splits}) != len(splits):
         raise ValueError("an entry is named twice")
     for _, _, parts in splits:
+        if len({name for name, _ in parts}) != len(parts):
+            raise ValueError("a split destination is named twice")
         spellings = [spelling for _, group in parts for spelling in group]
         if not all(group for _, group in parts) or len(set(spellings)) != len(spellings):
             raise ValueError("a new entry has no spelling, or two have the same one")
     after = str(payload.get("after") or "")
     todo = [one for one in splits if str(one[0]) > after]
     limit = int(payload.get("limit") or DEFAULT_LIMIT)
+    # Check the whole page before the first batch commits. On a retry some
+    # mentions may already belong to this job's destination.
+    lock_entity_writes(conn)
+    for entry, _, parts in todo[:limit]:
+        for name, group in parts:
+            found = conn.execute(
+                "SELECT DISTINCT normalized_name FROM cmap.mention "
+                "WHERE entity_id IN (%s, %s) AND normalized_name = ANY(%s)",
+                (entry, _split_id(job_id, entry, name), list(group)),
+            ).fetchall()
+            if len(found) != len(group):
+                if not conn.execute("SELECT 1 FROM cmap.entity WHERE id = %s", (entry,)).fetchone():
+                    break  # reported as gone below
+                raise ValueError("a split spelling has no matching mention")
     moved: dict[str, dict[str, int]] = {}
     gone: list[str] = []
     for entry, keeps, parts in todo[:limit]:
