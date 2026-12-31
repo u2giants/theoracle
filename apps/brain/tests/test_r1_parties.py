@@ -334,7 +334,7 @@ def test_collect_combines_edits_resets_bots_and_tracks_legacy_totals():
     def collect():
         conn.reset_mock()
         conn.execute.return_value.fetchall.side_effect = [
-            [], [], [], old, [], [(a, "role", "Buyer"), (b, "organization", "Retail Co")],
+            [], [], [], old, [], [(a, "role", "Buyer"), (b, "organization", "Retail Co")], [],
         ]
         with patch.object(parties, "gather", return_value=facts):
             parties.collect_parties(conn)
