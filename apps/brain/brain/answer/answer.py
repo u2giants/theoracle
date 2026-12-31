@@ -2801,10 +2801,13 @@ def _select_entities(
         )
         alias_params: list[Any] = [ALIAS_MIN_CHARS, _fold_question(question), *spelled_params]
         if function_ids is not None:
+            # #1920: tested spelling by spelling (OFFSET 0), on the few that are
+            # in the question. As a join the planner walked every name of the
+            # department and looked up its spellings: a million pages.
             alias_sql += (
                 " AND EXISTS (SELECT 1 FROM cmap.entity_function ef "
                 "WHERE ef.entity_id = a.entity_id "
-                "AND ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s)"
+                "AND ef.function_id = ANY(%s::uuid[]) AND ef.weight >= %s OFFSET 0)"
             )
             alias_params.extend(scope_params)
         aliases_by_id: dict[str, list[str]] = {}
