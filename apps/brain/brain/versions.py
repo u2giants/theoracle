@@ -120,13 +120,13 @@ _STILL_USED = (
 )
 
 
-def settle_replaced(conn: Any, older: list[str] | None = None) -> int:
+def settle_replaced(conn: Any, older: list[str] | None = None) -> None:
     """Bring ``decided_at`` of the conversations' version links up to date.
 
     Every reader takes a version as replaced only by a link with ``decided_at``. A link
     without it still tells which version came before, which withdrawals follow.
     """
-    return conn.execute(
+    conn.execute(
         "UPDATE cmap.source_version sv SET decided_at = CASE WHEN x.used THEN NULL ELSE now() END "
         f"FROM (SELECT v.source_id, v.supersedes_source_id, {_STILL_USED} AS used "
         "FROM cmap.source_version v JOIN cmap.source n ON n.id = v.source_id "
@@ -135,7 +135,7 @@ def settle_replaced(conn: Any, older: list[str] | None = None) -> int:
         "WHERE sv.source_id = x.source_id AND sv.supersedes_source_id = x.supersedes_source_id "
         "AND x.used = (sv.decided_at IS NOT NULL)",
         {"older": older},
-    ).rowcount
+    )
 
 
 def skip_if_replaced(source_id: str) -> bool:
