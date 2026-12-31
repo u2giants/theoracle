@@ -113,6 +113,7 @@ X = PASSWORD_REMOVED
                 "Bank account", "Account number", "Routing", "IBAN", "SWIFT", "银行",
             )
         ),
+        *((f"{label}\n{X}", f"{label}\n7325538", {"7325538"}) for label in ("TIN", "Bank acct:", "Acct:")),
         # A tin sign is a product, not a tax number.
         (f"license tin sign\n{X}", "license tin sign\n7325538", set()),
         # A mark is no word for a password itself, nor is one that stands far above.

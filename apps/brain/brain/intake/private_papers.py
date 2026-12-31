@@ -110,11 +110,11 @@ PRIVATE_CUE = re.compile(
 )
 # Beside these a number is a person's or a bank's own, in an email as in a paper.
 PRIVATE_NUMBER = re.compile(
-    rf"{PRIVATE_CUE.pattern}|\btax(?:payer)? ?(?:id|identification|payer)|\b(?:itin|ein)\b|\btin ?(?:number|no\b|#|:)|"
+    rf"{PRIVATE_CUE.pattern}|\btax(?:payer)? ?(?:id|identification|payer)|\b(?:itin|ein)\b|\btin ?(?:number|no\b|#|:|$)|"
     r"\b(?:national |personal )?(?:id|identity|identification) (?:card|number|no\b)|"
-    r"\bbank (?:account|details)|\b(?:account|acct|a/c) ?(?:number|no\b|n[o°]\.|#)|"
+    r"\bbank (?:account|acct|a/c|details)|\b(?:account|acct|a/c) ?(?:number|no\b|n[o°]\.|#|:)|"
     r"\brouting\b|\b(?:iban|swift)\b|税号|账号|账户|银行",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 
 QUESTION = (
