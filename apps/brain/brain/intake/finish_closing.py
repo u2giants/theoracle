@@ -8,7 +8,9 @@ Job ``finish_closing``. Payload, one of:
 
 - ``source_ids``: these documents;
 - ``private``: true, every document closed as private;
-- ``closed``: true, every closed document that is not withdrawn;
+- ``closed``: true, every document that nobody may read and that is not withdrawn;
+- ``limited_names``: true, the documents only some people may read, for the shared
+  descriptions of the names they mention and nothing else: their readers keep the rest;
 - ``withdrawn_since``: a date; the documents withdrawn since then whose words still
   stand in a process step;
 - ``withdrawn_names``: true, the withdrawn documents that no newer version replaced,
@@ -121,11 +123,12 @@ def _find(conn: Any, payload: dict[str, Any]) -> list[tuple[str, bool]]:
     since = payload.get("withdrawn_since")
     private = payload.get("private") is True
     closed = payload.get("closed") is True
+    limited = payload.get("limited_names") is True
     names = payload.get("withdrawn_names") is True
-    if [bool(ids), bool(since), private, closed, names].count(True) != 1:
+    if [bool(ids), bool(since), private, closed, limited, names].count(True) != 1:
         raise ValueError(
-            "give one of source_ids, private, closed, withdrawn_since, withdrawn_names, "
-            "most_mentioned"
+            "give one of source_ids, private, closed, limited_names, withdrawn_since, "
+            "withdrawn_names, most_mentioned"
         )
     params: dict[str, Any] = {}
     if ids:
@@ -148,14 +151,17 @@ def _find(conn: Any, payload: dict[str, Any]) -> list[tuple[str, bool]]:
             "AND n.visibility_scope = 'workspace' WHERE sv.supersedes_source_id = s.id "
             "AND sv.decided_at IS NOT NULL)"
         )
-    elif closed:
-        which = "s.visibility_scope <> 'workspace' AND s.retracted_at IS NULL"
+    elif closed or limited:
+        which = (
+            "s.visibility_scope <> 'workspace' AND s.retracted_at IS NULL "
+            f"AND cardinality(s.allowed_employee_ids) {'>' if limited else '='} 0"
+        )
     else:
         which = "s.quarantine_reason = %(private)s AND s.retracted_at IS NULL"
         params["private"] = PRIVATE_PAPER
     if not ids:
         which += " AND NOT COALESCE(s.read_notes, '{}'::jsonb) ? %(mark)s"
-        params["mark"] = NAMES_MARK if names else MARK
+        params["mark"] = NAMES_MARK if names or limited else MARK
     return [
         (str(row[0]), bool(row[1]))
         for row in conn.execute(
@@ -277,7 +283,7 @@ def handle_finish_closing(job: dict[str, Any]) -> None:
     """Count, and with ``act`` finish, the documents of one payload."""
     payload = job.get("payload") or {}
     act = payload.get("act") is True
-    names_only = payload.get("withdrawn_names") is True
+    names_only = True in (payload.get("withdrawn_names"), payload.get("limited_names"))
     if payload.get("most_mentioned"):
         with get_pool().connection() as conn:
             _save_report(conn, job["id"], _write_again(conn, int(payload["most_mentioned"]), act))

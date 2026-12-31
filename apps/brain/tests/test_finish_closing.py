@@ -308,6 +308,28 @@ def test_names_of_a_withdrawn_document_lose_descriptions_without_a_record(db: An
     assert _run(db, {"withdrawn_names": True})["documents"] == 0
 
 
+def test_a_document_one_person_may_read_loses_shared_descriptions_only(db: Any) -> None:
+    limited, _ = _seed(db, "Limited")
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', "
+        "allowed_employee_ids = ARRAY[gen_random_uuid()] WHERE id = %s",
+        (limited,),
+    )
+    db.commit()
+    before = _state(db, "Limited")
+    assert _run(db, {"closed": True})["documents"] == 0  # it is not closed
+    done = _run(db, {"limited_names": True, "act": True})
+    assert (done["documents"], done["outcomes"]["finished"]) == (1, 1)
+    after = _state(db, "Limited")
+    assert {r[0]: r[1] for r in after["names"]}["T send"] == "None"
+    assert after["steps"] == before["steps"] and after["reports"] == before["reports"]
+    assert _run(db, {"limited_names": True})["documents"] == 0
+    _close_by_sql(db, limited)
+    db.execute("UPDATE cmap.source SET allowed_employee_ids = '{}' WHERE id = %s", (limited,))
+    db.commit()
+    assert _run(db, {"closed": True})["documents"] == 1  # closed later: still to finish
+
+
 def test_the_most_mentioned_names_are_marked_and_keep_their_text(db: Any) -> None:
     _seed(db, "Often")
     db.execute(
