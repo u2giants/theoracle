@@ -9,6 +9,8 @@ decisions, approvals, exceptions and overrides, then:
 
 * keeps a record only when its quote is found verbatim in the persisted chunk
   (``find_quote``), counting drops in ``read_notes['decisions']``;
+* empties a decider or subject the passage does not bear out
+  (``decision_check``);
 * never names a decider for routine approvals, automated senders, portal
   templates or the literal ``ClickUp`` author;
 * builds ``context_snapshot`` in Python/SQL with zero model tokens, from state
@@ -26,7 +28,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Sequence
+import time as clock
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -39,6 +42,7 @@ from brain import ai_cost
 from brain.config import Settings, get_settings
 from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import EmbedError, embed_texts, vector_literal
+from brain.extract import decision_check
 from brain.extract.normalize import normalize_name
 from brain.extract.relations import _QUOTE_FOLD, _normalize_quote, find_quote
 from brain.intake import email_files
@@ -90,6 +94,7 @@ _FOLD_SQL = (
     "".join(chr(p) if isinstance(p, int) else str(p) for p in _QUOTE_FOLD.values()),
 )
 MIN_CONFIDENCE = 0.5
+NOTICES_SECONDS = 3600.0
 MAX_TOKENS = 4000
 UNKNOWN = "unknown_at_decision_time"
 DROP_REASONS = (
@@ -184,6 +189,8 @@ class Candidate:
     decider_role: str = ""
     subject: str = ""
     routine: bool = False
+    # What the passage did not bear out, kept in the stored reply only.
+    emptied: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -198,7 +205,9 @@ def _text(value: Any, limit: int = 2000) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
+def validate(
+    chunk_id: str, chunk_text: str, items: list[Any], notices: Collection[str] = ()
+) -> Validated:
     """Keep only well-formed items whose quote is verbatim in this chunk."""
     out = Validated()
     for raw in items:
@@ -227,7 +236,7 @@ def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
             out.drops["quote_not_found"] += 1
             continue
         out.kept.append(
-            Candidate(
+            _borne_out(chunk_text, notices, Candidate(
                 kind=kind,
                 title=title,
                 summary=summary,
@@ -240,9 +249,44 @@ def validate(chunk_id: str, chunk_text: str, items: list[Any]) -> Validated:
                 decider_role=_text(raw.get("decider_role"), 200),
                 subject=_text(raw.get("subject"), 300),
                 routine=bool(raw.get("routine")),
-            )
+            ))
         )
     return out
+
+
+_notices: tuple[float, frozenset[str]] | None = None
+
+
+def standing_notices(conn: Any) -> frozenset[str]:
+    """Texts stored under many names; read once an hour per process."""
+    global _notices
+    if _notices is None or clock.monotonic() - _notices[0] > NOTICES_SECONDS:
+        rows = conn.execute(
+            "SELECT quote, coalesce(decider_text, ''), count(DISTINCT source_id) "
+            "FROM cmap.decision_record WHERE retracted_at IS NULL GROUP BY 1, 2"
+        ).fetchall()
+        _notices = clock.monotonic(), decision_check.standing(rows)
+    return _notices[1]
+
+
+def _borne_out(
+    chunk_text: str, notices: Collection[str], cand: Candidate
+) -> Candidate:
+    """Empty a decider or subject the passage does not bear out; keep the decision."""
+    if cand.decider and not decision_check.decider_borne_out(
+        cand.decider, chunk_text, cand.quote, notices
+    ):
+        cand.emptied["decider"] = cand.decider
+        # A summary that still names this person would repeat the claim.
+        for name in ("title", "summary"):
+            if decision_check.names(getattr(cand, name), cand.decider):
+                cand.emptied[name] = getattr(cand, name)
+                setattr(cand, name, _text(cand.quote, 300 if name == "title" else 2000))
+        cand.decider = cand.decider_role = ""
+    if cand.subject and not decision_check.subject_borne_out(cand.subject, chunk_text):
+        cand.emptied["subject"] = cand.subject
+        cand.subject = ""
+    return cand
 
 
 # ------------------------------------------------------------------ decider rules
@@ -880,6 +924,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
         return {"skipped": True}
     with pool.connection() as conn:
         chunks = eligible_chunks(conn, source_id, p_hash)
+        notices = standing_notices(conn) if chunks else frozenset()
     stage = seat_for(src.origin)
     drops = dict.fromkeys(DROP_REASONS, 0)
     written = 0
@@ -913,7 +958,7 @@ def extract_source(source_id: str, settings: Settings | None = None) -> dict[str
             logger.warning("decisions chunk %s failed: %s", chunk.chunk_id, exc)
             continue
         asked += 1
-        result = validate(chunk.chunk_id, chunk.text, items)
+        result = validate(chunk.chunk_id, chunk.text, items, notices)
         for reason, count in result.drops.items():
             drops[reason] += count
         vectors: list[list[float]] = []
