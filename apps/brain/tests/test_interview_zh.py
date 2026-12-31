@@ -24,7 +24,8 @@ CONVERSATION_REF = {
 @pytest.fixture(autouse=True)
 def _clean_interviews(db: Any) -> None:
     db.execute(
-        "TRUNCATE cmap.open_question, cmap.interview_conversation, cmap.interview_turn, cmap.teams_conversation, cmap.employee_flags, "
+        "TRUNCATE cmap.open_question, cmap.question_list_key, cmap.interview_conversation, "
+        "cmap.interview_turn, cmap.teams_conversation, cmap.employee_flags, "
         "cmap.interview_send, cmap.teams_intake, cmap.translation"
     )
     db.execute("UPDATE cmap.interview_setting SET enabled = true")

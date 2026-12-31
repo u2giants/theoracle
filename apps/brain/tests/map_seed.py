@@ -415,7 +415,8 @@ def seed_interviews(db: Any, jessica_id: str) -> dict[str, Any]:
     """Step 12 questions page: one unrouted open question, one answered one,
     and the browser-test admin as an employee who has messaged the bot."""
     db.execute(
-        "TRUNCATE cmap.open_question, cmap.interview_conversation, cmap.interview_turn, cmap.teams_conversation, cmap.employee_flags, "
+        "TRUNCATE cmap.open_question, cmap.question_list_key, cmap.interview_conversation, "
+        "cmap.interview_turn, cmap.teams_conversation, cmap.employee_flags, "
         "cmap.interview_send"
     )
     db.execute(
