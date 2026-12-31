@@ -46,20 +46,20 @@ SELECT (SELECT count(*) FROM cmap.relation WHERE chunk_id = ANY(%(ids)s::uuid[])
        (SELECT count(*) FROM cmap.process_event WHERE chunk_id = ANY(%(ids)s::uuid[]))
 """
 # Stops counting one past what the skipped passages hold: a common name is not read in full.
-_ONLY_HERE_SQL = """
-SELECT e.entity_type FROM unnest(%s::uuid[], %s::int[]) h(id, n)
+ONLY_HERE_SQL = """
+SELECT e.entity_type, e.id::text FROM unnest(%s::uuid[], %s::int[]) h(id, n)
 JOIN cmap.entity e ON e.id = h.id
 WHERE (SELECT count(*) FROM (
     SELECT 1 FROM cmap.mention m WHERE m.entity_id = h.id LIMIT h.n + 1) c) <= h.n
 """
 
 
-def _pieces(ids: list[str]) -> Iterator[list[str]]:
+def pieces(ids: list[str]) -> Iterator[list[str]]:
     for start in range(0, len(ids), PIECE):
         yield ids[start : start + PIECE]
 
 
-def _to_clean(
+def to_clean_ids(
     passages: Sequence[tuple[str, str, dict[str, Any] | None]], skip: set[str]
 ) -> list[str]:
     """The skipped passages below the first ``KEEP_FIRST`` of their sheet, in order."""
@@ -85,11 +85,11 @@ class Together:
 def _only_here(conn: Any, held: Counter[str]) -> dict[str, int]:
     """Names, by type, that have no mention but the ones in ``held``."""
     found: Counter[str] = Counter()
-    for piece in _pieces(sorted(held)):
+    for piece in pieces(sorted(held)):
         found.update(
             row[0]
             for row in conn.execute(
-                _ONLY_HERE_SQL, (piece, [held[entity_id] for entity_id in piece])
+                ONLY_HERE_SQL, (piece, [held[entity_id] for entity_id in piece])
             ).fetchall()
         )
     return dict(found.most_common())
@@ -116,12 +116,12 @@ def count_old_names(
         (source_id,),
     ).fetchall()
     plan = plan_table(passages)
-    skipped = _to_clean(passages, plan.skip)
+    skipped = to_clean_ids(passages, plan.skip)
     cleaned = set(skipped)
     held: Counter[str] = Counter()  # name → its old mentions in skipped passages
     types: Counter[str] = Counter()
     by_rule: set[tuple[str, str]] = set()
-    for piece in _pieces([passage[0] for passage in passages]):
+    for piece in pieces([passage[0] for passage in passages]):
         for chunk_id, entity_id, kind, name, rule in conn.execute(
             _MENTIONS_SQL, (COLUMN_NOTE, piece)
         ).fetchall():
@@ -132,7 +132,7 @@ def count_old_names(
                 held[entity_id or ""] += 1
     not_linked = held.pop("", 0)
     relations = events = 0
-    for piece in _pieces(skipped):
+    for piece in pieces(skipped):
         tied = conn.execute(_TIED_SQL, {"ids": piece}).fetchone()
         relations, events = relations + tied[0], events + tied[1]
     decisions = conn.execute(
@@ -178,7 +178,7 @@ def count_old_names(
     }
 
 
-def _read_only(conn: Any) -> None:
+def read_only(conn: Any) -> None:
     conn.execute("SET TRANSACTION READ ONLY")
     conn.execute("SET LOCAL statement_timeout = '30s'")
 
@@ -193,7 +193,7 @@ def main() -> None:
         # A connection per file: a long list holds no snapshot open.
         try:
             with get_pool().connection() as conn:
-                _read_only(conn)
+                read_only(conn)
                 found = count_old_names(conn, source_id, together)
                 conn.rollback()
         except Exception as exc:  # one slow file must not cost the whole count
@@ -206,7 +206,7 @@ def main() -> None:
         print(json.dumps(found, ensure_ascii=False), flush=True)
     if len(source_ids) > 1:
         with get_pool().connection() as conn:
-            _read_only(conn)
+            read_only(conn)
             total = count_together(conn, together)
             conn.rollback()
         covers = {"files_counted": counted, "files_failed": len(source_ids) - counted}
