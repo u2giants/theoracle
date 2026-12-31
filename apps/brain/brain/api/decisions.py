@@ -119,6 +119,8 @@ def list_decisions(
     if lifecycle_state is not None:
         sql += " AND d.lifecycle_state = %s"
         params.append(lifecycle_state)
+    else:
+        sql += f" AND NOT {standing_rules.REPLACED_SQL}"  # their rule stands for them
     sql += " ORDER BY d.decided_at DESC NULLS LAST, d.created_at DESC LIMIT %s"
     params.append(limit)
     with get_pool().connection() as conn:

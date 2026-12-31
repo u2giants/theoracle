@@ -19,6 +19,7 @@ from uuid import UUID
 
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
+from brain.extract.standing_rules import REPLACED_SQL
 from brain.flow_understanding import closed_steps, flow_named_by_open
 from brain.questions import answering
 from brain.relation_lookup import relation_ids_touching
@@ -488,7 +489,7 @@ def search_decisions_and_precedents(args: dict[str, Any]) -> dict[str, Any]:
         "d.quote, d.source_id::text, f.name FROM cmap.decision_record d "
         "JOIN cmap.source s ON s.id = d.source_id "
         "LEFT JOIN cmap.function f ON f.id = d.function_id "
-        f"WHERE d.retracted_at IS NULL AND {LIVE_SOURCE_SQL}"
+        f"WHERE d.retracted_at IS NULL AND {LIVE_SOURCE_SQL} AND NOT {REPLACED_SQL}"
     )
     if query:
         sql += " AND (d.title ILIKE %s OR d.summary ILIKE %s OR d.quote ILIKE %s)"
