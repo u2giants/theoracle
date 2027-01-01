@@ -43,6 +43,7 @@ function issueLabel(kind: string): string {
 
 export function MapHome({ isAdmin }: { isAdmin: boolean }) {
   const [company, setCompany] = useState<Company | null>(null);
+  const [showLegacyMap, setShowLegacyMap] = useState(false);
   const [cards, setCards] = useState<FunctionCardData[]>([]);
   const [canCorrect, setCanCorrect] = useState(isAdmin);
   const [loading, setLoading] = useState(true);
@@ -51,7 +52,7 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
   useEffect(() => {
     let cancelled = false;
     Promise.all([
-      brainGet<{ company: Company | null }>('map/company'),
+      brainGet<{ company: Company | null; answer_map_mode?: 'full' | 'off' }>('map/company'),
       brainGet<{ functions: FunctionCardData[] }>('map/functions'),
       brainGet<{ can_correct: boolean }>('corrections/access').catch(() => ({
         can_correct: isAdmin,
@@ -59,6 +60,7 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
     ])
       .then(([companyBody, cardBody, accessBody]) => {
         if (cancelled) return;
+        setShowLegacyMap(companyBody.answer_map_mode !== 'off');
         setCompany(companyBody.company);
         setCards(cardBody.functions);
         setCanCorrect(Boolean(accessBody.can_correct || isAdmin));
@@ -105,13 +107,15 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
           <Link className="underline" href="/map/constitution" data-testid="constitution-link">
             Constitution &amp; glossary
           </Link>
-          <Link
-            className="underline"
-            href="/map/contradictions"
-            data-testid="contradictions-link"
-          >
-            Contradictions
-          </Link>
+          {showLegacyMap && (
+            <Link
+              className="underline"
+              href="/map/contradictions"
+              data-testid="contradictions-link"
+            >
+              Contradictions
+            </Link>
+          )}
           <Link className="underline" href="/map/decisions" data-testid="decisions-link">
             Decisions
           </Link>
@@ -146,13 +150,15 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
         </nav>
       </header>
       <LoadState error={error} loading={loading} />
-      {!loading && !error && !company && cards.length === 0 && (
+      {showLegacyMap && !loading && !error && !company && cards.length === 0 && (
         <p className="text-sm text-muted-foreground">
           The map is empty. Add sources, then rebuild the map from the Sources page.
         </p>
       )}
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-        <section data-testid="company-report" className="space-y-4">
+      <div
+        className={showLegacyMap ? 'grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]' : 'grid gap-6'}
+      >
+        {showLegacyMap && <section data-testid="company-report" className="space-y-4">
           {company && (
             <>
               <h2 className="text-lg font-semibold">{company.title}</h2>
@@ -178,7 +184,7 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
               </div>
             </>
           )}
-        </section>
+        </section>}
         <section className="grid content-start gap-3 sm:grid-cols-2" data-testid="function-cards">
           {cards.map((card) => (
             <Link
@@ -204,18 +210,22 @@ export function MapHome({ isAdmin }: { isAdmin: boolean }) {
                     <p className="text-sm">{card.coverage_score} of 100 known</p>
                   )}
                   <p className="line-clamp-3 text-sm text-muted-foreground">
-                    {card.summary || card.description}
+                    {(showLegacyMap && card.summary) || card.description}
                   </p>
-                  {(card.open_contradictions > 0 || card.open_gaps > 0) && (
+                  {(card.open_gaps > 0 || (showLegacyMap && card.open_contradictions > 0)) && (
                     <p className="text-xs text-muted-foreground" data-testid="function-card-open">
-                      {card.open_contradictions} open{' '}
-                      {card.open_contradictions === 1 ? 'disagreement' : 'disagreements'} ·{' '}
+                      {showLegacyMap && (
+                        <>
+                          {card.open_contradictions} open{' '}
+                          {card.open_contradictions === 1 ? 'disagreement' : 'disagreements'} ·{' '}
+                        </>
+                      )}
                       {card.open_gaps} open {card.open_gaps === 1 ? 'gap' : 'gaps'}
                     </p>
                   )}
-                  {card.top_issues.length > 0 && (
+                  {card.top_issues.some((issue) => showLegacyMap || issue.kind !== 'contradiction') && (
                     <ul className="space-y-1" data-testid="function-card-issues">
-                      {card.top_issues.map((issue, index) => (
+                      {card.top_issues.filter((issue) => showLegacyMap || issue.kind !== 'contradiction').map((issue, index) => (
                         <li
                           key={`${index}-${issue.text}`}
                           className="flex items-start gap-1.5 text-xs text-muted-foreground"

@@ -238,6 +238,10 @@ def _exists(conn: Any, regclass: str) -> bool:
 
 def _queue_project(conn: Any, payload: dict[str, Any]) -> None:
     """One ``project`` rebuild in this transaction, unless one already waits."""
+    from brain.config import get_settings  # noqa: PLC0415
+
+    if get_settings().brain_legacy_graphrag_frozen:
+        return
     conn.execute(
         "INSERT INTO cmap.job (kind, payload) SELECT 'project', %s "
         "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' "

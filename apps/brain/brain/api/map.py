@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from brain.api.deps import User, current_user, require_admin
 from brain.api.functions import _resolve as _function_by_ref
 from brain.api.functions import item_assignments
+from brain.config import get_settings
 from brain.contradictions import (
     entity_contradictions,
     list_rows,
@@ -224,10 +225,17 @@ def _community_graph(
 @router.get("/map/company")
 def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
     """The level-2 company report with its top-10 issues list."""
+    settings = get_settings()
+    mode = {
+        "answer_map_mode": settings.brain_answer_map_mode,
+        "legacy_graphrag_frozen": settings.brain_legacy_graphrag_frozen,
+    }
+    if settings.brain_answer_map_mode == "off":
+        return {"company": None, "graph_version": None, **mode}
     with get_pool().connection() as conn:
         version = _current_version(conn)
         if version is None:
-            return {"company": None, "graph_version": None}
+            return {"company": None, "graph_version": None, **mode}
         row = conn.execute(
             "SELECT id, title, report_md, findings, rewrite_sources IS NOT NULL "
             "FROM cmap.community "
@@ -235,10 +243,11 @@ def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
             (version,),
         ).fetchone()
         if row is None:
-            return {"company": None, "graph_version": version}
+            return {"company": None, "graph_version": version, **mode}
         title, summary = _split_report_md(str(row[2] or ""))
         issues = _with_sources(conn, _findings(row[3]), user.employee_id)[:COMPANY_ISSUES]
     return {
+        **mode,
         "company": {
             "id": str(row[0]),
             "title": str(row[1] or title),
@@ -543,6 +552,7 @@ def get_function_detail(
         ).fetchall()
     return {
         "function": function,
+        "answer_map_mode": get_settings().brain_answer_map_mode,
         "report": report,
         "sub_topics": sub_topics,
         "processes": processes,
@@ -1035,6 +1045,8 @@ def rebuild_map(user: Annotated[User, Depends(require_admin)]) -> dict[str, Any]
     its reports are written at once, not at night (#3070).
     """
     del user
+    if get_settings().brain_legacy_graphrag_frozen:
+        return {"queued": False, "detail": "Company Map rebuilding is paused"}
     with get_pool().connection() as conn:
         row = conn.execute(
             "INSERT INTO cmap.job (kind, payload) SELECT 'resolve', '{}'::jsonb "

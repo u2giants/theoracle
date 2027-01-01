@@ -8,12 +8,30 @@ the environment only.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Inside brain_import_dir, the volume that survives a release (#2314).
 ENTITY_VECTOR_DIR = ".entity-vectors"
+
+
+# These jobs build or maintain the legacy extracted map.
+FROZEN_GRAPHRAG_JOB_KINDS = (
+    "classify_extract",
+    "relations",
+    "resolve",
+    "project",
+    "communities",
+    "contradictions",
+    "process_pass",
+    "function_assign",
+    "decisions",
+    "structured_backfill",
+    "relation_quality",
+    "recommend",
+)
 
 
 class Settings(BaseSettings):
@@ -137,6 +155,8 @@ class Settings(BaseSettings):
     brain_max_frontier_calls_per_job: int | None = None
     # Hard token ceiling for one answer's assembled context (repair C4).
     brain_answer_context_tokens: int = 12000
+    brain_legacy_graphrag_frozen: bool = False
+    brain_answer_map_mode: Literal["full", "off"] = "full"
     # Delete reports superseded more than one build ago at the end of each
     # successful community build (repair plan A1). Off keeps every old report.
     brain_community_prune_enabled: bool = True

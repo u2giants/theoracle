@@ -132,7 +132,7 @@ from brain.scoring import (
 )
 from brain.seats import stage_model
 from brain.stage_chat import stage_chat
-from brain.text_util import count_units, fold_key, sentence_slices
+from brain.text_util import count_units, fold_key, sentence_slices, sentence_spans
 from brain.versions import superseded_source_ids
 from brain.visibility import (
     alias_visible_sql,
@@ -5058,7 +5058,7 @@ def _serialize_quote(quote: dict[str, str]) -> str:
 
 
 def _quotes_for(
-    chunks: list[dict[str, Any]], include_history: bool = False
+    chunks: list[dict[str, Any]], include_history: bool = False, *, passages_only: bool = False
 ) -> list[dict[str, str]]:
     """Sentence-level quotes of the selected chunks, one entry per quote."""
     chunk_ids = [chunk["id"] for chunk in chunks]
@@ -5069,20 +5069,36 @@ def _quotes_for(
     seen: set[tuple[str, str]] = set()
     _, where, vis_params = _retrieval_filters(include_history, None)
     with get_pool().connection() as conn:
-        mention_rows = conn.execute(
-            "SELECT c.id::text, m.quote FROM cmap.mention m "
-            "JOIN cmap.chunk c ON c.id = m.chunk_id "
-            "JOIN cmap.source s ON s.id = c.source_id "
-            "WHERE c.id = ANY(%s::uuid[])" + where + " ORDER BY m.quote, m.id",
-            [chunk_ids, *vis_params],
-        ).fetchall()
-        relation_rows = conn.execute(
-            "SELECT c.id::text, r.quote FROM cmap.relation r "
-            "JOIN cmap.chunk c ON c.id = r.chunk_id "
-            "JOIN cmap.source s ON s.id = c.source_id "
-            "WHERE c.id = ANY(%s::uuid[])" + where + " ORDER BY r.quote, r.id",
-            [chunk_ids, *vis_params],
-        ).fetchall()
+        if passages_only:
+            # Recheck visibility and validity against the live rows before using
+            # their text, including chunks returned from a cached search.
+            passage_rows = conn.execute(
+                "SELECT c.id::text, c.text FROM cmap.chunk c "
+                "JOIN cmap.source s ON s.id = c.source_id "
+                "WHERE c.id = ANY(%s::uuid[])" + where,
+                [chunk_ids, *vis_params],
+            ).fetchall()
+            mention_rows = [
+                (chunk_id, text[start:end])
+                for chunk_id, text in passage_rows
+                for start, end in sentence_spans(text)
+            ]
+            relation_rows: list[Any] = []
+        else:
+            mention_rows = conn.execute(
+                "SELECT c.id::text, m.quote FROM cmap.mention m "
+                "JOIN cmap.chunk c ON c.id = m.chunk_id "
+                "JOIN cmap.source s ON s.id = c.source_id "
+                "WHERE c.id = ANY(%s::uuid[])" + where + " ORDER BY m.quote, m.id",
+                [chunk_ids, *vis_params],
+            ).fetchall()
+            relation_rows = conn.execute(
+                "SELECT c.id::text, r.quote FROM cmap.relation r "
+                "JOIN cmap.chunk c ON c.id = r.chunk_id "
+                "JOIN cmap.source s ON s.id = c.source_id "
+                "WHERE c.id = ANY(%s::uuid[])" + where + " ORDER BY r.quote, r.id",
+                [chunk_ids, *vis_params],
+            ).fetchall()
     per_chunk: dict[str, list[str]] = {}
     for chunk_id, quote in list(mention_rows) + list(relation_rows):
         key = (str(chunk_id), str(quote))
@@ -5700,6 +5716,8 @@ def _local_answer(
     until ``BRAIN_ANSWER_CONTEXT_TOKENS`` is spent, and never past it.
     """
     include_history = is_history_question(question)
+    map_off = getattr(settings, "brain_answer_map_mode", "full") == "off"
+    passage_function_ids = None if map_off else function_ids
     with _timed("embed"):
         vector = embed_texts([question], settings, usage)[0]
     strategies: list[str] = []
@@ -5708,60 +5726,68 @@ def _local_answer(
     # beside the entity and graph steps.
     with _SearchBeside(
         lambda graph: _search_beside(
-            graph, vector, include_history, function_ids, question, strategies, retrieval
+            graph, vector, include_history, passage_function_ids, question, strategies, retrieval
         )
     ) as beside:
-        with _timed("entities"):
-            # #768: the whole stage, pool wait included, has a hard cap.
-            entity_strategies: list[str] = []
-            entity_future = _ARM_POOL.submit(
-                contextvars.copy_context().run,
-                lambda: _select_entities(
-                    question, vector, include_history, function_ids, entity_strategies
-                ),
-            )
-            try:
-                entities = entity_future.result(timeout=ENTITY_STAGE_TIMEOUT_S)
-                strategies.extend(entity_strategies)
-            except FuturesTimeout:
-                logger.warning(
-                    "answer stage entities timed out after %.0fs; answering without them",
-                    ENTITY_STAGE_TIMEOUT_S,
+        entities: list[dict[str, Any]] = []
+        if not map_off:
+            with _timed("entities"):
+                # #768: the whole stage, pool wait included, has a hard cap.
+                entity_strategies: list[str] = []
+                entity_future = _ARM_POOL.submit(
+                    contextvars.copy_context().run,
+                    lambda: _select_entities(
+                        question, vector, include_history, function_ids, entity_strategies
+                    ),
                 )
-                strategies.append("skipped_entities_timeout")
-                entities = []
+                try:
+                    entities = entity_future.result(timeout=ENTITY_STAGE_TIMEOUT_S)
+                    strategies.extend(entity_strategies)
+                except FuturesTimeout:
+                    logger.warning(
+                        "answer stage entities timed out after %.0fs; answering without them",
+                        ENTITY_STAGE_TIMEOUT_S,
+                    )
+                    strategies.append("skipped_entities_timeout")
+                    entities = []
         # #768: arms that need only the question start now and run in parallel
         # with graph, chunks and each other, instead of one after another.
         early = {
             "item_trace": _prefetch(lambda: item_trace_items(question)),
             "clickup_duration": _prefetch(lambda: _measured_items(question)),
-            "flow": _prefetch(lambda: _flow_items(function_ids, include_history, question)),
-            "decisions": _prefetch(
-                lambda: _select_decisions(vector, function_ids, include_history, settings)
-            ),
-            "function_reports": _prefetch(
-                lambda: _function_report_items(
-                    prioritized_report_ids or function_ids,
-                    include_history,
-                    level=1,
-                    prioritize=prioritized_report_ids is not None,
-                )
-            ),
         }
-        if with_company_report:
-            early["company_report"] = _prefetch(
-                lambda: _function_report_items(None, include_history, level=2)
+        if not map_off:
+            early.update(
+                flow=_prefetch(lambda: _flow_items(function_ids, include_history, question)),
+                decisions=_prefetch(
+                    lambda: _select_decisions(vector, function_ids, include_history, settings)
+                ),
+                function_reports=_prefetch(
+                    lambda: _function_report_items(
+                        prioritized_report_ids or function_ids,
+                        include_history,
+                        level=1,
+                        prioritize=prioritized_report_ids is not None,
+                    )
+                ),
             )
+            if with_company_report:
+                early["company_report"] = _prefetch(
+                    lambda: _function_report_items(None, include_history, level=2)
+                )
         if is_journey_question(question):
             early["journey"] = _prefetch(journey_items)
         # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
-        nodes, edges = _optional(
-            "graph_context",
-            lambda: _graph_context(entities, settings, vector, function_ids),
-            ([], []),
-            strategies,
-            time.monotonic(),
-        )
+        nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, Any]] = []
+        if not map_off:
+            nodes, edges = _optional(
+                "graph_context",
+                lambda: _graph_context(entities, settings, vector, function_ids),
+                ([], []),
+                strategies,
+                time.monotonic(),
+            )
         # Strongest links first (``edges`` is ranked): the linked search works
         # through them in that order, so a slow database still returns the best.
         edge_sources = list(
@@ -5780,7 +5806,7 @@ def _local_answer(
             vector,
             edge_sources,
             include_history,
-            function_ids,
+            passage_function_ids,
             question,
             strategies,
             nodes=nodes,
@@ -5803,8 +5829,12 @@ def _local_answer(
     if neighbours:
         strategies.append("parent_thread_expansion")
         chunks = chunks + neighbours
-    quotes = _quotes_for(chunks, include_history)
-    _mark_disputed(chunks, quotes)
+    if map_off:
+        quotes = _quotes_for(chunks, include_history, passages_only=True)
+    else:
+        quotes = _quotes_for(chunks, include_history)
+    if not map_off:
+        _mark_disputed(chunks, quotes)
     texts = [_passage_text(chunk) for chunk in chunks]
     graph_block = _render_graph(nodes, edges)
 
@@ -5814,36 +5844,42 @@ def _local_answer(
                 conn, [node["id"] for node in nodes], employee_id=_EMPLOYEE_ID.get()
             )
 
-    disagreements = _optional("disagreements", _disagree, [], strategies, arms_started)
+    disagreements = [] if map_off else _optional(
+        "disagreements", _disagree, [], strategies, arms_started
+    )
     if disagreements:
         graph_block += "\n\nSOURCES DISAGREE:\n" + "\n".join(
             f"- {line}" for line in disagreements
         )
-    report_lines, report_rows, report_evidence = _optional(
-        "function_reports",
-        lambda: _function_report_items(
-            prioritized_report_ids or function_ids,
-            include_history,
-            level=1,
-            prioritize=prioritized_report_ids is not None,
-        ),
-        ([], [], []),
-        strategies,
-        arms_started,
-        early["function_reports"],
-    )
+    report_lines: list[str] = []
+    report_rows: list[dict[str, Any]] = []
+    report_evidence: list[Any] = []
     company_lines: list[str] = []
     company_evidence: list[Any] = []
-    if with_company_report:
-        company_lines, company_rows, company_evidence = _optional(
-            "company_report",
-            lambda: _function_report_items(None, include_history, level=2),
+    if not map_off:
+        report_lines, report_rows, report_evidence = _optional(
+            "function_reports",
+            lambda: _function_report_items(
+                prioritized_report_ids or function_ids,
+                include_history,
+                level=1,
+                prioritize=prioritized_report_ids is not None,
+            ),
             ([], [], []),
             strategies,
             arms_started,
-            early["company_report"],
+            early["function_reports"],
         )
-        report_rows = report_rows + company_rows
+        if with_company_report:
+            company_lines, company_rows, company_evidence = _optional(
+                "company_report",
+                lambda: _function_report_items(None, include_history, level=2),
+                ([], [], []),
+                strategies,
+                arms_started,
+                early["company_report"],
+            )
+            report_rows = report_rows + company_rows
     if is_journey_question(question):
         # #768 Task C: the end-to-end item journey leads the company tier.
         journey_lines, journey_evidence = _optional(
@@ -5875,22 +5911,26 @@ def _local_answer(
         arms_started,
         early["clickup_duration"],
     )
-    flow_lines = _optional(
-        "flow",
-        lambda: _flow_items(function_ids, include_history, question),
-        [],
-        strategies,
-        arms_started,
-        early["flow"],
-    )
-    decision_lines, decision_rows = _optional(
-        "decisions",
-        lambda: _select_decisions(vector, function_ids, include_history, settings),
-        ([], []),
-        strategies,
-        arms_started,
-        early["decisions"],
-    )
+    flow_lines: list[str] = []
+    decision_lines: list[str] = []
+    decision_rows: list[dict[str, Any]] = []
+    if not map_off:
+        flow_lines = _optional(
+            "flow",
+            lambda: _flow_items(function_ids, include_history, question),
+            [],
+            strategies,
+            arms_started,
+            early["flow"],
+        )
+        decision_lines, decision_rows = _optional(
+            "decisions",
+            lambda: _select_decisions(vector, function_ids, include_history, settings),
+            ([], []),
+            strategies,
+            arms_started,
+            early["decisions"],
+        )
     rollup_lines = _optional(
         "exception_rollup",
         lambda: _exception_rollup_lines(question, function_ids),
@@ -6501,7 +6541,10 @@ def _global_passages(
     if neighbours:
         strategies.append("parent_thread_expansion")
         chunks = chunks + neighbours
-    quotes = _quotes_for(chunks, include_history)
+    if getattr(settings, "brain_answer_map_mode", "full") == "off":
+        quotes = _quotes_for(chunks, include_history, passages_only=True)
+    else:
+        quotes = _quotes_for(chunks, include_history)
     return chunks, quotes, strategies
 
 
@@ -6521,7 +6564,8 @@ def _global_answer(
     so cross-company detail questions still cite verbatim source text.
     """
     include_history = is_history_question(question)
-    reports = _load_reports(include_history)
+    map_off = getattr(settings, "brain_answer_map_mode", "full") == "off"
+    reports = [] if map_off else _load_reports(include_history)
     company_reports = [report for report in reports if report["level"] == 2]
     function_reports = [report for report in reports if report["level"] == 1]
     consulted: list[dict[str, Any]] = []
@@ -6558,11 +6602,13 @@ def _global_answer(
         {"text": str(point.get("text") or ""), "source_ids": list(point["source_ids"])}
         for point in points
     ]
-    report_entity_ids = _valid_report_entity_ids(reports)
-    with get_pool().connection() as conn:
-        conflicts = disagreement_evidence(
-            conn, report_entity_ids, employee_id=_EMPLOYEE_ID.get()
-        )
+    conflicts = []
+    if not map_off:
+        report_entity_ids = _valid_report_entity_ids(reports)
+        with get_pool().connection() as conn:
+            conflicts = disagreement_evidence(
+                conn, report_entity_ids, employee_id=_EMPLOYEE_ID.get()
+            )
     conflict_lines = [
         f"- {item['text']} (sources: {', '.join(item['source_ids'])})"
         for item in conflicts
@@ -6571,7 +6617,8 @@ def _global_answer(
     chunks, quotes, chunk_strategies = _global_passages(
         question, include_history, settings, usage, retrieval
     )
-    _mark_disputed(chunks, quotes)
+    if not map_off:
+        _mark_disputed(chunks, quotes)
     quote_items = [_serialize_quote(quote) for quote in quotes]
     texts = [_passage_text(chunk) for chunk in chunks]
     ceiling = settings.brain_answer_context_tokens
@@ -7021,7 +7068,7 @@ def _answer_core(
             _global_answer(text, turns, cfg, counters), cfg, counters
         )
     with _timed("scenario"):
-        subject = scenario_subject(text)
+        subject = scenario_subject(text) if getattr(cfg, "brain_answer_map_mode", "full") == "full" else None
     if subject is not None:
         # The impact traversal is deterministic and does not use an advisor prompt.
         answer_md, citations, unknown = trace_impact(

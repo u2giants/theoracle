@@ -8,6 +8,8 @@ import { CommunityGraph, type GraphRelation } from './community-graph';
 import { EntityDrawer } from './entity-panel';
 import { MarkWrongButton, relationItemId } from './mark-wrong';
 
+type MapFunctionDetail = FunctionDetail & { answer_map_mode?: 'full' | 'off' };
+
 // Repair C5: the function page. Its report (the C3 per-function level-1
 // community, translated), its processes linking to their sources and
 // step-by-step flow (E5), its sub-topics, its people, and the
@@ -22,7 +24,7 @@ export function FunctionView({
   isAdmin: boolean;
   lang?: string;
 }) {
-  const [detail, setDetail] = useState<FunctionDetail | null>(null);
+  const [detail, setDetail] = useState<MapFunctionDetail | null>(null);
   const [community, setCommunity] = useState<CommunityDetail | null>(null);
   const [canCorrect, setCanCorrect] = useState(isAdmin);
   const [error, setError] = useState<string | null>(null);
@@ -34,7 +36,7 @@ export function FunctionView({
   useEffect(() => {
     let cancelled = false;
     Promise.all([
-      brainGet<FunctionDetail>(`map/functions/${encodeURIComponent(functionRef)}`),
+      brainGet<MapFunctionDetail>(`map/functions/${encodeURIComponent(functionRef)}`),
       brainGet<{ can_correct: boolean }>('corrections/access').catch(() => ({
         can_correct: isAdmin,
       })),
@@ -47,7 +49,7 @@ export function FunctionView({
         // The report row id is the function id (C3); the existing community
         // endpoint serves the graph canvas and translations for it. The graph
         // is decoration — a failure to load it never fails the page.
-        if (body.report) {
+        if (body.answer_map_mode !== 'off' && body.report) {
           try {
             const graphBody = await brainGet<CommunityDetail>(
               `communities/${encodeURIComponent(body.report.id)}`,
@@ -68,6 +70,7 @@ export function FunctionView({
     };
   }, [functionRef, isAdmin]);
 
+  const showLegacyMap = detail?.answer_map_mode !== 'off';
   const report = detail?.report ?? null;
 
   return (
@@ -96,7 +99,7 @@ export function FunctionView({
             {detail.function.description && (
               <p className="text-sm text-muted-foreground">{detail.function.description}</p>
             )}
-            {report ? (
+            {showLegacyMap && (report ? (
               <div className="space-y-4" data-testid="function-report">
                 <h2 className="text-lg font-semibold" data-testid="community-title">
                   {pickText(community?.translations, lang, 'title', report.title)}
@@ -141,7 +144,7 @@ export function FunctionView({
               <p className="text-sm text-muted-foreground" data-testid="function-report">
                 No report for this function yet. Rebuild the map from the Sources page.
               </p>
-            )}
+            ))}
 
             {detail.processes.length > 0 && (
               <div>
@@ -184,7 +187,7 @@ export function FunctionView({
               </div>
             )}
 
-            {detail.sub_topics.length > 0 && (
+            {showLegacyMap && detail.sub_topics.length > 0 && (
               <div>
                 <h3 className="mb-2 font-semibold">Sub-topics</h3>
                 <ul className="space-y-1 text-sm" data-testid="function-subtopics">
@@ -241,7 +244,7 @@ export function FunctionView({
               </div>
             )}
 
-            {detail.contradictions.length > 0 && (
+            {showLegacyMap && detail.contradictions.length > 0 && (
               <div>
                 <h3 className="mb-2 font-semibold">Sources disagree</h3>
                 <ul className="space-y-1 text-sm" data-testid="function-contradictions">
@@ -261,7 +264,7 @@ export function FunctionView({
             )}
           </section>
           <section className="space-y-3">
-            {relation && community && (
+            {showLegacyMap && relation && community && (
               <div
                 data-testid="relation-detail"
                 data-rel-type={relation.rel_type}
@@ -294,7 +297,7 @@ export function FunctionView({
                 />
               </div>
             )}
-            {community && (
+            {showLegacyMap && community && (
               <CommunityGraph
                 graph={community.graph}
                 onSelect={setSelected}

@@ -109,6 +109,8 @@ Read by `apps/brain/brain/config.py`, passed through `apps/brain/deploy/compose.
 |---|---|---|
 | `BRAIN_MIGRATE_REPLAY_ALL` | `false` | `#2104`. `true` runs every brain setup file at start-up, not only new or changed ones. When to use it: `docs/agents/13-deployment.md`, "Brain setup files". Set it back to `false` afterwards. |
 | `BRAIN_COMMUNITY_PRUNE_ENABLED` | `true` | Step A1. After each successful summary build, delete stored summaries older than the newest two map versions unless a recommendation or review flag points at them. `false` keeps every old summary (answers still read only the current version). |
+| `BRAIN_LEGACY_GRAPHRAG_FROZEN` | `false` | Pauses legacy GraphRAG builders, including decision extraction. Existing queued jobs wait for the flag to be cleared. Collection, privacy checks, passage indexing, ClickUp header events and withdrawal continue. Full-tier sources indexed during the freeze remain readable as `indexed_unextracted`. Hourly healing resumes their extraction after the flag is cleared. |
+| `BRAIN_ANSWER_MAP_MODE` | `full` | Set to `off` to answer from passages without legacy entity lookup, graph traversal or community reports. Current answers still suppress passages with inactive relations. The Company Map hides legacy reports, graphs and contradictions in this mode. |
 | `BRAIN_ANSWER_CONTEXT_TOKENS` | `12000` | Step C4. Hard token ceiling for one answer's assembled context (function report → ordered flow → relations → quotes → passages). The answer never exceeds it; ScaleDown compression is an optimisation, never a correctness dependency. |
 | `BRAIN_INTAKE_ENABLED` | `false` | Message intake (`plan_pm_message_intake.md` step 1.6, `#607`). Master switch for the hourly `intake_ingest` sweep (`maybe_queue_intake`). The scheduler can use an already queued unscoped collector sweep for its hourly run. Ordinary collector completions do not reset the hourly clock. Off during Step 3.1 (use explicit CLI `--days 14` / `--thread-prefix` triggers); requires `BRAIN_INTAKE_MAX_USD`. |
 | `BRAIN_INTAKE_LOG_READER_SHA256` | unset | SHA-256 verifier for the dedicated 48-character credential in 1Password, **Oracle intake cost log reader - production (read only)**. The brain's `GET /intake/cost-logs` accepts that credential only in a Bearer header and returns only timestamps and two cost fields from the last 100 hourly intake log events of the running instance. The same credential reads the cleaned seven-day log at `GET /logs` (`docs/deployment.md`, "Reading the Brain's log") and opens nothing else. Unset denies all access. For rotation, update the verifier in Coolify and deploy before retiring the previous credential. |
@@ -158,6 +160,12 @@ Admin actions added by Phase A (brain API, reached through the web proxy and the
 A source's `read_state` is one of `queued`, `reading`, `extracting`, `read`, `partial`, `failed`
 (`apps/brain/brain/read/state.py`). The hourly `ensure_chain` job (`apps/brain/brain/chain.py`)
 re-queues pipeline work left behind.
+
+Hourly healing queues extraction in bounded batches for passages indexed during the freeze. It restores each source to the full tier and queues its extraction in the same database transaction.
+
+Evidence: apps/brain/tests/test_freeze_graphrag.py
+
+<!-- kb-decision {"id":"oracle.oracle-stage1-freeze-rollback-graphrag-freeze-rollback","kind":"rule","scope":"oracle-stage1-freeze-rollback","authority":"application","date":"2026-12-31","status":"settled","source":"docs/configuration.md#brain-service-settings-added-by-the-repair-plan","terms":["GraphRAG freeze","indexed_unextracted","rollback"],"bindings":[],"includes":["Readable indexed_unextracted sources with the builder freeze cleared"],"excludes":["Withdrawn or quarantined sources","Sources deliberately assigned the rag_only tier"],"exception_to":[],"supersedes":[]} -->
 
 ## Feature flags
 

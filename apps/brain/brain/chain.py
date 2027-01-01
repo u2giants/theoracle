@@ -203,6 +203,21 @@ def _heal_sources(conn: Any, stats: dict[str, int]) -> None:
             (source_id, created_at),
         )
         stats["read_source"] += 1
+    if get_settings().brain_legacy_graphrag_frozen:
+        return
+    # Resume sources indexed during the freeze in bounded batches. The update and
+    # queue write commit together, so a second healer cannot take the same source.
+    resumed = conn.execute(
+        "WITH pending AS (SELECT id FROM cmap.source "
+        "WHERE ingest_tier = 'indexed_unextracted' AND read_state = 'read' "
+        "AND retracted_at IS NULL AND visibility_scope <> 'quarantined' "
+        "ORDER BY created_at, id LIMIT 500 FOR UPDATE SKIP LOCKED), "
+        "resumed AS (UPDATE cmap.source s SET ingest_tier = 'full', read_state = 'extracting' "
+        "FROM pending WHERE s.id = pending.id RETURNING s.id) "
+        "INSERT INTO cmap.job (kind, payload) "
+        "SELECT 'classify_extract', jsonb_build_object('source_id', id::text) FROM resumed"
+    )
+    stats["classify_extract"] += resumed.rowcount
     stalled = conn.execute(
         "SELECT s.id::text, s.colab_offload, "
         "(SELECT j.kind || '|' || j.state || '|' || COALESCE(j.error, '') FROM cmap.job j "
@@ -483,10 +498,11 @@ def run_ensure_chain() -> dict[str, int]:
     }
     with get_pool().connection() as conn:
         _heal_sources(conn, stats)
-        _heal_graph(conn, stats)
-        _queue_build(conn, stats)
-        _queue_repair(conn, stats)
-        _heal_decisions(conn, stats)
+        if not get_settings().brain_legacy_graphrag_frozen:
+            _heal_graph(conn, stats)
+            _queue_build(conn, stats)
+            _queue_repair(conn, stats)
+            _heal_decisions(conn, stats)
         conn.commit()
     return stats
 
@@ -513,6 +529,8 @@ def handle_ensure_chain(job: dict[str, Any]) -> None:
     if any(stats.values()):
         logger.warning("ensure_chain healed stalled work: %s", stats)
     _drop_dead_report_text()
+    if get_settings().brain_legacy_graphrag_frozen:
+        return
     with get_pool().connection() as conn:
         queue_weekly_count(conn)
         queue_weekly_recount(conn)
