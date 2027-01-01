@@ -9,8 +9,8 @@ from uuid import uuid4
 import httpx
 import pytest
 from psycopg.types.json import Jsonb
-from test_ops_answer import AT, evidence
-from test_ops_bitemporal_beliefs import insert_id
+from test_ops_answer import AT, evidence, one_span
+from test_ops_bitemporal_beliefs import insert_id, node
 from test_ops_isolation import ops_db as ops_db
 from test_ops_isolation import ops_dsn as ops_dsn
 
@@ -18,8 +18,9 @@ from brain import main
 from brain.config import Settings
 from ops.answer import retrieve
 from ops.answer.rerank import Purpose, Selection
-from ops.answer.router import AnswerRequest, Seat, answer
+from ops.answer.router import AnswerRequest, Seat, Shape, answer
 from ops.answer.verify import PrivateReference, Recorded, Said, Verified, WorkedOut
+from ops.beliefs import SupportSet, correct_claim_version, record_claim_version
 from ops.events_sync import RecordedEvent, StageTransition, sync_events
 from ops.graph_store import Citation, SupportRef, record_edge
 from ops.spine import MasterRecord, sync_nodes
@@ -138,7 +139,66 @@ def test_hybrid_drops_stop_word_and_distant_vector_matches(ops_db: retrieve.DB) 
     assert [row.evidence_ids for row in hits] == [(relevant,)]
 
 
-@pytest.mark.parametrize("question", ["Show median actual against a 15-day budget", "对比 15天 预算"])
+def test_private_search_reaches_reranking_when_public_search_is_full(ops_db: retrieve.DB) -> None:
+    question = "Fixture dispatch marker"
+    employee = uuid4()
+    for index in range(60):
+        evidence(ops_db, "workspace_doc", f"{question}: public passage {index}.")
+    private = evidence(ops_db, "teams_chat", f"{question}: withheld passage.")
+
+    def pick_private(_question: str, _purpose: Purpose, rows: Sequence[Verified]) -> Selection:
+        assert len(rows) == 61
+        index, = [i for i, row in enumerate(rows) if row.evidence_ids == (private,)]
+        row = retrieve.Sentence.model_validate(rows[index].sentence, from_attributes=True)
+        assert isinstance(row.citations[0], PrivateReference)
+        assert "withheld passage" not in row.model_dump_json()
+        return Selection([index])
+
+    with ops_db.transaction(force_rollback=True):
+        ops_db.execute("SET LOCAL ROLE oracle_ops")
+        assert len(retrieve.hybrid(ops_db, employee, question, None)) == 60
+        result = answer(ops_db, employee, AnswerRequest(question=question), Seat("fixture", rerank=pick_private))
+
+    sentence, = result.sentences
+    assert isinstance(sentence.citations[0], PrivateReference)
+    assert "withheld passage" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize("shape", ["open_obligations", "stage_variance"])
+@pytest.mark.parametrize("code", ["UNKNOWN-99999", None])
+def test_unknown_work_code_preserves_subject_scope(
+    ops_db: retrieve.DB, monkeypatch: pytest.MonkeyPatch, shape: Shape, code: str | None,
+) -> None:
+    employee = uuid4()
+    question = "Show fixture records" if code else "Show fixture records for UNKNOWN-99999"
+    item = evidence(ops_db, "workspace_doc", "Unrelated fixture evidence.")
+    work = node(ops_db, "item")
+    occurrence = ops_db.execute(
+        "SELECT independence_key FROM ops.evidence_occurrence WHERE evidence_id = %s", (item,),
+    ).fetchone()
+    assert occurrence is not None
+    support = SupportRef(occurrence[0], Citation(evidence_span_id=one_span(ops_db, item)))
+    claim = record_claim_version(
+        ops_db, "fixture-scope", claim_kind="practice", statement=question, valid_from=AT,
+        known_from=AT, subject_node_id=work, support_sets=[SupportSet("fixture support", (support,))],
+    )
+    correct_claim_version(ops_db, claim, new_statement="Unrelated correction.", reason="Fixture.", employee_id=employee)
+    (_, correction), = retrieve.visible_beliefs(ops_db, employee, question=question)
+    assert correction.corrected
+    monkeypatch.setattr(retrieve, "obligations", lambda *_args: [correction])
+    monkeypatch.setattr(retrieve, "stage_findings", lambda *_args, **_kwargs: [
+        retrieve.StageFinding(correction, work, Decimal(1)),
+    ])
+    monkeypatch.setattr(retrieve, "hybrid", lambda *_args: [])
+
+    result = answer(ops_db, employee, AnswerRequest(question=question, shape=shape, code=code))
+    assert result.sentences == []
+
+
+@pytest.mark.parametrize("question", [
+    "Show median actual against a 15-day budget", "对比 15天 预算",
+    "Show stage variance for 3D sampling over 10 days",
+])
 def test_duration_does_not_block_stage_findings(
     ops_db: retrieve.DB, monkeypatch: pytest.MonkeyPatch, question: str,
 ) -> None:

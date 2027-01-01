@@ -62,6 +62,11 @@ _QUOTABLE = {"workspace_doc", "business_rule", "clickup_public_task",
 _WORK_KINDS = ["item", "sales_order", "production_po", "sample_batch", "approval_submission", "shipment"]
 _NEW_YORK = ZoneInfo("America/New_York")
 _TOKENS = re.compile(r"[\w]+(?:[./#-][\w]+)*#?", re.UNICODE)
+_NON_CODE = re.compile(
+    r"\d+(?:\.\d+)?[\s-]*(?:days?\b|weeks?\b|months?\b|years?\b|hours?\b|天|周|个月|年|小时)"
+    r"|[23]D\s+sampling\b",
+    re.IGNORECASE,
+)
 
 
 def resolve(conn: DB, keys: Sequence[str]) -> tuple[int, ...]:
@@ -81,7 +86,14 @@ def resolve(conn: DB, keys: Sequence[str]) -> tuple[int, ...]:
 
 
 def question_keys(question: str) -> list[str]:
-    return [word for word in _TOKENS.findall(question) if any(ch.isdigit() for ch in word)]
+    keys = []
+    for token in _TOKENS.finditer(question):
+        if not any(ch.isdigit() for ch in token[0]):
+            continue
+        non_code = _NON_CODE.match(question, token.start())
+        if non_code is None or non_code.end() < token.end():
+            keys.append(token[0])
+    return keys
 
 
 def roles(conn: DB, employee: UUID | None) -> tuple[tuple[str, str | None], ...]:
@@ -376,24 +388,24 @@ def event(conn: DB, employee: UUID | None, event_id: int) -> tuple[Verified, dat
 def timeline(conn: DB, employee: UUID | None, nodes: tuple[int, ...], *, recent: bool = False) -> list[Verified]:
     if not nodes:
         return []
-    ids = conn.execute(
-        """
-        SELECT e.id FROM ops.event e WHERE e.occurred_at IS NOT NULL
-          AND EXISTS (SELECT FROM ops.event_subject s WHERE s.event_id = e.id AND s.node_id = ANY(%s))
-          AND (e.basis IN ('said', 'recorded') AND e.evidence_span_id IS NOT NULL AND EXISTS (
-               SELECT FROM ops.evidence_access((SELECT evidence_id FROM ops.evidence_span WHERE id = e.evidence_span_id), %s) a
-               WHERE a.usable_for_reasoning
-          ) OR e.evidence_span_id IS NULL AND e.basis = 'recorded'
-            AND e.record_ref_json->>'connector' IN ('designflow', 'coldlion'))
-        ORDER BY CASE WHEN %s THEN e.occurred_at END DESC,
-                 e.occurred_at, e.id LIMIT 60
-        """, (list(nodes), employee, recent),
-    ).fetchall()
-    results: list[Verified] = []
-    for (event_id,) in ids:
-        result = event(conn, employee, event_id)
-        if result is not None:
-            results.append(result[0])
+    with ledger_access(conn):
+        ids = conn.execute(
+            """
+            SELECT e.id FROM ops.event e WHERE e.occurred_at IS NOT NULL
+              AND e.record_ref_json->>'active' IS DISTINCT FROM 'false'
+              AND EXISTS (SELECT FROM ops.event_subject s WHERE s.event_id = e.id AND s.node_id = ANY(%s))
+              AND (e.basis IN ('said', 'recorded') AND e.evidence_span_id IS NOT NULL AND EXISTS (
+                   SELECT FROM ops.evidence_access((SELECT evidence_id FROM ops.evidence_span WHERE id = e.evidence_span_id), %s) a
+                   WHERE a.usable_for_reasoning
+              ) OR e.evidence_span_id IS NULL AND e.basis = 'recorded'
+                AND e.record_ref_json->>'connector' IN ('designflow', 'coldlion'))
+            ORDER BY CASE WHEN %s THEN e.occurred_at END DESC,
+                     e.occurred_at, e.id LIMIT 60
+            """, (list(nodes), employee, recent),
+        ).fetchall()
+        # Event RLS hides passage-backed rows. Build receipts through the
+        # employee-scoped evidence check while those event rows are readable.
+        results = [result[0] for (event_id,) in ids if (result := event(conn, employee, event_id)) is not None]
     return list(reversed(results[:12])) if recent else results
 
 

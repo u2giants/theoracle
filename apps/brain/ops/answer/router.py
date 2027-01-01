@@ -226,13 +226,14 @@ def answer(
             else:
                 keys = [request.code] if request.code else retrieve.question_keys(request.question)
                 nodes: tuple[int, ...] = search_stage(conn, deadline, "work_binding", lambda: retrieve.resolve(conn, keys), ())
+                subject_available = not keys or bool(nodes)
                 structured: list[Verified] = search_stage(conn, deadline, "structured", lambda: _structured(
                     conn, employee, request, shape, nodes,
-                ), []) if not historical and (shape in ("stage_variance", "open_obligations") or not keys or nodes) else []
+                ), []) if not historical and subject_available else []
                 beliefs: list[tuple[int, retrieve.BeliefEvidence]] = search_stage(conn, deadline, "beliefs", lambda: retrieve.visible_beliefs(
                     conn, employee, valid_as_of=request.valid_as_of, known_as_of=request.known_as_of,
                     question=request.question, nodes=nodes,
-                ), [])
+                ), []) if subject_available else []
                 corrections: list[Verified] = [row for _, row in beliefs if row.corrected]
                 if historical or corrections:
                     historical_rows: list[Verified] = [row for _, row in beliefs]
@@ -247,7 +248,7 @@ def answer(
                     hybrid: list[Verified] = search_stage(conn, deadline, "hybrid", lambda: retrieve.hybrid(
                         conn, employee, request.question, vector or None,
                     ), [])
-                    if len(hybrid) < 60 and retrieve.is_restricted(conn):
+                    if retrieve.is_restricted(conn):
                         hybrid.extend(search_stage(conn, deadline, "private_references", lambda:
                                                    retrieve.private_matches(conn, employee, request.question, vector or None), []))
                     retrieval_ms = round((monotonic() - started) * 1000)
