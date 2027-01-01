@@ -100,6 +100,10 @@ def classify(question: str) -> Shape:
     return "find_precedent"
 
 
+_STAGES = (*APPROVAL_STAGES, "Group of Samples", "Sample", "3D sampling")
+_STAGE_PATTERN = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, _STAGES)) + r")(?!\w)", re.I)
+
+
 def _structured(
     conn: retrieve.DB, employee: UUID | None, request: AnswerRequest, shape: Shape, nodes: tuple[int, ...],
 ) -> list[Verified]:
@@ -108,10 +112,9 @@ def _structured(
     if shape in ("open_obligations", "owner_or_decider"):
         return retrieve.obligations(conn, employee, nodes)
     if shape == "stage_variance":
-        matched = [
-            name for name in (*APPROVAL_STAGES, "Group of Samples", "Sample", "3D sampling")
-            if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", request.question, re.IGNORECASE)
-        ]
+        # Consume each whole stage once so pre-production does not also match production.
+        mentions = {m[0].casefold() for m in _STAGE_PATTERN.finditer(request.question)}
+        matched = [name for name in _STAGES if name.casefold() in mentions]
         if len(matched) <= 1:
             return [row.verified for row in retrieve.stage_findings(
                 conn, employee, "stage_overrun_cohort", nodes, stage=matched[0] if matched else None,
