@@ -248,7 +248,7 @@ Evidence: apps/brain/brain/provider_registry.py
 
 ### Reports after a withdrawal are assembled, not rewritten; only the most-sourced topics per area are reported (#1921, 2026-12-22)
 
-Code: `compose_fallbacks`, `L0_TOPICS_PER_AREA`, `retract_or_delete_source_data`, `invalidate_reports`
+Code: `retract_or_delete_source_data`, `invalidate_reports`
 
 Looks like:
 A department or company report that reads as a list of topic summaries, and tens of thousands of clusters with no level-0 report.
@@ -534,7 +534,7 @@ Code: `relation_ids_touching`, `apps/brain/brain/relation_lookup.py`, `MAX_NEIGH
 
 ## Entity scoring reads the half-precision copy on purpose (#1920, #2614)
 
-Code: `_pool_distances_sql`, `_graph_context`, `apps/brain/brain/entity_vector.py`
+Code: `_pool_distances_sql`, `apps/brain/brain/entity_vector.py`
 
 - Looks like: `_select_entities` and `_graph_context` rank and apply the 0.25 floor on `cmap.entity_vector` (halfvec), so a score is not exact.
 - Actually: measured on live, half against full precision over 30 questions: the same entities were chosen in 30 of 30; 6 entities crossed the floor, each within 0.00001; the largest score difference was 0.000037.
@@ -543,7 +543,7 @@ Code: `_pool_distances_sql`, `_graph_context`, `apps/brain/brain/entity_vector.p
 
 ## Report questions are matched on why first, entity lists after (#1920)
 
-Code: `_SAME_ENTITIES`, `_ASKED`, `apps/brain/brain/intake/private_reports.py`
+Code: none — retired in Oracle v4 Stage 8.3 (#3332); historical `private_reports.py` removed after operational brain cutover
 
 Now only fingerprints are compared (see "A report question is its report's by fingerprint"). The measurement below is why lists are never a join key.
 

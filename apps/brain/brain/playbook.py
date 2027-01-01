@@ -187,7 +187,7 @@ def build_playbook(
         "job": job,
         "processes": list(parts.values()),
         "links_missing": True,
-        **{section: [] for section in SECTIONS},
+        **{section: [] for section in SECTIONS.values()},
         "weak_points": [
             {k: i[k] for k in ("id", "title", "detail", "sources")}
             for i in load_insights(conn, employee_id)
