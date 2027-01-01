@@ -169,13 +169,13 @@ def test_pdf_and_image_gaps_stay_with_the_respective_concurrent_read(ops_db, mon
     monkeypatch.setattr(image, "check_image_bounds", lambda *args, **kwargs: None)
 
     def read_pages():
-        notes = vision.start_read_notes()
-        chunks = pdf._read_pages([pdf._Page(n, "", b"synthetic", True) for n in (1, 2, 3)], None)
+        with vision.collect_read_notes() as notes:
+            chunks = pdf._read_pages([pdf._Page(n, "", b"synthetic", True) for n in (1, 2, 3)], None)
         return [c.locator["page"] for c in chunks], notes, [c.text for c in chunks]
 
     def read_image():
-        notes = vision.start_read_notes()
-        return image.read_image(b"synthetic"), notes
+        with vision.collect_read_notes() as notes:
+            return image.read_image(b"synthetic"), notes
 
     with ThreadPoolExecutor(2) as pool:
         pages, picture = pool.submit(read_pages), pool.submit(read_image)

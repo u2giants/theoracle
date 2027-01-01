@@ -88,7 +88,7 @@ from brain.read.pdf import read_pdf
 from brain.read.picture_secrets import PictureSecretError, screen_pictures
 from brain.read.state import KEPT_MARKS_ERROR, NO_CONTENT_ERROR, set_read_state
 from brain.read.transcript import Turn, read_message_thread, read_transcript
-from brain.read.vision import note_unreadable, parse_visual_json, start_read_notes
+from brain.read.vision import collect_read_notes, note_unreadable, parse_visual_json
 
 logger = logging.getLogger(__name__)
 
@@ -367,7 +367,6 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
     if is_message_source and versions_mod.skip_if_replaced(source_id):
         return None
     set_read_state(source_id, "reading", None)
-    notes = start_read_notes()
     turns: list[Turn] | None = None
     # Mail and Teams files are withheld for a credential, wherever it is found.
     is_message_file = origin in ("email", "teams_chat") and is_attachment
@@ -378,7 +377,7 @@ def handle_read_source(job: dict[str, Any]) -> AttachmentReadDeferred | None:  #
             if origin == "clickup" and provider_item_type == "attachment"
             else nullcontext()
         )
-        with slot:
+        with slot, collect_read_notes() as notes:
             data = storage_mod.get_storage().download(storage_path)
             if is_message_source and kind == KIND_TRANSCRIPT:
                 # Message threads are packed into full passages (intake plan 1.6).

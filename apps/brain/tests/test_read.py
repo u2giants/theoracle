@@ -211,10 +211,10 @@ def test_pdf_page_vision_off_keeps_native_text_only(monkeypatch) -> None:
         "never needs the vision reader, repeated so it clears the page minimum of "
         "two hundred readable characters easily in this test fixture page here."
     )
-    from brain.read.vision import start_read_notes
+    from brain.read.vision import collect_read_notes
 
-    notes = start_read_notes()
-    chunks = read_pdf(data, page_vision=False)
+    with collect_read_notes() as notes:
+        chunks = read_pdf(data, page_vision=False)
     assert calls == []
     assert [n["locator"] for n in notes] == [{"page": 2}]
     assert "ClickUp image reading is off" in notes[0]["note"]
@@ -291,7 +291,7 @@ def test_pdf_pictures_are_read_together_and_kept_in_page_order(monkeypatch) -> N
 
     from brain.llm import background_pricing, is_background
     from brain.read import pdf, picture_secrets
-    from brain.read.vision import note_unreadable, start_read_notes
+    from brain.read.vision import collect_read_notes, note_unreadable
 
     everyone = threading.Barrier(3)
 
@@ -304,8 +304,8 @@ def test_pdf_pictures_are_read_together_and_kept_in_page_order(monkeypatch) -> N
 
     monkeypatch.setattr(pdf, "PAGE_VISION_MIN_CHARS", 10_000)
     monkeypatch.setattr(pdf, "visual_read", read_picture)
-    notes, usage = start_read_notes(), {"vision_calls": 1}
-    with background_pricing(), picture_secrets.screen_pictures():
+    usage = {"vision_calls": 1}
+    with background_pricing(), picture_secrets.screen_pictures(), collect_read_notes() as notes:
         chunks = read_pdf(
             (FIXTURES_DIR / "licensing-approval-procedure.pdf").read_bytes(), usage
         )

@@ -46,7 +46,12 @@ from brain.read.detect import (
     is_xlsx_media_part,
 )
 from brain.read.together import PICTURES_TOGETHER, read_together
-from brain.read.vision import VisionError, build_visual_text, visual_read
+from brain.read.vision import (
+    VisionError,
+    VisionScreenError,
+    build_visual_text,
+    visual_read,
+)
 from brain.read.xlsx_compaction import WorksheetCompactionError, compact_worksheet
 
 logger = logging.getLogger(__name__)
@@ -365,6 +370,8 @@ def _picture_text(
             raise OfficeReadError("picture is not embedded in the file")
         payload, media_type = _vision_image(package.read(target))
         return build_visual_text(visual_read(payload, media_type, usage=usage))
+    except VisionScreenError:
+        raise
     except (OfficeReadError, VisionError) as exc:
         return _picture_gap(exc, usage)
 

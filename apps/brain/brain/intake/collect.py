@@ -193,6 +193,7 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
         conn.commit()  # hold no lock across the task requests
         counts = clickup.Counts()
         acls: dict[str, clickup_docs.WorkspaceAcl] = {}
+        changed: dict[str, list[str]] = {}
         ops_on = intake_bridge.available(conn)
         conn.commit()
         expected_items = searchable = 0
@@ -208,10 +209,20 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
                 "WHERE origin = 'clickup' AND external_id = %s",
                 (f"task:{task['id']}:header",),
             ).fetchone()
+            if known is None or known[0] != str(task.get("date_updated") or ""):
+                changed.setdefault(workspace_id, []).append(str(task["id"]))
             acl = acls.get(workspace_id)
-            searchable += clickup.store_task(
-                conn, task, items, ops_allowed=bool(acl and acl.resolve_task_visibility(task)[0] == "workspace"),
+            stored = (
+                clickup.store_task(
+                    conn,
+                    task,
+                    items,
+                    ops_allowed=bool(acl and acl.resolve_task_visibility(task)[0] == "workspace"),
+                )
+                if ops_on
+                else clickup.store_task(conn, task, items)
             )
+            searchable += int(stored or 0)
             expected_items += len(items)
             deleted = clickup.gone_comments(conn, str(task["id"]), items, counts)
             out.deleted += deleted
@@ -220,14 +231,13 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
                     intake_bridge.withdraw(conn, "clickup_private_task", external)
             out.seen.add(str(task["id"]))
             out.threads_written += 1
-            # Keep provider paging outside ops' write lock. File jobs must be
-            # queued in the transaction that first stores the changed task.
-            if known is None or known[0] != str(task.get("date_updated") or ""):
-                _queue_task_files(conn, workspace_id, [str(task["id"])])
             conn.commit()
-    # In the transaction that stores the tasks, so none loses its files.
-    if intake_bridge.available(conn):
-        intake_bridge.coverage(conn, "clickup", person.employee_id, since, intake_bridge.Coverage(
+    # Batch changed tasks per workspace into bounded file jobs.
+    for workspace_id, task_ids in changed.items():
+        _queue_task_files(conn, workspace_id, task_ids)
+    if ops_on:
+        scope_id = getattr(person, "employee_id", None) or getattr(person, "email", None) or "clickup"
+        intake_bridge.coverage(conn, "clickup", scope_id, since, intake_bridge.Coverage(
             None if counts.unread else expected_items, expected_items, searchable,
         ))
     return out

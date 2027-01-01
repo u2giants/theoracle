@@ -1095,6 +1095,7 @@ def test_conflicting_history_restricts_same_reply(monkeypatch: pytest.MonkeyPatc
         ),
         None,
         ("external",),
+        (False,),  # ops is unavailable in this legacy-only fixture
     ]
     retract = Mock()
     monkeypatch.setattr(mail_copies, "_invalidate_item_sources", Mock())

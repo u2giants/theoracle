@@ -11,6 +11,8 @@ import base64
 import io
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -53,16 +55,19 @@ class VisionError(RuntimeError):
     """Raised when the vision model cannot transcribe a page."""
 
 
-def start_read_notes() -> list[dict[str, Any]]:
-    """Start collecting unreadable-region notes for the current read job.
+class VisionScreenError(VisionError):
+    """Raised when the local picture security check cannot complete."""
 
-    Returns the list every later ``visual_read`` in this context appends to;
-    each entry is ``{"locator": {...}, "note": "..."}``. Calling it again
-    starts a fresh list, so one job never inherits another's notes.
-    """
+
+@contextmanager
+def collect_read_notes() -> Iterator[list[dict[str, Any]]]:
+    """Collect unreadable-region notes for the duration of one read."""
     notes: list[dict[str, Any]] = []
-    _UNREADABLE.set(notes)
-    return notes
+    token = _UNREADABLE.set(notes)
+    try:
+        yield notes
+    finally:
+        _UNREADABLE.reset(token)
 
 
 def note_unreadable(locator: dict[str, Any] | None, note: str) -> None:
@@ -223,7 +228,7 @@ def visual_read(
     prompt specifies. ``usage`` collects token counts when the caller passes a
     dict (plan §11: log tokens per job). Any ``unreadable_regions`` are
     recorded against ``locator`` for the read job that is collecting notes
-    (``start_read_notes``), so missing content is never silently dropped.
+    (``collect_read_notes``), so missing content is never silently dropped.
     """
     cfg = settings if settings is not None else get_settings()
     image_bytes, media_type = flatten_alpha(image_bytes, media_type)
@@ -231,7 +236,7 @@ def visual_read(
     try:
         check_picture(image_bytes)  # before any provider sees it (#2047)
     except PictureScreenError as exc:
-        raise VisionError(str(exc)) from exc
+        raise VisionScreenError(str(exc)) from exc
     encoded = base64.b64encode(image_bytes).decode("ascii")
     messages: list[dict[str, Any]] = [
         {

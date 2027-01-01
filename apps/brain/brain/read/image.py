@@ -15,6 +15,7 @@ from brain.read.detect import check_image_bounds
 from brain.read.vision import (
     _UNREADABLE,
     VisionError,
+    VisionScreenError,
     build_visual_text,
     note_unreadable,
     visual_read,
@@ -57,8 +58,8 @@ def read_image(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     check_image_bounds(data, allow_oversized_edge=media_type == "image/jpeg")
     try:
         visual = visual_read(data, media_type, usage=usage, locator={"image": True})
-    except VisionError:
-        if _UNREADABLE.get() is None:
+    except VisionError as exc:
+        if isinstance(exc, VisionScreenError) or _UNREADABLE.get() is None:
             raise
         note_unreadable({"image": True}, "Image could not be transcribed.")
         return []

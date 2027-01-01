@@ -31,7 +31,8 @@ type SheetKind = Literal["xlsx", "csv", "tsv"]
 
 def available(conn: Connection[TupleRow]) -> bool:
     """Legacy-only installations may run before the ops migrations are installed."""
-    return conn.execute("SELECT to_regclass('ops.coverage_window') IS NOT NULL").fetchone() == (True,)
+    cursor = conn.execute("SELECT to_regclass('ops.coverage_window') IS NOT NULL", ())
+    return cursor is not None and cursor.fetchone() == (True,)
 
 
 def safe_key(value: str) -> str:

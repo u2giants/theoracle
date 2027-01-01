@@ -893,6 +893,8 @@ def test_collected_mailbox_that_404s_keeps_its_watermark(
     db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#768 B1: mail received during a mailbox outage is read when it returns."""
+    tenant = "mailbox-404-test"
+    monkeypatch.setenv("AZURE_TENANT_ID", tenant)
     _roster(db, EMP_A, ["email"])
     _cursor(db, "email", **{EMP_A: T0})
     _fetchers(monkeypatch, email=_http_error(404))
@@ -900,8 +902,8 @@ def test_collected_mailbox_that_404s_keeps_its_watermark(
     assert report["partitions_no_account"] == 1
     assert _state(db, "email")["cursor"][EMP_A] == T0.isoformat()
     fresh = db.execute(
-        "SELECT state, safe_reason FROM cmap.mailbox_freshness WHERE mailbox = %s",
-        (f"{EMP_A[-2:]}@test.invalid",),
+        "SELECT state, safe_reason FROM cmap.mailbox_freshness WHERE tenant_id = %s AND mailbox = %s",
+        (tenant, f"{EMP_A[-2:]}@test.invalid"),
     ).fetchone()
     db.commit()
     assert fresh == ("denied", "grant_lost")
@@ -1114,7 +1116,7 @@ def test_long_mail_read_releases_intake_lock_in_batches(
         Conn(),
         SimpleNamespace(email="a@x"),
         datetime.now(UTC),
-        prefetched=(("b",), (threads, set(), None)),
+        prefetched=(("b",), (threads, set(), graph_mail.Stats())),
     )
     assert out.retracted == 450
     assert log[0] == "timeout"

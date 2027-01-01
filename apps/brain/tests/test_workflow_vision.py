@@ -62,15 +62,12 @@ def test_unusable_workflow_read_preserves_general_read_with_warning(monkeypatch,
     base = {"kind": "flowchart", "edges": [{"from": "a", "to": "b"}]}
     monkeypatch.setattr(vision, "_post_chat", lambda *_: reply(base))
     monkeypatch.setattr(vision, "_send_vision", lambda *_, **_kw: reply({"kind": "flowchart", **bad}))
-    notes = vision.start_read_notes()
-    try:
+    with vision.collect_read_notes() as notes:
         visual = vision.visual_read(
             b"image", settings=Settings(brain_workflow_vision_model=WORKFLOW_MODEL)
         )
         assert visual["diagram"] == base
         assert len(notes) == 1
-    finally:
-        vision._UNREADABLE.set(None)
 
 
 def test_workflow_openrouter_preserves_medium_effort(monkeypatch):

@@ -15,7 +15,12 @@ import httpx
 
 from brain.llm import is_non_retryable_exception
 from brain.read.picture_secrets import PictureSecretError
-from brain.read.vision import VisionError, note_unreadable, start_read_notes
+from brain.read.vision import (
+    VisionError,
+    VisionScreenError,
+    collect_read_notes,
+    note_unreadable,
+)
 
 PICTURES_TOGETHER = 8
 
@@ -27,16 +32,16 @@ def read_together(
 ) -> list[Reading | Exception]:
     """Run ``visual_read`` calls together; answers come back in their own order.
 
-    A picture that failed is asked again, alone, and then returned as its error:
-    the caller decides what a missing picture means, and the other answers are
-    kept. A picture that shows a password raises, whatever else went wrong.
+    A retryable transcription failure gets one individual retry. The caller
+    receives any remaining transcription error alongside the other answers.
+    A credential or incomplete security check fails the read.
     """
 
     def run(call: Callable[..., Reading]) -> tuple[Reading, dict[str, int], list[dict[str, Any]]]:
         # Own counts and notes: threads adding to shared ones would lose some.
-        notes = start_read_notes()
         counts: dict[str, int] = {}
-        return call(usage=counts), counts, notes
+        with collect_read_notes() as notes:
+            return call(usage=counts), counts, notes
 
     with ThreadPoolExecutor(PICTURES_TOGETHER, thread_name_prefix="read-picture") as pool:
         # A copied context keeps the password check and the job's pricing tier.
@@ -44,6 +49,9 @@ def read_together(
     errors = [future.exception() for future in futures]
     for error in errors:
         if isinstance(error, PictureSecretError):
+            raise error
+    for error in errors:
+        if isinstance(error, VisionScreenError):
             raise error
     results: list[Reading | Exception] = []
     for call, future, error in zip(calls, futures, errors, strict=True):
@@ -54,7 +62,7 @@ def read_together(
                 reading, counts, notes = copy_context().run(run, call)
             else:
                 reading, counts, notes = future.result()
-        except PictureSecretError:
+        except (PictureSecretError, VisionScreenError):
             raise
         except Exception as exc:  # noqa: BLE001 - handed to the caller, never dropped
             results.append(exc)
