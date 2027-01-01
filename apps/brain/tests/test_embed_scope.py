@@ -50,3 +50,16 @@ def test_outcomes_are_reported_under_the_embedding_scope(monkeypatch):
     with pytest.raises(embed.EmbedError):
         embed._post_embeddings_once(["x"], settings)
     assert seen == [("embedding",), ("embedding",)]
+
+
+def test_perplexity_and_cohere_embeddings_send_required_input_type(monkeypatch):
+    monkeypatch.setattr(provider_registry, "shared_provider_rules", lambda _s: [])
+    monkeypatch.setattr(provider_registry, "get_settings", lambda: SimpleNamespace())
+    monkeypatch.setattr(provider_registry, "endpoint_tags", lambda _m: [])
+    monkeypatch.setattr(provider_registry, "zero_retention_models", frozenset)
+    s = SimpleNamespace(brain_embed_dims=1024)
+    assert embed._embeddings_payload(["x"], s, "perplexity/pplx-embed-v2-context-9b")["input_type"] == "document"
+    assert embed._embeddings_payload(["x"], s, "perplexity/pplx-embed-v2-context-9b", input_type="query")["input_type"] == "query"
+    assert embed._embeddings_payload(["x"], s, "cohere/embed-5-pro")["input_type"] == "search_document"
+    assert embed._embeddings_payload(["x"], s, "cohere/embed-5-pro", input_type="query")["input_type"] == "search_query"
+    assert "input_type" not in embed._embeddings_payload(["x"], s, "voyageai/voyage-4-lite")
