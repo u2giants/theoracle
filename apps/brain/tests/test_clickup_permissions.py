@@ -483,7 +483,7 @@ def test_storage_refusal_keeps_a_pdfs_text_with_its_pages(
 ) -> None:
     """#1108: a 413 falls back to page text that says what it does not cover."""
     from brain.read.pipeline import read_extracted_pdf
-    from brain.read.vision import start_read_notes
+    from brain.read.vision import collect_read_notes
 
     data = _text_pdf(3)
     upload = storage.upload
@@ -506,8 +506,8 @@ def test_storage_refusal_keeps_a_pdfs_text_with_its_pages(
         "SELECT status, status_reason FROM cmap.clickup_content_item"
     ).fetchone() == ("ready", "partial_pdf_text:2_of_3_pages")
 
-    notes = start_read_notes()
-    chunks = read_extracted_pdf(storage.objects[path].decode())
+    with collect_read_notes() as notes:
+        chunks = read_extracted_pdf(storage.objects[path].decode())
     assert [c.locator["page"] for c in chunks] == [1, 2]
     assert "trim width on page 2" in chunks[1].text
     if notes is not None:

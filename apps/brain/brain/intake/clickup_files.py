@@ -753,6 +753,7 @@ def reconcile_file_links(
     The normal pass checks the links again before changing them.
     """
     from brain.intake.message_files import has_usable_carrier  # noqa: PLC0415
+    from ops import intake_bridge
 
     if task_id is not None:
         parent_sql, param = "l.locator->>'task_id' = %s", task_id
@@ -794,6 +795,7 @@ def reconcile_file_links(
     if preclear_only:
         return 0
     dropped = 0
+    withdrawn = set()
     for link_id, source_id, _surface, _parent_id, provider_id in rows:
         conn.execute(
             "UPDATE cmap.source_parent_link SET retracted_at = now() WHERE id = %s",
@@ -816,8 +818,13 @@ def reconcile_file_links(
             refresh_linked_visibility(conn, source_id)
         elif denied_reason is not None:
             quarantine_or_revoke_source(conn, source_id, denied_reason)
+            withdrawn.add(source_id)
         else:
             retract_or_delete_source_data(conn, [source_id])
+            withdrawn.add(source_id)
+    if withdrawn and intake_bridge.available(conn):
+        for source_id in sorted(withdrawn):
+            intake_bridge.withdraw_source(conn, source_id)
     return dropped
 
 
@@ -908,6 +915,22 @@ def _record_content_item(
             Jsonb(cand.locator),
         ),
     )
+    from ops import intake_bridge
+
+    if intake_bridge.available(conn):
+        if status == "ready":
+            disposition = "collected"
+        elif status == "quarantined":
+            disposition = "denied"
+        elif (status_reason or "").startswith("unsupported_kind"):
+            disposition = "unsupported"
+        else:
+            disposition = "failed"
+        revision = source_id or cand.locator.get("file_version") or sha256 or "unknown"
+        intake_bridge.receipt(
+            conn, "clickup_attachment", f"{cand.workspace_id}:{cand.provider_id}:{revision}",
+            disposition, details={"source_id": source_id},
+        )
 
 
 def _safe_storage_name(filename: str) -> str:
@@ -1095,6 +1118,8 @@ def ingest_attachment_candidate(
             check_only=known is not None,
         )
     except AttachmentAccessError as exc:
+        from ops import intake_bridge
+
         reason = f"http_{exc.status_code}_denied"
         existing = conn.execute(
             "SELECT id::text FROM cmap.source "
@@ -1103,6 +1128,7 @@ def ingest_attachment_candidate(
             "AND retracted_at IS NULL",
             (cand.workspace_id, cand.provider_id),
         ).fetchone()
+        withdrawn = set()
         if existing and not leave_shared_source(
             conn,
             existing[0],
@@ -1111,6 +1137,7 @@ def ingest_attachment_candidate(
             provider_id=cand.provider_id,
         ):
             quarantine_or_revoke_source(conn, existing[0], reason)
+            withdrawn.add(existing[0])
         shared = shared_source(conn, cand.workspace_id, "attachment", cand.provider_id)
         if shared and not leave_shared_source(
             conn,
@@ -1120,6 +1147,10 @@ def ingest_attachment_candidate(
             provider_id=cand.provider_id,
         ):
             quarantine_or_revoke_source(conn, shared[0], reason)
+            withdrawn.add(shared[0])
+        if withdrawn and intake_bridge.available(conn):
+            for sid in sorted(withdrawn):
+                intake_bridge.withdraw_source(conn, sid)
         _record_content_item(
             conn,
             cand,
@@ -1133,6 +1164,12 @@ def ingest_attachment_candidate(
             status_reason=reason,
         )
         return {"status": "quarantined", "reason": reason}
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 429):
+            raise
+        return _skip("failed", f"http_{exc.response.status_code}")
+    except httpx.TransportError:
+        return _skip("failed", "download_transport")
     except UnsafeDownloadError as exc:
         return _skip("rejected_unsafe", str(exc), placeholder=str(exc)[:200])
 

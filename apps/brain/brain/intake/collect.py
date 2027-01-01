@@ -4,7 +4,7 @@ Collects ClickUp, Teams chat and Exchange mail for every active
 ``cmap.intake_roster`` employee, one ``(origin, employee_id)`` partition at a
 time, with its own watermark in ``cmap.connector_state.cursor``:
 
-* ``since = max(partition_watermark - 15 min, now - backfill_days)``; a
+* Delta reads resume at ``partition_watermark - 15 min``; a
   partition's watermark advances only when that partition succeeded
   completely, and ``watermark_at`` is the oldest partition watermark, so a
   failed partition never lets the shared origin watermark move past it.
@@ -39,6 +39,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 import psycopg
@@ -53,6 +54,8 @@ from brain.intake.retract import (
     queue_thread_reassembly,
     retract_intake_item,
 )
+from ops import intake_bridge
+from ops.intake_adapter import Message
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +90,7 @@ class PartitionResult:
     deleted: list[str] = field(default_factory=list)  # external ids to retract
     retracted: int = 0  # items the fetcher already retracted itself
     seen: set[str] = field(default_factory=set)  # ClickUp task ids in the pass
+    complete: bool = True
 
 
 Fetcher = Callable[[Any, Person, datetime], PartitionResult]
@@ -188,24 +192,54 @@ def _fetch_clickup(conn: Any, person: Person, since: datetime) -> PartitionResul
         clickup_docs.refresh_spaces(conn, c)
         conn.commit()  # hold no lock across the task requests
         counts = clickup.Counts()
+        acls: dict[str, clickup_docs.WorkspaceAcl] = {}
         changed: dict[str, list[str]] = {}
+        ops_on = intake_bridge.available(conn)
+        conn.commit()
+        expected_items = searchable = 0
         for task, items in clickup.collect(
             c, _people(person), since, counts, skip_unmatched=True
         ):
+            workspace_id = str(task["team_id"])
+            if ops_on and workspace_id not in acls:
+                acls[workspace_id] = clickup_docs.resolve_workspace_acl(c, conn, workspace_id)
+                conn.commit()
             known = conn.execute(
                 "SELECT raw->>'date_updated' FROM cmap.intake_item "
                 "WHERE origin = 'clickup' AND external_id = %s",
                 (f"task:{task['id']}:header",),
             ).fetchone()
             if known is None or known[0] != str(task.get("date_updated") or ""):
-                changed.setdefault(str(task["team_id"]), []).append(str(task["id"]))
-            clickup.store_task(conn, task, items)
-            out.deleted += clickup.gone_comments(conn, str(task["id"]), items, counts)
+                changed.setdefault(workspace_id, []).append(str(task["id"]))
+            acl = acls.get(workspace_id)
+            stored = (
+                clickup.store_task(
+                    conn,
+                    task,
+                    items,
+                    ops_allowed=bool(acl and acl.resolve_task_visibility(task)[0] == "workspace"),
+                )
+                if ops_on
+                else clickup.store_task(conn, task, items)
+            )
+            searchable += int(stored or 0)
+            expected_items += len(items)
+            deleted = clickup.gone_comments(conn, str(task["id"]), items, counts)
+            out.deleted += deleted
+            if ops_on:
+                for external in deleted:
+                    intake_bridge.withdraw(conn, "clickup_private_task", external)
             out.seen.add(str(task["id"]))
             out.threads_written += 1
-    # In the transaction that stores the tasks, so none loses its files.
+            conn.commit()
+    # Batch changed tasks per workspace into bounded file jobs.
     for workspace_id, task_ids in changed.items():
         _queue_task_files(conn, workspace_id, task_ids)
+    if ops_on:
+        scope_id = getattr(person, "employee_id", None) or getattr(person, "email", None) or "clickup"
+        intake_bridge.coverage(conn, "clickup", scope_id, since, intake_bridge.Coverage(
+            None if counts.unread else expected_items, expected_items, searchable,
+        ))
     return out
 
 
@@ -214,15 +248,37 @@ def _fetch_teams(conn: Any, person: Person, since: datetime) -> PartitionResult:
     from brain.intake import graph_chats
 
     stats = graph_chats.Stats()
+    key = f"chat_replay:{person.employee_id}"
+    state = conn.execute(
+        "SELECT cursor->%s FROM cmap.connector_state WHERE origin = 'teams_chat'", (key,)
+    ).fetchone()
+    replay = (state and state[0]) or {}
+    conn.commit()
     with httpx.Client(
         auth=GraphAuth(), timeout=60
     ) as client:
-        threads = graph_chats.collect(client, _people(person), since, stats)
+        threads = graph_chats.collect(
+            client, _people(person), since, stats, pending=replay.get("pending"),
+            replay_after=replay.get("after", ""),
+        )
     if stats.refused_by:
         logger.info(
             "intake_collect teams_chat refused %s", json.dumps(stats.refused_by)
         )
-    graph_chats.store(conn, threads)
+    lock_intake_source_changes(conn)
+    graph_chats.store(conn, threads, commit=False)
+    if intake_bridge.available(conn):
+        for external in stats.deleted:
+            intake_bridge.withdraw(conn, "teams_chat", external)
+        intake_bridge.coverage(conn, "teams_chat", person.employee_id, since, intake_bridge.Coverage(
+        stats.chats_listed, stats.chats_read,
+        len({graph_chats._chat_id(th) for th in threads if any(it.body_text for it in th.items)}),
+        ))
+    conn.execute(
+        "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object(%s::text, %s::jsonb) "
+        "WHERE origin = 'teams_chat'",
+        (key, Json({"pending": stats.pending, "after": stats.replay_after})),
+    )
     return PartitionResult(threads_written=len(threads), deleted=list(stats.deleted))
 
 
@@ -366,7 +422,33 @@ def _fetch_mail(
         if _mail_version(conn, tenant, mailbox) != version:
             raise GraphPagingError("mail inventory superseded by a concurrent collector")
         _publish_mail_pass(conn, tenant, mailbox, stats, observed)
-    return PartitionResult(threads_written=len(threads), retracted=retracted)
+    if intake_bridge.available(conn):
+        scope = f"{tenant}:{mailbox}"
+        for pid, reason in stats.notice_skips.items():
+            intake_bridge.receipt(conn, "mail_automated_notice", f"{scope}:{pid}:v1", reason,
+                                  details={"policy_version": 1})
+        window_copies = {str(m["id"]): m for _, m in stats.copies if str(m["id"]) in stats.recent_ids}
+        full = sum("body" in m and not m.get("capture_gap") for m in window_copies.values())
+        searchable = conn.execute(
+            "SELECT count(*) FROM ops.evidence_occurrence o JOIN ops.evidence_item i ON i.id = o.evidence_id "
+            "JOIN LATERAL (SELECT body_text FROM ops.evidence_revision WHERE evidence_id = i.id "
+            "ORDER BY revision_no DESC LIMIT 1) r ON true "
+            "WHERE i.origin = 'mail' AND i.retracted_at IS NULL AND NOT i.quarantined AND i.erased_at IS NULL "
+            "AND o.mailbox_or_channel = %s AND o.provider_copy_id = ANY(%s) AND o.usable "
+            "AND o.revoked_at IS NULL AND r.body_text <> ''",
+            (intake_bridge.safe_key(scope), [intake_bridge.safe_key(pid) for pid in window_copies]),
+        ).fetchone()[0]
+        expected = len(stats.recent_ids - stats.ineligible_ids)
+        intake_bridge.coverage(conn, "mail", scope, since, intake_bridge.Coverage(
+            expected, len(window_copies), searchable,
+        ), end=observed)
+        intake_bridge.coverage(conn, "mail_body", scope, since, intake_bridge.Coverage(
+            expected, full, min(full, searchable),
+        ), end=observed)
+    return PartitionResult(
+        threads_written=len(threads), retracted=retracted,
+        complete=not _mail_has_gaps(stats),
+    )
 
 
 def mail_failure_kind(exc: BaseException) -> str:
@@ -387,7 +469,7 @@ def mail_failure_kind(exc: BaseException) -> str:
         if code == 429:
             return "throttled"
         if code == 401:
-            return "collector_credential_expired"
+            return "collector_credential_revoked" if _revoked_graph_auth(exc) else "collector_credential_expired"
         if code in (403, 404):
             return "grant_lost"
         if code >= 500:
@@ -407,6 +489,60 @@ def graph_error_code(exc: BaseException) -> str | None:
     except Exception:  # noqa: BLE001 - no JSON error body
         return None
     return code[:64] if code.isalpha() else None
+
+
+def _revoked_graph_auth(exc: httpx.HTTPStatusError) -> bool:
+    """Graph's generic InvalidAuthenticationToken also covers ordinary expiry."""
+    try:
+        payload = exc.response.json()
+        error = payload.get("error")
+        codes = payload.get("error_codes") or []
+        if isinstance(error, dict):
+            detail = str(error.get("message") or "").lower()
+            return error.get("code") in {"TokenRevoked", "InvalidClientSecret"} or (
+                "revoked" in detail or "aadsts7000215" in detail or "aadsts50173" in detail
+            )
+        return error == "invalid_client" or bool({50173, 7000215, 7000222}.intersection(codes))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _auth_alert(conn: Any, origin: str, person: Person, exc: BaseException, last_good: str | None) -> None:
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 401:
+        return
+    if origin not in {"email", "clickup"} or not intake_bridge.available(conn):
+        return
+    disposition = mail_failure_kind(exc) if origin == "email" else "collector_unauthorized"
+    intake_bridge.receipt(conn, "connector_auth", f"{origin}:{person.employee_id}", disposition,
+                          details={"last_good": last_good})
+
+
+def _record_mailbox_stalls(conn: Any, roster: list[Person], now: datetime, interval: int) -> None:
+    from brain.intake.mail_copies import freshness
+
+    if not intake_bridge.available(conn):
+        return
+    tenant = os.environ.get("AZURE_TENANT_ID") or "default"
+    for person in roster:
+        if not person.email or "email" not in person.origins:
+            continue
+        snapshot = freshness(conn, tenant, person.email)
+        last_good = snapshot["last_verified_at"]
+        if snapshot["state"] == "denied":
+            continue
+        stalled = (
+            now - (last_good or person.updated_at)
+            >= timedelta(seconds=min(MAX_INTERVAL_SECONDS, max(120, 2 * interval)))
+        )
+        if stalled or conn.execute(
+            "SELECT 1 FROM ops.evidence_item WHERE origin = 'intake_receipt' AND external_id = %s",
+            (f"mailbox_stall:{person.employee_id}",),
+        ).fetchone():
+            intake_bridge.receipt(
+                conn, "mailbox_stall", person.employee_id, "stalled" if stalled else "recovered",
+                details={"last_good": last_good.isoformat() if last_good else None},
+            )
+    conn.commit()
 
 
 def _record_mail_failure(conn: Any, person: Person, exc: BaseException) -> bool:
@@ -453,10 +589,16 @@ def _publish_mail_pass(
     """
     from brain.intake import mail_copies
 
-    if stats.skipped.get("catch_up_deferred"):
+    if _mail_has_gaps(stats):
         mail_copies.record_failure(conn, tenant, mailbox, kind="incomplete_page", at=at)
     else:
         mail_copies.mark_verified(conn, tenant, mailbox, at)
+
+
+def _mail_has_gaps(stats: Any) -> bool:
+    return any(stats.skipped.get(reason) for reason in (
+        "catch_up_deferred", "catch_up_unreadable", "catch_up_changed",
+    ))
 
 
 def _record_mail_copies(
@@ -544,7 +686,7 @@ def _record_mail_copies(
 
     if denied:
         remove_missing()
-        if not stats.skipped.get("catch_up_deferred"):
+        if not _mail_has_gaps(stats):
             # record_occurrence can now restore verified copies on renewed access.
             conn.execute(
                 "UPDATE cmap.mailbox_freshness SET state = 'incomplete', "
@@ -801,9 +943,248 @@ def _clickup_tombstones(conn: Any, seen: set[str], report: dict[str, Any]) -> No
             "AND thread_key = %s AND retracted_at IS NULL",
             (task_id,),
         ).fetchall()
+        lock_intake_source_changes(conn)
+        if intake_bridge.available(conn):
+            for (ext,) in items:
+                intake_bridge.withdraw(conn, "clickup_private_task", ext)
         retracted = sum(retract_intake_item(conn, "clickup", ext) for (ext,) in items)
         conn.commit()
         report["retracted"] += retracted
+
+
+_SOURCE_LOOKUP = """
+SELECT s.id::text, s.xmin::text, s.origin, s.kind, s.storage_path, s.read_state,
+       s.visibility_scope, s.allowed_employee_ids, s.provider_item_type,
+       s.retracted_at, s.created_at, s.read_notes, s.quarantine_reason,
+       s.provider_workspace_id, s.provider_item_id
+FROM cmap.source s
+"""
+
+
+def _source_origin(origin: str | None, provider_type: str | None, scope: str) -> str:
+    if origin == "email":
+        return "mail"
+    if origin == "teams_chat":
+        return "teams_file"
+    if origin == "teams_meeting":
+        # OPS-13 does not decide meetings. Keep their evidence separate and
+        # withheld until a meeting-specific display/use policy exists.
+        return "teams_meeting"
+    if origin == "clickup" and provider_type == "attachment" and scope == "workspace":
+        return "clickup_private_file"
+    if scope == "workspace":
+        return "workspace_doc"
+    return "clickup_doc_restricted" if origin == "clickup" else "uploaded_file_restricted"
+
+
+def _source_links(conn: Any, sid: str, origin: str | None) -> list[tuple]:
+    from brain.intake.email_files import READ, VERDICT
+    from brain.intake.message_files import has_usable_carrier
+
+    links = conn.execute(
+        "SELECT l.origin, l.locator->>%s, l.locator->'read_sheets' FROM cmap.source_parent_link l "
+        "WHERE l.source_id = %s AND l.retracted_at IS NULL AND "
+        "l.locator->'acl'->>'scope' IS DISTINCT FROM 'quarantined' "
+        "AND (l.origin <> 'email' OR EXISTS ("
+        "SELECT 1 FROM cmap.intake_item i WHERE i.origin = l.origin AND i.external_id = l.parent_id "
+        "AND i.retracted_at IS NULL AND NOT i.restricted_review "
+        "AND i.drop_reason IS DISTINCT FROM 'secret'))",
+        (VERDICT, sid),
+    ).fetchall()
+    if origin == "email":
+        return [
+            (carrier, decision, sheets) for carrier, decision, sheets in links
+            if carrier != "email" or decision == READ
+        ] if has_usable_carrier(conn, sid) else []
+    return links
+
+
+def _publish_source(conn: Any, source: tuple, data: bytes | None) -> None:
+    from brain.read.attachment_relevance import EXTRACTED_PDF_SUFFIX
+    from brain.read.detect import read_kind
+    from brain.read.office import OfficeReadError, publish_workbook
+
+    (sid, generation, origin, kind, path, state, scope, allowed, provider_type, gone, created,
+     notes, quarantine, workspace_id, provider_id) = source
+    kind = read_kind(kind, path)
+    external = f"source:{sid}"
+    evidence_origin = _source_origin(origin, provider_type, scope)
+    for (prior_origin,) in conn.execute(
+        "SELECT origin FROM ops.evidence_item WHERE external_id = %s AND retracted_at IS NULL",
+        (external,),
+    ).fetchall():
+        if prior_origin != evidence_origin:
+            intake_bridge.withdraw(conn, prior_origin, external)
+    disposition = "denied" if gone or quarantine or scope == "quarantined" else (
+        "read" if state in ("read", "partial") else "failed" if state == "failed" else "unsupported"
+    )
+    links = _source_links(conn, sid, origin)
+    if origin in ("email", "teams_chat") and not links:
+        disposition = "denied"
+    sheet = kind in ("xlsx", "csv", "tsv")
+    if disposition == "read" and sheet and data is None:
+        # Permission can change between the download check and the locked
+        # source check. Leave the generation eligible for another pass.
+        intake_bridge.receipt(conn, "source_download", sid, "pending")
+        return
+    text = ""
+    collected = searchable = 0
+    expected: int | None = 1
+    page_outcomes: dict[str, str] = {}
+    gaps = (notes or {}).get("unreadable_regions") or []
+    if disposition == "read":
+        parts = conn.execute(
+            "SELECT text, locator FROM cmap.chunk WHERE source_id = %s ORDER BY ordinal", (sid,)
+        ).fetchall()
+        extracted_pdf = origin == "clickup" and path.endswith(EXTRACTED_PDF_SUFFIX)
+        if kind in ("pdf", "image") or extracted_pdf:
+            reads = {loc.get("page", 1) for _, loc in parts}
+            failed = {(entry.get("locator") or {}).get("page", 1) for entry in gaps}
+            expected = max(reads | failed, default=1)
+            collected = len(reads)
+            searchable = len(reads - failed)
+            page_outcomes = {
+                **{str(number): "read" for number in reads},
+                **{str(number): "partial" if number in reads else "failed" for number in failed},
+            }
+            if extracted_pdf:
+                original = conn.execute(
+                    "SELECT max((locator->>'page_count')::integer), "
+                    "max((locator->>'pages_inspected')::integer) FROM cmap.source_parent_link "
+                    "WHERE source_id = %s AND retracted_at IS NULL "
+                    "AND locator ? 'extracted_from_oversized_pdf'", (sid,),
+                ).fetchone()
+                if original and original[0] and original[1] is not None:
+                    expected = original[0]
+                    if original[1] < expected:
+                        disposition = "partial"
+        else:
+            collected = searchable = int(bool(parts))
+        if state == "partial" or gaps:
+            disposition = "partial"
+        if not sheet:
+            text = "\n".join(part for part, _ in parts)
+        if parts:
+            message = Message(
+                evidence_origin, external, text, external, sid, visibility_scope=scope,
+                allowed_employee_ids=tuple(UUID(str(value)) for value in (allowed or [])),
+                raw_meta={"source_generation": generation, "disposition": disposition},
+                restore_copy=True,
+            )
+            if sheet and data is not None:
+                chosen = frozenset(name for _, _, sheets in links for name in (sheets or []))
+                try:
+                    row_count = publish_workbook(conn, message, data, kind, sheets=chosen or None)
+                except (OfficeReadError, UnicodeError):
+                    disposition = "failed"
+                    searchable = 0
+                    intake_bridge.withdraw(conn, evidence_origin, external)
+                else:
+                    searchable = int(row_count > 0)
+            elif not sheet:
+                intake_bridge.publish(conn, message)
+        else:
+            disposition = "failed"
+    elif kind in ("pdf", "image"):
+        page_outcomes = {str((entry.get("locator") or {}).get("page", 1)): "failed" for entry in gaps}
+        expected = max(map(int, page_outcomes), default=1)
+    if disposition in {"denied", "failed", "unsupported"}:
+        intake_bridge.withdraw(conn, evidence_origin, external)
+    if evidence_origin == "teams_meeting":
+        searchable = 0
+    intake_bridge.receipt(
+        conn, "source_read", sid, disposition,
+        details={"generation": generation, "pages": page_outcomes},
+    )
+    if origin == "clickup" and provider_type == "attachment" and workspace_id and provider_id:
+        intake_bridge.receipt(conn, "clickup_attachment", f"{workspace_id}:{provider_id}:{sid}", disposition)
+    intake_bridge.coverage(conn, evidence_origin, external, created, intake_bridge.Coverage(
+        expected, collected, searchable,
+    ), end=created + timedelta(microseconds=1))
+
+
+def _publish_completed_sources(conn: Any) -> int:
+    """Mirror completed reads, never provider bytes before the legacy read gates."""
+    from brain import storage
+    from brain.read.detect import read_kind
+
+    if not intake_bridge.available(conn):
+        return 0
+    rows = conn.execute(_SOURCE_LOOKUP + """
+        LEFT JOIN ops.evidence_item r ON r.origin = 'intake_receipt'
+            AND r.external_id = 'source_read:' || s.id::text
+        LEFT JOIN LATERAL (
+            SELECT raw_meta FROM ops.evidence_revision WHERE evidence_id = r.id
+            ORDER BY revision_no DESC LIMIT 1
+        ) revision ON true
+        WHERE (s.origin IS NULL OR s.origin = 'teams_meeting' OR
+               (s.origin IN ('email', 'teams_chat', 'clickup') AND s.kind <> 'transcript'))
+          AND (s.retracted_at IS NOT NULL OR s.read_state IN ('read', 'partial', 'failed', 'skipped'))
+          AND revision.raw_meta->>'generation' IS DISTINCT FROM s.xmin::text
+        ORDER BY (r.id IS NULL), s.created_at, s.id LIMIT 50
+    """).fetchall()
+    conn.commit()
+    done = 0
+    for source in rows:
+        sid, _, origin, kind, path, state, scope, _, _, gone, _, _, quarantine, _, _ = source
+        data = None
+        if read_kind(kind, path) in ("xlsx", "csv", "tsv") and state in ("read", "partial") and not (
+            gone or quarantine or scope == "quarantined"
+        ):
+            can_read = origin not in ("email", "teams_chat") or bool(_source_links(conn, sid, origin))
+            conn.commit()
+            if can_read:
+                try:
+                    data = storage.get_storage().download(path)
+                except (storage.StorageError, httpx.HTTPError):
+                    intake_bridge.receipt(conn, "source_download", sid, "failed")
+                    conn.commit()
+                    continue
+        with conn.transaction():
+            lock_intake_source_changes(conn)
+            current = conn.execute(_SOURCE_LOOKUP + " WHERE s.id = %s FOR SHARE", (sid,)).fetchone()
+            if current != source:
+                continue
+            _publish_source(conn, source, data)
+            done += 1
+    return done
+
+
+def _reconcile_recall_transcripts(conn: Any) -> int:
+    """Observe staged Recall deliveries without reading unreviewed meeting text."""
+    if not intake_bridge.available(conn):
+        return 0
+    rows = conn.execute("""
+        SELECT t.id::text, t.state, t.created_at, s.read_state, s.retracted_at
+        FROM cmap.transcript_candidate t LEFT JOIN cmap.source s ON s.id = t.source_id
+        LEFT JOIN ops.evidence_item receipt ON receipt.origin = 'intake_receipt'
+            AND receipt.external_id = 'recall_transcript:' || t.id::text
+        LEFT JOIN LATERAL (
+            SELECT raw_meta->>'disposition' AS disposition FROM ops.evidence_revision
+            WHERE evidence_id = receipt.id ORDER BY revision_no DESC LIMIT 1
+        ) last ON true
+        WHERE t.source_kind = 'recall' AND last.disposition IS DISTINCT FROM CASE
+            WHEN s.retracted_at IS NOT NULL OR t.state = 'skipped' THEN 'withheld'
+            WHEN t.state = 'failed' OR s.read_state = 'failed' THEN 'failed'
+            WHEN s.read_state IN ('read', 'partial') THEN 'reviewed'
+            ELSE 'arrived' END
+        ORDER BY t.created_at, t.id LIMIT 50
+    """).fetchall()
+    for sid, state, created, read_state, retracted in rows:
+        if retracted or state == "skipped":
+            disposition = "withheld"
+        elif state == "failed" or read_state == "failed":
+            disposition = "failed"
+        elif read_state in ("read", "partial"):
+            disposition = "reviewed"
+        else:
+            disposition = "arrived"
+        intake_bridge.receipt(conn, "recall_transcript", sid, disposition)
+        intake_bridge.coverage(conn, "recall_transcript", sid, created, intake_bridge.Coverage(
+            1, 1, 0,
+        ), end=created + timedelta(microseconds=1))
+    conn.commit()
+    return len(rows)
 
 
 def run_collect(  # noqa: C901 - over the limit before the check existed
@@ -910,7 +1291,7 @@ def run_collect(  # noqa: C901 - over the limit before the check existed
                     ok += 1
                     continue
                 else:
-                    since = max(_parse(wm_raw) - CLOCK_SKEW_OVERLAP, floor)
+                    since = _parse(wm_raw) - CLOCK_SKEW_OVERLAP
                 first_mail_floor_key = None
                 if origin == "email":
                     floor_key = f"mail_floor:{person.employee_id}:{person.backfill_days}"
@@ -938,6 +1319,8 @@ def run_collect(  # noqa: C901 - over the limit before the check existed
                     mail_failure_recorded = True
                     if origin == "email" and person.email:
                         mail_failure_recorded = _record_mail_failure(conn, person, exc)
+                    _auth_alert(conn, origin, person, exc, wm_raw)
+                    conn.commit()
                     # A known mailbox's 404 must leave requested history pending
                     # for retry, even when its delta checkpoint is unchanged.
                     retry_mail = origin == "email" and mode == "backfill" and wm_raw is not None
@@ -987,6 +1370,9 @@ def run_collect(  # noqa: C901 - over the limit before the check existed
                     held = time.monotonic()
                     for ext in res.deleted:
                         held = _release_if_held(conn, held)
+                        if intake_bridge.available(conn):
+                            ops_origin = "teams_chat" if origin == "teams_chat" else "clickup_private_task"
+                            intake_bridge.withdraw(conn, ops_origin, ext)
                         if retract_intake_item(conn, origin, ext):
                             retracted += 1
                     conn.commit()
@@ -1008,6 +1394,10 @@ def run_collect(  # noqa: C901 - over the limit before the check existed
                     continue
                 report["retracted"] += retracted
                 seen |= res.seen
+                if not res.complete:
+                    full_pass = False
+                    backfill_complete = False
+                    continue
                 if not _try_advance_partition(conn, origin, person.employee_id, now, report):
                     watermark_deferred = True
                     continue
@@ -1050,6 +1440,10 @@ def run_collect(  # noqa: C901 - over the limit before the check existed
                 (employee_id, roster[0].updated_at),
             )
             conn.commit()
+        if mode == "delta":
+            _record_mailbox_stalls(conn, roster, now, int(settings.brain_intake_collect_interval_seconds))
+            report["ops_sources"] = _publish_completed_sources(conn)
+            report["ops_recall_transcripts"] = _reconcile_recall_transcripts(conn)
         if (
             mode == "delta"
             # Resumed partitions may have committed threads before queuing ingest.
@@ -1180,7 +1574,7 @@ def run_clickup_workspace(
     for a credential) never takes the new date and would fill every run (#2565).
     Commits every task. Counts only in the report.
     """
-    from brain.intake import clickup
+    from brain.intake import clickup, clickup_docs
 
     if not settings.clickup_api_token:
         raise RuntimeError("CLICKUP_API_TOKEN is not set")
@@ -1194,15 +1588,27 @@ def run_clickup_workspace(
                 "WHERE origin = 'clickup' AND external_id LIKE 'task:%%:header'"
             ).fetchall()
         }
+        ops_on = intake_bridge.available(conn)
+        acls: dict[str, clickup_docs.WorkspaceAcl] = {}
+        conn.commit()
         with httpx.Client(
             headers={"Authorization": settings.clickup_api_token}, timeout=60
         ) as c:
             for task, items in clickup.collect_workspace(c, known, counts):
-                clickup.store_task(conn, task, items)
-                conn.commit()
+                workspace = str(task.get("team_id") or "")
+                if ops_on and workspace and workspace not in acls:
+                    acls[workspace] = clickup_docs.resolve_workspace_acl(c, conn, workspace)
+                    conn.commit()
+                acl = acls.get(workspace)
+                clickup.store_task(
+                    conn, task, items,
+                    ops_allowed=None if acl is None else acl.resolve_task_visibility(task)[0] == "workspace",
+                )
                 for ext in clickup.gone_comments(
                     conn, str(task["id"]), items, counts
                 ):
+                    if ops_on:
+                        intake_bridge.withdraw(conn, "clickup_private_task", ext)
                     retract_intake_item(conn, "clickup", ext)
                 conn.commit()
                 written += 1
@@ -1327,6 +1733,14 @@ def run_clickup_content(  # noqa: C901 - over the limit before the check existed
         logger.warning("clickup_content interrupted: %s", err)
         if needs_clickup_api:
             # Work that never contacted ClickUp says nothing about its health (#1117).
+            if (
+                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401
+                and intake_bridge.available(conn)
+            ):
+                intake_bridge.receipt(
+                    conn, "connector_auth", f"clickup_content:{workspace_id or 'all'}",
+                    "collector_unauthorized",
+                )
             _record_failure(conn, "clickup", status, err)
         report["status"] = status
         report["error"] = err

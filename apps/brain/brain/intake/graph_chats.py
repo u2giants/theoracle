@@ -77,6 +77,10 @@ class Stats:
     tokens: int = 0
     # #768 1.2: ids Graph reports as deleted (deletedDateTime); retracted by the caller.
     deleted: list[str] = field(default_factory=list)
+    pending: dict[str, str] = field(default_factory=dict)
+    replay_after: str = ""
+    replayed: int = 0
+    preview_skipped: int = 0
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -158,10 +162,41 @@ def collect(
     people: list[tuple[str, str]],
     since: datetime,
     stats: Stats,
+    *,
+    pending: dict[str, str] | None = None,
+    replay_after: str | None = None,
 ) -> list[Thread]:
     """Threads for every chat the named people belong to, read once per chat."""
     threads: list[Thread] = []
     done: set[str] = set()
+    older: dict[str, dict[str, Any]] = {}
+    stats.pending = dict(pending or {})
+
+    def read(chat: dict[str, Any], cutoff: datetime) -> None:
+        chat_id = chat["id"]
+        try:
+            msgs = window_messages(client, chat_id, cutoff, stats)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 403:
+                raise
+            stats.pending.setdefault(chat_id, cutoff.isoformat())
+            stats.chats_refused += 1
+            try:
+                code = str(exc.response.json()["error"]["code"])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                code = "none"
+            reason = code if code.replace("_", "").isalpha() else "other"
+            key = f"{chat.get('chatType') or 'unknown'}:{reason}"
+            stats.refused_by[key] = stats.refused_by.get(key, 0) + 1
+            return
+        stats.pending.pop(chat_id, None)
+        strip_passwords(msgs)
+        stats.chats_read += 1
+        chat_threads = split_threads(chat, msgs)
+        stats.threads += len(chat_threads)
+        stats.messages_kept += len(msgs)
+        threads.extend(chat_threads)
+
     for email, _ in people:
         stats.people += 1
         params = {"$top": 50, "$expand": "lastMessagePreview"}
@@ -174,29 +209,18 @@ def collect(
             # so it skipped active chats whole; use the last message's time.
             preview = chat.get("lastMessagePreview") or {}
             last = preview.get("createdDateTime")
-            if last and _parse(last) < since:
+            if (last and _parse(last) < since) or chat["id"] in (pending or {}):
+                older[chat["id"]] = chat
+                stats.preview_skipped += 1
                 continue
-            try:
-                msgs = window_messages(client, chat["id"], since, stats)
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 403:
-                    raise
-                stats.chats_refused += 1
-                # #768 B1: why chats are refused, as counts (chat type + Graph code).
-                try:
-                    code = str(exc.response.json()["error"]["code"])
-                except Exception:  # noqa: BLE001 - no JSON error body
-                    code = "none"
-                reason = code if code.replace("_", "").isalpha() else "other"
-                key = f"{chat.get('chatType') or 'unknown'}:{reason}"
-                stats.refused_by[key] = stats.refused_by.get(key, 0) + 1
-                continue
-            strip_passwords(msgs)
-            stats.chats_read += 1
-            chat_threads = split_threads(chat, msgs)
-            stats.threads += len(chat_threads)
-            stats.messages_kept += len(msgs)
-            threads.extend(chat_threads)
+            read(chat, since)
+    if replay_after is not None:
+        order = sorted(older, key=lambda key: (key <= replay_after, key))
+        for chat_id in order[:12]:
+            cutoff = _parse(stats.pending[chat_id]) if chat_id in stats.pending else since
+            read(older[chat_id], cutoff)
+            stats.replayed += 1
+            stats.replay_after = chat_id
     stats.tokens = sum(t.tokens for t in threads)
     return threads
 
@@ -233,6 +257,7 @@ ON CONFLICT (origin, external_id) DO UPDATE SET
 WHERE cmap.intake_item.drop_reason IS DISTINCT FROM 'secret'
 -- #768 1.2: a retracted item is never restored by re-collection.
   AND NOT cmap.intake_item.suppress_recollect
+RETURNING body_text, author_ref, sent_at, drop_reason
 """
 
 _THREAD_SQL = """
@@ -264,11 +289,15 @@ def _like_prefix(chat_id: str) -> str:
     return f"{escaped}:%"
 
 
-def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
+def store(conn: psycopg.Connection, threads: list[Thread], *, commit: bool = True) -> None:
     """Upsert threads and their items in one transaction; re-running is harmless."""
     touched_chats: list[str] = list(
         dict.fromkeys(cid for th in threads if (cid := _chat_id(th)) is not None)
     )
+    from ops import intake_bridge
+    from ops.intake_adapter import Message
+
+    ops_on = intake_bridge.available(conn)
     with conn.cursor() as cur:
         for th in threads:
             for it in th.items:
@@ -287,6 +316,17 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                         "drop_reason": drop,
                     },
                 )
+                persisted = cur.fetchone()
+                if ops_on and persisted is not None:
+                    kept_body, author, sent_at, kept_drop = persisted
+                    if kept_drop:
+                        intake_bridge.withdraw(conn, "teams_chat", it.external_id)
+                    else:
+                        intake_bridge.publish(conn, Message(
+                            "teams_chat", it.external_id, kept_body or "", _chat_id(th) or th.thread_key,
+                            it.external_id, conversation_key=th.thread_key,
+                            author=author, sent_at=sent_at, teams_message_key=it.external_id,
+                        ))
             cur.execute(
                 _THREAD_SQL,
                 {
@@ -357,7 +397,8 @@ def store(conn: psycopg.Connection, threads: list[Thread]) -> None:
                 )
                 # Also covers a thread whose messages just moved to another one.
                 reopen_on_change(cur, "teams_chat", thread_key)
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def _report(stats: Stats, dry_run: bool) -> None:

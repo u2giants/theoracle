@@ -17,6 +17,29 @@ class Revocation:
     blocked_edges: tuple[int, ...] = ()
 
 
+def revoke_by_external_id(
+    conn: Connection[TupleRow],
+    origin: str,
+    external_id: str,
+    *,
+    mailbox_or_channel: str | None = None,
+    provider_copy_id: str | None = None,
+) -> Revocation:
+    """Find the committed identity after taking the same lock as the publisher."""
+    with conn.transaction():
+        lock_graph_writes(conn)
+        row = conn.execute(
+            "SELECT id FROM ops.evidence_item WHERE origin = %s AND external_id = %s",
+            (origin, external_id),
+        ).fetchone()
+        if row is None:
+            return Revocation(False)
+        return revoke_evidence_item(
+            conn, int(row[0]), mailbox_or_channel=mailbox_or_channel,
+            provider_copy_id=provider_copy_id,
+        )
+
+
 def invalidate_derivations(
     conn: Connection[TupleRow],
     *,

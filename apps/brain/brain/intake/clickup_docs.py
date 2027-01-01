@@ -427,6 +427,15 @@ class DocTreeResult:
     pages_error: int | None
     pages: list[DocPageRecord] = field(default_factory=list)
     denied_pages: list[dict[str, Any]] = field(default_factory=list)
+    failed_pages: set[str] = field(default_factory=set)
+
+    def outcomes(self) -> dict[str, str]:
+        return {
+            **dict.fromkeys(self.listing_ids, "failed"),
+            **{page.page_id: "denied" if page.protected else "read" for page in self.pages},
+            **{page["page_id"]: "denied" for page in self.denied_pages},
+            **dict.fromkeys(self.failed_pages, "failed"),
+        }
 
 
 def _walk_pages(
@@ -520,6 +529,7 @@ def collect_doc_tree(
     listing_error: int | None = None
     pages_error: int | None = None
     denied_pages: list[dict[str, Any]] = []
+    failed_pages: set[str] = set()
     records: list[DocPageRecord] = []
 
     try:
@@ -588,16 +598,23 @@ def collect_doc_tree(
                 f"{CLICKUP_V3}/workspaces/{workspace_id}/docs/{doc_id}/pages/{pid}",
                 params={"content_format": "text/md"},
             ).json()
-            if isinstance(page_obj, dict):
+            if isinstance(page_obj, dict) and str(page_obj.get("id")) == pid:
                 ancestors = listing_titles.get(pid, ())[:-1]
-                records.extend(
-                    _walk_pages([page_obj], doc_id=doc_id, ancestors=ancestors)
-                )
-                seen_ids.add(pid)
+                for page in _walk_pages([page_obj], doc_id=doc_id, ancestors=ancestors):
+                    if page.page_id not in seen_ids:
+                        records.append(page)
+                        seen_ids.add(page.page_id)
+            else:
+                failed_pages.add(pid)
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code not in (403, 404):
+            if exc.response.status_code in (401, 429):
                 raise
-            denied_pages.append({"page_id": pid, "status": exc.response.status_code})
+            if exc.response.status_code == 403:
+                denied_pages.append({"page_id": pid, "status": 403})
+            else:
+                failed_pages.add(pid)
+        except (ValueError, httpx.TransportError):
+            failed_pages.add(pid)
 
     # A page read on its own never shows its ancestors, so apply their
     # restrictions here: protected, or refused to us outright.
@@ -623,6 +640,7 @@ def collect_doc_tree(
         pages_error=pages_error,
         pages=records,
         denied_pages=denied_pages,
+        failed_pages=failed_pages,
     )
 
 
@@ -693,6 +711,8 @@ def _upsert_content_item(
 def _quarantine_doc_sources(
     conn: Any, workspace_id: str, provider_ids: list[str], reason: str
 ) -> int:
+    from ops import intake_bridge
+
     rows = conn.execute(
         "SELECT id::text FROM cmap.source "
         "WHERE origin = 'clickup' AND provider_workspace_id = %s "
@@ -702,6 +722,9 @@ def _quarantine_doc_sources(
     ).fetchall()
     for (sid,) in rows:
         quarantine_or_revoke_source(conn, sid, reason)
+    if rows and intake_bridge.available(conn):
+        for (sid,) in rows:
+            intake_bridge.withdraw_source(conn, sid)
     return len(rows)
 
 
@@ -816,12 +839,16 @@ def _follow_scope_changes(
     A page that is not open to everyone gives no names or facts, and unchanged
     text is not read again, so an opened page would stay without them.
     """
+    from ops import intake_bridge
+
+    narrowed = []
     for key, (source_id, scope) in _page_scopes(conn, workspace_id, doc_id).items():
         old_id, old_scope = before.get(key, (source_id, scope))
         if (scope == "workspace") == (old_scope == "workspace"):
             continue
         if scope != "workspace":
             stats["pages_limited"] += 1
+            narrowed.append(old_id)
             continue
         stats["pages_opened"] += 1
         if enqueue_reads and old_id == source_id and conn.execute(
@@ -832,6 +859,9 @@ def _follow_scope_changes(
                 conn, "classify_extract", {"source_id": source_id}, lane=MAIN_LANE
             )
             stats["jobs_queued"] += 1
+    if narrowed and intake_bridge.available(conn):
+        for source_id in narrowed:
+            intake_bridge.withdraw_source(conn, source_id)
 
 
 def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
@@ -846,6 +876,8 @@ def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
     enqueue_reads: bool,
 ) -> None:
     """Collect one Doc with its pages; commits when it is complete."""
+    from ops import intake_bridge
+
     storage = storage_mod.get_storage()
     doc_id = str(doc["id"])
     doc_name = str(doc.get("name") or f"Doc {doc_id}")
@@ -855,7 +887,10 @@ def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
     vis, allowed, qreason = visibility
     before = _page_scopes(conn, workspace_id, doc_id)
 
+    started = datetime.now(UTC)
     tree = collect_doc_tree(client, workspace_id, doc)
+    ops_on = intake_bridge.available(conn)
+    outcomes = tree.outcomes()
     if (tree.listing_error == 403 and tree.pages_error in (403, None)) or (
         tree.pages_error == 403 and not tree.pages
     ):
@@ -872,6 +907,10 @@ def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
         _follow_scope_changes(
             conn, workspace_id, doc_id, before, stats, enqueue_reads=enqueue_reads
         )
+        if ops_on:
+            intake_bridge.receipt(conn, "clickup_doc", f"{workspace_id}:{doc_id}", "denied")
+            intake_bridge.coverage(conn, "clickup_doc", f"{workspace_id}:{doc_id}", started,
+                                   intake_bridge.Coverage(None, 0, 0))
         conn.commit()
         return
 
@@ -998,6 +1037,9 @@ def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
             ]
             if cleared:
                 retract_or_delete_source_data(conn, cleared)
+                if ops_on:
+                    for sid in cleared:
+                        intake_bridge.withdraw_source(conn, sid)
                 stats["pages_retracted"] += len(cleared)
             continue
 
@@ -1107,6 +1149,8 @@ def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
             pid = str(prov_id).split(":", 1)[1] if ":" in str(prov_id) else ""
             if pid and pid not in active_pids:
                 retract_or_delete_source_data(conn, [sid])
+                if ops_on:
+                    intake_bridge.withdraw_source(conn, sid)
                 conn.execute(
                     "UPDATE cmap.clickup_content_item "
                     "SET status = 'retracted', status_reason = 'missing_from_clean_listing', "
@@ -1122,6 +1166,25 @@ def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
     _follow_scope_changes(
         conn, workspace_id, doc_id, before, stats, enqueue_reads=enqueue_reads
     )
+    if ops_on:
+        if vis == "quarantined":
+            outcomes = {pid: "denied" if status == "read" else status for pid, status in outcomes.items()}
+        searchable = conn.execute(
+            "SELECT count(DISTINCT provider_item_id) FROM cmap.source "
+            "WHERE provider_workspace_id = %s AND provider_item_type = 'doc_page' "
+            "AND provider_item_id = ANY(%s) AND retracted_at IS NULL "
+            "AND visibility_scope <> 'quarantined' AND read_state IN ('read', 'partial')",
+            (workspace_id, [f"{doc_id}:{pid}" for pid, status in outcomes.items() if status == "read"]),
+        ).fetchone()[0]
+        for pid, status in outcomes.items():
+            intake_bridge.receipt(conn, "clickup_doc_page", f"{workspace_id}:{doc_id}:{pid}", status)
+        intake_bridge.coverage(
+            conn, "clickup_doc", f"{workspace_id}:{doc_id}", started,
+            intake_bridge.Coverage(
+                len(outcomes) if tree.listing_error is None else None,
+                sum(status == "read" for status in outcomes.values()), searchable,
+            ),
+        )
     # One Doc at a time: a later failure keeps the Docs already collected.
     conn.commit()
 

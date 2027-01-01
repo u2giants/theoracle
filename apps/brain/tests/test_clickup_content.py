@@ -1192,7 +1192,6 @@ def test_reader_rejects_unsafe_files(monkeypatch: pytest.MonkeyPatch) -> None:
         archive.read_zip_archive(_build_zip(too_many))
 
     # Valid ZIP reads its safe inner member cleanly with locator.
-    notes = vision.start_read_notes()
     safe_chunks = archive.read_zip_archive(_build_zip([("notes/sop.txt", b"Clean SOP line", None)]))
     assert len(safe_chunks) == 1
     assert safe_chunks[0].locator["archive_member"] == "notes/sop.txt"
@@ -1218,7 +1217,8 @@ def test_reader_rejects_unsafe_files(monkeypatch: pytest.MonkeyPatch) -> None:
         pdf.read_pdf(b"%PDF-1.4 fake")
 
     # Non-PDF Illustrator falls back to explicit limitation chunk + unreadable note.
-    ai_chunks = archive.read_ai_postscript(b"%!PS-Adobe-3.0\n")
+    with vision.collect_read_notes() as notes:
+        ai_chunks = archive.read_ai_postscript(b"%!PS-Adobe-3.0\n")
     assert ai_chunks[0].locator.get("limitation") is True
     assert any(n["locator"].get("format") == "ai" for n in notes)
 

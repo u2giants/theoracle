@@ -447,8 +447,7 @@ def test_optional_batch_errors_reach_reader_fallback(monkeypatch, tmp_path, work
     batch.submit()
     resumed = attachment_batch.AttachmentBatch(job, settings)
     assert resumed.collect(vision.parse_visual_json)
-    notes = vision.start_read_notes()
-    with attachment_batch.use_batch(resumed):
+    with attachment_batch.use_batch(resumed), vision.collect_read_notes() as notes:
         assert read() == (expected if workflow else "Native text")
     assert notes
     assert not resumed.incomplete

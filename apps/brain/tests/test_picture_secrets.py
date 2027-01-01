@@ -17,7 +17,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 from test_read import build_pptx
 
-from brain.read import picture_secrets, vision
+from brain.read import pdf, picture_secrets, vision
 from brain.read.pipeline import handle_read_source, read_chunks
 
 pytestmark = pytest.mark.skipif(
@@ -224,8 +224,9 @@ class _FakeProc:
         return 0 if self.returncode is None else self.returncode
 
 
+@pytest.mark.parametrize("reader", ["image", "pdf"])
 def test_picture_whose_check_times_out_is_not_sent(
-    sent: list[Any], monkeypatch: pytest.MonkeyPatch
+    sent: list[Any], monkeypatch: pytest.MonkeyPatch, reader: str
 ) -> None:
     procs: list[_FakeProc] = []
 
@@ -244,8 +245,14 @@ def test_picture_whose_check_times_out_is_not_sent(
         return proc
 
     monkeypatch.setattr(picture_secrets.subprocess, "Popen", slow)
-    with picture_secrets.screen_pictures(), pytest.raises(vision.VisionError):
-        read_chunks("image", _saved(PLAIN_LINES))
+    data = _saved(PLAIN_LINES)
+    with picture_secrets.screen_pictures(), vision.collect_read_notes() as notes:
+        with pytest.raises(vision.VisionError):
+            if reader == "pdf":
+                pdf._read_pages([pdf._Page(1, "Native text", data, False)], None)
+            else:
+                read_chunks("image", data)
+    assert notes == []
     assert sent == []
     assert procs and all(p.killed and p.waited for p in procs)
 

@@ -46,7 +46,12 @@ from brain.read.detect import (
     is_xlsx_media_part,
 )
 from brain.read.together import PICTURES_TOGETHER, read_together
-from brain.read.vision import VisionError, build_visual_text, visual_read
+from brain.read.vision import (
+    VisionError,
+    VisionScreenError,
+    build_visual_text,
+    visual_read,
+)
 from brain.read.xlsx_compaction import WorksheetCompactionError, compact_worksheet
 
 logger = logging.getLogger(__name__)
@@ -365,6 +370,8 @@ def _picture_text(
             raise OfficeReadError("picture is not embedded in the file")
         payload, media_type = _vision_image(package.read(target))
         return build_visual_text(visual_read(payload, media_type, usage=usage))
+    except VisionScreenError:
+        raise
     except (OfficeReadError, VisionError) as exc:
         return _picture_gap(exc, usage)
 
@@ -1134,6 +1141,21 @@ def iter_delimited_rows(text: str, kind: str) -> Iterator[tuple[str, int, dict[i
         yield "Sheet1", number, {
             column: _tabular_value(value) for column, value in enumerate(record, start=1)
         }
+
+
+def publish_workbook(
+    conn: Any, message: Any, data: bytes, kind: str, *, sheets: frozenset[str] | None = None,
+) -> int:
+    """Publish an eligible workbook after the caller verifies its source and rights."""
+    from ops.intake_bridge import workbook
+
+    if kind not in ("xlsx", "csv", "tsv"):
+        raise OfficeReadError("unsupported workbook format")
+    if kind in ("csv", "tsv"):
+        from brain.read.pipeline import _decode_text
+
+        data = _decode_text(data).encode("utf-8")
+    return workbook(conn, message, data, kind=kind, allowed_sheets=sheets)
 
 
 def read_delimited(text: str, kind: str) -> list[Chunk]:

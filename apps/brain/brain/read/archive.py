@@ -34,6 +34,7 @@ from brain.read.detect import (
 )
 from brain.read.vision import (
     VisionError,
+    VisionScreenError,
     build_visual_text,
     note_unreadable,
     visual_read,
@@ -199,6 +200,8 @@ def read_psd(
         text = build_visual_text(visual)
         if text:
             return window_chunks(text, loc)
+    except VisionScreenError:
+        raise
     except (OSError, ValueError, VisionError) as exc:
         note_unreadable(
             {"format": "psd"},
@@ -255,6 +258,8 @@ def read_keynote(
                         {"format": "keynote", "archive_member": name, "visual": True}
                     )
                     chunks.extend(window_chunks(text, loc))
+            except VisionScreenError:
+                raise
             except (OSError, ValueError, VisionError) as exc:
                 note_unreadable(
                     {"format": "keynote", "archive_member": name},

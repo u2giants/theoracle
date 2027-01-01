@@ -151,6 +151,9 @@ class Stats:
     # B1: in-window copies the received-date read missed (moved or late), read
     # from the all-folder inventory.
     caught_up: int = 0
+    notice_skips: dict[str, str] = field(default_factory=dict)
+    recent_ids: set[str] = field(default_factory=set)
+    ineligible_ids: set[str] = field(default_factory=set)
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -275,14 +278,18 @@ def mailbox_messages(
         "$top": 50,
     }
     for m in graph_pages(client, f"{GRAPH}/users/{mailbox}/messages", params):
-        stats.messages_read += 1
         if _parse(m["receivedDateTime"]) < since:
             break
+        stats.messages_read += 1
+        stats.recent_ids.add(str(m["id"]))
         if m.get("isDraft"):
             stats.skip("draft")
+            stats.ineligible_ids.add(str(m["id"]))
             continue
         if reason := machine.kind(m):
             stats.skip(reason)
+            stats.notice_skips[str(m["id"])] = reason
+            stats.ineligible_ids.add(str(m["id"]))
             continue
         capture_body(m)
         kept.append(m)
@@ -294,6 +301,7 @@ def mailbox_messages(
             for m in kept:
                 if str(m.get("parentFolderId") or "") in excluded_folders:
                     stats.skip("junk_or_deleted")
+                    stats.ineligible_ids.add(str(m["id"]))
                     stats.deleted.append(str(m.get("internetMessageId") or m["id"]))
                     stats.removed.append(
                         (

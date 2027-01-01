@@ -12,7 +12,14 @@ import re
 
 from brain.read.chunk import Chunk, window_chunks
 from brain.read.detect import check_image_bounds
-from brain.read.vision import build_visual_text, visual_read
+from brain.read.vision import (
+    _UNREADABLE,
+    VisionError,
+    VisionScreenError,
+    build_visual_text,
+    note_unreadable,
+    visual_read,
+)
 
 _SVG_TEXT = re.compile(r"<(?:text|tspan)[^>]*>(.*?)</(?:text|tspan)>", re.DOTALL)
 _SVG_TAG = re.compile(r"<[^>]+>")
@@ -49,7 +56,13 @@ def read_image(data: bytes, usage: dict[str, int] | None = None) -> list[Chunk]:
     media_type = _media_type(data[:16])
     # An oversized picture is shrunk only in the copy sent for reading (``fit_limits``).
     check_image_bounds(data, allow_oversized_edge=media_type == "image/jpeg")
-    visual = visual_read(data, media_type, usage=usage, locator={"image": True})
+    try:
+        visual = visual_read(data, media_type, usage=usage, locator={"image": True})
+    except VisionError as exc:
+        if isinstance(exc, VisionScreenError) or _UNREADABLE.get() is None:
+            raise
+        note_unreadable({"image": True}, "Image could not be transcribed.")
+        return []
     return window_chunks(
         build_visual_text(visual),
         {"image": True, "visual": True},
