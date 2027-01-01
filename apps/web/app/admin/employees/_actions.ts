@@ -1,5 +1,6 @@
 'use server';
 
+import { authProvider } from '@oracle/auth/server';
 import { revalidatePath } from 'next/cache';
 import { eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -37,7 +38,7 @@ export async function addEmployee(
   formData: FormData,
 ): Promise<AddEmployeeState> {
   await requireAdminForWrite();
-  const db = getDirectDb();
+  const db = authProvider() === 'entra' ? null : getDirectDb();
 
   const parsed = AddEmployeeSchema.safeParse({
     name: formData.get('name'),
@@ -53,39 +54,44 @@ export async function addEmployee(
   const { name, email, role, departmentIds, isAdmin } = parsed.data;
 
   try {
-    // Fetch display labels so the legacy text[] column carries human-readable
-    // values (retrieval-plan.ts uses them as soft RRF hints — see the
-    // comments on the employees.departments column in schema.ts).
-    const labelRows = await db
-      .select({ id: departments.id, label: departments.displayLabel })
-      .from(departments)
-      .where(inArray(departments.id, departmentIds));
-    const labelById = new Map(labelRows.map((r) => [r.id, r.label]));
-    const orderedLabels = departmentIds.map((id) => labelById.get(id) ?? id);
+    if (!db) {
+      const { addEntraEmployee } = await import('@/lib/entra-brain-client');
+      await addEntraEmployee(parsed.data);
+    } else {
+      // Fetch display labels so the legacy text[] column carries human-readable
+      // values (retrieval-plan.ts uses them as soft RRF hints — see the
+      // comments on the employees.departments column in schema.ts).
+      const labelRows = await db
+        .select({ id: departments.id, label: departments.displayLabel })
+        .from(departments)
+        .where(inArray(departments.id, departmentIds));
+      const labelById = new Map(labelRows.map((r) => [r.id, r.label]));
+      const orderedLabels = departmentIds.map((id) => labelById.get(id) ?? id);
 
-    await db.transaction(async (tx) => {
-      const [inserted] = await tx
-        .insert(employees)
-        .values({
-          name,
-          email,
-          role,
-          department: orderedLabels[0],
-          departments: orderedLabels,
-          isAdmin,
-        })
-        .onConflictDoNothing({ target: employees.email })
-        .returning({ id: employees.id });
+      await db.transaction(async (tx) => {
+        const [inserted] = await tx
+          .insert(employees)
+          .values({
+            name,
+            email,
+            role,
+            department: orderedLabels[0],
+            departments: orderedLabels,
+            isAdmin,
+          })
+          .onConflictDoNothing({ target: employees.email })
+          .returning({ id: employees.id });
 
-      if (inserted) {
-        await tx.insert(employeeDepartments).values(
-          departmentIds.map((departmentId) => ({
-            employeeId: inserted.id,
-            departmentId,
-          })),
-        );
-      }
-    });
+        if (inserted) {
+          await tx.insert(employeeDepartments).values(
+            departmentIds.map((departmentId) => ({
+              employeeId: inserted.id,
+              departmentId,
+            })),
+          );
+        }
+      });
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -116,7 +122,7 @@ export async function updateEmployeeDepartments(
   formData: FormData,
 ): Promise<UpdateEmployeeDepartmentsState> {
   await requireAdminForWrite();
-  const db = getDirectDb();
+  const db = authProvider() === 'entra' ? null : getDirectDb();
 
   const parsed = UpdateEmployeeDepartmentsSchema.safeParse({
     employeeId: formData.get('employeeId'),
@@ -129,33 +135,38 @@ export async function updateEmployeeDepartments(
   const { employeeId, departmentIds } = parsed.data;
 
   try {
-    const labelRows = departmentIds.length > 0
-      ? await db
-          .select({ id: departments.id, label: departments.displayLabel })
-          .from(departments)
-          .where(inArray(departments.id, departmentIds))
-      : [];
-    const labelById = new Map(labelRows.map((r) => [r.id, r.label]));
-    const orderedLabels = departmentIds.map((id) => labelById.get(id) ?? id);
+    if (!db) {
+      const { updateEntraEmployee } = await import('@/lib/entra-brain-client');
+      await updateEntraEmployee(employeeId, ['departments', { departmentIds }]);
+    } else {
+      const labelRows = departmentIds.length > 0
+        ? await db
+            .select({ id: departments.id, label: departments.displayLabel })
+            .from(departments)
+            .where(inArray(departments.id, departmentIds))
+        : [];
+      const labelById = new Map(labelRows.map((r) => [r.id, r.label]));
+      const orderedLabels = departmentIds.map((id) => labelById.get(id) ?? id);
 
-    await db.transaction(async (tx) => {
-      await tx.delete(employeeDepartments).where(eq(employeeDepartments.employeeId, employeeId));
-      if (departmentIds.length > 0) {
-        await tx.insert(employeeDepartments).values(
-          departmentIds.map((departmentId) => ({
-            employeeId,
-            departmentId,
-          })),
-        );
-      }
-      await tx
-        .update(employees)
-        .set({
-          department: orderedLabels[0] ?? null,
-          departments: orderedLabels,
-        })
-        .where(eq(employees.id, employeeId));
-    });
+      await db.transaction(async (tx) => {
+        await tx.delete(employeeDepartments).where(eq(employeeDepartments.employeeId, employeeId));
+        if (departmentIds.length > 0) {
+          await tx.insert(employeeDepartments).values(
+            departmentIds.map((departmentId) => ({
+              employeeId,
+              departmentId,
+            })),
+          );
+        }
+        await tx
+          .update(employees)
+          .set({
+            department: orderedLabels[0] ?? null,
+            departments: orderedLabels,
+          })
+          .where(eq(employees.id, employeeId));
+      });
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -186,7 +197,7 @@ export async function updateEmployeeAccess(
   formData: FormData,
 ): Promise<UpdateEmployeeAccessState> {
   const me = await requireAdminForWrite();
-  const db = getDirectDb();
+  const db = authProvider() === 'entra' ? null : getDirectDb();
 
   const parsed = UpdateEmployeeAccessSchema.safeParse({
     employeeId: formData.get('employeeId'),
@@ -202,38 +213,43 @@ export async function updateEmployeeAccess(
   }
 
   try {
-    const [target] = await db
-      .select({
-        id: employees.id,
-        isAdmin: employees.isAdmin,
-        disabledAt: employees.disabledAt,
-      })
-      .from(employees)
-      .where(eq(employees.id, employeeId))
-      .limit(1);
-    if (!target) return { ok: false, error: 'Employee not found.' };
+    if (!db) {
+      const { updateEntraEmployee } = await import('@/lib/entra-brain-client');
+      await updateEntraEmployee(employeeId, ['access', { action }]);
+    } else {
+      const [target] = await db
+        .select({
+          id: employees.id,
+          isAdmin: employees.isAdmin,
+          disabledAt: employees.disabledAt,
+        })
+        .from(employees)
+        .where(eq(employees.id, employeeId))
+        .limit(1);
+      if (!target) return { ok: false, error: 'Employee not found.' };
 
-    if (action === 'disable' && target.isAdmin && !target.disabledAt) {
-      const adminCountResult = await db.execute(sql`
-        SELECT count(*)::int AS active_admin_count
-        FROM employees
-        WHERE is_admin = true
-          AND disabled_at IS NULL
-          AND id <> ${employeeId}::uuid
-      `);
-      const activeAdminCount = Number(
-        ([...adminCountResult][0] as { active_admin_count?: number } | undefined)
-          ?.active_admin_count ?? 0,
-      );
-      if (activeAdminCount < 1) {
-        return { ok: false, error: 'At least one active admin must remain.' };
+      if (action === 'disable' && target.isAdmin && !target.disabledAt) {
+        const adminCountResult = await db.execute(sql`
+          SELECT count(*)::int AS active_admin_count
+          FROM employees
+          WHERE is_admin = true
+            AND disabled_at IS NULL
+            AND id <> ${employeeId}::uuid
+        `);
+        const activeAdminCount = Number(
+          ([...adminCountResult][0] as { active_admin_count?: number } | undefined)
+            ?.active_admin_count ?? 0,
+        );
+        if (activeAdminCount < 1) {
+          return { ok: false, error: 'At least one active admin must remain.' };
+        }
       }
-    }
 
-    await db
-      .update(employees)
-      .set({ disabledAt: action === 'disable' ? new Date() : null })
-      .where(eq(employees.id, employeeId));
+      await db
+        .update(employees)
+        .set({ disabledAt: action === 'disable' ? new Date() : null })
+        .where(eq(employees.id, employeeId));
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -272,7 +288,7 @@ export async function updateEmployeeLocale(
   formData: FormData,
 ): Promise<UpdateEmployeeLocaleState> {
   await requireAdminForWrite();
-  const db = getDirectDb();
+  const db = authProvider() === 'entra' ? null : getDirectDb();
 
   const parsed = UpdateEmployeeLocaleSchema.safeParse({
     employeeId: formData.get('employeeId'),
@@ -284,7 +300,12 @@ export async function updateEmployeeLocale(
 
   const { employeeId, locale } = parsed.data;
   try {
-    await db.update(employees).set({ locale }).where(eq(employees.id, employeeId));
+    if (!db) {
+      const { updateEntraEmployee } = await import('@/lib/entra-brain-client');
+      await updateEntraEmployee(employeeId, ['locale', { locale }]);
+    } else {
+      await db.update(employees).set({ locale }).where(eq(employees.id, employeeId));
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -324,6 +345,9 @@ export async function inviteFromM365(
   formData: FormData,
 ): Promise<InviteFromM365State> {
   await requireAdminForWrite();
+  if (authProvider() === 'entra') {
+    return { ok: false, error: 'Microsoft sign-in requires a linked Entra identity.' };
+  }
   const db = getDirectDb();
 
   const parsed = InviteFromM365Schema.safeParse({

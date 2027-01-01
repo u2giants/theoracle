@@ -19,11 +19,35 @@ const roster = {
 };
 
 const webRoot = new URL('../', import.meta.url);
-const dbStub = 'oracle-test:db';
+const stubs: Record<string, string> = {
+  '@oracle/db/client': `
+    export const getPooledDb = () => { throw new Error('Unexpected web database access'); };
+    export const getDirectDb = getPooledDb;
+  `,
+  '@/lib/supabase/server': `
+    export const getServerSupabase = () => { throw new Error('Unexpected Supabase access'); };
+    export const getServiceRoleSupabase = getServerSupabase;
+  `,
+  'server-only': '',
+  'next/cache': 'export const revalidatePath = () => {};',
+  'next/navigation': 'export const redirect = (to) => { throw new Error("REDIRECT " + to); };',
+  'next/headers': `
+    export const headers = async () => globalThis.__entraTestRequest.headers;
+    export const cookies = async () => ({
+      get: (name) => globalThis.__entraTestRequest.cookies.get(name),
+      getAll: () => [...globalThis.__entraTestRequest.cookies.values()],
+    });
+  `,
+};
+const request = {
+  headers: new Headers(),
+  cookies: new Map<string, { name: string; value: string }>(),
+};
+Object.assign(globalThis, { __entraTestRequest: request });
 registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === '@oracle/db/client') return { url: dbStub, shortCircuit: true };
-    if (specifier === 'next/server' || specifier === 'next/headers') {
+    if (Object.hasOwn(stubs, specifier)) return { url: 'oracle-test:' + specifier, shortCircuit: true };
+    if (specifier === 'next/server') {
       return next(specifier + '.js', context);
     }
     if (specifier.startsWith('@/')) return next(new URL(specifier.slice(2) + '.ts', webRoot).href, context);
@@ -34,10 +58,8 @@ registerHooks({
     return next(specifier, context);
   },
   load(url, context, next) {
-    if (url !== dbStub) return next(url, context);
-    return { format: 'module', shortCircuit: true, source: `
-      export const getPooledDb = () => { throw new Error('Unexpected web database access'); };
-    ` };
+    if (!url.startsWith('oracle-test:')) return next(url, context);
+    return { format: 'module', shortCircuit: true, source: stubs[url.slice('oracle-test:'.length)] };
   },
 });
 
@@ -47,6 +69,17 @@ const { verifyEntraIdToken } = await import('../../../packages/auth/src/entra.ts
 const { readSession, FLOW_COOKIE, SESSION_COOKIE } = await import('../../../packages/auth/src/session.ts');
 const { GET: callback } = await import('../app/auth/callback/route.ts');
 const { NextRequest } = await import('next/server');
+const { brainPathAllowed } = await import('../lib/brain-proxy-policy.ts');
+const { auditImpersonation, authUserIdForEmployee, employeeById, getViewContext, impersonationSecret } =
+  await import('../lib/auth-guard.ts');
+const { POST: startViewAs } = await import('../app/impersonate/start/route.ts');
+const { POST: stopViewAs } = await import('../app/impersonate/stop/route.ts');
+const { GET: proxyGet, POST: proxyPost } = await import('../app/api/brain/[...path]/route.ts');
+const { IMPERSONATION_COOKIE } = await import('../lib/impersonation-core.ts');
+const { VIEW_AS_HEADER } = await import('../lib/view-as-session.ts');
+const { listEntraViewAsEmployees, getEntraEmployeeRoster } = await import('../lib/entra-brain-client.ts');
+const { addEmployee, updateEmployeeAccess, updateEmployeeDepartments, updateEmployeeLocale } =
+  await import('../app/admin/employees/_actions.ts');
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-rsa', alg: 'RS256', use: 'sig' };
 const origin = 'https://oracle.example.test';
@@ -101,8 +134,11 @@ async function useEntra(
   t: TestContext,
   overrides: Partial<ReturnType<typeof claims>> = {},
   correctState = true,
+  handleBrainRequest?: (url: URL, init: RequestInit) => Response,
 ) {
   for (const [key, value] of Object.entries({
+    ...Object.fromEntries(Object.keys(process.env)
+      .filter((key) => key.includes('SUPABASE_')).map((key) => [key, undefined])),
     DATABASE_URL: undefined,
     DIRECT_URL: undefined,
     BRAIN_BASE_URL: brainOrigin,
@@ -133,8 +169,14 @@ async function useEntra(
     if (target.origin === brainOrigin) {
       assert.equal(process.env.DATABASE_URL, undefined);
       assert.equal(process.env.DIRECT_URL, undefined);
+      assert.equal(Object.keys(process.env).some((key) => key.includes('SUPABASE_')), false);
       const headers = new Headers(init?.headers);
       assert.equal(headers.get('x-brain-token'), brainToken);
+      const sessionPath = '/internal/auth/entra/employee/' + roster.employee.id;
+      if (handleBrainRequest && target.pathname !== sessionPath &&
+          target.pathname !== '/internal/auth/entra/link') {
+        return handleBrainRequest(target, init ?? {});
+      }
       assert.equal(headers.has('x-user-id'), false);
       assert.equal(init?.redirect, 'error');
       assert.equal(init?.cache, 'no-store');
@@ -237,4 +279,147 @@ test('callback rejects a mismatched state before exchanging the code', async (t)
   const { result, session } = await useEntra(t, {}, false);
   assert.equal(result.status, 400);
   assert.equal(session, undefined);
+});
+
+test('the employee proxy rejects the entire internal namespace', () => {
+  assert.equal(brainPathAllowed(['internal', 'auth', 'entra', 'link']), false);
+  assert.equal(brainPathAllowed(['InTeRnAl', 'auth', 'entra', 'link']), false);
+});
+
+test('Entra View as and employee admin actions use oracle-api without database or Supabase settings', async (t) => {
+  const prefix = '/internal/auth/entra/';
+  const audit: object[] = [];
+  const writes: object[] = [];
+  const target = {
+    ...roster.employee,
+    id: randomUUID(),
+    authUserId: randomUUID() as string | null,
+    lastLoginAt: '2026-01-02T00:00:00',
+  };
+  const targetAuthUserId = target.authUserId;
+  const departmentOptions = [{ id: 'design', displayLabel: 'Design' }];
+  const { session } = await useEntra(t, {}, true, (url, init) => {
+    const headers = new Headers(init.headers);
+    if (url.pathname === '/graph/nodes') {
+      assert.equal(headers.get('x-viewing-as'), '1');
+      assert.equal(headers.get('x-user-id'), targetAuthUserId);
+      return Response.json([]);
+    }
+    assert.ok(url.pathname.startsWith(prefix));
+    assert.equal(headers.has('x-user-id'), false);
+    assert.equal(init.cache, 'no-store');
+    assert.equal(init.redirect, 'error');
+    const path = url.pathname.slice(prefix.length);
+    if (path === 'employee-by-id/' + target.id) {
+      return target.disabledAt ? new Response(null, { status: 403 }) : Response.json(target);
+    }
+    if (path === 'employee-by-id/' + roster.employee.id) {
+      return Response.json({ ...roster.employee, authUserId: roster.identity.authUserId });
+    }
+    if (path === 'employees') {
+      return url.searchParams.get('active') === 'true'
+        ? Response.json({ employees: [{ id: target.id, hasLogin: true }] })
+        : Response.json({ employees: [target], departmentOptions });
+    }
+    if (path === 'impersonation-audit') {
+      assert.equal(init.method, 'POST');
+      audit.push(JSON.parse(String(init.body)));
+    } else {
+      assert.ok(path.startsWith('admin/employees'));
+      writes.push({ path, method: init.method, body: JSON.parse(String(init.body)) });
+    }
+    return new Response(null, { status: 204 });
+  });
+  assert.ok(session);
+  const me = roster.employee.id;
+  roster.employee.isAdmin = true;
+  request.cookies.set(SESSION_COOKIE, session);
+  t.after(() => {
+    roster.employee.isAdmin = false;
+    request.cookies.clear();
+    request.headers.delete(VIEW_AS_HEADER);
+  });
+
+  assert.equal(impersonationSecret(), config.sessionSecret);
+  assert.equal((await getViewContext())?.effective.id, me);
+  assert.equal((await employeeById(target.id))?.lastLoginAt?.toISOString(), '2026-01-02T00:00:00.000Z');
+  assert.equal(await authUserIdForEmployee(target.id), targetAuthUserId);
+  assert.deepEqual(await listEntraViewAsEmployees(), [{ id: target.id, hasLogin: true }]);
+  assert.deepEqual((await getEntraEmployeeRoster()).departmentOptions, departmentOptions);
+
+  const makeForm = (values: Record<string, string>) => {
+    const form = new FormData();
+    for (const [key, value] of Object.entries(values)) form.set(key, value);
+    return form;
+  };
+  const post = (path: string, form?: FormData) => new NextRequest(origin + path, {
+    method: 'POST', body: form,
+  });
+  const start = (id: string) => startViewAs(post('/impersonate/start', makeForm({ employeeId: id })));
+  assert.match(decodeURIComponent((await start(me)).headers.get('location')!), /already yourself/);
+  target.disabledAt = new Date();
+  assert.match(decodeURIComponent((await start(target.id)).headers.get('location')!), /not active/);
+  target.disabledAt = null;
+  target.authUserId = null;
+  assert.match(decodeURIComponent((await start(target.id)).headers.get('location')!), /never signed in/);
+  target.authUserId = targetAuthUserId;
+  assert.deepEqual(audit, []);
+
+  const result = await start(target.id);
+  const preview = result.cookies.get(IMPERSONATION_COOKIE);
+  assert.ok(preview?.httpOnly);
+  request.cookies.set(IMPERSONATION_COOKIE, preview);
+  const ctx = await getViewContext();
+  assert.equal(ctx?.impersonating, true);
+  assert.equal(ctx.real.id, me);
+  assert.equal(ctx.effective.id, target.id);
+  assert.equal(ctx.effectiveAuthUserId, targetAuthUserId);
+  request.headers.set(VIEW_AS_HEADER, 'wrong');
+  assert.equal(await getViewContext(), null);
+  request.headers.set(VIEW_AS_HEADER, ctx.previewMarker!);
+
+  const actionState = { ok: false };
+  await assert.rejects(updateEmployeeAccess(actionState, makeForm({ employeeId: target.id, action: 'disable' })),
+    /Read-only while viewing as another employee/);
+  assert.equal((await proxyGet(new NextRequest(origin + '/api/brain/graph/nodes'), {
+    params: Promise.resolve({ path: ['graph', 'nodes'] }),
+  })).status, 200);
+  assert.equal((await proxyPost(post('/api/brain/graph/nodes'), {
+    params: Promise.resolve({ path: ['graph', 'nodes'] }),
+  })).status, 403);
+  assert.equal((await proxyPost(post('/api/brain/internal/auth/entra/link'), {
+    params: Promise.resolve({ path: ['internal', 'auth', 'entra', 'link'] }),
+  })).status, 404);
+  assert.deepEqual(writes, []);
+  assert.equal((await stopViewAs(post('/impersonate/stop'))).cookies.get(IMPERSONATION_COOKIE)?.maxAge, 0);
+  assert.equal(await auditImpersonation(me, target.id, 'stop', '/test'), true);
+  assert.deepEqual(audit, [
+    { adminEmployeeId: me, targetEmployeeId: target.id, action: 'start', path: null },
+    { adminEmployeeId: me, targetEmployeeId: target.id, action: 'blocked_write', path: 'admin action' },
+    { adminEmployeeId: me, targetEmployeeId: target.id, action: 'blocked_write', path: 'POST /graph/nodes' },
+    { adminEmployeeId: me, targetEmployeeId: target.id, action: 'stop', path: null },
+    { adminEmployeeId: me, targetEmployeeId: target.id, action: 'stop', path: '/test' },
+  ]);
+
+  request.cookies.delete(IMPERSONATION_COOKIE);
+  request.headers.delete(VIEW_AS_HEADER);
+  const add = { name: 'Test New Employee', role: 'Employee', email: 'new@staff.example.test' };
+  assert.deepEqual(await addEmployee(actionState, makeForm({ ...add, departmentIds: 'design' })), { ok: true });
+  assert.deepEqual(await updateEmployeeDepartments(actionState,
+    makeForm({ employeeId: target.id, departmentIds: 'design' })), { ok: true });
+  assert.deepEqual(await updateEmployeeAccess(actionState,
+    makeForm({ employeeId: target.id, action: 'disable' })), { ok: true });
+  assert.deepEqual(await updateEmployeeLocale(actionState,
+    makeForm({ employeeId: target.id, locale: 'zh-CN' })), { ok: true });
+  const adminPath = `admin/employees/${target.id}`;
+  assert.deepEqual(writes, [
+    { path: 'admin/employees', method: 'POST', body: { ...add, departmentIds: ['design'], isAdmin: false } },
+    { path: adminPath + '/departments', method: 'PATCH', body: { departmentIds: ['design'] } },
+    { path: adminPath + '/access', method: 'PATCH', body: { action: 'disable' } },
+    { path: adminPath + '/locale', method: 'PATCH', body: { locale: 'zh-CN' } },
+  ]);
+
+  roster.employee.disabledAt = new Date();
+  t.after(() => { roster.employee.disabledAt = null; });
+  assert.equal(await getViewContext(), null);
 });

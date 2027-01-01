@@ -4,6 +4,7 @@
 
 import { redirect } from 'next/navigation';
 import { cookies, headers } from 'next/headers';
+import { authProvider, resolveCurrentSession } from '@oracle/auth/server';
 import { eq, sql } from 'drizzle-orm';
 import { getServerSupabase } from '@/lib/supabase/server';
 import { getPooledDb } from '@oracle/db/client';
@@ -55,7 +56,13 @@ export async function getEmployeeForAuthUser(userId: string): Promise<Employee |
 
 /** Secret for the "View as" cookie. Server-only. */
 export function impersonationSecret(): string {
+  if (authProvider() === 'entra') return sessionSecret();
   return process.env.SUPABASE_SERVICE_ROLE_KEY ?? '';
+}
+
+function sessionSecret(): string {
+  const secret = process.env.AUTH_SESSION_SECRET ?? '';
+  return Buffer.byteLength(secret) >= 32 ? secret : '';
 }
 
 export type ViewContext = {
@@ -70,12 +77,20 @@ export type ViewContext = {
   effectiveAuthUserId: string | null;
 };
 
-async function employeeById(id: string): Promise<Employee | null> {
+export async function employeeById(id: string): Promise<Employee | null> {
+  if (authProvider() === 'entra') {
+    const { getEntraEmployeeById } = await import('@/lib/entra-brain-client');
+    return (await getEntraEmployeeById(id))?.employee ?? null;
+  }
   const rows = await getPooledDb().select().from(employees).where(eq(employees.id, id)).limit(1);
   return rows[0] ?? null;
 }
 
 export async function authUserIdForEmployee(employeeId: string): Promise<string | null> {
+  if (authProvider() === 'entra') {
+    const { getEntraEmployeeById } = await import('@/lib/entra-brain-client');
+    return (await getEntraEmployeeById(employeeId))?.authUserId ?? null;
+  }
   const rows = await getPooledDb()
     .select({ authUserId: employeeIdentities.authUserId })
     .from(employeeIdentities)
@@ -84,7 +99,21 @@ export async function authUserIdForEmployee(employeeId: string): Promise<string 
   return rows[0]?.authUserId ?? null;
 }
 
-export async function getViewContext(): Promise<ViewContext | null> {
+type AuthenticatedEmployee = { employee: Employee; authUserId: string };
+
+async function getAuthenticatedEmployee(entra: boolean): Promise<AuthenticatedEmployee | null> {
+  if (entra) {
+    try {
+      const store = await cookies();
+      const session = await resolveCurrentSession({ getAll: () => store.getAll(), setAll() {} });
+      return session.ok && 'employee' in session
+        ? { employee: session.employee, authUserId: session.user.id }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   let userId: string | null = null;
   try {
     const supabase = await getServerSupabase();
@@ -95,8 +124,15 @@ export async function getViewContext(): Promise<ViewContext | null> {
   }
   if (!userId) return null;
 
-  const real = await getEmployeeForAuthUser(userId);
-  if (!real || real.disabledAt) return null;
+  const employee = await getEmployeeForAuthUser(userId);
+  return employee ? { employee, authUserId: userId } : null;
+}
+
+export async function getViewContext(): Promise<ViewContext | null> {
+  const entra = authProvider() === 'entra';
+  const session = await getAuthenticatedEmployee(entra);
+  if (!session || session.employee.disabledAt) return null;
+  const { employee: real, authUserId: userId } = session;
   const base: ViewContext = {
     real,
     effective: real,
@@ -118,7 +154,12 @@ export async function getViewContext(): Promise<ViewContext | null> {
   if (!claim) return fallback;
   const previewMarker = viewAsMarker(claim.targetEmployeeId, claim.exp);
   if (expectedPreview !== null && expectedPreview !== previewMarker) return null;
-  const target = await employeeById(claim.targetEmployeeId);
+  const entraTarget = entra
+    ? await (await import('@/lib/entra-brain-client')).getEntraEmployeeById(claim.targetEmployeeId)
+    : null;
+  const target = entra
+    ? (entraTarget?.authUserId ? entraTarget.employee : null)
+    : await employeeById(claim.targetEmployeeId);
   const { effective, impersonating } = resolveEffective(real, target);
   if (!impersonating) return fallback;
   return {
@@ -127,7 +168,7 @@ export async function getViewContext(): Promise<ViewContext | null> {
     impersonating: true,
     previewMarker,
     realAuthUserId: userId,
-    effectiveAuthUserId: await authUserIdForEmployee(effective.id),
+    effectiveAuthUserId: entra ? entraTarget?.authUserId ?? null : await authUserIdForEmployee(effective.id),
   };
 }
 
@@ -144,6 +185,11 @@ export async function auditImpersonation(
   path: string | null = null,
 ): Promise<boolean> {
   try {
+    if (authProvider() === 'entra') {
+      const { writeEntraImpersonationAudit } = await import('@/lib/entra-brain-client');
+      await writeEntraImpersonationAudit(adminEmployeeId, targetEmployeeId, action, path);
+      return true;
+    }
     await getPooledDb().execute(sql`
       INSERT INTO public.impersonation_audit (admin_employee_id, target_employee_id, action, path)
       VALUES (${adminEmployeeId}, ${targetEmployeeId}, ${action}, ${path})`);
