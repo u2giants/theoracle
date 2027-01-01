@@ -96,6 +96,8 @@ def test_live_projections_reconcile_orders_and_switches(ops_db: psycopg.Connecti
         VALUES ('00000000-0000-4000-8000-000000000001', 'Fixture', 'Sales');
         INSERT INTO public.employee_directory_roles (employee_id, role_name)
         VALUES ('00000000-0000-4000-8000-000000000001', 'Sales assistant');
+        DELETE FROM cmap.clickup_task_event;
+        DELETE FROM cmap.intake_item WHERE origin = 'clickup';
         INSERT INTO cmap.clickup_task_event (event_key, task_id, kind, field, at, raw)
         VALUES ('status1', 'task1', 'webhook', 'status', now(), '{}');
         INSERT INTO cmap.intake_item (thread_key, origin, external_id, raw)
