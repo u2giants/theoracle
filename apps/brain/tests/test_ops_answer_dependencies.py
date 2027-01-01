@@ -18,6 +18,7 @@ from ops.traversal import BlastRadiusHop
     ("Production approval variance", ["production approval"]),
     ("Pre-production approval and production approval variance", ["pre-production approval", "production approval"]),
     ("Concept approval or Sample variance", ["concept approval", "Sample"]),
+    ("Group of Samples variance", ["Group of Samples"]),
 ])
 def test_only_named_stages(question: str, expected: list[str]) -> None:
     with patch.object(retrieve, "stage_findings", return_value=[]) as lookup:

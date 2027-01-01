@@ -101,7 +101,10 @@ def classify(question: str) -> Shape:
 
 
 _STAGES = (*APPROVAL_STAGES, "Group of Samples", "Sample", "3D sampling")
-_STAGE_PATTERN = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, _STAGES)) + r")(?!\w)", re.I)
+_STAGE_PATTERN = re.compile(
+    r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(_STAGES, key=len, reverse=True))) + r")(?!\w)",
+    re.I,
+)
 
 
 def _structured(

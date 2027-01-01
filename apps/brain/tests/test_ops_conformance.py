@@ -70,14 +70,19 @@ def test_closed_and_open_stage_findings(ops_db: psycopg.Connection[TupleRow]) ->
         RecordedEvent("cancel-end", "stage transition", start + timedelta(days=1), node_id,
                       stage=StageTransition("Sample", "cancel", "cancelled", "Sample")),
     ])
+    chunks_before = None
+    if ops_db.execute("SELECT to_regclass('cmap.chunk')").fetchone() != (None,):
+        chunks_before = ops_db.execute("SELECT count(*) FROM cmap.chunk").fetchone()
+
     synced = sync_events(ops_db, "designflow", lambda: iter(batch))
     assert sync_events(ops_db, "designflow", batch) == synced
     with pytest.raises(ValueError, match="ID was reused"):
         sync_events(ops_db, "designflow", [RecordedEvent("Sample", "conflict", start, node_id)])
     sync_events(ops_db, "coldlion", [RecordedEvent("1", "Sales order receipt", start, node_id)])
     sync_events(ops_db, "clickup", [RecordedEvent("1", "Status changed", start, node_id)])
-    if ops_db.execute("SELECT to_regclass('cmap.chunk')").fetchone() != (None,):
-        assert ops_db.execute("SELECT count(*) FROM cmap.chunk").fetchone() == (0,)
+    if chunks_before is not None:
+        chunks_after = ops_db.execute("SELECT count(*) FROM cmap.chunk").fetchone()
+        assert chunks_after == chunks_before
         assert ops_db.execute(
             "SELECT count(*) FROM pg_constraint WHERE conrelid = 'ops.event'::regclass "
             "AND confrelid = 'cmap.chunk'::regclass"
