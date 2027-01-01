@@ -997,7 +997,7 @@ def people_context(conn: Any, origin: str, thread_key: str, max_lines: int = 25)
     """Sender, recipients, their jobs and side for one thread (R1.1)."""
     items = conn.execute(
         "SELECT raw FROM cmap.intake_item WHERE origin = %s AND thread_key = %s "
-        "AND retracted_at IS NULL ORDER BY sent_at", (origin, thread_key)
+        f"AND {_KEPT} AND NOT restricted_review ORDER BY sent_at", (origin, thread_key)
     ).fetchall()
     order: list[str] = []
     names: dict[str, str] = {}  # for a sender not synced yet
