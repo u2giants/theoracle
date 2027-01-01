@@ -90,6 +90,18 @@ _TITLE_OF = {
 }
 KEEP_KEYS = frozenset({"finding", "fact", "claim", "established"})
 DATE_KEYS = ("effective_date", "sent_at", "date", "created_at", "observed_at")
+_OPS_KEYS = frozenset({
+    "ops_evidence_id", "evidence_id", "evidence_span_id", "ops_citations", "ops_evidence",
+})
+
+
+def _has_ops_references(node: Any) -> bool:
+    """Detect new evidence even on a legacy image that lacks the ops package."""
+    if isinstance(node, dict):
+        return bool(_OPS_KEYS.intersection(node)) or any(
+            _has_ops_references(value) for value in node.values()
+        )
+    return isinstance(node, list) and any(_has_ops_references(value) for value in node)
 
 
 def _walk(node: Any, sources: set[str], chunks: set[str]) -> None:
@@ -395,7 +407,17 @@ def again_if_rights_moved[T](produce: Callable[[], T]) -> T:
     return produce()
 
 
-def redact_mail(conn: Any, payload: Any) -> Any:
+def redact_mail(
+    conn: Any,
+    payload: Any,
+    *,
+    employee_id: UUID | None = None,
+    expected_rights_version: int | None = None,
+) -> Any:
+    if _has_ops_references(payload):
+        from ops.privacy import redact_ops_payload
+
+        payload = redact_ops_payload(conn, payload, employee_id, expected_rights_version)
     sources: set[str] = set()
     chunks: set[str] = set()
     _walk(payload, sources, chunks)
@@ -477,21 +499,48 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
 
         # Questions pass here too, so these short checks use their connections: slow
         # pages holding all of their own must not delay or refuse a question.
-        def rights_version() -> int:
+        def rights_versions() -> tuple[int, int | None]:
             with question_connections(), get_pool().connection() as conn:
-                return current_rights_version(conn)
+                legacy_version = current_rights_version(conn)
+                ops_version: int | None = None
+                try:
+                    reg = conn.execute("SELECT to_regclass('ops.privacy_state')").fetchone()
+                    if reg is not None and reg[0] is not None:
+                        from ops.privacy import current_ops_rights_version
+
+                        ops_version = current_ops_rights_version(conn)
+                except Exception:  # noqa: BLE001 - responses referring to ops are withheld
+                    ops_version = None
+                return legacy_version, ops_version
 
         def screen(payload: Any) -> tuple[Any, int | None]:
             """The redacted payload, and the version that made it unpublishable."""
+            employee_id = None
+            has_ops = _has_ops_references(payload)
+            if has_ops:
+                if ops_built_at is None:
+                    raise RuntimeError("operational rights were unavailable at request start")
+                if request is not None and request.headers.get("x-user-id"):
+                    from brain.api.deps import current_user
+
+                    user = current_user(
+                        request.headers.get("x-brain-token", ""), request.headers["x-user-id"]
+                    )
+                    employee_id = UUID(user.employee_id)
             with question_connections(), get_pool().connection() as conn:
-                payload = redact_mail(conn, payload)
+                if has_ops:
+                    payload = redact_mail(
+                        conn, payload, employee_id=employee_id, expected_rights_version=ops_built_at
+                    )
+                else:
+                    payload = redact_mail(conn, payload)
                 if result_publishable(conn, rights["built_at"]):
                     return payload, None
                 return None, current_rights_version(conn)
 
         try:
             # Keep rights waits off the AnyIO workers used by the sync health route.
-            built_at = await asyncio.to_thread(rights_version)
+            built_at, ops_built_at = await asyncio.to_thread(rights_versions)
         except Exception as exc:  # noqa: BLE001 - never publish with unknown rights
             return unavailable("rights version unreadable (%s)", type(exc).__name__)
         rights = {"built_at": built_at}
