@@ -13,6 +13,16 @@ from ops.graph_store import Citation
 from ops.traversal import BlastRadiusHop
 
 
+@pytest.mark.parametrize(("question", "keys"), [
+    ("Show the top 10 overdue obligations", []),
+    ("对比15天预算", []),
+    ("对比PO-502的15天预算", ["PO-502"]),
+    ("Show the top 10 overdue obligations for PO 12345", ["12345"]),
+])
+def test_question_work_keys(question: str, keys: list[str]) -> None:
+    assert retrieve.question_keys(question) == keys
+
+
 @pytest.mark.parametrize(("question", "expected"), [
     ("Pre-production approval variance", ["pre-production approval"]),
     ("Production approval variance", ["production approval"]),

@@ -61,7 +61,7 @@ _QUOTABLE = {"workspace_doc", "business_rule", "clickup_public_task",
              "clickup_doc_restricted", "uploaded_file_restricted"}
 _WORK_KINDS = ["item", "sales_order", "production_po", "sample_batch", "approval_submission", "shipment"]
 _NEW_YORK = ZoneInfo("America/New_York")
-_TOKENS = re.compile(r"[\w]+(?:[./#-][\w]+)*#?", re.UNICODE)
+_TOKENS = re.compile(r"\w+(?:[./#-]\w+)*#?", re.ASCII)
 _NON_CODE = re.compile(
     r"\d+(?:\.\d+)?[\s-]*(?:days?\b|weeks?\b|months?\b|years?\b|hours?\b|天|周|个月|年|小时)"
     r"|[23]D\s+sampling\b",
@@ -89,6 +89,10 @@ def question_keys(question: str) -> list[str]:
     keys = []
     for token in _TOKENS.finditer(question):
         if not any(ch.isdigit() for ch in token[0]):
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", token[0]) and not re.search(
+            r"(?:\b(?:PO|SO|SKU|order|item|shipment|code)|#)\s*$", question[:token.start()], re.I,
+        ):
             continue
         non_code = _NON_CODE.match(question, token.start())
         if non_code is None or non_code.end() < token.end():
@@ -136,6 +140,7 @@ WITH eligible AS MATERIALIZED (
     JOIN ops.evidence_revision r ON r.id = s.revision_id AND r.erased_at IS NULL
     CROSS JOIN LATERAL ops.evidence_access(i.id, %(employee)s) a
     WHERE a.usable_for_reasoning AND s.span_text IS NOT NULL
+      AND (%(scope)s::text IS NULL OR s.span_text ~* %(scope)s)
       AND (NOT %(private_only)s OR NOT a.raw_display_allowed)
       AND (%(file_id)s::bigint IS NULL OR i.id = %(file_id)s AND a.raw_display_allowed)
       AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
@@ -196,13 +201,19 @@ def _said(
 
 def hybrid(
     conn: DB, employee: UUID | None, question: str, vector: Sequence[float] | None, *,
-    file_id: int | None = None, after: int | None = None, private_only: bool = False,
+    file_id: int | None = None, after: int | None = None, private_only: bool = False, work_keys: Sequence[str] = (),
 ) -> list[Verified]:
     if vector is not None and (len(vector) != 1024 or not all(
         math.isfinite(value) and abs(value) <= 65504 for value in vector
     ) or not any(vector)):
         raise ValueError("embedding must be a nonzero finite halfvec(1024)")
+    # Require a whole code before ranking, including for redacted private matches.
+    scope = None
+    if work_keys:
+        codes = "|".join(map(re.escape, work_keys))
+        scope = rf"(?<![a-z0-9_./#-])(?:{codes})(?![a-z0-9_#-]|[./][a-z0-9_])"
     rows = conn.execute(_HYBRID, {
+        "scope": scope,
         "q": question, "employee": employee, "vector": str(list(vector)) if vector is not None else None,
         "file_id": file_id, "after": after, "private_only": private_only,
     })
@@ -228,9 +239,10 @@ def is_restricted(conn: DB) -> bool:
 
 def private_matches(
     conn: DB, employee: UUID | None, question: str, vector: Sequence[float] | None,
+    *, work_keys: Sequence[str] = (),
 ) -> list[Verified]:
     with ledger_access(conn):
-        return hybrid(conn, employee, question, vector, private_only=True)
+        return hybrid(conn, employee, question, vector, private_only=True, work_keys=work_keys)
 
 
 def resolve_file(conn: DB, employee: UUID | None, question: str) -> int | None:

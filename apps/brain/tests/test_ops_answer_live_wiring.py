@@ -189,14 +189,15 @@ def test_unknown_work_code_preserves_subject_scope(
     monkeypatch.setattr(retrieve, "stage_findings", lambda *_args, **_kwargs: [
         retrieve.StageFinding(correction, work, Decimal(1)),
     ])
-    monkeypatch.setattr(retrieve, "hybrid", lambda *_args: [])
+    unrelated = evidence(ops_db, "workspace_doc", "Show fixture records for UNKNOWN-999990.")
+    assert any(row.evidence_ids == (unrelated,) for row in retrieve.hybrid(ops_db, employee, question, None))
 
     result = answer(ops_db, employee, AnswerRequest(question=question, shape=shape, code=code))
     assert result.sentences == []
 
 
 @pytest.mark.parametrize("question", [
-    "Show median actual against a 15-day budget", "对比 15天 预算",
+    "Show median actual against a 15-day budget", "对比 15天 预算", "对比15天预算",
     "Show stage variance for 3D sampling over 10 days",
 ])
 def test_duration_does_not_block_stage_findings(
