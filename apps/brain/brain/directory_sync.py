@@ -233,6 +233,13 @@ def _upsert_directory_entity(
     return entity_id, True
 
 
+def _directory_entity_tables_exist(conn: psycopg.Connection) -> bool:
+    return conn.execute(
+        "SELECT to_regclass('cmap.entity') IS NOT NULL "
+        "AND to_regclass('cmap.entity_alias') IS NOT NULL"
+    ).fetchone() == (True,)
+
+
 def seed_directory_entities(
     conn: psycopg.Connection,
     rows: Sequence[Mapping[str, Any]],
@@ -247,6 +254,10 @@ def seed_directory_entities(
     so a chat mention like "Carlos" resolves onto the exact directory Person.
     Zero model calls; idempotent; does not commit.
     """
+    counts = {"entities_created": 0, "aliases_added": 0, "aliases_removed": 0}
+    if not _directory_entity_tables_exist(conn):
+        return counts
+
     primary = (
         active_primary_locals
         if active_primary_locals is not None
@@ -259,7 +270,6 @@ def seed_directory_entities(
         first = normalize_name(str(r.get("name") or ""), "Person")
         if first:
             first_counts[first] = first_counts.get(first, 0) + 1
-    counts = {"entities_created": 0, "aliases_added": 0, "aliases_removed": 0}
     # A first name that became ambiguous loses its directory alias.
     full_names = {
         normalize_name(
@@ -336,16 +346,16 @@ def run_directory_sync(settings: Settings | None = None) -> dict[str, Any]:
         # those rows blocked employees saving their own settings (#1134).
         lock_entity_writes(conn)
         counts = apply_directory(conn, rows)
-        counts.update(seed_directory_entities(conn, rows))
-        # #768 Step 3.1: the directory is role lifting's primary source, so
-        # re-lift right after it changes (also runs at the end of resolve).
-        from brain.resolve.roles import lift_done, lift_due, lift_person_roles
+        stamp = None
+        if not cfg.brain_legacy_graphrag_frozen and _directory_entity_tables_exist(conn):
+            from brain.resolve.roles import lift_done, lift_due, lift_person_roles
 
-        stamp = lift_due(conn)
-        counts["roles_lifted"] = 0
-        if stamp is not None:
-            lifted = lift_person_roles(conn)
-            counts["roles_lifted"] = lifted["inserted"] + lifted["changed"]
+            counts.update(seed_directory_entities(conn, rows))
+            # Re-lift after syncing the directory, role lifting's primary source (#768).
+            stamp = lift_due(conn)
+            if stamp is not None:
+                lifted = lift_person_roles(conn)
+                counts["roles_lifted"] = lifted["inserted"] + lifted["changed"]
         conn.commit()
         if stamp is not None:
             lift_done(stamp)

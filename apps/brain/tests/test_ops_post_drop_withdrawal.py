@@ -18,13 +18,14 @@ from test_answer import fake_embeds
 from test_ops_revocation_dag import belief
 
 from brain import db as brain_db
-from brain import glossary
+from brain import directory_sync, glossary
 from brain import migrate as cmap_startup
 from brain.config import get_settings
 from brain.intake.ingest import store_version
 from brain.intake.mail_copies import record_occurrence, remove_occurrence
 from brain.migrate import migrate as migrate_cmap
 from brain.read.pipeline import handle_read_source
+from brain.resolve import parties
 from ops.db import connect
 from ops.graph_store import Citation, SupportRef
 from ops.migrate import SQL_DIR, migrate
@@ -80,6 +81,47 @@ def test_startup_skips_retired_tables(post_drop_dsn: str, caplog: pytest.LogCapt
         assert conn.execute(
             "SELECT to_regclass('cmap.intake_thread_source_idx') IS NOT NULL"
         ).fetchone() == (True,)
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_directory_sync_updates_employee_post_drop(
+    post_drop_dsn: str, monkeypatch: pytest.MonkeyPatch, frozen: bool,
+) -> None:
+    email = "employee@test.invalid"
+    rows = [{"email": email, "name": "Updated", "lastname": "Fixture", "roles": ["Test Role"]}]
+    monkeypatch.setattr(directory_sync, "fetch_directory_rows", lambda _conn: rows)
+    cfg = get_settings().model_copy(update={
+        "dflow_directory_sync_enabled": True,
+        "dflow_directory_database_url": post_drop_dsn,
+        "brain_legacy_graphrag_frozen": frozen,
+    })
+
+    counts = directory_sync.run_directory_sync(cfg)
+    assert counts["updated"] == 1
+    assert counts["entities_created"] == counts["aliases_added"] == counts["roles_lifted"] == 0
+    with connect(post_drop_dsn) as conn:
+        assert conn.execute(
+            "SELECT e.name, r.role_name FROM public.employees e "
+            "JOIN public.employee_directory_roles r ON r.employee_id = e.id "
+            "WHERE e.email = %s",
+            (email,),
+        ).fetchall() == [("Updated Fixture", "Test Role")]
+        assert directory_sync.seed_directory_entities(conn, rows) == {
+            "entities_created": 0, "aliases_added": 0, "aliases_removed": 0,
+        }
+
+
+def test_party_person_lookup_post_drop(
+    post_drop_dsn: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exercise the schema guard even when the legacy freeze is switched off.
+    monkeypatch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", "false")
+    get_settings.cache_clear()
+    with connect(post_drop_dsn) as conn:
+        assert conn.execute(
+            "SELECT to_regclass('cmap.entity_alias'), to_regclass('cmap.entity')"
+        ).fetchone() == (None, None)
+        assert parties._person_entity(conn, str(uuid4())) == (None, "")
 
 
 @pytest.mark.usefixtures("storage")
