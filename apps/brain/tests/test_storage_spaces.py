@@ -42,6 +42,29 @@ def test_uuid_key_enforcement() -> None:
     storage.upload(OPS_KEY, b"", "application/octet-stream")
 
 
+def test_intake_object_keys() -> None:
+    digest = sha256(b"document").hexdigest()
+    keys = [
+        f"clickup/attachments/123/{digest}/report.pdf.extracted.md",
+        f"clickup/docs/123/abc-1/abc-2/{digest}.md",
+        f"email/files/{digest}/report..pdf",
+        f"teams_chat/files/{digest}/sample_1.xlsx",
+    ]
+    storage = _storage()
+    for key in keys:
+        storage.upload(key, b"document", "application/octet-stream")
+        storage.download(key)
+        storage.delete(key)
+    for key in (
+        f"other/files/{digest}/a.pdf", f"email/files/{digest}/../a.pdf",
+        f"clickup/attachments/../{digest}/a.pdf", f"teams_chat/files/{digest}/%2f",
+        f"clickup/docs/123/./page/{digest}.md", "email/files/bad/a.pdf",
+        f"email/files/{digest}/" + "x" * 1024,
+    ):
+        with pytest.raises(StorageError):
+            storage.download(key)
+
+
 def test_sigv4_reference_signature(monkeypatch: pytest.MonkeyPatch) -> None:
     class FixedClock:
         @staticmethod

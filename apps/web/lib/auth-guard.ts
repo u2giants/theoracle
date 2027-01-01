@@ -99,10 +99,10 @@ export async function authUserIdForEmployee(employeeId: string): Promise<string 
   return rows[0]?.authUserId ?? null;
 }
 
-type AuthenticatedEmployee = { employee: Employee; authUserId: string };
+type AuthenticatedEmployee = { employee: Employee | null; authUserId: string };
 
-async function getAuthenticatedEmployee(entra: boolean): Promise<AuthenticatedEmployee | null> {
-  if (entra) {
+export async function getAuthenticatedEmployee(): Promise<AuthenticatedEmployee | null> {
+  if (authProvider() === 'entra') {
     try {
       const store = await cookies();
       const session = await resolveCurrentSession({ getAll: () => store.getAll(), setAll() {} });
@@ -125,14 +125,15 @@ async function getAuthenticatedEmployee(entra: boolean): Promise<AuthenticatedEm
   if (!userId) return null;
 
   const employee = await getEmployeeForAuthUser(userId);
-  return employee ? { employee, authUserId: userId } : null;
+  return { employee, authUserId: userId };
 }
 
 export async function getViewContext(): Promise<ViewContext | null> {
   const entra = authProvider() === 'entra';
-  const session = await getAuthenticatedEmployee(entra);
-  if (!session || session.employee.disabledAt) return null;
-  const { employee: real, authUserId: userId } = session;
+  const session = await getAuthenticatedEmployee();
+  if (!session?.employee || session.employee.disabledAt) return null;
+  const real = session.employee;
+  const userId = session.authUserId;
   const base: ViewContext = {
     real,
     effective: real,

@@ -1,8 +1,7 @@
 """Document storage access for the brain service.
 
-The storage bucket is ``company_documents`` (plan §2); intake stores every
-source under the ``cmap/<uuid>/<filename>`` key scheme so keys are always
-uuid-based and never carry caller-controlled path segments.
+The storage bucket is ``company_documents`` (plan §2); intake uses UUID keys for sources
+and content digests for ClickUp documents and message attachments.
 """
 
 from __future__ import annotations
@@ -164,6 +163,17 @@ class SupabaseStorage:
 
 
 def _validate_object_key(key: str) -> None:
+    if len(key.encode("utf-8")) > 1024:
+        raise StorageError("Spaces object key exceeds 1024 bytes")
+    # Preserve the exact content-addressed keys written by intake, including
+    # extracted PDFs. No variable segment can introduce a directory.
+    if re.fullmatch(
+        r"(?:(?:clickup/attachments/[A-Za-z0-9_-]+|(?:email|teams_chat)/files)"
+        r"/[0-9a-f]{64}/[A-Za-z0-9-][A-Za-z0-9._-]*"
+        r"|clickup/docs/(?:[A-Za-z0-9_-]+/){3}[0-9a-f]{64}\.md)",
+        key,
+    ):
+        return
     parts = key.split("/")
     if (
         len(parts) != 3
@@ -171,7 +181,6 @@ def _validate_object_key(key: str) -> None:
         or ".." in key
         or parts[2] == "."
         or not re.fullmatch(r"[\w .()@+,!\-]+", parts[2])
-        or len(key.encode("utf-8")) > 1024
     ):
         raise StorageError("Spaces requires a namespace, UUID and safe filename")
     try:

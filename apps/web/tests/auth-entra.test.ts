@@ -72,7 +72,7 @@ const { readSession, FLOW_COOKIE, SESSION_COOKIE } = await import('../../../pack
 const { GET: callback } = await import('../app/auth/callback/route.ts');
 const { NextRequest } = await import('next/server');
 const { brainPathAllowed } = await import('../lib/brain-proxy-policy.ts');
-const { auditImpersonation, authUserIdForEmployee, employeeById, getViewContext, impersonationSecret } =
+const { auditImpersonation, authUserIdForEmployee, employeeById, getAuthenticatedEmployee, getViewContext, impersonationSecret } =
   await import('../lib/auth-guard.ts');
 const { POST: startViewAs } = await import('../app/impersonate/start/route.ts');
 const { POST: stopViewAs } = await import('../app/impersonate/stop/route.ts');
@@ -343,6 +343,7 @@ test('Entra View as and employee admin actions use oracle-api without database o
   });
 
   assert.equal(impersonationSecret(), config.sessionSecret);
+  assert.equal((await getAuthenticatedEmployee())?.employee?.id, me);
   assert.equal((await getViewContext())?.effective.id, me);
   assert.equal((await employeeById(target.id))?.lastLoginAt?.toISOString(), '2026-01-02T00:00:00.000Z');
   assert.equal(await authUserIdForEmployee(target.id), targetAuthUserId);

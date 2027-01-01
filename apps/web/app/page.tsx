@@ -5,8 +5,7 @@
 
 import { redirect } from 'next/navigation';
 import { authProvider } from '@oracle/auth/server';
-import { getServerSupabase } from '@/lib/supabase/server';
-import { getEmployeeForAuthUser } from '@/lib/auth-guard';
+import { getAuthenticatedEmployee } from '@/lib/auth-guard';
 import { signInReturnPath } from '@/lib/sign-in-return';
 import { LoginForm } from './_components/login-form';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -19,17 +18,9 @@ export default async function HomePage({
   searchParams: Promise<{ next?: string | string[] }>;
 }) {
   const returnPath = signInReturnPath((await searchParams).next);
-  let userId: string | null = null;
-  try {
-    const supabase = await getServerSupabase();
-    const { data } = await supabase.auth.getUser();
-    userId = data.user?.id ?? null;
-  } catch {
-    // Supabase env missing — see DECISIONS.md D0.4. Fall through to login screen.
-  }
-
-  if (userId) {
-    const me = await getEmployeeForAuthUser(userId);
+  const session = await getAuthenticatedEmployee();
+  if (session) {
+    const me = session.employee;
     // Signing in from another tab leaves this one holding the link's destination.
     redirect(me && !me.disabledAt ? (returnPath ?? '/map') : '/denied');
   }
