@@ -125,6 +125,54 @@ def _end(conn: Connection[TupleRow], lease: JobLease, status: str = "done") -> N
     )
 
 
+def enqueue_on_conn(
+    conn: Connection[TupleRow],
+    work_piece_key: str,
+    stage: str,
+    input_fingerprint: str,
+    payload: Mapping[str, object],
+    *,
+    priority_tier: int = 0,
+    deadline_urgency_score: int = 0,
+) -> int | None:
+    """Coalesce queued snapshots on an existing connection. A leased snapshot remains immutable."""
+    if not _TOKEN.fullmatch(work_piece_key) or not _TOKEN.fullmatch(stage):
+        raise ValueError("work piece and stage must be identifier tokens")
+    if not _FINGERPRINT.fullmatch(input_fingerprint):
+        raise ValueError("expected a lowercase SHA-256 input fingerprint")
+    _validate_payload(payload, work_piece_key, stage)
+    live = payload.get("mode", "live") == "live"
+    if (live and not 0 <= priority_tier < BACKFILL_TIER) or (
+        not live and priority_tier != BACKFILL_TIER
+    ):
+        raise ValueError("live jobs must outrank historical and Colab work")
+    row = conn.execute(
+        """INSERT INTO ops.job AS j
+               (work_piece_key, stage, input_fingerprint, payload_json,
+                priority_tier, deadline_urgency_score)
+           SELECT %s, %s, %s, %s, %s, %s
+           WHERE NOT EXISTS (
+               SELECT FROM ops.job_completion_receipt
+               WHERE (work_piece_key, stage, input_fingerprint) = (%s, %s, %s)
+           ) AND NOT EXISTS (
+               SELECT FROM ops.job WHERE status = 'leased'
+               AND (work_piece_key, stage, input_fingerprint) = (%s, %s, %s)
+           )
+           ON CONFLICT (work_piece_key, stage) WHERE status = 'queued' DO UPDATE
+           SET input_fingerprint = EXCLUDED.input_fingerprint,
+               payload_json = EXCLUDED.payload_json,
+               priority_tier = LEAST(j.priority_tier, EXCLUDED.priority_tier),
+               deadline_urgency_score = GREATEST(j.deadline_urgency_score,
+                                                 EXCLUDED.deadline_urgency_score)
+           WHERE NOT (j.priority_tier < %s AND EXCLUDED.priority_tier = %s)
+           RETURNING id""",
+        (work_piece_key, stage, input_fingerprint, Jsonb(dict(payload)), priority_tier,
+         deadline_urgency_score, work_piece_key, stage, input_fingerprint,
+         work_piece_key, stage, input_fingerprint, BACKFILL_TIER, BACKFILL_TIER),
+    ).fetchone()
+    return int(row[0]) if row else None
+
+
 class Queue:
     def __init__(self, dsn: str | None = None) -> None:
         self.dsn = dsn
@@ -135,42 +183,16 @@ class Queue:
         deadline_urgency_score: int = 0,
     ) -> int | None:
         """Coalesce queued snapshots. A leased snapshot remains immutable."""
-        if not _TOKEN.fullmatch(work_piece_key) or not _TOKEN.fullmatch(stage):
-            raise ValueError("work piece and stage must be identifier tokens")
-        if not _FINGERPRINT.fullmatch(input_fingerprint):
-            raise ValueError("expected a lowercase SHA-256 input fingerprint")
-        _validate_payload(payload, work_piece_key, stage)
-        live = payload.get("mode", "live") == "live"
-        if (live and not 0 <= priority_tier < BACKFILL_TIER) or (
-            not live and priority_tier != BACKFILL_TIER
-        ):
-            raise ValueError("live jobs must outrank historical and Colab work")
         with connect(self.dsn) as conn:
-            row = conn.execute(
-                """INSERT INTO ops.job AS j
-                       (work_piece_key, stage, input_fingerprint, payload_json,
-                        priority_tier, deadline_urgency_score)
-                   SELECT %s, %s, %s, %s, %s, %s
-                   WHERE NOT EXISTS (
-                       SELECT FROM ops.job_completion_receipt
-                       WHERE (work_piece_key, stage, input_fingerprint) = (%s, %s, %s)
-                   ) AND NOT EXISTS (
-                       SELECT FROM ops.job WHERE status = 'leased'
-                       AND (work_piece_key, stage, input_fingerprint) = (%s, %s, %s)
-                   )
-                   ON CONFLICT (work_piece_key, stage) WHERE status = 'queued' DO UPDATE
-                   SET input_fingerprint = EXCLUDED.input_fingerprint,
-                       payload_json = EXCLUDED.payload_json,
-                       priority_tier = LEAST(j.priority_tier, EXCLUDED.priority_tier),
-                       deadline_urgency_score = GREATEST(j.deadline_urgency_score,
-                                                         EXCLUDED.deadline_urgency_score)
-                   WHERE NOT (j.priority_tier < %s AND EXCLUDED.priority_tier = %s)
-                   RETURNING id""",
-                (work_piece_key, stage, input_fingerprint, Jsonb(dict(payload)), priority_tier,
-                 deadline_urgency_score, work_piece_key, stage, input_fingerprint,
-                 work_piece_key, stage, input_fingerprint, BACKFILL_TIER, BACKFILL_TIER),
-            ).fetchone()
-            return int(row[0]) if row else None
+            return enqueue_on_conn(
+                conn,
+                work_piece_key,
+                stage,
+                input_fingerprint,
+                payload,
+                priority_tier=priority_tier,
+                deadline_urgency_score=deadline_urgency_score,
+            )
 
     def claim(
         self, *, lease_seconds: int = 900, colab: bool = False, fresh_only: bool = False,

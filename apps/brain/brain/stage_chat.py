@@ -16,7 +16,7 @@ from typing import Any
 from brain import llm, route_guard, seats
 from brain.config import Settings
 
-_OPERATIONAL_CHAT_STAGES = frozenset({"ops_extract", "ops_blind_verify"})
+_OPERATIONAL_CHAT_STAGES = frozenset({"ops_extract", "ops_blind_verify", "ops_triage"})
 
 
 def stage_chat(

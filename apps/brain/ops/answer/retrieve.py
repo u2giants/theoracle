@@ -120,10 +120,86 @@ def roles(conn: DB, employee: UUID | None) -> tuple[tuple[str, str | None], ...]
     ))
 
 
-# Materialize the authorization boundary before generating either ranked list.
-# Text search supports character substrings and trigrams for unsegmented Mandarin.
+# Candidate narrowing uses FTS, trigram, quotable-origin and HNSW indexes before
+# materializing the authorization boundary so large historical corpora stay fast.
 _HYBRID = """
-WITH eligible AS MATERIALIZED (
+WITH query AS (
+    SELECT websearch_to_tsquery('pg_catalog.simple', %(q)s) AS ts,
+           CASE WHEN %(work_keys_q)s::text IS NOT NULL
+                THEN websearch_to_tsquery('pg_catalog.simple', %(work_keys_q)s)
+           END AS key_ts,
+           lower(%(q)s) AS phrase,
+           %(like_pattern)s::text AS like_pattern
+), candidate_ids AS (
+    (
+        SELECT s.id
+        FROM ops.evidence_span s
+        WHERE %(file_id)s::bigint IS NOT NULL AND s.evidence_id = %(file_id)s
+          AND s.span_text IS NOT NULL
+          AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
+        ORDER BY s.id LIMIT 200
+    )
+    UNION
+    (
+        SELECT s.id
+        FROM ops.evidence_span s CROSS JOIN query q
+        WHERE %(file_id)s::bigint IS NULL AND s.span_text IS NOT NULL
+          AND s.fts @@ q.ts
+          AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
+        ORDER BY ts_rank_cd(s.fts, q.ts) DESC, s.id LIMIT 400
+    )
+    UNION
+    (
+        SELECT s.id
+        FROM ops.evidence_span s CROSS JOIN query q
+        WHERE %(file_id)s::bigint IS NULL AND s.span_text IS NOT NULL
+          AND q.key_ts IS NOT NULL AND s.fts @@ q.key_ts
+          AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
+        ORDER BY ts_rank_cd(s.fts, q.key_ts) DESC, s.id LIMIT 400
+    )
+    UNION
+    (
+        SELECT s.id
+        FROM ops.evidence_span s CROSS JOIN query q
+        WHERE %(file_id)s::bigint IS NULL AND s.span_text IS NOT NULL
+          AND (lower(s.span_text) LIKE q.like_pattern ESCAPE E'\\\\'
+               OR q.phrase OPERATOR(public.<%%) lower(s.span_text))
+          AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
+        LIMIT 400
+    )
+    UNION
+    (
+        SELECT s.id
+        FROM ops.evidence_item i
+        JOIN ops.evidence_revision r ON r.evidence_id = i.id AND r.erased_at IS NULL
+        JOIN ops.evidence_span s ON s.revision_id = r.id AND s.span_text IS NOT NULL
+        CROSS JOIN query q
+        WHERE %(file_id)s::bigint IS NULL AND NOT %(private_only)s
+          AND i.origin IN ('workspace_doc', 'business_rule', 'clickup_public_task',
+                           'clickup_doc_restricted', 'uploaded_file_restricted')
+          AND (lower(i.external_id) = q.phrase
+               OR lower(coalesce(r.raw_meta->>'title', r.raw_meta->>'filename', '')) = q.phrase
+               OR public.word_similarity(
+                    q.phrase, lower(coalesce(r.raw_meta->>'title', r.raw_meta->>'filename', ''))
+                  ) >= 0.45)
+          AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
+        LIMIT 200
+    )
+    UNION
+    (
+        SELECT id FROM (
+            SELECT s.id, (s.embedding OPERATOR(public.<=>) %(vector)s::public.halfvec) AS dist
+            FROM ops.evidence_span s
+            WHERE %(vector)s::public.halfvec IS NOT NULL AND s.embedding IS NOT NULL
+              AND s.span_text IS NOT NULL
+              AND (%(file_id)s::bigint IS NULL OR s.evidence_id = %(file_id)s)
+              AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
+            ORDER BY s.embedding OPERATOR(public.<=>) %(vector)s::public.halfvec
+            LIMIT 200
+        ) sem
+        WHERE sem.dist <= 0.65
+    )
+), eligible AS MATERIALIZED (
     SELECT s.id, s.evidence_id, s.fts, s.embedding, s.span_text,
            i.origin, coalesce(s.said_at, r.recorded_at) AS said_at,
            a.raw_display_allowed, CASE WHEN a.raw_display_allowed THEN s.said_by END AS said_by,
@@ -137,7 +213,8 @@ WITH eligible AS MATERIALIZED (
                  AND x.rule_payload_json->>'status' = 'settled'
                  AND x.valid_from <= now() AND (x.valid_to IS NULL OR now() < x.valid_to)
            ) AS certified
-    FROM ops.evidence_span s
+    FROM candidate_ids c
+    JOIN ops.evidence_span s ON s.id = c.id
     JOIN ops.evidence_item i ON i.id = s.evidence_id
     JOIN ops.evidence_revision r ON r.id = s.revision_id AND r.erased_at IS NULL
     CROSS JOIN LATERAL ops.evidence_access(i.id, %(employee)s) a
@@ -147,9 +224,6 @@ WITH eligible AS MATERIALIZED (
       AND (%(file_id)s::bigint IS NULL OR i.id = %(file_id)s AND a.raw_display_allowed)
       AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
       AND r.revision_no = (SELECT max(v.revision_no) FROM ops.evidence_revision v WHERE v.evidence_id = i.id)
-), query AS (
-    SELECT websearch_to_tsquery('pg_catalog.simple', %(q)s) AS ts,
-           lower(%(q)s) AS phrase
 ), lexical AS (
     SELECT id, row_number() OVER (
         ORDER BY exact DESC, text_rank + greatest(span_similarity, title_similarity, contains_phrase::int) DESC, id
@@ -211,11 +285,19 @@ def hybrid(
         raise ValueError("embedding must be a nonzero finite halfvec(1024)")
     # Require a whole code before ranking, including for redacted private matches.
     scope = None
+    work_keys_q = None
     if work_keys:
         codes = "|".join(map(re.escape, work_keys))
         scope = rf"(?<![a-z0-9_./#-])(?:{codes})(?![a-z0-9_#-]|[./][a-z0-9_])"
+        work_keys_q = " OR ".join(f'"{k.replace(chr(34), "")}"' for k in work_keys if k.strip()) or None
+    escaped_like = (
+        question.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    conn.execute("SELECT set_config('pg_trgm.word_similarity_threshold', '0.45', true)")
     rows = conn.execute(_HYBRID, {
         "scope": scope,
+        "work_keys_q": work_keys_q,
+        "like_pattern": f"%{escaped_like}%",
         "q": question, "employee": employee, "vector": str(list(vector)) if vector is not None else None,
         "file_id": file_id, "after": after, "private_only": private_only,
     })

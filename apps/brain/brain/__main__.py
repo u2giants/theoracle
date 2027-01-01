@@ -19,14 +19,15 @@ from types import FrameType
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+import httpx
 import uvicorn
 from fastapi.responses import JSONResponse
 from psycopg import Connection
 from psycopg.rows import TupleRow
 from pydantic import TypeAdapter, ValidationError
 
-from brain import kept_log, llm, route_guard
-from brain.config import Settings, get_settings
+from brain import decisions, embed, kept_log, llm, route_guard
+from brain.config import Settings, get_settings, openrouter_api_key
 from brain.daily_spending import check_operational_spending, cost_by_purpose
 from brain.db import (
     INTAKE_BACKFILL_LANE,
@@ -73,7 +74,12 @@ from ops.queue import (
     consume,
     worker_ready,
 )
-from ops.triage import ModelProvenance
+from ops.triage import (
+    ModelProvenance,
+    PrivateVerdict,
+    TriageDecision,
+    triage_revision,
+)
 
 HOST = "0.0.0.0"
 PORT = 8000
@@ -118,6 +124,269 @@ def _capture_read(prompt: str, data: ReadInput) -> tuple[ObservationDraft, ...]:
     raise _ReadContext(prompt, data)
 
 
+_TRIAGE_DOMAINS = (
+    "licensing",
+    "sampling",
+    "production",
+    "shipping",
+    "sales",
+    "design",
+    "finance",
+    "general",
+)
+_TRIAGE_QUESTIONS: dict[str, dict[str, object]] = {
+    "private_talk": {
+        "type": "choice",
+        "instructions": (
+            "Does this message contain personal health, illness, PTO/vacation/leave, family, "
+            "pay, salary, tax, bank, retirement, hiring/firing, individual performance, or "
+            "freelancer rate details about a named or identifiable person?"
+        ),
+        "criteria": {
+            "yes": "Contains personal, health, PTO/leave, family, pay, tax, bank, HR, performance, or freelancer-charge info.",
+            "no": "Purely company business: products, orders, samples, licensing, production, shipping, schedules, greetings, or system notices.",
+        },
+    },
+    "is_operations": {
+        "type": "choice",
+        "instructions": (
+            "Does this message concern POP Creations / Spruce Line wholesale importing operations "
+            "(orders, production POs, samples, licensing approvals, buyers, factories, shipping, customs, or business rules)?"
+        ),
+        "criteria": {
+            "yes": "Relates to wholesale product development, licensing, sampling, production, orders, shipping, or business operations.",
+            "no": "Purely social chatter, spam, marketing newsletters, or unrelated non-operational content.",
+        },
+    },
+    "is_automated_alert": {
+        "type": "choice",
+        "instructions": "Is this an automated notification, bot alert, newsletter, or machine-generated status digest?",
+        "criteria": {
+            "yes": "Machine-generated alert, bounce, calendar auto-notice, or automated newsletter.",
+            "no": "Written by a human colleague, customer, licensor, factory, or partner.",
+        },
+    },
+    "business_domain": {
+        "type": "choice",
+        "instructions": "Choose the single closest POP business domain for this message.",
+        "criteria": {domain: f"Primarily about {domain}." for domain in _TRIAGE_DOMAINS},
+    },
+}
+
+
+def _embed_ops_span_rows(
+    settings: Settings,
+    conn: Connection[TupleRow],
+    rows: list[tuple[int, str]],
+) -> int:
+    """Embed newly arriving non-bridged ops.evidence_span rows via POP Admin ops_embed."""
+    if not rows:
+        return 0
+    model, _ = ops_seat(settings, "ops_embed")
+    api_key = openrouter_api_key(settings) if model else None
+    if not model or not api_key:
+        return 0
+    texts = [text[:12000] for _, text in rows]
+    try:
+        response = httpx.post(
+            f"{embed.OPENROUTER_BASE_URL}/embeddings",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json=embed._embeddings_payload(texts, settings, model, input_type="document"),
+            timeout=15.0,
+        )
+        response.raise_for_status()
+        vectors, _ = embed._parse_embeddings(response.json(), texts)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("ops_embed failed: %s", type(exc).__name__)
+        return 0
+    updated = 0
+    with conn.transaction(), conn.cursor() as cur:
+        for (span_id, _), vector in zip(rows, vectors, strict=True):
+            if len(vector) != settings.brain_embed_dims:
+                continue
+            cur.execute(
+                "UPDATE ops.evidence_span SET embedding = %s::public.halfvec(1024) "
+                "WHERE id = %s AND embedding IS NULL",
+                (embed.vector_literal(vector), span_id),
+            )
+            updated += cur.rowcount
+    return updated
+
+
+def _embed_fresh_ops_spans(settings: Settings, conn: Connection[TupleRow], *, limit: int = 32) -> int:
+    """Backfill embeddings only for newly arrived non-bridged spans that passed privacy gates."""
+    rows = conn.execute(
+        """
+        SELECT s.id, s.span_text
+        FROM ops.evidence_span s
+        JOIN ops.evidence_revision r ON r.id = s.revision_id AND r.erased_at IS NULL
+        JOIN ops.evidence_item i ON i.id = s.evidence_id
+        CROSS JOIN LATERAL ops.evidence_access(i.id, NULL) a
+        WHERE s.embedding IS NULL
+          AND a.usable_for_reasoning
+          AND s.span_text IS NOT NULL AND length(btrim(s.span_text)) > 0
+          AND coalesce(r.raw_meta->>'bridged_from', '') = ''
+          AND r.recorded_at >= '2027-01-01T16:00:00Z'::timestamptz
+          AND (
+              a.raw_display_allowed
+              OR EXISTS (
+                  SELECT 1 FROM ops.triage_result t
+                  WHERE t.evidence_id = s.evidence_id
+                    AND t.revision_id = s.revision_id
+                    AND NOT t.needs_span_cut
+              )
+          )
+        ORDER BY s.id DESC
+        LIMIT %s
+        """,
+        (limit,),
+    ).fetchall()
+    return _embed_ops_span_rows(settings, conn, [(int(r[0]), str(r[1])) for r in rows])
+
+
+_TRIAGE_WINDOW_CHARS = 8000
+_TRIAGE_OVERLAP_CHARS = 200
+
+
+def _triage_windows(text: str) -> list[str]:
+    if len(text) <= _TRIAGE_WINDOW_CHARS:
+        return [text]
+    step = _TRIAGE_WINDOW_CHARS - _TRIAGE_OVERLAP_CHARS
+    return [text[i : i + _TRIAGE_WINDOW_CHARS] for i in range(0, len(text), step)]
+
+
+def _triage_one_window(
+    settings: Settings, model: str, backup: str | None, window: str,
+) -> tuple[TriageDecision, ModelProvenance]:
+    if decisions.is_decision_model(model, settings):
+        body = decisions.post_decision(
+            window,
+            _TRIAGE_QUESTIONS,
+            settings=settings,
+            label="ops_triage",
+            model=model,
+            backup_model=backup,
+            timeout=20.0,
+        )
+        answers = body["answers"]
+        priv_probs = answers["private_talk"]["probabilities"]
+        yes_p = float(priv_probs.get("yes", 1.0))
+        no_p = float(priv_probs.get("no", 0.0))
+        verdict: PrivateVerdict = (
+            "no" if yes_p < 0.05 and no_p >= 0.90 else ("yes" if yes_p >= 0.50 else "uncertain")
+        )
+        ops_probs = answers["is_operations"]["probabilities"]
+        auto_probs = answers["is_automated_alert"]["probabilities"]
+        dom_probs = answers["business_domain"]["probabilities"]
+        domain = max(_TRIAGE_DOMAINS, key=lambda d: float(dom_probs.get(d, 0.0)))
+        return (
+            TriageDecision(
+                private_talk_verdict=verdict,
+                is_operations=float(ops_probs.get("yes", 0.0)) >= 0.50,
+                business_domain=domain,
+                is_automated_alert=float(auto_probs.get("yes", 0.0)) >= 0.50,
+            ),
+            ModelProvenance(model, "openrouter"),
+        )
+    with llm.operational_usage() as usage:
+        decision = _ask_ops(
+            settings,
+            "ops_triage",
+            model,
+            backup,
+            (
+                "Classify the message and return JSON with keys: "
+                "private_talk_verdict ('yes'|'no'|'uncertain'), is_operations (bool), "
+                "business_domain (string), is_automated_alert (bool). "
+                "Use 'uncertain' whenever you cannot give a clear 'no' on privacy."
+            ),
+            {"text": window},
+            TypeAdapter(TriageDecision),
+            lambda _payload: None,
+        )
+    return decision, ModelProvenance(usage.model or model, usage.host or "configured")
+
+
+def _run_live_triage(
+    settings: Settings, model: str, backup: str | None, text: str,
+) -> tuple[TriageDecision, ModelProvenance]:
+    """Screen every window of the full message via POP Admin ops_triage; fail closed on privacy."""
+    windows = _triage_windows(text)
+    worst_privacy: PrivateVerdict = "no"
+    any_ops = False
+    all_automated = True
+    chosen_domain = "general"
+    provenance = ModelProvenance(model, "openrouter")
+    for window in windows:
+        decision, provenance = _triage_one_window(settings, model, backup, window)
+        if decision.private_talk_verdict == "yes":
+            worst_privacy = "yes"
+        elif decision.private_talk_verdict == "uncertain" and worst_privacy == "no":
+            worst_privacy = "uncertain"
+        if decision.is_operations:
+            any_ops = True
+            if chosen_domain == "general" and decision.business_domain != "general":
+                chosen_domain = decision.business_domain
+        if not decision.is_automated_alert:
+            all_automated = False
+    return (
+        TriageDecision(
+            private_talk_verdict=worst_privacy,
+            is_operations=any_ops,
+            business_domain=chosen_domain,
+            is_automated_alert=all_automated,
+        ),
+        provenance,
+    )
+
+
+def _ensure_triaged(
+    queue: Queue,
+    settings: Settings,
+    revisions: list[int] | None,
+    evidence: int | None,
+) -> bool:
+    """Triage untriaged job revisions via ops_triage; fail closed if unavailable."""
+    with connect(queue.dsn) as conn:
+        pending = conn.execute(
+            """
+            SELECT r.evidence_id, r.id, r.body_text
+            FROM ops.evidence_revision r
+            CROSS JOIN LATERAL ops.evidence_access(r.evidence_id, NULL) a
+            WHERE r.erased_at IS NULL AND a.usable_for_reasoning
+              AND r.body_text IS NOT NULL AND length(btrim(r.body_text)) > 0
+              AND (%s::bigint[] IS NULL OR r.id = ANY(%s))
+              AND (%s::bigint IS NULL OR r.evidence_id = %s)
+              AND NOT EXISTS (
+                  SELECT 1 FROM ops.triage_result t
+                  WHERE t.evidence_id = r.evidence_id AND t.revision_id = r.id
+              )
+            ORDER BY r.id
+            """,
+            (revisions, revisions, evidence, evidence),
+        ).fetchall()
+    if not pending:
+        return True
+    triage_model, triage_backup = ops_seat(settings, "ops_triage")
+    if not triage_model:
+        return False
+    for ev_id, rev_id, body_text in pending:
+        decision, provenance = _run_live_triage(settings, triage_model, triage_backup, str(body_text))
+
+        def _return_decision(_prompt: str, _text: str, resolved: TriageDecision = decision) -> TriageDecision:
+            return resolved
+
+        with connect(queue.dsn) as conn:
+            triage_revision(
+                conn,
+                int(ev_id),
+                int(rev_id),
+                model=provenance,
+                decision_fn=_return_decision,
+            )
+    return True
+
+
 def _read_job(
     queue: Queue, settings: Settings, lease: JobLease, stop: threading.Event,
     tick: Callable[[], None],
@@ -129,19 +398,49 @@ def _read_job(
         return False
     with connect(queue.dsn) as conn:
         check_rights(conn, lease, lock=False)
-        revisions = lease.payload.get("batch_ids") or (
+        raw_revisions = lease.payload.get("batch_ids") or (
             [lease.payload["revision_id"]] if "revision_id" in lease.payload else None
         )
-        evidence = lease.payload.get("evidence_id")
+        revisions = [int(v) for v in raw_revisions] if isinstance(raw_revisions, list) else None
+        raw_evidence = lease.payload.get("evidence_id")
+        evidence = int(raw_evidence) if isinstance(raw_evidence, int) and not isinstance(raw_evidence, bool) else None
         if revisions is None and evidence is None:
             raise RightsWithdrawn("observation job requires an evidence reference")
+    if not _ensure_triaged(queue, settings, revisions, evidence):
+        stop.wait(5)
+        return False
+    ceiling = _spend_limit(settings)
+    with connect(queue.dsn) as conn:
+        check_rights(conn, lease, lock=False)
+        day = datetime.now(ZoneInfo("America/New_York")).date()
+        spent_today = sum((Decimal(str(usd)) for _, _, usd, _ in cost_by_purpose(conn, day, day)), Decimal(0))
+        if ceiling > 0 and spent_today < ceiling:
+            unembedded = conn.execute(
+                """
+                SELECT s.id, s.span_text
+                FROM ops.readable_obligation_span s
+                JOIN ops.evidence_revision r ON r.id = s.revision_id AND r.erased_at IS NULL
+                WHERE s.embedding IS NULL
+                  AND s.span_text IS NOT NULL AND length(btrim(s.span_text)) > 0
+                  AND coalesce(r.raw_meta->>'bridged_from', '') = ''
+                  AND (%s::bigint[] IS NULL OR s.revision_id = ANY(%s))
+                  AND (%s::bigint IS NULL OR s.evidence_id = %s)
+                ORDER BY s.id
+                """,
+                (revisions, revisions, evidence, evidence),
+            ).fetchall()
+            if unembedded:
+                _embed_ops_span_rows(settings, conn, [(int(r[0]), str(r[1])) for r in unembedded])
         spans = conn.execute(
-            """SELECT id FROM ops.readable_obligation_span WHERE said_at IS NOT NULL
-               AND (%s::bigint[] IS NULL OR revision_id = ANY(%s))
-               AND (%s::bigint IS NULL OR evidence_id = %s) ORDER BY id""",
+            """SELECT s.id FROM ops.readable_obligation_span s
+               JOIN ops.triage_result t
+                 ON t.evidence_id = s.evidence_id AND t.revision_id = s.revision_id
+               WHERE s.said_at IS NOT NULL AND t.reading_tier = 'deep'
+                 AND (%s::bigint[] IS NULL OR s.revision_id = ANY(%s))
+                 AND (%s::bigint IS NULL OR s.evidence_id = %s)
+               ORDER BY s.id""",
             (revisions, revisions, evidence, evidence),
         ).fetchall()
-    ceiling = _spend_limit(settings)
     maximum = Decimal(os.getenv("OPS_MAX_ITEM_USD", "0.25"))
     if not maximum.is_finite() or maximum <= 0:
         raise ValueError("OPS_MAX_ITEM_USD must be positive and finite")
@@ -269,6 +568,8 @@ def _maintenance(settings: Settings, stop: threading.Event, dsn: str) -> None:
                 spent = float(limit)
                 if limit and settings.brain_web_base_url and settings.brain_shared_token:
                     spent = check_operational_spending(conn, settings, float(limit))
+                if spent < float(limit) and not stop.is_set():
+                    _embed_fresh_ops_spans(settings, conn)
                 if spent < float(limit) and settings.brain_proactive_jobs_enabled and not stop.is_set():
                     _check_overdue(settings, conn)
         except Exception as exc:

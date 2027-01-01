@@ -82,7 +82,7 @@ def _publish_copy(conn: Any, item_id: str, tenant: str, box: str, provider_id: s
         "mail", external, body or reply or "", f"{tenant}:{box}", provider_id,
         conversation_key=thread, author=author, sent_at=sent_at,
         raw_meta={"full_body": full is not None and not gap}, restore_copy=True,
-    ))
+    ), track_obligations=True)
     return True
 
 
