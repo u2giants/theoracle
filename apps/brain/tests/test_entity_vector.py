@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import math
 import threading
+from contextlib import nullcontext
 from typing import Any
+from unittest.mock import Mock
 
 import psycopg
 import pytest
 from test_answer import _direction
 
-from brain import entity_vector
+from brain import entity_vector, passage_index
 from brain.answer import answer as answer_mod
 from brain.config import get_settings
 from brain.embed import vector_literal
@@ -67,6 +69,44 @@ def _fill(db: Any, size: int = 2) -> int:
         if entity_vector.backfill_batch(db, size=size):
             return batches
     raise AssertionError("the fill did not finish")
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_post_drop_entity_backfill_and_signature_warming(
+    db: Any, monkeypatch: pytest.MonkeyPatch, frozen: bool,
+) -> None:
+    settings = get_settings().model_copy(update={
+        "brain_legacy_graphrag_frozen": frozen,
+        "brain_passage_signature_search_enabled": True,
+    })
+    get_pool = Mock()
+    get_pool.return_value.connection.return_value = nullcontext(db)
+    for module in (entity_vector, passage_index):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+        monkeypatch.setattr(module, "get_pool", get_pool)
+
+    try:
+        db.execute(
+            "DROP TABLE cmap.entity_vector_backfill, "
+            "cmap.entity_signature_backfill, cmap.entity_signature"
+        )
+        assert not entity_vector.ready(db)
+        assert not entity_vector.signatures_ready(db)
+        entity_vector.keep_signatures_cached(db)
+
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        entity_vector.run_backfill(stop, lambda: False)
+        stop.wait.assert_not_called()
+        assert get_pool.call_count == (0 if frozen else 1)
+
+        warm_entities = Mock(wraps=entity_vector.keep_signatures_cached)
+        monkeypatch.setattr(entity_vector, "keep_signatures_cached", warm_entities)
+        passage_index.keep_signatures_cached()
+        assert warm_entities.call_count == (0 if frozen else 1)
+        assert db.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        db.rollback()
 
 
 def test_a_write_keeps_the_copy_of_that_entity(db: Any) -> None:

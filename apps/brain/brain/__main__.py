@@ -35,7 +35,6 @@ from brain.db import (
     MAIN_LANE,
     end_job_reads,
 )
-from brain.entity_vector import run_backfill as run_entity_vector_backfill
 from brain.main import app
 from brain.migrate import after_start_up, migrate
 from brain.passage_index import keep_signatures_cached, run_backfill
@@ -526,15 +525,6 @@ def _worker_threads(settings: Settings, stop: threading.Event) -> list[threading
             target=run_backfill,
             args=(stop, is_draining),
             name="brain-passage-index",
-            daemon=True,
-        )
-    )
-    # The one-time fill of the narrow entity vector copy (#1920).
-    workers.append(
-        threading.Thread(
-            target=run_entity_vector_backfill,
-            args=(stop, is_draining),
-            name="brain-entity-vector",
             daemon=True,
         )
     )

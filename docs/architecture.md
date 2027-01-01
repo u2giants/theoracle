@@ -42,6 +42,12 @@ Evidence: apps/brain/tests/test_chain_debounce.py
 
 <!-- kb-decision {"id":"oracle.retired-graph-rebuild-queue-retired-graph-rebuild-queue","kind":"incident","scope":"retired-graph-rebuild-queue","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["operational brain","graph retirement","source withdrawal"],"bindings":[],"includes":["Oracle v4 no longer queues legacy project jobs when a retained source, relationship, or employee access changes. The retained database updates and evidence withdrawal still run."],"excludes":[],"exception_to":[],"supersedes":[]} -->
 
+With the legacy GraphRAG freeze enabled, the glossary drift worker still reads retained passages and known terms but skips the disagreement query backed by retired graph tables.
+
+Evidence: apps/brain/tests/test_ops_post_drop_withdrawal.py
+
+<!-- kb-decision {"id":"oracle.oracle-v4-stage-8-3-glossary-drift-glossary-drift-after-graphrag-retirement","kind":"incident","scope":"oracle-v4-stage-8-3-glossary-drift","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["glossary drift","legacy GraphRAG freeze","Stage 8.3"],"bindings":[],"includes":["With the legacy GraphRAG freeze enabled, the glossary drift worker still reads retained passages and known terms but skips the disagreement query backed by retired graph tables."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
 ## Google Colab GPU batch offload (`#664`)
 
 High-volume `relations` backfills and open-weight/QLoRA evaluations (`plan_colab_gpu_offload.md`) run on ephemeral Google Colab GPU runtimes without placing Colab in any live user or Teams request path:

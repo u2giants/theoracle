@@ -7,7 +7,7 @@ from typing import Any
 
 import psycopg
 
-from brain.config import get_settings
+from brain.config import FROZEN_GRAPHRAG_JOB_KINDS, get_settings
 from brain.db import get_pool
 from brain.function_assign import function_assign_prompt_hash, queue_weekly_recount
 from brain.interview.conversation import awaits_reply
@@ -258,6 +258,10 @@ def _overdue(conn: Any, kind: str, before: str) -> bool:
 def steps_without_success(conn: Any) -> list[dict[str, Any]]:
     """Whole-company steps with no success in the last day, for the health page."""
     kinds = ["resolve", *(kind for kind, _ in GRAPH_STEPS), "recommend"]
+    if get_settings().brain_legacy_graphrag_frozen:
+        kinds = [kind for kind in kinds if kind not in FROZEN_GRAPHRAG_JOB_KINDS]
+    if not kinds:
+        return []
     rows = conn.execute(
         "SELECT k.kind, max(j.finished_at) FROM unnest(%s::text[]) WITH ORDINALITY k(kind, n) "
         f"LEFT JOIN cmap.job j ON j.kind = k.kind AND j.state = 'done' AND {_WHOLE} "

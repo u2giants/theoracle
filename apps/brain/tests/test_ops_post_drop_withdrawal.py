@@ -17,6 +17,7 @@ from test_answer import fake_embeds
 from test_ops_revocation_dag import belief
 
 from brain import db as brain_db
+from brain import glossary
 from brain.config import get_settings
 from brain.intake.ingest import store_version
 from brain.intake.mail_copies import record_occurrence, remove_occurrence
@@ -58,6 +59,12 @@ def post_drop_dsn(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
                     get_settings.cache_clear()
         finally:
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+@pytest.mark.usefixtures("post_drop_dsn")
+def test_glossary_drift_runs_without_retired_disagreements(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(glossary, "glossary_seat", lambda _cfg: ("intake_gate", "test-model"))
+    assert glossary.run_glossary_drift()["passages"] == 0
 
 
 @pytest.mark.usefixtures("storage")
