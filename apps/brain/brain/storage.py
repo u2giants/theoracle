@@ -1,8 +1,7 @@
 """Document storage access for the brain service.
 
-The storage bucket is ``company_documents`` (plan §2); intake stores every
-source under the ``cmap/<uuid>/<filename>`` key scheme so keys are always
-uuid-based and never carry caller-controlled path segments.
+The ``company_documents`` bucket holds namespaced intake and admin files
+as well as legacy uploads. Spaces validates these shapes before signing.
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import quote
-from uuid import UUID
 
 import httpx
 
@@ -163,22 +161,30 @@ class SupabaseStorage:
             offset += page_limit
 
 
+_UUID_SEGMENT = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+_SHA256_SEGMENT = r"[0-9a-f]{64}"
+_OBJECT_KEY_PARENT = re.compile(
+    rf"(?:cmap|ops|admin|{_UUID_SEGMENT})/{_UUID_SEGMENT}"
+    rf"|(?:email|teams_chat)/files/{_SHA256_SEGMENT}"
+    rf"|clickup/attachments/[0-9]+/{_SHA256_SEGMENT}"
+)
+_UNSAFE_FILENAME_CHAR = re.compile(r"[\\\x00-\x1f\x7f]")
+
+
 def _validate_object_key(key: str) -> None:
-    parts = key.split("/")
+    parent, _, filename = key.rpartition("/")
     if (
-        len(parts) != 3
-        or parts[0] not in {"cmap", "ops"}
-        or ".." in key
-        or parts[2] == "."
-        or not re.fullmatch(r"[\w .()@+,!\-]+", parts[2])
-        or len(key.encode("utf-8")) > 1024
+        not _OBJECT_KEY_PARENT.fullmatch(parent)
+        or filename in {"", ".", ".."}
+        or _UNSAFE_FILENAME_CHAR.search(filename)
     ):
-        raise StorageError("Spaces requires a namespace, UUID and safe filename")
+        raise StorageError("Spaces requires a recognized object key and safe filename")
     try:
-        if str(UUID(parts[1])) != parts[1].lower():
-            raise ValueError
-    except ValueError:
-        raise StorageError("Spaces requires a canonical UUID in the object key") from None
+        key_size = len(key.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise StorageError("Spaces object key must be valid UTF-8") from None
+    if key_size > 1024:
+        raise StorageError("Spaces object key exceeds 1024 UTF-8 bytes")
 
 
 class SpacesStorage(StorageClient):

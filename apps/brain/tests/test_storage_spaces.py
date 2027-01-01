@@ -20,6 +20,9 @@ from brain.storage_migrate import migrate_storage
 
 CMAP_KEY = f"cmap/{uuid4()}/doc.pdf"
 OPS_KEY = f"ops/{uuid4()}/sheet.xlsx"
+OBJECT_UUID = "12345678-1234-4567-8123-123456789abc"
+LEGACY_UUID = "abcdef01-2345-6789-abcd-ef0123456789"
+FILE_DIGEST = "ab" * 32
 
 
 def _storage(handler: httpx.MockTransport | None = None) -> SpacesStorage:
@@ -29,17 +32,78 @@ def _storage(handler: httpx.MockTransport | None = None) -> SpacesStorage:
     )
 
 
-def test_uuid_key_enforcement() -> None:
+@pytest.mark.parametrize("parent", [
+    f"cmap/{OBJECT_UUID}",
+    f"ops/{OBJECT_UUID.upper()}",
+    f"admin/{OBJECT_UUID}",
+    f"email/files/{FILE_DIGEST}",
+    f"teams_chat/files/{FILE_DIGEST}",
+    f"clickup/attachments/12345/{FILE_DIGEST}",
+    f"{LEGACY_UUID}/{OBJECT_UUID}",
+])
+def test_supported_namespaces_and_url_encoding(parent: str) -> None:
+    filename = "样品 (A) [B] & # %2e%2e ' ~ = $.v1..pdf"
+    encoded = (
+        "%E6%A0%B7%E5%93%81%20%28A%29%20%5BB%5D%20%26%20%23%20"
+        "%252e%252e%20%27%20~%20%3D%20%24.v1..pdf"
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.raw_path == f"/test-bucket/{parent}/{encoded}".encode("ascii")
+        return httpx.Response(200, content=b"attachment")
+
+    storage = _storage(httpx.MockTransport(handle))
+    assert storage.download(f"{parent}/{filename}") == b"attachment"
+
+
+@pytest.mark.parametrize("key", [
+    "../../etc/passwd",
+    "etc/passwd",
+    f"secret/{OBJECT_UUID}/a.txt",
+    f"/{CMAP_KEY}",
+    f"{CMAP_KEY}/",
+    f"cmap//{OBJECT_UUID}/a.txt",
+    f"cmap/{OBJECT_UUID}/a/b.txt",
+    f"cmap/{OBJECT_UUID}/",
+    f"cmap/{OBJECT_UUID}/.",
+    f"cmap/{OBJECT_UUID}/..",
+    f"cmap/{OBJECT_UUID}/../a.txt",
+    "cmap/./a.txt",
+    "cmap/../a.txt",
+    f"ops/{OBJECT_UUID}/a\\b.txt",
+    f"ops/{OBJECT_UUID}/nul\x00.pdf",
+    f"ops/{OBJECT_UUID}/tab\t.pdf",
+    f"ops/{OBJECT_UUID}/del\x7f.pdf",
+    f"ops/{OBJECT_UUID}/invalid\ud800.pdf",
+    "cmap/bad-uuid/a.txt",
+    f"admin/{OBJECT_UUID.replace('-', '')}/a.txt",
+    f"admin/{{{OBJECT_UUID}}}/a.txt",
+    f"{LEGACY_UUID}/bad-uuid/a.txt",
+    f"email/other/{FILE_DIGEST}/a.txt",
+    f"email/files/{FILE_DIGEST[:-1]}/a.txt",
+    f"teams_chat/files/{FILE_DIGEST.upper()}/a.txt",
+    f"teams_chat/files/{'g' * 64}/a.txt",
+    f"clickup/attachments/12a/{FILE_DIGEST}/a.txt",
+    f"clickup/attachments/１２/{FILE_DIGEST}/a.txt",
+    f"clickup/attachments/123/{FILE_DIGEST}0/a.txt",
+])
+def test_uuid_key_enforcement(key: str) -> None:
+    def refuse_request(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Invalid key reached the transport: {request.url}")
+
+    storage = _storage(httpx.MockTransport(refuse_request))
+    with pytest.raises(StorageError):
+        storage.upload(key, b"", "application/pdf")
+
+
+def test_utf8_key_size_limit() -> None:
     storage = _storage()
-    for bogus in (
-        "../../etc/passwd", f"other/{uuid4()}/doc.pdf", "/"+CMAP_KEY,
-        "cmap/bad-uuid/doc.pdf", f"cmap/{uuid4()}/..", f"ops/{uuid4()}/a\\b",
-        f"ops/{uuid4()}/nul\x00.pdf", f"ops/{uuid4()}/%2e%2e",
-    ):
-        with pytest.raises(StorageError):
-            storage.upload(bogus, b"", "application/pdf")
-    storage.upload(CMAP_KEY, b"", "application/pdf")
-    storage.upload(OPS_KEY, b"", "application/octet-stream")
+    prefix = f"ops/{OBJECT_UUID}/"
+    key = prefix + "é" * ((1024 - len(prefix)) // 2) + "a"
+    assert len(key.encode("utf-8")) == 1024
+    storage.download(key)
+    with pytest.raises(StorageError):
+        storage.download(key + "a")
 
 
 def test_sigv4_reference_signature(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -52,7 +116,7 @@ def test_sigv4_reference_signature(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.url.raw_path.decode() == (
-            "/test-bucket/cmap/12345678-1234-4567-8123-123456789abc/Proof%20file.pdf"
+            f"/test-bucket/cmap/{OBJECT_UUID}/Proof%20file.pdf"
         )
         assert request.headers["authorization"] == (
             "AWS4-HMAC-SHA256 Credential=test-key/20200102/nyc3/s3/aws4_request, "
@@ -62,7 +126,7 @@ def test_sigv4_reference_signature(monkeypatch: pytest.MonkeyPatch) -> None:
         return httpx.Response(200)
 
     storage = _storage(httpx.MockTransport(handle))
-    storage.upload("cmap/12345678-1234-4567-8123-123456789abc/Proof file.pdf", b"proof", "application/pdf")
+    storage.upload(f"cmap/{OBJECT_UUID}/Proof file.pdf", b"proof", "application/pdf")
 
 
 def test_signed_requests_and_list_pagination() -> None:
