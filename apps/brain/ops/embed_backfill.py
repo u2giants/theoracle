@@ -41,8 +41,27 @@ logger = logging.getLogger(__name__)
 
 MAX_SPAN_CHARS = 12_000
 MAX_BATCH_TEXTS = 64
-MAX_BATCH_CHARS = 80_000
+MAX_BATCH_CHARS = 40_000
 RETRY_ATTEMPTS = 5
+
+_TRANSIENT_400_MARKERS = (
+    "context deadline exceeded",
+    "client.timeout",
+    "timed out",
+    "timeout",
+    "temporarily unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "overloaded",
+)
+
+
+def _is_transient_provider_error(status_code: int, body_text: str) -> bool:
+    """OpenRouter occasionally wraps upstream timeouts inside HTTP 400."""
+    if status_code != 400:
+        return False
+    lower = body_text.lower()
+    return any(marker in lower for marker in _TRANSIENT_400_MARKERS)
 
 EmbedBatchFn = Callable[[list[str]], tuple[list[list[float]], Decimal]]
 
@@ -119,6 +138,11 @@ def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
                     provider_options=provider_options,
                 )
                 last_exc = exc
+                if isinstance(exc, httpx.TimeoutException) and len(texts) > 1 and attempt >= 1:
+                    mid = len(texts) // 2
+                    left_v, left_usd = embed_batch(texts[:mid])
+                    right_v, right_usd = embed_batch(texts[mid:])
+                    return left_v + right_v, left_usd + right_usd
                 continue
             if response.status_code != 200:
                 log_openrouter_call(
@@ -135,9 +159,17 @@ def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
                 err = embed.EmbedError(
                     f"ops_embed_backfill HTTP {response.status_code}: {response.text[:200]}"
                 )
-                if response.status_code in (400, 401, 402, 403, 404) or is_billing_refusal(err):
+                transient = _is_transient_provider_error(response.status_code, response.text)
+                if not transient and (
+                    response.status_code in (400, 401, 402, 403, 404) or is_billing_refusal(err)
+                ):
                     raise err
                 last_exc = err
+                if transient and len(texts) > 1 and attempt >= 1:
+                    mid = len(texts) // 2
+                    left_v, left_usd = embed_batch(texts[:mid])
+                    right_v, right_usd = embed_batch(texts[mid:])
+                    return left_v + right_v, left_usd + right_usd
                 continue
             body = response.json()
             vectors, _ = embed._parse_embeddings(body, texts)
