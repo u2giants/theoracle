@@ -93,7 +93,7 @@ class BusyMainLaneSchedulingTest(unittest.TestCase):
         """#768: a busy main lane (held job or priority stream) still queues due syncs."""
         stop = threading.Event()
         licensing_queued = threading.Event()
-        order_history_queued = threading.Event()
+        journey_queued = threading.Event()
         schedulers = {
             name: (lambda *_a, **_k: None)
             for name in dir(worker)
@@ -102,8 +102,8 @@ class BusyMainLaneSchedulingTest(unittest.TestCase):
         schedulers["maybe_queue_designflow_licensing_sync"] = (
             lambda: licensing_queued.set() or True
         )
-        schedulers["maybe_queue_order_history_sync"] = (
-            lambda: order_history_queued.set() or True
+        schedulers["maybe_queue_designflow_journey_sync"] = (
+            lambda: journey_queued.set() or True
         )
 
         def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=()):
@@ -130,8 +130,8 @@ class BusyMainLaneSchedulingTest(unittest.TestCase):
                     "designflow_licensing_sync check ran while main lane held a job",
                 )
                 self.assertTrue(
-                    order_history_queued.wait(2.0),
-                    "order_history_sync check ran while main lane held a job",
+                    journey_queued.wait(2.0),
+                    "designflow_journey_sync check ran while main lane held a job",
                 )
             finally:
                 stop.set()

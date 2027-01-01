@@ -2868,15 +2868,13 @@ def handle_resolve(job: dict[str, Any]) -> None:
     # other part: neither known nor new names can be cut off every time (#768).
     stats = run_resolve(walk_first=int(job.get("attempts") or 1) % 2 == 1)
     job_id = job.get("id")
-    reports_now = False
     if job_id is not None:
         with get_pool().connection() as conn:
-            row = conn.execute(
+            conn.execute(
                 "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) "
-                "WHERE id = %s RETURNING payload ? 'reports_now'",
+                "WHERE id = %s",
                 (json.dumps(stats), job_id),
-            ).fetchone()
-            reports_now = bool(row and row[0])
+            )
             conn.commit()
     logger.info("resolve stats=%s", stats)
     # A run that described nothing would only spend the same calls again (#2248).
@@ -2890,29 +2888,7 @@ def handle_resolve(job: dict[str, Any]) -> None:
                 "AND state = 'queued' AND payload->>'mode' IS DISTINCT FROM 'count_repairs')"
             )
             conn.commit()
-    _enqueue_project(reports_now)
     _enqueue_function_assign()
-
-
-def _enqueue_project(reports_now: bool = False) -> None:
-    """Queue one whole-corpus ``project`` job (step 7) unless one is waiting.
-
-    ``reports_now``: an admin asked, so its reports do not wait for the night.
-    """
-    payload = json.dumps({"reports_now": True} if reports_now else {})
-    with get_pool().connection() as conn:
-        conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'project', %s::jsonb "
-            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' AND state = 'queued')",
-            (payload,),
-        )
-        if reports_now:
-            conn.execute(
-                "UPDATE cmap.job SET payload = payload || %s::jsonb "
-                "WHERE kind = 'project' AND state = 'queued'",
-                (payload,),
-            )
-        conn.commit()
 
 
 def _enqueue_function_assign() -> None:

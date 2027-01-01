@@ -86,11 +86,11 @@ def test_exclusive_replacement_vs_corroboration_and_retraction_restore(db: Any) 
     described = {d for e in project_mod._load_edges(db) for d in e["descriptions"]}
     assert described == {"new owner"}
 
-    # Retraction marks the source at once and queues interval recomputation.
+    # Retraction marks the source without scheduling a retired graph rebuild.
     retract_or_delete_source_data(db, [new_src])
     db.commit()
     assert _state(db)["old owner"][1] == new_id
-    assert db.execute("SELECT 1 FROM cmap.job WHERE kind = 'project'").fetchone()
+    assert db.execute("SELECT 1 FROM cmap.job WHERE kind = 'project'").fetchone() is None
     assert (
         db.execute(
             "SELECT retracted_at IS NOT NULL FROM cmap.relation WHERE description = 'new owner'"

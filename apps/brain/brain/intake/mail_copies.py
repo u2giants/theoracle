@@ -30,7 +30,6 @@ from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import (
     _exists,
-    _queue_project,
     lock_intake_source_changes,
     queue_thread_reassembly,
     retract_intake_item,
@@ -837,8 +836,6 @@ def invalidate_reports(
             "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
             "WHERE invalidated_at IS NULL"
         )
-        if _exists(conn, "cmap.relation"):
-            _queue_project(conn, {})
         return
 
     scoped_ids = sorted({str(sid) for sid in source_ids if sid})
@@ -853,35 +850,20 @@ def invalidate_reports(
     advance_rights_version(
         conn, map_change=bool(map_eligible and scoped_ids), global_change=False
     )
-    cleared_communities = False
     if map_eligible and scoped_ids:
-        cleared_communities = bool(
-            _clear_reports(
-                conn,
-                f" AND (source_ids IS NULL OR {_RESTS_ON})",
-                (scoped_ids, scoped_ids),
-                reason="rights_changed",
-                sources=scoped_ids,
-            )
+        _clear_reports(
+            conn, f" AND (source_ids IS NULL OR {_RESTS_ON})",
+            (scoped_ids, scoped_ids), reason="rights_changed", sources=scoped_ids,
         )
     else:
-        # Outside the map, but a disagreement or flow in a report may rest on it.
+        # A disagreement or flow in a report may rest on a source outside the map.
         if scoped_ids:
-            cleared_communities = bool(
-                _clear_reports(
-                    conn,
-                    f" AND ({_RESTS_ON})",
-                    (scoped_ids, scoped_ids),
-                    reason="rights_changed",
-                    sources=scoped_ids,
-                )
+            _clear_reports(
+                conn, f" AND ({_RESTS_ON})",
+                (scoped_ids, scoped_ids), reason="rights_changed", sources=scoped_ids,
             )
         if clear_legacy_communities:
-            cleared_communities |= bool(
-                _clear_reports(
-                    conn, " AND source_ids IS NULL", reason="unknown_lineage"
-                )
-            )
+            _clear_reports(conn, " AND source_ids IS NULL", reason="unknown_lineage")
 
     if scoped_ids:
         conn.execute(
@@ -896,8 +878,6 @@ def invalidate_reports(
             "WHERE invalidated_at IS NULL AND EXISTS ("
             "SELECT 1 FROM cmap.process_event WHERE origin = 'email')"
         )
-    if cleared_communities:
-        _queue_project(conn, {})
 
 
 def _item_sources(conn: Any, item_ids: Sequence[str]) -> list[tuple[str, bool, bool]]:

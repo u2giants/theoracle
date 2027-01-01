@@ -400,7 +400,7 @@ def test_narrowing_a_source_clears_shared_text(
         db.execute(
             "SELECT count(*) FROM cmap.job WHERE kind = 'project' AND state = 'queued'"
         ).fetchone()[0]
-        == 1
+        == 0
     )
 
 

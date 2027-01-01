@@ -40,7 +40,7 @@ from brain import versions as versions_mod
 from brain.api.deps import User, admin_or_service, current_user, require_admin
 from brain.chain import steps_without_success
 from brain.config import ENTITY_VECTOR_DIR, get_settings
-from brain.db import MAIN_LANE, enqueue_job, get_pool, insert_job, lock_entity_writes
+from brain.db import MAIN_LANE, get_pool, insert_job, lock_entity_writes
 from brain.intake import clickup_docs_daily
 from brain.intake.retract import retract_or_delete_source_data
 from brain.llm import kinds_waiting_for_money
@@ -742,7 +742,6 @@ def update_source_authority(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     sid = str(source_id)
     promoted = 0
-    project_queued = False
     with get_pool().connection() as conn:
         existing = conn.execute(
             "SELECT source_role, authority_tier FROM cmap.source WHERE id = %s",
@@ -767,18 +766,11 @@ def update_source_authority(
                 (sid,),
             ).fetchall()
             promoted = len(promoted_rows)
-        pending_project = conn.execute(
-            "SELECT 1 FROM cmap.job "
-            "WHERE kind = 'project' AND state IN ('queued', 'running') LIMIT 1"
-        ).fetchone()
         conn.commit()
-    if pending_project is None:
-        enqueue_job("project", {"source_authority_updated": sid})
-        project_queued = True
     return {
         "source": _row_to_dict(updated_row),
         "relations_promoted": promoted,
-        "project_queued": project_queued,
+        "project_queued": False,
     }
 
 

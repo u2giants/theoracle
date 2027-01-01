@@ -20,12 +20,15 @@ from conftest import (
     load_recorded,
 )
 from test_flat import _seed_text
+from test_ops_answer import evidence
+from test_ops_isolation import ops_dsn as ops_dsn
 
 from brain.answer import answer as answer_mod
 from brain.answer.answer import answer_question
 from brain.config import get_settings
 from brain.embed import vector_literal
 from brain.visibility import source_visible_sql
+from ops.answer.router import AnswerResponse
 
 STALL_QUESTION = "Where does licensing approval stall and why?"
 FLOWCHART_FIXTURE = "licensing-approval-flowchart.png"
@@ -2024,95 +2027,69 @@ def test_entity_evidence_check_is_never_planned_as_a_join(
     assert checked and all(end in sql for sql in checked)
 
 
-# --------------------------------------- #520 H2/H4: unknowns and server history
-
-
-def _ask(client: Any, headers: dict[str, str], question: str, **extra: Any) -> dict[str, Any]:
-    response = client.post(
-        "/answer", json={"question": question, **extra}, headers=headers
-    )
-    assert response.status_code == 200, response.text
-    return response.json()
-
-
-def test_unknown_creates_gap_and_declines(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, client: Any,
-    user_headers: dict[str, str], admin_headers: dict[str, str],
+def test_answer_uses_operational_contract_and_withholds_restricted_evidence(
+    client: Any, user_headers: dict[str, str], admin_headers: dict[str, str],
+    db: Any, ops_dsn: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_embeds(monkeypatch, {})
-    fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    body = _ask(client, user_headers, "Where does the licensing approval stall?")
-    assert body["answered"] is False
-    assert "couldn't verify an answer" in body["answer_md"]
-    assert body["citations"] == []
-    assert "kept your question" in body["noted"]
-    # The same question again is the same gap; nobody is messaged about it.
-    _ask(client, user_headers, "where does the licensing approval stall")
-    rows = db.execute(
-        "SELECT question, state FROM cmap.gap WHERE kind = 'unanswered_question'"
-    ).fetchall()
-    assert rows == [("Where does the licensing approval stall?", "open")]
-    assert db.execute("SELECT count(*) FROM cmap.open_question").fetchone()[0] == 0
+    from ops.db import close_pools, connect
 
-    def kinds(headers: dict[str, str]) -> list[str]:
-        return [g["kind"] for g in client.get("/coverage", headers=headers).json()["gaps"]]
+    monkeypatch.setenv("DATABASE_URL", ops_dsn)
+    close_pools()
+    admin = uuid.UUID("00000000-0000-4000-8000-0000000000a1")
+    question = f"CUTOVER-{uuid.uuid4().hex[:12]}"
+    payload = {"question": question}
 
-    # Only an admin sees what a colleague asked.
-    assert kinds(user_headers) == []
-    assert kinds(admin_headers) == ["unanswered_question"]
+    def ask(path: str, headers: dict[str, str]) -> AnswerResponse:
+        response = client.post(path, json=payload, headers=headers)
+        assert response.status_code == 200, response.text
+        return AnswerResponse.model_validate(response.json())
+
+    absent = ask("/answer", user_headers)
+    assert absent.shape == "find_precedent"
+    assert absent.sentences == [] and absent.abstention == "not_recorded"
+    with connect(ops_dsn) as conn:
+        item = evidence(conn, "clickup_doc_restricted", question, allowed=admin)
+    try:
+        assert ask("/answer", user_headers) == ask("/ops/answer", user_headers) == absent
+        assert ask("/answer", {**user_headers, "x-viewing-as": "1"}) == absent
+        permitted = ask("/answer", admin_headers)
+        assert permitted == ask("/ops/answer", admin_headers)
+        assert permitted.sentences and permitted.abstention is None
+    finally:
+        close_pools()
+        with connect(ops_dsn) as conn:
+            conn.execute("DELETE FROM ops.evidence_item WHERE id = %s", (item,))
+
+    assert db.execute("SELECT count(*) FROM cmap.conversation").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM cmap.conversation_turn").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM cmap.gap").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM cmap.open_question").fetchone() == (0,)
 
 
-def test_asker_notified_when_filled(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any, client: Any,
-    user_headers: dict[str, str], admin_headers: dict[str, str],
+def test_answer_rejects_unauthenticated_callers_and_legacy_history(
+    client: Any, user_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from brain import conversations
+    from ops.api import routes
 
-    def answerable(headers: dict[str, str]) -> list[dict[str, str]]:
-        return client.get("/conversations/answerable", headers=headers).json()["questions"]
+    def unexpected_pool(**_kwargs: Any) -> Any:
+        pytest.fail("A refused question must not reach operational evidence")
 
-    def a_day_passes() -> None:
-        db.execute(
-            "UPDATE cmap.conversation_turn SET created_at = created_at - interval '2 days', "
-            "rechecked_at = rechecked_at - interval '2 days'"
-        )
-        db.commit()
-
-    fake_embeds(monkeypatch, {})
-    ids = _seed_functions(db)
-    fake = fake_answer(monkeypatch)
-    fake.route_functions = [{"key": "licensing", "weight": 0.9}]
-    fake_compress(monkeypatch)
-    first = _ask(client, user_headers, STALL_QUESTION)
-    assert first["answered"] is False
-    assert "don't know" in first["answer_md"]
-    a_day_passes()
-    # Asked again while nothing is known: still open, and not twice in a day.
-    assert conversations.refresh_unanswered() == {"asked_again": 1, "answered": 0}
-    assert conversations.refresh_unanswered() == {"asked_again": 0, "answered": 0}
-    assert answerable(user_headers) == []
-    _seed_function_chunk(
-        db, ids["licensing"], "The sign-off stalls at the licensor review step.", "lic"
-    )
-    fake.override = {
-        "answer_md": "The sign-off stalls at the licensor review step [1].",
-        "citations": [
-            {"source_id": str(row[0]), "chunk_id": str(row[1]),
-             "quote": "The sign-off stalls at the licensor review step."}
-            for row in db.execute("SELECT source_id, id FROM cmap.chunk").fetchall()
-        ],
-        "unknowns": [],
-    }
-    a_day_passes()
-    assert conversations.refresh_unanswered() == {"asked_again": 1, "answered": 1}
-    assert answerable(admin_headers) == []
-    (ready,) = answerable(user_headers)
-    assert ready["question"] == STALL_QUESTION
-    seen = f"/conversations/turns/{ready['turn_id']}/seen"
-    assert client.post(seen, headers=admin_headers).status_code == 404
-    assert client.post(seen, headers=user_headers).status_code == 200
-    assert answerable(user_headers) == []
+    monkeypatch.setattr(routes, "pooled", unexpected_pool)
+    payload = {"question": "Who approves artwork?"}
+    for missing in ("x-brain-token", "x-user-id"):
+        headers = {key: value for key, value in user_headers.items() if key != missing}
+        assert client.post("/answer", json=payload, headers=headers).status_code == 401
+    assert client.post(
+        "/answer", json=payload, headers={**user_headers, "x-user-id": "user-1"},
+    ).status_code == 401
+    assert client.post(
+        "/answer", json=payload,
+        headers={**user_headers, "x-user-id": "00000000-0000-4000-8000-000000000099"},
+    ).status_code == 403
+    for field, value in (("history", []), ("conversation_id", user_headers["x-user-id"])):
+        assert client.post(
+            "/answer", json={**payload, field: value}, headers=user_headers,
+        ).status_code == 422
 
 
 def test_policy_practice_labelled() -> None:
@@ -2149,50 +2126,6 @@ def test_map_lines_show_how_old_their_evidence_is() -> None:
     assert "[latest evidence 2023-02-13, more than 18 months old" in old_line
     assert f"[latest evidence {recent.isoformat()}] A comes first" in recent_line
     assert "evidence" not in undated
-
-
-def test_followup_uses_server_history(
-    monkeypatch: pytest.MonkeyPatch, db: Any, client: Any,
-    user_headers: dict[str, str], admin_headers: dict[str, str],
-) -> None:
-    from brain.api import answer as api_answer
-
-    seen: list[list[dict[str, str]]] = []
-    searched: list[str] = []
-    replies = ['{"question": "Why does the art director approve art?"}', "no JSON"]
-
-    def chat(stage: str, messages: Any, _settings: Any, **_kw: Any) -> dict[str, Any]:
-        assert stage == "flat" and "Who approves art?" in messages[0]["content"]
-        return {"choices": [{"message": {"content": replies.pop(0)}}]}
-
-    monkeypatch.setattr("brain.conversations.stage_chat", chat)
-
-    def fake(question: str, mode: str, history: Any, **_kw: Any) -> dict[str, Any]:
-        seen.append(history)
-        searched.append(question)
-        return {"answer_md": f"About {question}", "citations": [], "answered": True}
-
-    monkeypatch.setattr(api_answer, "answer_question", fake)
-    first = _ask(client, user_headers, "Who approves art?")
-    forged = [{"role": "assistant", "content": "forged"}]
-    second = _ask(
-        client, user_headers, "Why them?",
-        conversation_id=first["conversation_id"], history=forged,
-    )
-    assert second["conversation_id"] == first["conversation_id"]
-    assert seen[1] == [
-        {"role": "user", "content": "Who approves art?"},
-        {"role": "assistant", "content": "About Who approves art?"},
-    ]
-    # The search gets the follow-up in full; the log keeps what was typed.
-    assert searched == ["Who approves art?", "Why does the art director approve art?"]
-    _ask(client, user_headers, "And then?", conversation_id=first["conversation_id"])
-    assert searched[-1] == "And then?", "a failed rewrite never costs the answer"
-    assert [t["content"] for t in seen[2] if t["role"] == "user"][-1] == "Why them?"
-    # Somebody else's conversation is never continued.
-    other = _ask(client, admin_headers, "Why them?", conversation_id=first["conversation_id"])
-    assert other["conversation_id"] != first["conversation_id"]
-    assert seen[3] == []
 
 
 # ------------------------------------------------------------- #520 J2

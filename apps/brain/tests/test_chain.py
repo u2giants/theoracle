@@ -281,162 +281,36 @@ def test_quarantined_source_is_read_only_after_release(db: Any) -> None:
     assert run_ensure_chain()["read_source"] == 1
 
 
-def _job(db: Any, kind: str, hours_ago: float, state: str = "done", payload: str = "{}") -> None:
+@pytest.mark.parametrize("frozen", [True, False])
+def test_chain_does_not_enqueue_retired_graph_jobs(
+    db: Any, monkeypatch: pytest.MonkeyPatch, frozen: bool
+) -> None:
+    monkeypatch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", str(frozen))
+    get_settings.cache_clear()
+    retired = ("project", "communities", "contradictions")
     db.execute(
-        "INSERT INTO cmap.job (kind, payload, state, created_at, started_at, finished_at) "
-        "SELECT %s, %s::jsonb, %s, at, at, at "
-        "FROM (SELECT now() - make_interval(mins => %s) AS at) t",
-        (kind, payload, state, int(hours_ago * 60)),
+        "INSERT INTO cmap.job (kind, state, started_at, finished_at) "
+        "SELECT kind, 'done', now() - interval '31 hours', now() - interval '31 hours' "
+        "FROM unnest(%s::text[]) AS kind",
+        (list(retired),),
     )
     db.commit()
 
+    assert set(retired).isdisjoint(run_ensure_chain())
+    db.rollback()
+    assert db.execute(
+        "SELECT count(*) FROM cmap.job WHERE kind = ANY(%s) AND state = 'queued'",
+        (list(retired),),
+    ).fetchone() == (0,)
 
-@pytest.mark.parametrize(
-    ("state", "usage", "hours", "night", "due"),
-    [
-        ("done", '{"reports": 9}', 1, True, False),
-        ("done", '{"reports": 9}', 21, True, True),
-        ("done", '{"reports": 9}', 21, False, False),  # not by day
-        ("done", '{"reports": 9}', 14, True, True),  # ended in the morning (#3254)
-        ("done", '{"reports": 9}', 6, True, False),  # not twice in one night
-        ("done", '{"reports": 9}', 31, False, True),  # a night was missed
-        ("failed", "{}", 1, False, True),
-        ("done", '{"reports": 9, "l0_deferred": 4}', 1, False, True),  # unfinished
-        ("done", '{"reports": 0, "reports_failed": 3}', 1, False, True),  # no texts
-        ("done", '{"reports": 3, "reports_failed": 3}', 1, True, False),  # some texts
-    ],
-)
-def test_a_full_build_runs_once_a_day(
-    monkeypatch: pytest.MonkeyPatch,
-    db: Any,
-    state: str,
-    usage: str,
-    hours: int,
-    night: bool,
-    due: bool,
+
+def test_function_assignment_does_not_enqueue_communities(
+    db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#3070: five builds a day wrote nearly every report again."""
-    from brain import chain
-
-    assert chain.build_due(db)  # never built
-    monkeypatch.setattr(chain, "NIGHT_STARTS", 0 if night else 24)
-    monkeypatch.setattr(chain, "NIGHT_ENDS", 0)
-    _job(db, "communities", hours, state, f'{{"usage": {usage}}}')
-    assert chain.build_due(db) is due
-    db.commit()
-
-
-def test_the_healer_queues_the_daily_build(db: Any) -> None:
-    _job(db, "communities", 2, payload='{"usage": {"reports": 9}}')
-    _job(db, "project", 1)
-    assert run_ensure_chain()["communities"] == 0
-    db.execute("UPDATE cmap.job SET finished_at = now() - interval '31 hours', "
-               "started_at = now() - interval '31 hours' WHERE kind = 'communities'")
-    db.commit()
-    assert run_ensure_chain()["communities"] == 1
-    assert run_ensure_chain()["communities"] == 0  # one is waiting
-
-
-def test_the_daily_build_waits_for_no_other_step(db: Any) -> None:
-    """#3070: the roll-up returns every half hour and would cost the night."""
-    _job(db, "communities", 31, payload='{"usage": {"reports": 9}}')
-    _job(db, "project", 1)
-    for kind in ("function_assign", "contradictions"):
-        _job(db, kind, 0, state="queued")
-    assert run_ensure_chain()["communities"] == 1
-    db.commit()
-
-
-
-
-def _blank_topic(db: Any) -> str:
-    blank = db.execute(
-        "INSERT INTO cmap.community (id, level, entity_ids, graph_version, incomplete) "
-        "VALUES (gen_random_uuid(), 0, '{}', 1, true) RETURNING id::text"
-    ).fetchone()[0]
-    db.commit()
-    return str(blank)
-
-
-def _finish_repair(db: Any, state: str, failed: int) -> None:
-    db.execute(
-        "UPDATE cmap.job SET state = %s, finished_at = clock_timestamp(), "
-        "payload = payload || jsonb_build_object('usage', "
-        "jsonb_build_object('reports_failed', %s::int)) "
-        "WHERE payload ? 'repair' AND state = 'queued'",
-        (state, failed),
-    )
-    db.commit()
-
-
-@pytest.mark.parametrize(
-    ("state", "failed", "again"), [("done", 0, 0), ("done", 1, 1), ("failed", 0, 1)]
-)
-def test_one_repair_between_two_builds_and_one_after_a_failed_check(
-    db: Any, state: str, failed: int, again: int
-) -> None:
-    """#3070: a repair reads the whole map, so it may not run every hour."""
-    _job(db, "communities", 20, payload='{"usage": {"reports": 9}}')
-    _blank_topic(db)
-    assert run_ensure_chain()["report_repair"] == 1
-    assert run_ensure_chain()["report_repair"] == 0  # one is waiting
-    _finish_repair(db, state, failed)
-    assert run_ensure_chain()["report_repair"] == again
-    _finish_repair(db, "done", 1)
-    assert run_ensure_chain()["report_repair"] == 0  # never a third
-    db.execute(
-        "INSERT INTO cmap.job (kind, payload, state, finished_at) "
-        "VALUES ('communities', '{}', 'done', clock_timestamp())"
-    )
-    db.commit()
-    assert run_ensure_chain()["report_repair"] == 1
-    db.commit()
-
-
-
-
-def test_a_repair_run_is_no_build(db: Any) -> None:
-    from brain import chain
-
-    _job(db, "communities", 31, payload='{"usage": {"reports": 9}}')
-    _job(db, "communities", 1, payload='{"repair": true}')
-    assert chain.build_due(db)
-    db.commit()
-
-
-def test_an_unfinished_build_goes_on_without_new_changes(db: Any) -> None:
-    _job(db, "project", 3)
-    _job(db, "communities", 2, payload='{"usage": {"reports": 9, "l0_deferred": 4}}')
-    assert run_ensure_chain()["communities"] == 1
-    db.commit()
-
-
-@pytest.mark.parametrize(("hours", "queued"), [(1, 0), (31, 1)])
-def test_the_roll_up_waits_for_the_daily_build_too(
-    monkeypatch: pytest.MonkeyPatch, db: Any, hours: int, queued: int
-) -> None:
-    """#3070: a many-batch roll-up asked for a build each time it finished."""
     from brain import function_assign
 
     monkeypatch.setattr(function_assign, "run_function_assign", lambda full: {"more": False})
-    _job(db, "communities", hours, payload='{"usage": {"reports": 9}}')
     function_assign.handle_function_assign({"payload": {"refresh_communities": True}})
     assert db.execute(
         "SELECT count(*) FROM cmap.job WHERE kind = 'communities' AND state = 'queued'"
-    ).fetchone()[0] == queued
-    db.commit()
-
-
-@pytest.mark.parametrize(("hours", "queued"), [(11, 0), (13, 1)])
-def test_a_scan_comes_every_12_hours_while_linking_is_busy(
-    db: Any, hours: float, queued: int
-) -> None:
-    """#3207: linking was busy at all 23 hourly checks of a day."""
-    for kind in ("contradictions", "function_assign"):
-        _job(db, kind, hours)
-    _job(db, "resolve", hours - 0.5)
-    _job(db, "resolve", 0, state="running")
-    stats = run_ensure_chain()
-    assert stats["contradictions"] == queued
-    assert stats["function_assign"] == 0  # the other steps still wait a day
-    assert run_ensure_chain()["contradictions"] == 0  # one is waiting
+    ).fetchone() == (0,)

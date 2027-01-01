@@ -26,3 +26,8 @@ def test_retry_backoff_never_exceeds_1800_seconds(
     ).fetchone()[0]
     db.commit()
     assert 0 < wait <= 1800
+
+
+@pytest.mark.parametrize("kind", ["project", "communities", "contradictions", "order_history_sync"])
+def test_retired_jobs_have_no_worker_handler(kind: str) -> None:
+    assert kind not in worker.HANDLERS

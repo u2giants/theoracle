@@ -167,22 +167,6 @@ def _entity_brief(conn: Any, entity_id: str) -> dict[str, str]:
     return {"id": entity_id, "name": name, "type": etype}
 
 
-def _enqueue_project() -> None:
-    """Queue one ``project`` job unless one is already waiting.
-
-    The targeted re-projection of an admin action: projection is a full
-    rebuild from Postgres (the durable store) and consumes the corrections,
-    so the queued rebuild is what refreshes the affected graph state.
-    """
-    with get_pool().connection() as conn:
-        conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'project', '{}'::jsonb "
-            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' "
-            "AND state IN ('queued', 'running'))"
-        )
-        conn.commit()
-
-
 def _alias_keys(conn: Any, entity_id: str) -> set[str]:
     keys: set[str] = set()
     for norm, etype in conn.execute(
@@ -452,7 +436,6 @@ def merge_entity(
         _refresh_counts(conn, {into})
         mark_for_recount(conn, {into})  # a recount running now would overwrite it
         conn.commit()
-    _enqueue_project()
     return {
         "corrections": corrections,
         "merged_into": {"id": into, "name": dest_name, "type": dest_type},
@@ -579,7 +562,6 @@ def split_entity(
         _refresh_counts(conn, {key, dest})
         mark_for_recount(conn, {key, dest})  # a recount running now would overwrite it
         conn.commit()
-    _enqueue_project()
     return {
         "corrections": corrections,
         "destination": {"id": dest, "name": dest_name, "type": dest_type},
@@ -619,7 +601,6 @@ def rename_entity(
         )
         apply_renames(conn, load_corrections(conn))
         conn.commit()
-    _enqueue_project()
     return {
         "correction": correction,
         "entity": {"id": key, "name": new_name, "type": etype},
@@ -661,7 +642,6 @@ def change_entity_type(
         )
         apply_entity_edits(conn, load_corrections(conn))
         conn.commit()
-    _enqueue_project()
     return {
         "correction": correction,
         "entity": {"id": key, "name": name, "type": new_type},
@@ -714,7 +694,6 @@ def edit_entity_alias(
             ).fetchall()
         ]
         conn.commit()
-    _enqueue_project()
     return {"correction": correction, "aliases": aliases}
 
 
@@ -751,7 +730,6 @@ def never_merge(
             by=str(user.auth_user_id),
         )
         conn.commit()
-    _enqueue_project()
     return {
         "corrections": corrections,
         "other": {"id": other, "name": other_name, "type": other_type},

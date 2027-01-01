@@ -12,7 +12,7 @@ from typing import Any
 
 from brain.db import insert_job
 from brain.extract.relations import find_quote
-from brain.intake.retract import _queue_project, lock_intake_source_changes
+from brain.intake.retract import lock_intake_source_changes
 from brain.resolve.bitemporal import sync_relation_retraction
 
 NOTE = "facts_moved"  # in cmap.source.read_notes of the withdrawn copy
@@ -149,5 +149,4 @@ def bring_back(conn: Any, source_id: str) -> str:
     # A full reread would cascade-delete those facts. Only the passage
     # vectors were cleared, so rebuild them without running extraction.
     insert_job(conn, "reembed", {"missing_only": True, "source_id": source_id})
-    _queue_project(conn, {"restored_source_id": source_id})
     return "brought_back"

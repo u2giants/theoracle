@@ -203,15 +203,6 @@ def _first_chunk_means(conn: Any) -> dict[str, list[float]]:
     return {source_id: _mean(vectors) for source_id, vectors in by_source.items()}
 
 
-def _queue_project(conn: Any) -> None:
-    """Queue one whole-corpus ``project`` job unless one is waiting."""
-    conn.execute(
-        "INSERT INTO cmap.job (kind, payload) SELECT 'project', '{}'::jsonb "
-        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job "
-        "WHERE kind = 'project' AND state = 'queued')"
-    )
-
-
 # Above this many rows to re-read, one pass over each table beats index probes.
 _BULK_REFRESH_ROWS = 50_000
 _INDEX_PLAN_SETTINGS = (
@@ -399,7 +390,6 @@ def decide_supersession(
         (source_id, supersedes_source_id),
     ).fetchone()
     counts = recompute_relation_status(conn)
-    _queue_project(conn)
     return {
         "source_id": source_id,
         "supersedes_source_id": supersedes_source_id,

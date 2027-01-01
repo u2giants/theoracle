@@ -258,11 +258,12 @@ def test_resolve_writes_content_keyed_correction(
 
 
 @pytest.fixture()
-def complain(db: Any, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Answer from one passage saying the Clerk owns the log; return the pieces."""
+def complain(db: Any, client: Any) -> Any:
+    """Seed a historical answer and submit feedback through the retained endpoint."""
     from flow_seed import entity, mention, relation, source
 
-    from brain.api import answer as api_answer
+    from brain import conversations
+    from brain.api.deps import current_user
 
     src = source(db, "Approval guide")
     clerk = mention(db, src, entity(db, "Clerk", "Role"), "Clerk", "Role", "Clerk owns the log")
@@ -283,19 +284,16 @@ def complain(db: Any, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         {"source_id": src, "chunk_id": chunk, "quote": quote}
         for quote in ("The Clerk  owns the log.", "The log is kept for a year")
     ]
-    monkeypatch.setattr(
-        api_answer, "answer_question",
-        lambda *_a, **_k: {"answer_md": "The clerk [1].", "citations": [dict(c) for c in citations],
-                           "answered": True},
-    )
-
     def _complain(
         headers: dict[str, str], kind: str = "wrong", note: str = "Ann does",
         citation: int | None = 1,
     ) -> Any:
-        turn = client.post(
-            "/answer", json={"question": "Who owns the log?"}, headers=headers
-        ).json()["turn_id"]
+        employee = current_user(headers["x-brain-token"], headers["x-user-id"])
+        conversation = conversations.open_conversation(None, employee.employee_id)
+        turn = conversations.record_turn(
+            conversation, "Who owns the log?",
+            {"answer_md": "The clerk [1].", "citations": citations, "answered": True},
+        )["turn_id"]
         response = client.post(
             f"/answer/turns/{turn}/feedback", headers=headers,
             json={"kind": kind, "note": note, "citation": citation},

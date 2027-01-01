@@ -17,7 +17,6 @@ from brain.db import checked_file_sql
 from brain.intake.retract import (
     AT_ONCE_MS,
     _clear_orphan_entities,
-    _queue_project,
     forget_replacements,
     preclear_descriptions,
     respell_names,
@@ -412,7 +411,6 @@ def forget_closed(conn: Any, source_id: str, *, keep_known: bool = False) -> Non
     drop_reports_for_sources(conn, [source_id], reason="access_closed")
     _clear_orphan_entities(conn, [source_id], keep_known=keep_known)
     _forget_shared_text(conn, source_id)
-    _queue_project(conn, {"retracted_source_ids": [source_id]})
 
 
 def _finish_later(conn: Any, what: str, source_id: str) -> None:

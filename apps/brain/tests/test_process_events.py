@@ -397,7 +397,7 @@ def test_ocel_journey_roundtrip_and_retraction(
         db.execute(
             "SELECT count(*) FROM cmap.job WHERE kind = 'project' AND state = 'queued'"
         ).fetchone()[0]
-        == 1
+        == 0
     )
 
 

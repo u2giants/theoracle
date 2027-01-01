@@ -121,6 +121,10 @@ class FakeStorage:
 def _brain_env() -> None:
     """Set the shared token, apply migrations and install employee stubs."""
     os.environ["BRAIN_SHARED_TOKEN"] = TEST_TOKEN
+    # Exercise retained legacy readers and jobs. The Off and freeze tests
+    # explicitly select their production settings.
+    os.environ.setdefault("BRAIN_ANSWER_MAP_MODE", "full")
+    os.environ.setdefault("BRAIN_LEGACY_GRAPHRAG_FROZEN", "false")
     for var in ("SHARED_AI_DATABASE_URL", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"):
         os.environ.pop(var, None)
     get_settings.cache_clear()

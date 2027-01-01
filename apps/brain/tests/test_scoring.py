@@ -167,7 +167,7 @@ def test_transcript_authority_patch_and_correction_defaults(
     assert body["source"]["source_role"] == "ideal_policy"
     assert body["source"]["authority_tier"] == "authoritative"
     assert body["relations_promoted"] == 1
-    assert body["project_queued"] is True
+    assert body["project_queued"] is False
 
     stance = db.execute("SELECT stance FROM cmap.relation WHERE id = %s", (rel_id,)).fetchone()[0]
     assert stance == "policy"

@@ -686,8 +686,4 @@ def handle_step(job: dict[str, Any]) -> None:
             (Json(result), job_id),
         )
         conn.commit()
-    if step != "accept" and result.get("applied") is not False:
-        from brain.api.entities import _enqueue_project
-
-        _enqueue_project()
     logger.info("name repair step %s done", step)
