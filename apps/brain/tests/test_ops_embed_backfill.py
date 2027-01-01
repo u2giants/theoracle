@@ -14,6 +14,7 @@ from test_ops_isolation import ops_dsn as ops_dsn
 from brain import embed
 from brain.config import Settings
 from ops.embed_backfill import (
+    RETRY_ATTEMPTS,
     _is_transient_provider_error,
     _pack_batches,
     make_openrouter_embedder,
@@ -61,6 +62,42 @@ def test_openrouter_embedder_retries_and_splits_on_400_timeout() -> None:
     assert len(vecs) == 2
     assert usd == Decimal("0.002")
     assert ok_calls == [["alpha"], ["beta"]]
+
+
+@pytest.mark.parametrize(
+    ("status", "attempts", "reason"),
+    [(503, RETRY_ATTEMPTS, "budget_cap"), (400, 1, "fatal:EmbedError")],
+)
+def test_split_saves_and_charges_completed_prefix_before_failure(
+    status: int, attempts: int, reason: str
+) -> None:
+    settings = Settings(openrouter_api_key="test-key", database_url="postgresql://x/y")
+    embed_fn = make_openrouter_embedder(settings, "test-model")
+    groups = [("alpha", [1, 2]), ("beta", [3]), ("gamma", [4]), ("delta", [5])]
+    timeout = MagicMock(status_code=400, text="context deadline exceeded")
+    ok = MagicMock(status_code=200)
+    ok.json.return_value = {"data": [{"embedding": [0.1]}], "usage": {"cost": "0.01"}}
+    failure = MagicMock(status_code=status, text="request rejected")
+    # Split [alpha, beta, gamma], then [beta, gamma]. Only gamma fails.
+    responses = [timeout, timeout, ok, timeout, timeout, ok] + [failure] * attempts
+    with (
+        patch("ops.embed_backfill._copy_matching_existing_vectors", return_value=0),
+        patch("ops.embed_backfill._collect_dedup_groups", return_value=groups),
+        patch("ops.embed_backfill._write_vectors", return_value=3) as write,
+        patch("ops.embed_backfill.httpx.post", side_effect=responses) as post,
+        patch("ops.embed_backfill.time.sleep"),
+        patch("ops.embed_backfill.log_openrouter_call"),
+        patch("ops.embed_backfill.embed._embeddings_payload", return_value={}),
+    ):
+        conn = MagicMock()
+        result = run_embed_backfill(
+            conn, embed_fn=embed_fn, dims=1, concurrency=1, batch_texts=3, max_usd=Decimal("0.02")
+        )
+    write.assert_called_once_with(conn, groups[:2], [[0.1], [0.1]], 1)
+    assert (result.unique_embedded, result.spans_updated) == (2, 3)
+    assert result.total_usd == Decimal("0.02")
+    assert result.stopped_reason == reason
+    assert post.call_count == len(responses)
 
 
 def test_openrouter_embedder_raises_immediately_on_real_400() -> None:
