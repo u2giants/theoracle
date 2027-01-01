@@ -245,12 +245,14 @@ def answer(
                     purpose = Purpose(shape, search_stage(conn, deadline, "roles",
                                                            lambda: retrieve.roles(conn, employee), ()), nodes)
                     vector = seat.embed(request.question) if seat and seat.embed and monotonic() < deadline else None
+                    work_keys = () if subject_available else keys
                     hybrid: list[Verified] = search_stage(conn, deadline, "hybrid", lambda: retrieve.hybrid(
-                        conn, employee, request.question, vector or None,
+                        conn, employee, request.question, vector or None, work_keys=work_keys,
                     ), [])
                     if retrieve.is_restricted(conn):
-                        hybrid.extend(search_stage(conn, deadline, "private_references", lambda:
-                                                   retrieve.private_matches(conn, employee, request.question, vector or None), []))
+                        hybrid.extend(search_stage(conn, deadline, "private_references", lambda: retrieve.private_matches(
+                            conn, employee, request.question, vector or None, work_keys=work_keys,
+                        ), []))
                     retrieval_ms = round((monotonic() - started) * 1000)
                     ranked, rerank_cost = select(seat.rerank if seat and monotonic() < deadline else None,
                                                   request.question, purpose, hybrid, 12)
