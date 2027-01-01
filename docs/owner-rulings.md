@@ -9,6 +9,18 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2027-01-01 ~2:39 PM EST — Get The Oracle 100% working first, then secure it
+
+Albert's exact words, typed in chat:
+
+"i don't care about privacy or data retention or anything like that right now. i have been working on The Oracle for 11 months now (you'll notice we are on v4 now. that's 4 full rebuilds) and have not gotten it working. we are going to first get it 100% working, and then figure out how to secure it. document that."
+
+What this means:
+
+- **Working first, hardening second:** priority right now is getting The Oracle 100% working accurately and reliably. Privacy, data-retention restrictions (such as zero-data-retention host pins or `store: false`), and security hardening must not block functionality, accuracy, caching, session persistence, or model/provider testing while getting the system working.
+- **Re-securing happens after:** once The Oracle is verified 100% working, we return to design and apply the privacy, retention, and security controls.
+- **Supersedes (temporarily until working):** the 2026-12-23 provider-retention restriction and privacy/retention blocks on model routing, prompt/context caching, and provider session persistence.
+
 ## 2027-01-01 ~2:18 PM EST — one-time Perplexity semantic re-embedding of 6-month Oracle history (Q51)
 
 Albert's exact words, typed in chat:
