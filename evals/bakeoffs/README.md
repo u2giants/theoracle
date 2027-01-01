@@ -11,6 +11,10 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-31 | Oracle v4 triage, attachments, private papers, meeting fluff and routing (#3358) | Regex, Decision models and generative models | D1.3 Ultra first, Gemini Decision 2 backup. | [Record](2026-12-31-oracle-v4-decision-first-seats.md) |
+| 2026-12-31 | Oracle v4 extraction and reranking (#3109, #3329, #3331, #3358) | Specialized extractors, generative models and three ZDR rerankers | No unconstrained extraction pass. Cohere Rerank 4 Fast first. | [Record](2026-12-31-oracle-v4-extract-3109-and-rerank.md) |
+| 2026-12-31 | Oracle v4 blind verification, answers, grading, private cuts and credential screening (#3358) | Regex, Decision models and generative models | D1.3 Ultra leads the five fixture tests. | [Record](2026-12-31-oracle-v4-verify-answer-grade-privacy.md) |
+| 2026-12-31 | Oracle v4 standard vision, swimlanes and embeddings (#3358) | Seven standard models, seven swimlane settings and nine embeddings | Gemma 4 31B, Step 5 low and Voyage 4 Lite. | [Record](2026-12-31-oracle-v4-vision-and-embeddings.md) |
 | 2026-12-31 | Is a whole conversation private? Insurance, home, car and purchases (#520) | Muse Ember 1.1, the old wording against two new ones | Ship the second new wording: the missed conversation 35 of 35 against 7 of 15; business ones stay, save chance near the line. | [Record](2026-12-31-whole-conversation-private.md) |
 | 2026-12-31 | A loop of steps is read before it is stored (#2857) | Muse Ember 1.1 (answers live) and GPT-6 Luna, three wordings | Chosen wording, on 14 loops not used to write it: both reject 24 of 24 false loops; Ember keeps 15 of 18 real ones, Luna 14. | [Record](2026-12-31-loop-check.md) |
 | 2026-12-31 | The name of an entry when its description is written (#520) | Muse Ember 1.1 with and without the number of uses of each name | With counts: 12 and 13 names better against 1 and 2 worse in two runs of 131; all 3 known worse names corrected. | [Record](2026-12-31-names-with-counts.md) |
