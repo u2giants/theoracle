@@ -326,7 +326,7 @@ def store(conn: psycopg.Connection, threads: list[Thread], *, commit: bool = Tru
                             "teams_chat", it.external_id, kept_body or "", _chat_id(th) or th.thread_key,
                             it.external_id, conversation_key=th.thread_key,
                             author=author, sent_at=sent_at, teams_message_key=it.external_id,
-                        ))
+                        ), track_obligations=True)
             cur.execute(
                 _THREAD_SQL,
                 {

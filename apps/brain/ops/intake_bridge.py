@@ -8,6 +8,7 @@ The collector owns the connection and commit. Provider calls must finish before
 entering the write transaction. Receipts carry dispositions and counts only.
 """
 
+import os
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -23,10 +24,28 @@ from ops.intake_adapter import (
     sanitize_text,
 )
 from ops.privacy import Json
+from ops.queue import enqueue_on_conn
 from ops.revocation import revoke_by_external_id
 from ops.sheets import store_sheet_rows
 
 type SheetKind = Literal["xlsx", "csv", "tsv"]
+_OBLIGATION_ORIGINS = frozenset({"mail", "teams_chat", "clickup_private_task"})
+_LIVE_OBLIGATION_TIER = 10
+
+
+def _forward_cutoff() -> datetime:
+    """Reject historical re-syncs from entering the live LLM obligation queue."""
+    floor = datetime.now(UTC) - timedelta(days=2)
+    raw = os.getenv("OPS_OBLIGATION_FORWARD_SINCE", "").strip()
+    if raw:
+        try:
+            configured = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if configured.tzinfo is None:
+                configured = configured.replace(tzinfo=UTC)
+            return max(floor, configured)
+        except ValueError:
+            pass
+    return floor
 
 
 def available(conn: Connection[TupleRow]) -> bool:
@@ -39,14 +58,64 @@ def safe_key(value: str) -> str:
     return value if sanitize_text(value) == value else sha256(value.encode()).hexdigest()
 
 
-def publish(conn: Connection[TupleRow], message: Message) -> int:
-    return ingest_message(conn, replace(
+def enqueue_live_obligation(
+    conn: Connection[TupleRow],
+    evidence_id: int,
+    origin: str,
+    *,
+    sent_at: datetime | None,
+) -> int | None:
+    """Enqueue a newly arriving message for forward-only triage and obligation tracking."""
+    if origin not in _OBLIGATION_ORIGINS:
+        return None
+    if sent_at is not None:
+        aware = sent_at if sent_at.tzinfo is not None else sent_at.replace(tzinfo=UTC)
+        if aware < _forward_cutoff():
+            return None
+    if conn.execute("SELECT to_regclass('ops.job') IS NOT NULL").fetchone() != (True,):
+        return None
+    rev = conn.execute(
+        "SELECT id, content_hash, body_text FROM ops.evidence_revision "
+        "WHERE evidence_id = %s AND erased_at IS NULL ORDER BY revision_no DESC LIMIT 1",
+        (evidence_id,),
+    ).fetchone()
+    if rev is None or not isinstance(rev[2], str) or not rev[2].strip():
+        return None
+    revision_id = int(rev[0])
+    has_dated_span = conn.execute(
+        "SELECT 1 FROM ops.evidence_span WHERE revision_id = %s AND said_at IS NOT NULL LIMIT 1",
+        (revision_id,),
+    ).fetchone()
+    if has_dated_span is None:
+        return None
+    work_piece_key = f"{origin}:{evidence_id}"
+    fingerprint = sha256(f"{evidence_id}:{revision_id}:{rev[1]}".encode()).hexdigest()
+    return enqueue_on_conn(
+        conn,
+        work_piece_key,
+        "observations",
+        fingerprint,
+        {"evidence_id": evidence_id, "revision_id": revision_id, "mode": "live"},
+        priority_tier=_LIVE_OBLIGATION_TIER,
+    )
+
+
+def publish(
+    conn: Connection[TupleRow],
+    message: Message,
+    *,
+    track_obligations: bool = False,
+) -> int:
+    evidence_id = ingest_message(conn, replace(
         message,
         external_id=safe_key(message.external_id),
         mailbox_or_channel=safe_key(message.mailbox_or_channel),
         provider_copy_id=safe_key(message.provider_copy_id),
         teams_message_key=safe_key(message.teams_message_key) if message.teams_message_key else None,
     ))
+    if track_obligations:
+        enqueue_live_obligation(conn, evidence_id, message.origin, sent_at=message.sent_at)
+    return evidence_id
 
 
 def withdraw(

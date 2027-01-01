@@ -330,7 +330,7 @@ def store_task(
                     str(task.get("team_id") or "clickup"), it["external_id"],
                     conversation_key=it["thread_key"], author=it["author_ref"],
                     sent_at=it["sent_at"], restore_copy=True,
-                ))
+                ), track_obligations=True)
                 searchable += bool(body.strip())
     times = [it["sent_at"] for it in items if it["sent_at"]]
     task_id = str(task["id"])

@@ -47,6 +47,18 @@ CREATE TABLE IF NOT EXISTS ops.workspace_analytics (
 );
 REVOKE ALL ON ops.worker_heartbeat, ops.job_checkpoint, ops.alert_outbox, ops.workspace_analytics
     FROM PUBLIC, oracle_ops;
+
+CREATE INDEX IF NOT EXISTS evidence_span_trgm_idx
+    ON ops.evidence_span USING gin (lower(span_text) public.gin_trgm_ops)
+    WHERE span_text IS NOT NULL;
+CREATE INDEX IF NOT EXISTS evidence_item_quotable_origin_idx
+    ON ops.evidence_item (origin, lower(external_id))
+    WHERE origin IN (
+        'workspace_doc', 'business_rule', 'clickup_public_task',
+        'clickup_doc_restricted', 'uploaded_file_restricted'
+    );
+CREATE INDEX IF NOT EXISTS evidence_revision_latest_idx
+    ON ops.evidence_revision (evidence_id, revision_no DESC);
 """
 
 

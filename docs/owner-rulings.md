@@ -9,6 +9,17 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2027-01-01 ~10:56 AM EST — copy retained 6-month history into Oracle v4 and track new incoming messages (Q49)
+
+Albert's exact words, typed in chat:
+
+"Q49: Copy retained 6-month history into Oracle v4 and track new incoming messages"
+
+What the answer means:
+
+- **Q49, 6-month unstructured history bridge.** Copy the retained 6 months of eligible unstructured history (business rules, uploaded documents, OPS-14-passing attachments, spreadsheets, emails, Teams chats, and ClickUp messages) from Ashburn Postgres staging tables into Oracle v4's `ops` operational store at `$0` AI cost, preserving every privacy rule (`raw_display_allowed = false` on private channels, `allowed_employee_ids` on restricted docs, and multi-copy mailbox revocation).
+- **Q49, forward-only obligation tracking.** Turn on forward-only triage and obligation tracking for newly arriving messages going forward without retroactively re-reading historical emails with AI.
+
 ## 2026-12-30 ~3:36 PM EST — a key for tests only, and a new test of the answer check (Q166, Q168)
 
 Albert's exact words, typed in chat:
