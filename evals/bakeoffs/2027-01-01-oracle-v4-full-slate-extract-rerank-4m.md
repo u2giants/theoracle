@@ -7,6 +7,8 @@ read-when: choosing an Oracle v4 extraction, reranking, or large-context unchunk
 
 # Oracle v4 full-slate extraction, reranking, and 4M-context probes (2027-01-01)
 
+> **Update (2027-01-01):** The 6×8 `ops_rerank` section below is superseded by the larger 40×25 bake-off in [2027-01-01-oracle-v4-large-rerank-40x25.md](2027-01-01-oracle-v4-large-rerank-40x25.md), where `z-ai/glm-5.3-flash` low beat all three cross-encoders (100% Top-1, 96.9% R@2, 100% R@3) at 23× lower cost than Cohere and 11× lower cost than Amazon. Extraction and 4M-context sections remain current.
+
 Date (EST) · 2027-01-01. Re-run of the full owner-locked Decision (5), Generative LLM (11), Cross-Encoder (3), and ScaleDown Extract slates in [Stage 7B.1](../../plan_oracle_greenfield_operational_brain.md) ([#3358](https://github.com/u2giants/theoracle/issues/3358), parent [#3324](https://github.com/u2giants/theoracle/issues/3324)), superseding [2026-12-31-oracle-v4-extract-3109-and-rerank.md](2026-12-31-oracle-v4-extract-3109-and-rerank.md).
 
 ## Decision

@@ -7,6 +7,8 @@ read-when: choosing an Oracle v4 standard vision, swimlane diagram vision, or em
 
 # Oracle v4 full-slate vision and embeddings (2027-01-01)
 
+> **Update (2027-01-01):** The `ops_vision_diagram` section below (tested on 2 synthetic 4-lane diagrams) is superseded by [2027-01-01-oracle-v4-gina-14lane-swimlane-vision.md](2027-01-01-oracle-v4-gina-14lane-swimlane-vision.md) on POP's real 14-lane workflow diagram, where `anthropic/claude-sonnet-5.6` low won 22/22, Straitly `gemini-3.8-flash` hit 21–22/22, and `stepfun/step-5` collapsed to 50–55% (rejected). Standard vision and embeddings remain current.
+
 Date (EST) · 2027-01-01. Re-run of the owner-locked slates in [Stage 7B.1](../../plan_oracle_greenfield_operational_brain.md) ([#3358](https://github.com/u2giants/theoracle/issues/3358), parent [#3324](https://github.com/u2giants/theoracle/issues/3324)), superseding [2026-12-31-oracle-v4-vision-and-embeddings.md](2026-12-31-oracle-v4-vision-and-embeddings.md) by testing every exact owner-specified route (Straitly direct, cheapest DeepSeek fp8, OpenRouter Batch API) across two full passes at uniform token budgets.
 
 ## Decision
