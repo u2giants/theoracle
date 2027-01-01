@@ -54,6 +54,8 @@ registerHooks({
     if (/^\.\.?\//.test(specifier) && context.parentURL?.startsWith('file:')) {
       const url = new URL(specifier + '.ts', context.parentURL);
       if (existsSync(fileURLToPath(url))) return next(url.href, context);
+      const indexUrl = new URL(specifier.replace(/\/$/, '') + '/index.ts', context.parentURL);
+      if (existsSync(fileURLToPath(indexUrl))) return next(indexUrl.href, context);
     }
     return next(specifier, context);
   },
