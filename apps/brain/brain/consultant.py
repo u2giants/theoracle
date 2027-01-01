@@ -35,7 +35,7 @@ KIND = "consultant_refresh"
 INTERVAL_SECONDS = 24 * 3600
 NEXT_RUN_SECONDS = 300
 RUN_SECONDS = 480.0
-RETIRED_GRAPHRAG_STEPS = frozenset({"order_to_invoice", "insights", "patterns", "gaps", "unanswered", "coverage"})
+RETIRED_GRAPHRAG_STEPS = frozenset({"order_to_invoice", "insights", "patterns", "gaps", "coverage"})
 
 STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("late_samples", refresh_late_samples),

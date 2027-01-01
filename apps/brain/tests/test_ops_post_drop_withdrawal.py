@@ -1,6 +1,7 @@
 """Rehearse the actual GraphRAG drop with committed collector and worker transactions."""
 
 import json
+import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -18,6 +19,7 @@ from test_ops_revocation_dag import belief
 
 from brain import db as brain_db
 from brain import glossary
+from brain import migrate as cmap_startup
 from brain.config import get_settings
 from brain.intake.ingest import store_version
 from brain.intake.mail_copies import record_occurrence, remove_occurrence
@@ -65,6 +67,19 @@ def post_drop_dsn(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 def test_glossary_drift_runs_without_retired_disagreements(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(glossary, "glossary_seat", lambda _cfg: ("intake_gate", "test-model"))
     assert glossary.run_glossary_drift()["passages"] == 0
+
+
+def test_startup_skips_retired_tables(post_drop_dsn: str, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger=cmap_startup.__name__):
+        cmap_startup.after_start_up()
+        assert cmap_startup.build_concurrent_indexes() == []
+
+    assert "concurrent index skipped (retired table absent): 093_mention_entity_chunk_index.sql" in caplog.messages
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+    with connect(post_drop_dsn) as conn:
+        assert conn.execute(
+            "SELECT to_regclass('cmap.intake_thread_source_idx') IS NOT NULL"
+        ).fetchone() == (True,)
 
 
 @pytest.mark.usefixtures("storage")

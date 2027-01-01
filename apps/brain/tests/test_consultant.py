@@ -22,7 +22,7 @@ def test_frozen_refresh_runs_only_active_steps(monkeypatch: pytest.MonkeyPatch) 
     consultant.handle_consultant_refresh({})
 
     assert {name for name, step in steps.items() if step.called} == {
-        "late_samples", "follow_up", "custom",
+        "late_samples", "follow_up", "unanswered", "custom",
     }
 
 

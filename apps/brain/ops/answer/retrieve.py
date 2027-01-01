@@ -88,7 +88,9 @@ def resolve(conn: DB, keys: Sequence[str]) -> tuple[int, ...]:
 def question_keys(question: str) -> list[str]:
     keys = []
     for token in _TOKENS.finditer(question):
-        if not any(ch.isdigit() for ch in token[0]):
+        value = token[0]
+        if not (any(ch.isdigit() for ch in value) and any(ch.isalpha() for ch in value)
+                or value.isdigit() and len(value) >= 4):
             continue
         if re.fullmatch(r"\d+(?:\.\d+)?", token[0]) and not re.search(
             r"(?:\b(?:PO|SO|SKU|order|item|shipment|code)|#)\s*$", question[:token.start()], re.I,
@@ -96,7 +98,7 @@ def question_keys(question: str) -> list[str]:
             continue
         non_code = _NON_CODE.match(question, token.start())
         if non_code is None or non_code.end() < token.end():
-            keys.append(token[0])
+            keys.append(value)
     return keys
 
 

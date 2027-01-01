@@ -8,8 +8,9 @@ import pytest
 from fastapi.testclient import TestClient
 from flow_seed import source
 
-from brain import conversations
+from brain import consultant, conversations
 from brain.api.deps import current_user
+from brain.config import get_settings
 
 
 @pytest.fixture()
@@ -71,6 +72,40 @@ def test_answer_is_dropped_with_its_source(
     db.rollback()
     conversations.refresh_unanswered()
     assert db.execute("SELECT answer_md FROM cmap.conversation_turn").fetchone()[0] == ""
+
+
+def test_frozen_consultant_clears_withdrawn_answers(
+    db: Any, historical_turn: Any, user_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    withdrawn = source(db, "Withdrawn guide")
+    live = source(db, "Live guide")
+    db.commit()
+    stale_turn = historical_turn("Who?", user_headers, citations=[{"source_id": withdrawn}])
+    live_turn = historical_turn("When?", user_headers, citations=[{"source_id": live}])
+    historical_turn("What?", user_headers, answered=False)
+    db.execute("UPDATE cmap.conversation_turn SET created_at = now() - interval '21 hours'")
+    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (withdrawn,))
+    db.commit()
+
+    def unexpected_answer(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("the frozen consultant re-asked a legacy question")
+
+    monkeypatch.setattr(conversations, "answer_question", unexpected_answer)
+    monkeypatch.setattr(consultant, "STEPS", tuple(step for step in consultant.STEPS if step[0] == "unanswered"))
+    with monkeypatch.context() as patch:
+        patch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", "true")
+        get_settings.cache_clear()
+        try:
+            consultant.handle_consultant_refresh({})
+        finally:
+            get_settings.cache_clear()
+
+    assert db.execute(
+        "SELECT answer_md FROM cmap.conversation_turn WHERE id = %s", (stale_turn["turn_id"],),
+    ).fetchone() == ("",)
+    assert db.execute(
+        "SELECT answer_md FROM cmap.conversation_turn WHERE id = %s", (live_turn["turn_id"],),
+    ).fetchone() == ("Because.",)
 
 
 def test_clearing_history_removes_only_mine(

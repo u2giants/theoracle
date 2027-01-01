@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -18,6 +19,11 @@ from brain.versions import recompute_if_due, recompute_relation_status
 logger = logging.getLogger(__name__)
 
 SQL_DIR = Path(__file__).resolve().parent / "sql"
+_CONCURRENT_INDEX_TARGET = re.compile(
+    r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?[\w.]+\s+ON\s+(?:ONLY\s+)?(cmap\.[a-z_][a-z0-9_]*)",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def is_concurrent_index(path: Path) -> bool:
@@ -37,10 +43,23 @@ def build_concurrent_indexes() -> list[str]:
     Returns the names of the files that failed.
     """
     failed: list[str] = []
+    frozen = get_settings().brain_legacy_graphrag_frozen
     for path in sorted(SQL_DIR.glob("*.sql")):
         if not is_concurrent_index(path):
             continue
         try:
+            if frozen:
+                targets = _CONCURRENT_INDEX_TARGET.findall(path.read_text(encoding="utf-8"))
+                if targets:
+                    with get_pool().connection() as conn:
+                        absent = conn.execute(
+                            "SELECT 1 FROM unnest(%s::text[]) AS target(name) "
+                            "WHERE to_regclass(target.name) IS NULL LIMIT 1",
+                            ([table.lower() for table in targets],),
+                        ).fetchone()
+                    if absent is not None:
+                        logger.info("concurrent index skipped (retired table absent): %s", path.name)
+                        continue
             run_sql(path)
             logger.info("concurrent index built: %s", path.name)
         except Exception:  # noqa: BLE001 — a missing speed-up never stops the brain
@@ -154,15 +173,19 @@ def refresh_relation_status() -> None:
     before it rebuilds the map, and skipped when one already has: each pass
     reads about 5 GB (#1920).
     """
+    if get_settings().brain_legacy_graphrag_frozen:
+        return
 
     def due(last: float | None) -> bool:
         if last is not None:
             return False
         with get_pool().connection() as conn:
             return conn.execute(
-                "SELECT 1 FROM cmap.job "
-                "WHERE kind = 'project' AND state IN ('queued', 'running') LIMIT 1"
-            ).fetchone() is None
+                "SELECT to_regclass('cmap.relation_fact_dirty') IS NOT NULL "
+                "AND to_regclass('cmap.relation') IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM cmap.job "
+                "WHERE kind = 'project' AND state IN ('queued', 'running'))"
+            ).fetchone() == (True,)
 
     def run() -> None:
         with get_pool().connection() as conn:
