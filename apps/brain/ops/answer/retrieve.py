@@ -429,6 +429,7 @@ def dependencies(
     if employee is None:
         return []
     results: list[Verified] = []
+    findings_by_step: dict[int, set[str]] = {}
     for node in nodes:
         paths: dict[tuple[int, ...], list[tuple[Citation, int]]] = {(): []}
         for hop in blast_radius_bfs(conn, node, upstream_slip_days=slip, employee_id=employee):
@@ -441,8 +442,17 @@ def dependencies(
                 continue
             path = list(dict((receipt[0].model_dump_json(), receipt) for receipt in [*prior, *direct]).values())
             paths[hop.edge_path] = path
-            if not projected_only or hop.projected_slip is not None:
-                results.append(_dependency_finding(conn, hop, path))
+            # Descendants still need the receipts from paths omitted from the answer.
+            if projected_only and hop.projected_slip is None:
+                continue
+            seen = findings_by_step.setdefault(hop.hop, set())
+            if len(seen) >= 6:
+                continue
+            finding = _dependency_finding(conn, hop, path)
+            if finding.sentence.finding in seen:
+                continue
+            seen.add(finding.sentence.finding)
+            results.append(finding)
             if len(results) >= 60:
                 return results
     return results

@@ -1,5 +1,6 @@
 """Regression coverage for the Stage 8.2 live acceptance findings."""
 
+from collections.abc import Sequence
 from contextlib import nullcontext
 from decimal import Decimal
 from typing import Any
@@ -7,17 +8,20 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from psycopg.types.json import Jsonb
 from test_ops_answer import AT, evidence
+from test_ops_bitemporal_beliefs import insert_id
 from test_ops_isolation import ops_db as ops_db
 from test_ops_isolation import ops_dsn as ops_dsn
 
 from brain import main
 from brain.config import Settings
 from ops.answer import retrieve
-from ops.answer.rerank import Purpose
+from ops.answer.rerank import Purpose, Selection
 from ops.answer.router import AnswerRequest, Seat, answer
-from ops.answer.verify import PrivateReference, Recorded, Said
+from ops.answer.verify import PrivateReference, Recorded, Said, Verified, WorkedOut
 from ops.events_sync import RecordedEvent, StageTransition, sync_events
+from ops.graph_store import Citation, SupportRef, record_edge
 from ops.spine import MasterRecord, sync_nodes
 from ops.spine.project_edges import sync_recorded_edges
 
@@ -152,6 +156,77 @@ def test_duration_does_not_block_stage_findings(
     result = answer(ops_db, uuid4(), AnswerRequest(question=question), Seat("ops_answer", embed=unexpected))
     assert result.shape == "stage_variance"
     assert [sentence.finding for sentence in result.sentences] == ["3D sampling took 21 days."]
+
+
+def test_stage_variance_includes_sample_when_concept_approval_has_no_findings(ops_db: retrieve.DB) -> None:
+    run = insert_id(ops_db, """
+        INSERT INTO ops.calc_run (calc_kind, sql_version, cutoff_at, input_id_digest)
+        VALUES ('stage_conformance', 'test', %s, 'test') RETURNING id
+    """, AT)
+    item = sync_nodes(ops_db, "designflow", [MasterRecord("item", "ITEM-242", "Item 242")])["item", "ITEM-242"]
+    for stage, days_lost in (("Sample", 2), ("PPS approval", 4)):
+        event, = sync_events(ops_db, "designflow", [
+            RecordedEvent(stage, "", AT, item, stage=StageTransition(stage, stage, "started", "all")),
+        ])
+        ops_db.execute("""
+            INSERT INTO ops.finding (calc_run_id, finding_kind, stage_name, sample_size, budget_days,
+                                     median_actual_days, total_days_lost, summary, detail_json)
+            VALUES (%s, 'stage_overrun_cohort', %s, 1, 5, %s, %s, 'Stage overrun', %s)
+        """, (run, stage, 5 + days_lost, days_lost, Jsonb({
+            "start_event_ids": [event],
+            "coverage": {"start": AT.isoformat(), "end": AT.isoformat(), "complete": True},
+        })))
+
+    result = answer(ops_db, uuid4(), AnswerRequest(
+        question="Are concept approval or Sample stages exceeding planned stage duration budgets?",
+    ))
+    assert result.shape == "stage_variance"
+    assert result.abstention is None
+    sentence, = result.sentences
+    assert sentence.finding == "Sample: median 7.00 days against a 5.00-day budget, 2.00 days lost."
+    assert isinstance(sentence.citations[0], WorkedOut)
+
+
+def test_blast_radius_preserves_sales_order_after_repeated_order_lines(ops_db: retrieve.DB) -> None:
+    sku = "ITEM-242"
+    line_codes = [f"line-{index}" for index in range(61)]
+    nodes = sync_nodes(ops_db, "coldlion", [
+        MasterRecord("item", sku, sku),
+        *(MasterRecord("order_line", code, sku) for code in line_codes),
+        MasterRecord("sales_order", "sales-1", "Sales Order 1"),
+    ])
+    item = nodes["item", sku]
+    order = nodes["sales_order", "sales-1"]
+    events = sync_events(ops_db, "coldlion", [
+        *(RecordedEvent(code, "Order line recorded", AT, nodes["order_line", code]) for code in line_codes),
+        RecordedEvent("sales-1", "Sales Order recorded", AT, order),
+    ])
+    for code, event in zip(line_codes, events[:-1], strict=True):
+        record_edge(ops_db, item, "BLOCKS", nodes["order_line", code], deadline_known=False,
+                    supports=[SupportRef(code, Citation(event_id=event))])
+    # The Sales Order must inherit the receipt from the last, duplicate order line.
+    record_edge(ops_db, nodes["order_line", line_codes[-1]], "FULFILLS", order, deadline_known=False,
+                supports=[SupportRef("sales-1", Citation(event_id=events[-1]))])
+    synthesis_calls: list[str] = []
+
+    def synthesize(question: str, _purpose: Purpose, _candidates: Sequence[Verified]) -> Selection:
+        synthesis_calls.append(question)
+        return Selection([])
+
+    result = answer(ops_db, uuid4(), AnswerRequest(question=f"What breaks if {sku} slips 3 days?"),
+                    Seat("ops_answer", synthesize=synthesize))
+    assert result.shape == "blast_radius"
+    assert result.abstention is None
+    assert [sentence.finding for sentence in result.sentences] == [
+        f"{sku} at step 1: deadline not known.",
+        "Sales Order 1 at step 2: deadline not known.",
+    ]
+    assert result.sentences[1].citations[0] != result.sentences[0].citations[0]
+    assert [
+        (receipt.system, receipt.record_key)
+        for receipt in result.sentences[1].citations if isinstance(receipt, Recorded)
+    ] == [("ColdLion", line_codes[-1]), ("ColdLion", "sales-1")]
+    assert synthesis_calls == []
 
 
 def test_project_recorded_edges_and_follow_the_work(ops_db: retrieve.DB) -> None:
