@@ -1,0 +1,217 @@
+"""Regression coverage for the Stage 8.2 live acceptance findings."""
+
+from contextlib import nullcontext
+from decimal import Decimal
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+from test_ops_answer import AT, evidence
+from test_ops_isolation import ops_db as ops_db
+from test_ops_isolation import ops_dsn as ops_dsn
+
+from brain import main
+from brain.config import Settings
+from ops.answer import retrieve
+from ops.answer.rerank import Purpose
+from ops.answer.router import AnswerRequest, Seat, answer
+from ops.answer.verify import PrivateReference, Recorded, Said
+from ops.events_sync import RecordedEvent, StageTransition, sync_events
+from ops.spine import MasterRecord, sync_nodes
+from ops.spine.project_edges import sync_recorded_edges
+
+
+def configured_seat(monkeypatch: pytest.MonkeyPatch, stage: str, model: str, backup: str | None = None) -> Seat:
+    monkeypatch.setattr(main, "read_runtime_config", lambda _: {"assignments": [
+        {"feature_key": stage, "primary_model": model, "fallback_model": backup},
+    ]})
+    monkeypatch.setattr(main.embed, "openrouter_api_key", lambda _: "test-key")
+    monkeypatch.setattr(main, "question_connections", nullcontext)
+    return main._live_ops_seat(Settings(shared_ai_database_url="postgresql://fixture.invalid/fixture"))
+
+
+def test_rerank_uses_safe_receipts_and_filters_scores(monkeypatch: pytest.MonkeyPatch) -> None:
+    seat = configured_seat(monkeypatch, "ops_rerank", "fixture-Rerank")
+    rows = [
+        retrieve.verified("A finding", Said(
+            kind="said", evidence_span_id="1", origin="workspace_doc", said_at=AT, quote="A safe quote",
+        ), 1),
+        retrieve.verified("An event", Recorded(
+            kind="recorded", ops_evidence_id="2", system="DesignFlow", record_key="PO-502", occurred_at=AT,
+        ), 2),
+        retrieve.verified("A private reference", PrivateReference(
+            raw_withheld=True, evidence_id=3, origin="mail", said_at=AT,
+        ), 3),
+    ]
+
+    def post(url: str, *, json: dict[str, Any], headers: dict[str, str], timeout: float) -> httpx.Response:
+        assert url == f"{main.embed.OPENROUTER_BASE_URL}/rerank"
+        assert headers == {"Authorization": "Bearer test-key"}
+        assert timeout == 4.0
+        assert json == {
+            "model": "fixture-Rerank", "query": "Which record?",
+            "documents": ["A finding\nA safe quote", "An event\nPO-502", "A private reference"],
+            "top_n": 3, "provider": {"data_collection": "deny"},
+        }
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "results": [{"index": 0, "relevance_score": 0.25}, {"index": 2, "relevance_score": 0.24},
+                        {"index": 1, "relevance_score": 0.8}],
+            "usage": {"cost": "0.007"},
+        })
+
+    monkeypatch.setattr(main.httpx, "post", post)
+    assert seat.rerank is not None
+    selection = seat.rerank("Which record?", Purpose("find_precedent", (), ()), rows)
+    assert selection.indices == [1, 0]
+    assert selection.cost_usd == Decimal("0.007")
+
+
+@pytest.mark.parametrize("backup", ["fixture-backup-rerank", "fixture-backup-chat"])
+def test_rerank_retries_once_with_configured_backup(
+    monkeypatch: pytest.MonkeyPatch, backup: str,
+) -> None:
+    seat = configured_seat(monkeypatch, "ops_rerank", "fixture-primary-rerank", backup)
+    calls: list[tuple[str, str]] = []
+
+    def post(url: str, *, json: dict[str, Any], **_: Any) -> httpx.Response:
+        calls.append(("rerank", json["model"]))
+        return httpx.Response(
+            503 if json["model"] != backup else 200, request=httpx.Request("POST", url),
+            json={"results": [{"index": 0, "relevance_score": 0.1}], "usage": {"cost": "NaN"}},
+        )
+
+    def chat(stage: str, *_: Any, model: str, backup: str | None, **__: Any) -> dict[str, Any]:
+        assert stage == "ops_rerank"
+        assert backup is None
+        calls.append(("chat", model))
+        return {"choices": [{"message": {"content": "[]"}}], "usage": {"cost": -1}}
+
+    monkeypatch.setattr(main.httpx, "post", post)
+    monkeypatch.setattr(main.stage_chat, "ops_chat", chat)
+    assert seat.rerank is not None
+    row = retrieve.verified("An event", Recorded(
+        kind="recorded", ops_evidence_id="1", system="DesignFlow", record_key="PO-502", occurred_at=AT,
+    ), 1)
+    selection = seat.rerank("Which record?", Purpose("find_precedent", (), ()), [row])
+    assert selection.indices == []
+    assert selection.cost_usd == 0
+    assert calls == [("rerank", "fixture-primary-rerank"), ("rerank" if "rerank" in backup else "chat", backup)]
+
+
+def test_answer_honors_fenced_empty_selection(ops_db: retrieve.DB, monkeypatch: pytest.MonkeyPatch) -> None:
+    seat = configured_seat(monkeypatch, "ops_answer", "fixture-chat")
+    evidence(ops_db, "workspace_doc", "Show turnaround against budget")
+
+    def chat(stage: str, messages: list[dict[str, str]], *_: Any, timeout: float, **__: Any) -> dict[str, Any]:
+        assert stage == "ops_answer"
+        assert timeout == 5
+        assert "never keep unrelated passages" in messages[0]["content"]
+        return {"choices": [{"message": {"content": "  ```json\n[]\n```  "}}], "usage": {"cost": "0.002"}}
+
+    monkeypatch.setattr(main.stage_chat, "ops_chat", chat)
+    costs: list[Decimal] = []
+    result = answer(ops_db, uuid4(), AnswerRequest(question="Show turnaround against budget"), seat,
+                    record_cost=costs.append)
+    assert result.shape == "stage_variance"
+    assert result.sentences == []
+    assert result.abstention == "not_recorded"
+    assert costs == [Decimal("0.002")]
+
+
+def test_hybrid_drops_stop_word_and_distant_vector_matches(ops_db: retrieve.DB) -> None:
+    relevant = evidence(ops_db, "workspace_doc", "请查看包装样品的进度")
+    unrelated = evidence(ops_db, "workspace_doc", "The kitchen window is open today.")
+    vector = [1.0, *([0.0] * 1023)]
+    distant = [0.0, 1.0, *([0.0] * 1022)]
+    for item_id, embedding in ((relevant, vector), (unrelated, distant)):
+        ops_db.execute("UPDATE ops.evidence_span SET embedding = %s::public.halfvec WHERE evidence_id = %s",
+                       (str(embedding), item_id))
+    employee = uuid4()
+    hits = retrieve.hybrid(ops_db, employee, "Where is the production factory?", vector)
+    assert [row.evidence_ids for row in hits] == [(relevant,)]
+    hits = retrieve.hybrid(ops_db, employee, "包装样品", None)
+    assert [row.evidence_ids for row in hits] == [(relevant,)]
+
+
+@pytest.mark.parametrize("question", ["Show median actual against a 15-day budget", "对比 15天 预算"])
+def test_duration_does_not_block_stage_findings(
+    ops_db: retrieve.DB, monkeypatch: pytest.MonkeyPatch, question: str,
+) -> None:
+    item_id = evidence(ops_db, "workspace_doc", "3D sampling took 21 days.")
+    finding = retrieve.verified("3D sampling took 21 days.", Said(
+        kind="said", evidence_span_id="1", origin="workspace_doc", said_at=AT, quote="3D sampling took 21 days.",
+    ), item_id)
+    monkeypatch.setattr(retrieve, "stage_findings", lambda *_args, **_kwargs: [
+        retrieve.StageFinding(finding, None, Decimal(6)),
+    ])
+
+    def unexpected(*_args: Any) -> None:
+        pytest.fail("verified structured answers should skip search and reranking")
+
+    result = answer(ops_db, uuid4(), AnswerRequest(question=question), Seat("ops_answer", embed=unexpected))
+    assert result.shape == "stage_variance"
+    assert [sentence.finding for sentence in result.sentences] == ["3D sampling took 21 days."]
+
+
+def test_project_recorded_edges_and_follow_the_work(ops_db: retrieve.DB) -> None:
+    # ColdLion order history combines several documents. Link an active recorded line's
+    # exact, unique Item code and recorded Sales Order only. A name collision proves no link.
+    ids = sync_nodes(ops_db, "designflow", [
+        MasterRecord("item", "item-242", "Item 242"),
+        MasterRecord("item", "ambiguous-24", "Item A"),
+        MasterRecord("production_po", "PO-502", "PO-502"),
+        MasterRecord("vendor_factory", "factory-1", "Factory 1"),
+        MasterRecord("stage_definition", "sampling", "3D sampling"),
+    ])
+    sync_nodes(ops_db, "coldlion", [MasterRecord("item", "ambiguous-24", "Item B")])
+    orders = sync_nodes(ops_db, "coldlion", [
+        MasterRecord("order_line", "line-1", "ITEM-SKU-242"),
+        MasterRecord("order_line", "line-2", "AMBIGUOUS-24"),
+        MasterRecord("order_line", "line-3", "ITEM-242", active=False),
+        MasterRecord("sales_order", "sales-1", "Sales Order 1"),
+    ])
+    item, po, factory, stage = (
+        ids["item", "item-242"], ids["production_po", "PO-502"], ids["vendor_factory", "factory-1"],
+        ids["stage_definition", "sampling"],
+    )
+    line = orders["order_line", "line-1"]
+    ambiguous = orders["order_line", "line-2"]
+    order = orders["sales_order", "sales-1"]
+    po_event, stage_event = sync_events(ops_db, "designflow", [
+        RecordedEvent("PO-502", "Production PO recorded", AT, po, related_subjects=((factory, "factory"),)),
+        RecordedEvent("s-1", "", AT, item, stage=StageTransition("3D sampling", "a-1", "started", "all")),
+    ])
+    line_event, ambiguous_event, _ = sync_events(ops_db, "coldlion", [
+        RecordedEvent(code, "Sales order receipt", AT, orders["order_line", code],
+                      related_subjects=((order, "sales_order"),))
+        for code in ("line-1", "line-2", "line-3")
+    ])
+    ops_db.execute("""
+        INSERT INTO ops.identifier (namespace, raw_code, normalized_code, node_id, valid_from)
+        VALUES ('fixture.sku', 'ITEM-SKU-242', 'item-sku-242', %s, clock_timestamp())
+        """, (item,))
+    assert sync_recorded_edges(ops_db) == 7
+    assert sync_recorded_edges(ops_db) == 7
+    assert ops_db.execute("SELECT count(*) FROM ops.edge").fetchone() == (7,)
+    assert set(ops_db.execute("""
+        SELECT from_node_id, rel_type, to_node_id, event_id
+        FROM ops.edge JOIN ops.edge_support ON edge_id = ops.edge.id
+        WHERE status = 'current' AND stance = 'practice' AND NOT deadline_known AND slack_days IS NULL
+        """).fetchall()) == {
+        (factory, "SUPPLIES", po, po_event), (item, "REQUIRES_STAGE", stage, stage_event),
+        (item, "BLOCKS", line, line_event), (line, "FULFILLS", order, line_event),
+        (line, "BLOCKS", order, line_event), (ambiguous, "FULFILLS", order, ambiguous_event),
+        (ambiguous, "BLOCKS", order, ambiguous_event),
+    }
+    employee = uuid4()
+    traced = answer(ops_db, employee, AnswerRequest(question="追踪 PO-502"))
+    assert traced.shape == "trace_work"
+    assert [sentence.finding for sentence in traced.sentences] == ["Production PO recorded."]
+    impact = answer(ops_db, employee, AnswerRequest(question="What breaks if ITEM-242 slips 3 days?"))
+    assert any("Sales Order 1" in sentence.finding for sentence in impact.sentences)
+
+    ops_db.execute("UPDATE ops.event SET record_ref_json = record_ref_json || '{\"active\":false}' WHERE id = %s",
+                   (line_event,))
+    assert sync_recorded_edges(ops_db) == 4
+    assert ops_db.execute("SELECT count(*) FROM ops.edge WHERE status = 'superseded'").fetchone() == (3,)

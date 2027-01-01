@@ -26,7 +26,7 @@ from ops.privacy import (
 
 logger = logging.getLogger(__name__)
 QUESTION_LIMIT = 2000
-SEARCH_SECONDS = 5
+SEARCH_SECONDS = 7
 FILE_PAGE_SIZE = 12
 
 type Shape = Literal[
@@ -84,11 +84,12 @@ class Seat:
 _PATTERNS: tuple[tuple[Shape, str], ...] = (
     ("blast_radius", r"blast radius|what breaks|what .*delay|downstream|影响"),
     ("open_obligations", r"overdue|stuck|waiting on|open obligations|逾期|待办"),
-    ("stage_variance", r"variance|overrun|actual.*budget|past budget|超期|预算"),
+    ("stage_variance", r"variance|overrun|actual.*budget|past budget|planned vs actual|against budget"
+                       r"|losing.*days|exceeding.*budget|turnaround|median actual|超期|预算|偏差|对比"),
     ("owner_or_decider", r"who .*\b(?:owns|decides|approve|responsible)|谁.*(?:批准|负责)"),
     ("rule_vs_practice", r"rule|policy|sop|practice|规则|规定"),
     ("what_changed", r"what changed|changes? since|有什么变化|变更"),
-    ("trace_work", r"trace|timeline|follow the work|where is|进度|跟踪"),
+    ("trace_work", r"trace|timeline|follow the work|where is|进度|跟踪|追踪"),
 )
 
 
@@ -185,6 +186,7 @@ def answer(
     final: list[Verified] = []
     cost = Decimal(0)
     retrieval_ms = 0
+    evidence_rejected = False
     continuation = None
 
     try:
@@ -209,7 +211,7 @@ def answer(
                 nodes: tuple[int, ...] = search_stage(conn, deadline, "work_binding", lambda: retrieve.resolve(conn, keys), ())
                 structured: list[Verified] = search_stage(conn, deadline, "structured", lambda: _structured(
                     conn, employee, request, shape, nodes,
-                ), []) if not historical and (not keys or nodes) else []
+                ), []) if not historical and (shape in ("stage_variance", "open_obligations") or not keys or nodes) else []
                 beliefs: list[tuple[int, retrieve.BeliefEvidence]] = search_stage(conn, deadline, "beliefs", lambda: retrieve.visible_beliefs(
                     conn, employee, valid_as_of=request.valid_as_of, known_as_of=request.known_as_of,
                     question=request.question, nodes=nodes,
@@ -221,25 +223,31 @@ def answer(
                 else:
                     purpose = Purpose(shape, search_stage(conn, deadline, "roles",
                                                            lambda: retrieve.roles(conn, employee), ()), nodes)
-                    vector = seat.embed(request.question) if seat and seat.embed and monotonic() < deadline else None
-                    hybrid: list[Verified] = search_stage(conn, deadline, "hybrid", lambda: retrieve.hybrid(
-                        conn, employee, request.question, vector or None,
-                    ), [])
-                    if len(hybrid) < 60 and retrieve.is_restricted(conn):
-                        hybrid.extend(search_stage(conn, deadline, "private_references", lambda:
-                                                   retrieve.private_matches(conn, employee, request.question, vector or None), []))
-                    retrieval_ms = round((monotonic() - started) * 1000)
-                    ranked, rerank_cost = select(seat.rerank if seat and monotonic() < deadline else None,
-                                                  request.question, purpose, hybrid, 12)
-                    cost += rerank_cost
-                    if shape == "rule_vs_practice":
-                        ranked.sort(key=lambda v: v.sentence.badge != "Certified Business Rule")
+                    ranked: list[Verified] = []
+                    if structured and shape in ("trace_work", "what_changed", "stage_variance", "blast_radius"):
+                        retrieval_ms = round((monotonic() - started) * 1000)
+                    else:
+                        vector = seat.embed(request.question) if seat and seat.embed and monotonic() < deadline else None
+                        hybrid: list[Verified] = search_stage(conn, deadline, "hybrid", lambda: retrieve.hybrid(
+                            conn, employee, request.question, vector or None,
+                        ), [])
+                        if len(hybrid) < 60 and retrieve.is_restricted(conn):
+                            hybrid.extend(search_stage(conn, deadline, "private_references", lambda:
+                                                       retrieve.private_matches(conn, employee, request.question, vector or None), []))
+                        retrieval_ms = round((monotonic() - started) * 1000)
+                        ranked, rerank_cost = select(seat.rerank if seat and monotonic() < deadline else None,
+                                                      request.question, purpose, hybrid, 12)
+                        cost += rerank_cost
+                        evidence_rejected = bool(hybrid and not ranked)
+                        if shape == "rule_vs_practice":
+                            ranked.sort(key=lambda v: v.sentence.badge != "Certified Business Rule")
                     candidates = [*structured[:12], *ranked, *(row for _, row in beliefs)]
                     final, synthesis_cost = select(
                         seat.synthesize if seat and monotonic() < deadline else None,
                         request.question, purpose, candidates, 12,
                     )
                     cost += synthesis_cost
+                    evidence_rejected = evidence_rejected or bool(candidates and not final)
 
             if final:
                 # These are receipt checks, including restricted span IDs and private references.
@@ -249,7 +257,7 @@ def answer(
                     )
             elif monotonic() >= deadline:
                 abstention = "search_timed_out"
-            elif file_id is not None:
+            elif file_id is not None or evidence_rejected:
                 abstention = "not_recorded"
             else:
                 abstention = "not_collected_in_coverage" if _uncovered(conn, shape) else "not_recorded"
