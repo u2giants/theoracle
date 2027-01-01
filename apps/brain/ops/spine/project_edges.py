@@ -26,7 +26,7 @@ WITH recorded AS MATERIALIZED (
 ), item_codes AS (
     SELECT i.normalized_code, min(i.node_id) AS item_id
     FROM ops.identifier i JOIN ops.node n ON n.id = i.node_id AND n.active AND n.kind = 'item'
-    WHERE i.valid_from <= statement_timestamp()
+    WHERE i.namespace LIKE '%.sku' AND i.valid_from <= statement_timestamp()
       AND (i.valid_to IS NULL OR i.valid_to > statement_timestamp())
     GROUP BY i.normalized_code HAVING count(DISTINCT i.node_id) = 1
 ), stage_names AS (
@@ -87,12 +87,12 @@ WITH recorded AS MATERIALIZED (
     SELECT i.id, w.event_id, 'recorded-spine:' || w.event_id
     FROM inserted i JOIN wanted w ON (i.from_node_id, i.rel_type, i.to_node_id) = (w.src, w.rel, w.dst)
 )
-SELECT count(*) FROM inserted
+SELECT (SELECT count(*) FROM inserted), (SELECT count(*) FROM wanted)
 """
 
 
-def sync_recorded_edges(conn: Connection[TupleRow]) -> int:
-    """Return new edge versions. Preserve earlier receipts when source links change."""
+def sync_recorded_edges(conn: Connection[TupleRow], *, total: bool = False) -> int:
+    """Return new edge versions or the total snapshot size. Preserve earlier receipts when source links change."""
     with conn.transaction():
         lock_graph_writes(conn)
         # This runs before autovacuum can see the spine writes. Stale estimates
@@ -103,4 +103,4 @@ def sync_recorded_edges(conn: Connection[TupleRow]) -> int:
         row = conn.execute(_PROJECT).fetchone()
         conn.execute("SELECT set_config('enable_nestloop', %s, true)", (plan[0],))
         assert row is not None
-        return int(row[0])
+        return int(row[1] if total else row[0])

@@ -217,10 +217,19 @@ def reconcile_expectations(
             MasterRecord(row.expectation_kind, row.scope_key, row.stage_name or row.scope_key)
             for row in desired.values() if row.expectation_kind in {"business_rule", "standard_term"}
         ))
+        # Many scoped budgets can describe the same canonical transition.
+        stages = {
+            name.casefold(): name for row in desired.values()
+            if row.expectation_kind == "plm.stage_duration" and (name := (row.stage_name or "").strip())
+        }
+        nodes.update(sync_nodes(conn, "designflow", (
+            MasterRecord("stage_definition", key, name)
+            for key, name in stages.items()
+        )))
         conn.execute("""
             UPDATE ops.node n SET active = false, updated_at = clock_timestamp()
             FROM ops.identifier i WHERE n.id = i.node_id
-              AND i.namespace IN ('shared-db.business_rule', 'shared-db.standard_term')
+              AND i.namespace IN ('shared-db.business_rule', 'shared-db.standard_term', 'designflow.stage_definition')
               AND n.active AND NOT (n.id = ANY(%s::bigint[]))
             """, (list(nodes.values()),))
     return len(desired)

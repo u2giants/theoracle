@@ -698,6 +698,8 @@ def dependency_list(conn: DB, employee: UUID | None, nodes: tuple[int, ...]) -> 
                                         THEN e.to_node_id ELSE e.from_node_id END
         JOIN LATERAL ops.visible_edge_support(e.id, %(employee)s) s ON true
         WHERE (e.from_node_id = ANY(%(nodes)s) OR e.to_node_id = ANY(%(nodes)s))
+          -- Recorded lines also BLOCK the same order. Follow that path once.
+          AND NOT (e.rel_type = 'FULFILLS' AND e.condition_json = '{"projection":"recorded_spine"}'::jsonb)
           AND e.rel_type IN ('SUPPLIES', 'BLOCKS', 'HANDS_OFF_TO', 'FULFILLS',
                              'LINKED_BY_CUSTOMER_PO', 'DEPENDS_ON', 'REQUIRES_STAGE')
           AND e.status = 'current' AND e.stance <> 'proposal' AND e.known_to IS NULL

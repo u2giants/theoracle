@@ -81,6 +81,12 @@ class Seat:
             raise ValueError("a configured seat name is required")
 
 
+_DURATION = re.compile(
+    r"(?<![\w./#-])\d+(?:\.\d+)?[\s-]*(?:(?:hours?|days?|weeks?|months?|years?)\b|小时|天|周|个月|年)",
+    re.IGNORECASE,
+)
+
+
 _PATTERNS: tuple[tuple[Shape, str], ...] = (
     ("blast_radius", r"blast radius|what breaks|what .*delay|downstream|影响"),
     ("open_obligations", r"overdue|stuck|waiting on|open obligations|逾期|待办"),
@@ -207,11 +213,16 @@ def answer(
                     if isinstance(receipt, Said):
                         continuation = FileContinuation(file_id=str(file_id), after_span_id=receipt.evidence_span_id)
             else:
-                keys = [request.code] if request.code else retrieve.question_keys(request.question)
+                question = request.question
+                if shape in ("stage_variance", "open_obligations"):
+                    question = _DURATION.sub(" ", question)
+                    if shape == "stage_variance":
+                        question = re.sub(r"\b3D(?=\s+sampling\b)", " ", question, flags=re.I)
+                keys = [request.code] if request.code else retrieve.question_keys(question)
                 nodes: tuple[int, ...] = search_stage(conn, deadline, "work_binding", lambda: retrieve.resolve(conn, keys), ())
                 structured: list[Verified] = search_stage(conn, deadline, "structured", lambda: _structured(
                     conn, employee, request, shape, nodes,
-                ), []) if not historical and (shape in ("stage_variance", "open_obligations") or not keys or nodes) else []
+                ), []) if not historical and (not keys or nodes) else []
                 beliefs: list[tuple[int, retrieve.BeliefEvidence]] = search_stage(conn, deadline, "beliefs", lambda: retrieve.visible_beliefs(
                     conn, employee, valid_as_of=request.valid_as_of, known_as_of=request.known_as_of,
                     question=request.question, nodes=nodes,

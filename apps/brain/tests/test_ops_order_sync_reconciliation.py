@@ -105,6 +105,10 @@ def test_live_projections_reconcile_orders_and_switches(ops_db: psycopg.Connecti
         """)
     rule = Expectation("standard_term", "prepack", "https://github.com/popcre/shared-db/blob/test/terms", "Prepack")
     counts = sync_once(ops_db, ops_db, ops_db, ops_db, [rule])
+    assert ops_db.execute("""
+        SELECT stage.display_name FROM ops.edge e JOIN ops.node stage ON stage.id = e.to_node_id
+        WHERE e.rel_type = 'REQUIRES_STAGE' AND e.status = 'current' AND stage.active
+        """).fetchall() == [("concept approval",)]
     assert counts == sync_once(ops_db, ops_db, ops_db, ops_db, [rule])
     assert counts["coldlion_order_history"] == 3
     assert counts["clickup_history"] == 2

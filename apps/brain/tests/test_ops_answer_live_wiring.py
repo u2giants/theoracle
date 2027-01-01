@@ -203,11 +203,15 @@ def test_project_recorded_edges_and_follow_the_work(ops_db: retrieve.DB) -> None
         (line, "BLOCKS", order, line_event), (ambiguous, "FULFILLS", order, ambiguous_event),
         (ambiguous, "BLOCKS", order, ambiguous_event),
     }
+    # A single internal item ID matching line 2 still isn't a SKU.
+    ops_db.execute("UPDATE ops.node SET active = false WHERE display_name = 'Item B'")
+    assert sync_recorded_edges(ops_db) == 0
     employee = uuid4()
     traced = answer(ops_db, employee, AnswerRequest(question="追踪 PO-502"))
     assert traced.shape == "trace_work"
     assert [sentence.finding for sentence in traced.sentences] == ["Production PO recorded."]
     impact = answer(ops_db, employee, AnswerRequest(question="What breaks if ITEM-242 slips 3 days?"))
+    assert sum("Sales Order 1" in sentence.finding for sentence in impact.sentences) == 1
     assert any("Sales Order 1" in sentence.finding for sentence in impact.sentences)
 
     ops_db.execute("UPDATE ops.event SET record_ref_json = record_ref_json || '{\"active\":false}' WHERE id = %s",

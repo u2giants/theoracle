@@ -202,11 +202,11 @@ def sync_once(
         observed_at = datetime.now(UTC)
         counts = sync_live_designflow(target, designflow, observed_at)
         counts["coldlion_order_history"] = sync_order_history(target, coldlion)
-        counts["recorded_edges"] = sync_recorded_edges(target)
         counts["directory_assignments"] = sync_live_directory(target, oracle_source, observed_at)
         counts["expectations"] = reconcile_expectations(
             target, [*live_stage_expectations(designflow), *rules], observed_at,
         )
+        counts["recorded_edges"] = sync_recorded_edges(target, total=True)
         counts["clickup_history"] = sync_task_history(target, read_clickup(oracle_source) if clickup is None else clickup)
     return counts
 

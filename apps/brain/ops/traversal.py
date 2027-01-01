@@ -31,6 +31,8 @@ WITH RECURSIVE parameters AS (
         SELECT e.*, e.to_node_id AS downstream
         FROM ops.edge e
         WHERE e.from_node_id = w.node_id
+          -- Recorded lines also BLOCK the same order. Follow that path once.
+          AND NOT (e.rel_type = 'FULFILLS' AND e.condition_json = '{"projection":"recorded_spine"}'::jsonb)
           AND e.rel_type IN ('SUPPLIES', 'BLOCKS', 'HANDS_OFF_TO', 'FULFILLS', 'LINKED_BY_CUSTOMER_PO')
           AND (e.status = 'current' AND e.valid_to IS NULL
                OR (e.status = 'superseded' OR e.status = 'current' AND e.valid_to > p.valid_at))

@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import cast
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,7 +13,7 @@ from test_ops_bitemporal_beliefs import insert_id, node
 from test_ops_isolation import ops_db as ops_db
 from test_ops_isolation import ops_dsn as ops_dsn
 
-from ops.answer import retrieve
+from ops.answer import retrieve, router
 from ops.answer.rerank import Purpose, Selection
 from ops.answer.router import (
     AnswerRequest,
@@ -65,6 +66,32 @@ def one_span(db: retrieve.DB, item: int) -> int:
 ])
 def test_classification(question: str, shape: str) -> None:
     assert classify(question) == shape
+
+
+@pytest.mark.parametrize(("question", "code", "keys"), [
+    ("Show stage variance against a 15-day budget", None, []),
+    ("对比 15天 预算", None, []),
+    ("3D sampling variance over 15 days", None, []),
+    ("Open obligations overdue by 2 weeks", None, []),
+    ("Show stage variance against a 15-day budget", "UNKNOWN", ["UNKNOWN"]),
+    ("Open obligations on SO-404 overdue by 2 days", None, ["SO-404"]),
+    ("Show stage variance for SO-404", None, ["SO-404"]),
+])
+def test_order_scope(monkeypatch: pytest.MonkeyPatch, question: str, code: str | None, keys: list[str]) -> None:
+    conn = MagicMock()
+    resolve = MagicMock(return_value=())
+    structured = MagicMock(return_value=[])
+    monkeypatch.setattr(router, "current_ops_rights_version", lambda _: 1)
+    monkeypatch.setattr(router, "_structured", structured)
+    monkeypatch.setattr(router, "_uncovered", lambda *_: False)
+    monkeypatch.setattr(retrieve, "resolve", resolve)
+    monkeypatch.setattr(retrieve, "resolve_file", lambda *_: None)
+    monkeypatch.setattr(retrieve, "visible_beliefs", lambda *_, **kw: [])
+    monkeypatch.setattr(retrieve, "hybrid", lambda *_: [])
+    monkeypatch.setattr(retrieve, "is_restricted", lambda _: False)
+    answer(conn, None, AnswerRequest(question=question, code=code))
+    resolve.assert_called_once_with(conn, keys)
+    assert structured.called == (not keys)
 
 
 def test_acl_rrf_zh_private_and_rule_status(ops_db: retrieve.DB) -> None:
