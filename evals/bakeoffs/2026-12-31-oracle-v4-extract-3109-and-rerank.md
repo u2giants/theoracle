@@ -1,11 +1,13 @@
 ---
 summary: "Stage 7B.2 extraction gate results for #3109 and Stage 7.1 ZDR cross-encoder results, plus the unchunked SubQ probe."
 kind: decision
-status: current
+status: stale
 read-when: choosing extraction or reranking models or deciding whether to widen historical backfill
 ---
 
 # Oracle v4 extraction and reranking (2026-12-31)
+
+> **Superseded (2027-01-01):** Replaced by [2027-01-01-oracle-v4-full-slate-extract-rerank-4m.md](2027-01-01-oracle-v4-full-slate-extract-rerank-4m.md), which adds ScaleDown Extract, ScaleDown Summarize, SubQ Savant 1.5, and all remaining owner-locked generative models, plus live 4M-context unchunked probes.
 
 Date (EST) · 2026-12-31. Albert named the owner-locked slates in [Stage 7B.1](../../plan_oracle_greenfield_operational_brain.md) ([#3358](https://github.com/u2giants/theoracle/issues/3358), parent [#3324](https://github.com/u2giants/theoracle/issues/3324)).
 
