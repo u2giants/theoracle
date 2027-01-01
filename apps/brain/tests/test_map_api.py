@@ -69,6 +69,41 @@ def test_company_and_community_cards(
     assert licensing[0]["summary"]
 
 
+def test_report_requires_access_to_every_uncleared_source(
+    seeded: dict[str, Any],
+    db: Any,
+    client: TestClient,
+    user_headers: dict[str, str],
+    admin_headers: dict[str, str],
+) -> None:
+    """#3145: keep the report for its reader without sharing its words."""
+    report_id = seeded["licensing_community_id"]
+    db.execute(
+        "UPDATE cmap.community SET source_ids = ARRAY[%s, %s]::uuid[] WHERE id = %s",
+        (seeded["pdf_id"], seeded["transcript_id"], report_id),
+    )
+    db.execute(
+        "UPDATE cmap.source SET visibility_scope = 'restricted', allowed_employee_ids = "
+        "ARRAY['00000000-0000-4000-8000-0000000000b1']::uuid[] WHERE id = %s",
+        (seeded["transcript_id"],),
+    )
+    db.commit()
+    path = "/map/functions/licensing"
+    assert client.get(path, headers=user_headers).json()["report"]["summary"]
+    assert client.get(path, headers=admin_headers).json()["report"] is None
+    assert client.get(f"/communities/{report_id}", headers=admin_headers).status_code == 404
+    for url in ("/communities?level=1", "/search?q=licensing"):
+        cards = client.get(url, headers=admin_headers).json()["communities"]
+        assert report_id not in {card["id"] for card in cards}
+
+    db.execute(
+        "UPDATE cmap.community SET cleared_ids = ARRAY[%s::uuid] WHERE id = %s",
+        (seeded["transcript_id"], report_id),
+    )
+    db.commit()
+    assert client.get(path, headers=admin_headers).json()["report"]["summary"]
+
+
 def test_community_detail_has_findings_and_graph(
     seeded: dict[str, Any], client: TestClient, user_headers: dict[str, str]
 ) -> None:
@@ -123,8 +158,8 @@ def test_community_detail_hides_children_with_no_text(
     for title, text in (("kept", "# kept\n\nbody"), ("blank", None)):
         db.execute(
             "INSERT INTO cmap.community (level, parent_id, title, report_md, "
-            "findings, entity_ids, graph_version) "
-            "VALUES (0, %s, %s, %s, '[]', '{}', 1)",
+            "findings, entity_ids, graph_version, source_ids) "
+            "VALUES (0, %s, %s, %s, '[]', '{}', 1, '{}')",
             (parent, title, text),
         )
     db.commit()

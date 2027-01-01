@@ -222,6 +222,22 @@ def _community_graph(
     return _shown_nodes(conn, graph_payload(nodes, edges), employee_id)
 
 
+def _report_visible_sql(employee_id: str | None) -> tuple[str, list[Any]]:
+    """Check every input before showing mixed report text, including its title.
+
+    A cleared input was checked and its words are absent from this report.
+    As on department cards, withdrawal still overrides that clearance.
+    """
+    visible, params = source_visible_sql("s", employee_id, unchecked_files=True)
+    return (
+        "r.source_ids IS NOT NULL AND NOT EXISTS ("
+        "SELECT 1 FROM unnest(r.source_ids) used(id) WHERE NOT EXISTS ("
+        "SELECT 1 FROM cmap.source s WHERE s.id = used.id AND ("
+        f"({visible}) OR (s.retracted_at IS NULL AND s.id = ANY(r.cleared_ids)))))",
+        params,
+    )
+
+
 @router.get("/map/company")
 def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
     """The level-2 company report with its top-10 issues list."""
@@ -232,15 +248,16 @@ def get_company(user: Annotated[User, Depends(current_user)]) -> dict[str, Any]:
     }
     if settings.brain_answer_map_mode == "off":
         return {"company": None, "graph_version": None, **mode}
+    report_sql, report_params = _report_visible_sql(user.employee_id)
     with get_pool().connection() as conn:
         version = _current_version(conn)
         if version is None:
             return {"company": None, "graph_version": None, **mode}
         row = conn.execute(
             "SELECT id, title, report_md, findings, rewrite_sources IS NOT NULL "
-            "FROM cmap.community "
-            "WHERE level = 2 AND graph_version = %s ORDER BY created_at DESC LIMIT 1",
-            (version,),
+            "FROM cmap.community r WHERE level = 2 AND graph_version = %s "
+            f"AND {report_sql} ORDER BY created_at DESC LIMIT 1",
+            (version, *report_params),
         ).fetchone()
         if row is None:
             return {"company": None, "graph_version": version, **mode}
@@ -342,6 +359,7 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
     counts, the top open issues and the F6 coverage score (null until counted).
     """
     del user
+    report_sql, _ = _report_visible_sql(None)  # Cards are shared.
     with get_pool().connection() as conn:
         version = _current_version(conn)
         # The newest text each department has: a build that could not write one
@@ -352,11 +370,7 @@ def get_function_cards(user: Annotated[User, Depends(current_user)]) -> dict[str
             "FROM cmap.function f LEFT JOIN LATERAL ("
             " SELECT id, report_md FROM cmap.community r "
             " WHERE r.function_id = f.id AND r.level = 1 AND r.report_md IS NOT NULL "
-            " AND r.source_ids IS NOT NULL "
-            " AND NOT EXISTS (SELECT 1 FROM unnest(r.source_ids) x "
-            "  JOIN cmap.source s ON s.id = x WHERE s.retracted_at IS NOT NULL "
-            "  OR (s.visibility_scope <> 'workspace' "
-            "   AND s.id <> ALL(COALESCE(r.cleared_ids, '{}')))) "
+            f" AND {report_sql} "
             " ORDER BY r.graph_version DESC LIMIT 1) c ON TRUE "
             "WHERE f.active ORDER BY f.sort, f.name"
         ).fetchall()
@@ -456,13 +470,15 @@ def get_function_detail(
     vis_a_sql, vis_a_params = source_visible_sql("sa", user.employee_id)
     vis_b_sql, vis_b_params = source_visible_sql("sb", user.employee_id)
     shown_sql, shown_params = question_shown_sql("q", user.employee_id)
+    report_sql, report_params = _report_visible_sql(user.employee_id)
     with get_pool().connection() as conn:
         function = _function_by_ref(conn, ref.strip())
         row = conn.execute(
             "SELECT id, title, report_md, findings, graph_version, "
-            "rewrite_sources IS NOT NULL FROM cmap.community "
-            "WHERE function_id = %s AND level = 1 ORDER BY graph_version DESC LIMIT 1",
-            (function["id"],),
+            "rewrite_sources IS NOT NULL FROM cmap.community r "
+            f"WHERE function_id = %s AND level = 1 AND {report_sql} "
+            "ORDER BY graph_version DESC LIMIT 1",
+            (function["id"], *report_params),
         ).fetchone()
         report: dict[str, Any] | None = None
         sub_topics: list[dict[str, Any]] = []
@@ -478,10 +494,10 @@ def get_function_detail(
                 "findings": _with_sources(conn, _findings(row[3]), user.employee_id),
             }
             for sub in conn.execute(
-                "SELECT id, title, report_md, cardinality(entity_ids) FROM cmap.community "
+                "SELECT id, title, report_md, cardinality(entity_ids) FROM cmap.community r "
                 "WHERE function_id = %s AND level = 0 AND graph_version = %s "
-                "AND report_md IS NOT NULL",
-                (function["id"], version),
+                f"AND report_md IS NOT NULL AND {report_sql}",
+                (function["id"], version, *report_params),
             ).fetchall():
                 _, sub_summary = _split_report_md(str(sub[2] or ""))
                 sub_topics.append(
@@ -589,18 +605,18 @@ def list_communities(
     level: int = Query(default=1, ge=0, le=2),
 ) -> dict[str, Any]:
     """Cards for one level of the current map: title, summary, finding count."""
-    del user
+    report_sql, report_params = _report_visible_sql(user.employee_id)
     with get_pool().connection() as conn:
         version = _current_version(conn)
         if version is None:
             return {"communities": [], "graph_version": None}
         rows = conn.execute(
             "SELECT id, level, parent_id, title, report_md, findings, "
-            "cardinality(entity_ids) FROM cmap.community "
+            "cardinality(entity_ids) FROM cmap.community r "
             # A new topic not written yet is no card (#3070).
             "WHERE level = %s AND graph_version = %s "
-            "AND (level <> 0 OR report_md IS NOT NULL)",
-            (level, version),
+            f"AND (level <> 0 OR report_md IS NOT NULL) AND {report_sql}",
+            (level, version, *report_params),
         ).fetchall()
     cards: list[dict[str, Any]] = []
     for row in rows:
@@ -630,12 +646,13 @@ def get_community(
 ) -> dict[str, Any]:
     """One community: report, findings with source chips, and its graph."""
     key = _uuid(community_id, "community")
+    report_sql, report_params = _report_visible_sql(user.employee_id)
     with get_pool().connection() as conn:
         row = conn.execute(
             "SELECT id, level, parent_id, title, report_md, findings, entity_ids, "
             "graph_version, rewrite_sources IS NOT NULL "
-            "FROM cmap.community WHERE id = %s",
-            (key,),
+            f"FROM cmap.community r WHERE id = %s AND {report_sql}",
+            (key, *report_params),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="community not found")
@@ -644,9 +661,9 @@ def get_community(
         entity_ids = [str(item) for item in (row[6] or [])]
         graph = _community_graph(conn, entity_ids, user.employee_id)
         children = conn.execute(
-            "SELECT id, title FROM cmap.community WHERE parent_id = %s "
-            "AND report_md IS NOT NULL ORDER BY title",
-            (key,),
+            "SELECT id, title FROM cmap.community r WHERE parent_id = %s "
+            f"AND report_md IS NOT NULL AND {report_sql} ORDER BY title",
+            (key, *report_params),
         ).fetchall()
     return {
         "id": str(row[0]),
@@ -997,6 +1014,7 @@ def search(
     contains = f"%{text}%"
     alias_sql, alias_params = alias_visible_sql("a", user.employee_id)
     vis_sql, vis_params = source_visible_sql("s", user.employee_id)
+    report_sql, report_params = _report_visible_sql(user.employee_id)
     with get_pool().connection() as conn:
         entities = conn.execute(
             _entity_search_sql(vis_sql, alias_sql),
@@ -1013,9 +1031,10 @@ def search(
             ).fetchall()
             version = _current_version(conn)
             communities = conn.execute(
-                "SELECT id, level, title FROM cmap.community "
-                "WHERE title ILIKE %s AND graph_version = %s ORDER BY level DESC, title LIMIT 20",
-                (contains, version if version is not None else -1),
+                "SELECT id, level, title FROM cmap.community r "
+                "WHERE title ILIKE %s AND graph_version = %s "
+                f"AND {report_sql} ORDER BY level DESC, title LIMIT 20",
+                (contains, version if version is not None else -1, *report_params),
             ).fetchall()
     return {
         "entities": [
