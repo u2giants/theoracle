@@ -120,8 +120,73 @@ def roles(conn: DB, employee: UUID | None) -> tuple[tuple[str, str | None], ...]
     ))
 
 
-# Candidate narrowing uses FTS, trigram, quotable-origin and HNSW indexes before
-# materializing the authorization boundary so large historical corpora stay fast.
+# Employee-facing quotable search narrows to quotable origins first so RLS never
+# scans hundreds of thousands of private communication spans.
+_HYBRID_QUOTABLE = """
+WITH query AS (
+    SELECT websearch_to_tsquery('pg_catalog.simple', %(q)s) AS ts,
+           lower(%(q)s) AS phrase
+), allowed_items AS MATERIALIZED (
+    SELECT i.id, i.origin, i.external_id
+    FROM ops.evidence_item i
+    WHERE i.origin IN ('workspace_doc', 'business_rule', 'clickup_public_task',
+                       'clickup_doc_restricted', 'uploaded_file_restricted')
+      AND (%(file_id)s::bigint IS NULL OR i.id = %(file_id)s)
+), eligible AS MATERIALIZED (
+    SELECT s.id, s.evidence_id, s.fts, s.embedding, s.span_text,
+           i.origin, coalesce(s.said_at, r.recorded_at) AS said_at,
+           true AS raw_display_allowed, s.said_by,
+           (lower(i.external_id) = lower(%(q)s) OR
+            lower(coalesce(r.raw_meta->>'title', r.raw_meta->>'filename', '')) = lower(%(q)s)) AS exact,
+           lower(coalesce(r.raw_meta->>'title', r.raw_meta->>'filename', '')) AS title,
+           i.origin = 'business_rule' AND EXISTS (
+               SELECT FROM ops.expectation_version x
+               WHERE x.expectation_kind = 'business_rule' AND x.source_ref = i.external_id
+                 AND x.rule_payload_json->>'status' = 'settled'
+                 AND x.valid_from <= now() AND (x.valid_to IS NULL OR now() < x.valid_to)
+           ) AS certified
+    FROM allowed_items i
+    JOIN LATERAL (
+        SELECT id, recorded_at, erased_at, raw_meta FROM ops.evidence_revision
+        WHERE evidence_id = i.id ORDER BY revision_no DESC LIMIT 1
+    ) r ON r.erased_at IS NULL
+    JOIN ops.evidence_span s ON s.evidence_id = i.id AND s.revision_id = r.id
+    WHERE s.span_text IS NOT NULL
+      AND (%(scope)s::text IS NULL OR s.span_text ~* %(scope)s)
+      AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
+), lexical AS (
+    SELECT id, row_number() OVER (
+        ORDER BY exact DESC, text_rank + greatest(span_similarity, title_similarity, contains_phrase::int) DESC, id
+    ) AS rank
+    FROM (
+        SELECT e.id, e.exact, ts_rank_cd(e.fts, q.ts) AS text_rank,
+               public.word_similarity(q.phrase, lower(e.span_text)) AS span_similarity,
+               public.word_similarity(q.phrase, e.title) AS title_similarity,
+               strpos(lower(e.span_text), q.phrase) > 0 AS contains_phrase
+        FROM eligible e CROSS JOIN query q
+    ) scored
+    WHERE exact OR text_rank > 0.05 OR contains_phrase OR title_similarity >= 0.45
+       OR span_similarity >= 0.45 OR %(file_id)s IS NOT NULL
+    ORDER BY rank LIMIT 60
+), semantic AS (
+    SELECT id, row_number() OVER (
+        ORDER BY embedding OPERATOR(public.<=>) %(vector)s::public.halfvec, id
+    ) AS rank
+    FROM eligible
+    WHERE %(vector)s::public.halfvec IS NOT NULL AND embedding IS NOT NULL
+      AND (embedding OPERATOR(public.<=>) %(vector)s::public.halfvec) <= 0.65
+    ORDER BY rank LIMIT 60
+), fused AS (
+    SELECT id, sum(1.0 / (60 + rank)) AS score
+    FROM (SELECT * FROM lexical UNION ALL SELECT * FROM semantic) rankings
+    GROUP BY id ORDER BY score DESC, id LIMIT 60
+)
+SELECT e.id, e.evidence_id, e.origin, e.said_at, e.raw_display_allowed,
+       e.span_text, e.certified, e.said_by
+FROM fused f JOIN eligible e USING (id) ORDER BY e.exact DESC, f.score DESC, f.id
+"""
+
+# Indexed candidate narrowing for private-channel and unrestricted searches over large corpora.
 _HYBRID = """
 WITH query AS (
     SELECT websearch_to_tsquery('pg_catalog.simple', %(q)s) AS ts,
@@ -146,7 +211,7 @@ WITH query AS (
         WHERE %(file_id)s::bigint IS NULL AND s.span_text IS NOT NULL
           AND s.fts @@ q.ts
           AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
-        ORDER BY ts_rank_cd(s.fts, q.ts) DESC, s.id LIMIT 400
+        LIMIT 300
     )
     UNION
     (
@@ -155,24 +220,24 @@ WITH query AS (
         WHERE %(file_id)s::bigint IS NULL AND s.span_text IS NOT NULL
           AND q.key_ts IS NOT NULL AND s.fts @@ q.key_ts
           AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
-        ORDER BY ts_rank_cd(s.fts, q.key_ts) DESC, s.id LIMIT 400
+        LIMIT 300
     )
     UNION
     (
         SELECT s.id
         FROM ops.evidence_span s CROSS JOIN query q
         WHERE %(file_id)s::bigint IS NULL AND s.span_text IS NOT NULL
-          AND (lower(s.span_text) LIKE q.like_pattern ESCAPE E'\\\\'
-               OR q.phrase OPERATOR(public.<%%) lower(s.span_text))
+          AND length(q.phrase) >= 2 AND length(q.phrase) <= 48
+          AND lower(s.span_text) LIKE q.like_pattern ESCAPE E'\\\\'
           AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
-        LIMIT 400
+        LIMIT 200
     )
     UNION
     (
         SELECT s.id
         FROM ops.evidence_item i
         JOIN ops.evidence_revision r ON r.evidence_id = i.id AND r.erased_at IS NULL
-        JOIN ops.evidence_span s ON s.revision_id = r.id AND s.span_text IS NOT NULL
+        JOIN ops.evidence_span s ON s.evidence_id = i.id AND s.revision_id = r.id AND s.span_text IS NOT NULL
         CROSS JOIN query q
         WHERE %(file_id)s::bigint IS NULL AND NOT %(private_only)s
           AND i.origin IN ('workspace_doc', 'business_rule', 'clickup_public_task',
@@ -181,7 +246,9 @@ WITH query AS (
                OR lower(coalesce(r.raw_meta->>'title', r.raw_meta->>'filename', '')) = q.phrase
                OR public.word_similarity(
                     q.phrase, lower(coalesce(r.raw_meta->>'title', r.raw_meta->>'filename', ''))
-                  ) >= 0.45)
+                  ) >= 0.45
+               OR public.word_similarity(q.phrase, lower(s.span_text)) >= 0.45
+               OR strpos(lower(s.span_text), q.phrase) > 0)
           AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
         LIMIT 200
     )
@@ -293,8 +360,8 @@ def hybrid(
     escaped_like = (
         question.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     )
-    conn.execute("SELECT set_config('pg_trgm.word_similarity_threshold', '0.45', true)")
-    rows = conn.execute(_HYBRID, {
+    query_sql = _HYBRID_QUOTABLE if not private_only and is_restricted(conn) else _HYBRID
+    rows = conn.execute(query_sql, {
         "scope": scope,
         "work_keys_q": work_keys_q,
         "like_pattern": f"%{escaped_like}%",
