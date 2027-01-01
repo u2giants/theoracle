@@ -709,3 +709,55 @@ def test_get_entity_context_deduplicates_self_relation_and_keeps_live_only(
         ("DEPENDS_ON", "MCP Loop", "MCP Loop", "self-2"),
         ("USES", "MCP Peer", "MCP Loop", "incoming"),
     ]
+
+
+def test_operational_capabilities_follow_installed_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    pool = MagicMock()
+    installed = pool.connection.return_value.__enter__.return_value.execute.return_value.fetchone
+    monkeypatch.setattr(mcp_mod, "get_pool", lambda: pool)
+    installed.return_value = (False,)
+    assert set(mcp_mod._capabilities()) == CAPABILITY_NAMES
+    installed.return_value = (True,)
+    names = {"search_business_knowledge", "trace_work", "check_stage_variance"}
+    assert set(mcp_mod._capabilities()) == CAPABILITY_NAMES | names
+    for name in names:
+        assert mcp_mod._tool_search({"query": name})["matches"][0]["name"] == name
+        details = mcp_mod._tool_details({"name": name})
+        assert details["read_only"] and details["answer_generating"] == (name != "trace_work")
+    assert len(mcp_mod.TOOLS) == 5
+
+
+def test_operational_capabilities_invoke_with_shared_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+    from uuid import UUID
+
+    from ops import db
+    from ops.answer import models, router
+    from ops.api import routes
+
+    pool = MagicMock()
+    pool.connection.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = (True,)
+    monkeypatch.setattr(mcp_mod, "get_pool", lambda: pool)
+    usage = MagicMock()
+    monkeypatch.setattr(mcp_mod, "_record_usage", usage)
+    monkeypatch.setattr(db, "connect", MagicMock())
+    monkeypatch.setattr(models, "configured_seat", lambda: None)
+    answer = MagicMock()
+    answer.return_value.model_dump.return_value = {"sentences": []}
+    monkeypatch.setattr(router, "answer", answer)
+    for name, args in [("search_business_knowledge", {"question": "What changed?"}),
+                       ("check_stage_variance", {"stage": "Sample"})]:
+        usage.reset_mock()
+        result = mcp_mod._tool_invoke({"name": name, "arguments": {**args, "employee_id": "ignored"}})
+        assert result["sentences"] == [] and "_estimated_usd" not in result
+        assert usage.call_args_list[0].kwargs == {"check_ceiling": True}
+        assert usage.call_args_list[-1].args[-1] > 0
+        assert answer.call_args.args[1] == UUID(int=0)
+    assert answer.call_args.args[2].shape == "stage_variance"
+    follow = MagicMock()
+    follow.return_value.model_dump.return_value = {"timeline": []}
+    monkeypatch.setattr(routes, "follow_work", follow)
+    result = mcp_mod._tool_invoke({"name": "trace_work", "arguments": {"code": "ABC-123"}})
+    assert result["timeline"] == [] and follow.call_args.args[1] == "ABC-123"

@@ -21,7 +21,7 @@ class Selection:
 
 
 type Selector = Callable[[str, Purpose, Sequence[Verified]], Selection]
-type Embedder = Callable[[str], Sequence[float]]
+type Embedder = Callable[[str], Sequence[float] | None]
 
 
 def select(

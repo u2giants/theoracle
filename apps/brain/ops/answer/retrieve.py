@@ -336,7 +336,7 @@ def _dependency_finding(
 
 
 def obligations(
-    conn: DB, employee: UUID, nodes: tuple[int, ...] = (), *, overdue: bool = False,
+    conn: DB, employee: UUID, nodes: tuple[int, ...] = (), *, overdue: bool = False, owned: bool = False,
 ) -> list[Verified]:
     rows = conn.execute(
         """
@@ -347,6 +347,7 @@ def obligations(
         CROSS JOIN LATERAL ops.evidence_access(o.evidence_id, %(employee)s) a
         WHERE a.usable_for_reasoning AND b.state = 'open_in_held_evidence'
           AND b.blind_verified AND b.alert_suppressed_reason IS NULL
+          AND (NOT %(owned)s OR role.id IS NOT NULL)
           AND (NOT %(overdue)s OR b.due_at < now())
           AND (cardinality(%(nodes)s::bigint[]) = 0 OR b.confirmed_subject_node_ids && %(nodes)s)
           AND NOT EXISTS (
@@ -355,7 +356,7 @@ def obligations(
               WHERE access.usable_for_reasoning IS DISTINCT FROM true
           )
         ORDER BY b.due_at NULLS LAST, b.id LIMIT 60
-        """, {"employee": employee, "overdue": overdue, "nodes": list(nodes)},
+        """, {"employee": employee, "overdue": overdue, "owned": owned, "nodes": list(nodes)},
     ).fetchall()
     results = []
     for span, due, role, context in rows:
@@ -402,7 +403,12 @@ def stage_findings(
         LEFT JOIN ops.node l ON l.id = (f.cohort_json->>'licensor')::bigint
         WHERE f.finding_kind = %(kind)s AND f.sample_size > 0
           AND (%(stage)s::text IS NULL OR f.stage_name = %(stage)s)
-          AND (cardinality(%(nodes)s::bigint[]) = 0 OR f.subject_node_id = ANY(%(nodes)s))
+          AND (cardinality(%(nodes)s::bigint[]) = 0 OR f.subject_node_id = ANY(%(nodes)s)
+               OR (f.finding_kind = 'stage_overrun_cohort' AND EXISTS (
+                   SELECT FROM jsonb_array_elements_text(f.detail_json->'start_event_ids') input(id)
+                   JOIN ops.event_subject es ON es.event_id = input.id::bigint
+                   WHERE es.qualifier = 'subject' AND es.node_id = ANY(%(nodes)s)
+               )))
           AND (NOT %(today)s OR (r.cutoff_at AT TIME ZONE 'America/New_York')::date
                             = (now() AT TIME ZONE 'America/New_York')::date)
           AND EXISTS (
@@ -492,19 +498,32 @@ def visible_beliefs(
 ) -> list[tuple[int, Verified]]:
     rows = conn.execute(
         """
-        SELECT v.id, v.statement, s.id,
+        -- A human correction is its own authority. Keep the original receipts
+        -- as context and recheck their visibility, even after repeated corrections.
+        WITH RECURSIVE lineage(current_id, source_id) AS (
+            SELECT id, id FROM ops.claim_version
+            WHERE status = 'current' AND (%(version)s::bigint IS NULL OR id = %(version)s)
+            UNION
+            SELECT l.current_id, prev.id FROM lineage l
+            JOIN ops.claim_version c ON c.id = l.source_id
+            JOIN ops.claim_version prev ON prev.id = c.replaces_claim_version_id AND prev.claim_id = c.claim_id
+            WHERE c.correction_reason IS NOT NULL
+              AND NOT EXISTS (SELECT FROM ops.support_set own WHERE own.claim_version_id = c.id)
+        )
+        SELECT v.id, CASE WHEN v.correction_reason IS NULL THEN v.statement
+                          ELSE 'Employee correction: ' || v.statement END, s.id,
                array_agg(m.evidence_span_id ORDER BY m.id),
                array_agg(m.sheet_row_id ORDER BY m.id), array_agg(m.event_id ORDER BY m.id)
-        FROM ops.claim_version v JOIN ops.support_set s ON s.claim_version_id = v.id
+        FROM lineage l JOIN ops.claim_version v ON v.id = l.current_id
+        JOIN ops.support_set s ON s.claim_version_id = l.source_id
         JOIN ops.support_set_member m ON m.support_set_id = s.id
         CROSS JOIN LATERAL ops.evidence_access(m.evidence_item_id, %(employee)s) a
         WHERE v.status = 'current' AND v.known_from <= now() AND v.known_to IS NULL
           AND v.valid_from <= now() AND (v.valid_to IS NULL OR now() < v.valid_to)
           AND s.status = 'active' AND ops.live_support_set(s.id)
-          AND (%(version)s::bigint IS NULL OR v.id = %(version)s)
         GROUP BY v.id, s.id
         HAVING bool_and(a.raw_display_allowed OR m.evidence_item_id IS NULL)
-        ORDER BY v.id, s.id LIMIT 60
+        ORDER BY v.id DESC, s.id LIMIT 60
         """, {"employee": employee, "version": version},
     ).fetchall()
     results: dict[int, Verified] = {}

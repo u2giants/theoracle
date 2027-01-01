@@ -813,3 +813,46 @@ register(Capability(
     keywords=("item", "sku", "product", "journey", "trace", "idea", "shipment",
               "handoff", "history"),
 ))
+
+
+# The shared MCP token has no employee identity. Never accept one from a caller.
+# Use a non-person for the trace and recheck every receipt anonymously in _call_tool.
+_MCP_ID = UUID(int=0)
+
+
+def _ops_answer(args: dict[str, Any], *, variance: bool = False) -> dict[str, Any]:
+    from ops.answer.models import configured_seat
+    from ops.answer.router import AnswerRequest, answer
+    from ops.db import connect
+
+    question = (_text(args, "stage", required=False) if variance
+                else _text(args, "question", limit=MAX_QUESTION))
+    if variance and not question:
+        from brain.api.deps import User
+        from ops.api.routes import patterns
+
+        return patterns(User("", str(_MCP_ID), False)).model_dump(mode="json")
+    request = AnswerRequest(question=question, shape="stage_variance" if variance else None)
+    with connect() as conn:
+        costs: list[float] = []
+        result = answer(conn, _MCP_ID, request, configured_seat(), report_cost=costs.append)
+        return {**result.model_dump(mode="json"), "_estimated_usd": max(MIN_USD_PER_ANSWER, sum(costs))}
+
+
+def _ops_trace(args: dict[str, Any]) -> dict[str, Any]:
+    from brain.api.deps import User
+    from ops.api.routes import follow_work
+
+    return follow_work(User("", str(_MCP_ID), False), _text(args, "code", limit=160)).model_dump(mode="json")
+
+
+OPS_CAPABILITIES = {cap.name: cap for cap in (
+    Capability("search_business_knowledge", "Search operational evidence for a business question.",
+               _schema({"question": {"type": "string", "maxLength": MAX_QUESTION}}, ["question"]),
+               _ops_answer, costly=True),
+    Capability("trace_work", "Follow a work code through events and dependencies.",
+               _schema({"code": {"type": "string", "maxLength": 160}}, ["code"]), _ops_trace),
+    Capability("check_stage_variance", "Compare actual stage durations with budget.",
+               _schema({"stage": {"type": "string", "maxLength": 200}}),
+               lambda args: _ops_answer(args, variance=True), costly=True),
+)}

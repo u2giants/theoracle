@@ -8,6 +8,7 @@ from pydantic import Field
 
 from brain.api.deps import User, current_user
 from ops.answer import retrieve
+from ops.answer.models import configured_seat
 from ops.answer.router import AnswerRequest, AnswerResponse, Seat, answer
 from ops.answer.verify import ContractModel, OpsID, Sentence
 from ops.beliefs import correct_claim_version
@@ -53,7 +54,7 @@ class CorrectionResponse(ContractModel):
 def ask(body: AnswerRequest, employee: Employee, request: Request) -> AnswerResponse:
     seat = cast(Seat | None, getattr(request.app.state, "ops_answer_seat", None))
     with connect() as conn:
-        return answer(conn, UUID(employee.employee_id), body, seat)
+        return answer(conn, UUID(employee.employee_id), body, seat or configured_seat())
 
 
 @router.get("/needs-attention", operation_id="needsAttention")

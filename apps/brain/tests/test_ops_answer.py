@@ -132,6 +132,8 @@ def test_graph_hops_and_computation_survive_output_privacy_check(ops_db: retriev
     }})))
     finding, = retrieve.stage_findings(ops_db, employee, "stage_overrun_cohort")
     assert isinstance(finding.verified.sentence.citations[0], WorkedOut)
+    assert retrieve.stage_findings(ops_db, employee, "stage_overrun_cohort", (production,)) == [finding]
+    assert not retrieve.stage_findings(ops_db, employee, "stage_overrun_cohort", (order,))
 
     mail = evidence(ops_db, "mail", "Synthetic project EVIDENCE-321 with a private body.")
     reference, = retrieve.hybrid(ops_db, employee, "EVIDENCE-321", None)
@@ -270,6 +272,11 @@ def test_employee_routes_screen_responses_and_correct_current_belief(
             assert client.post(path, json=correction, headers={**headers, "x-viewing-as": "1"}).status_code == 403
             accepted = client.post(path, json=correction, headers=headers)
             assert accepted.status_code == 200, accepted.text
+            beliefs = client.get("/ops/patterns", headers=headers).json()["beliefs"]
+            replacement = accepted.json()["claim_version_id"]
+            assert any(row["claim_version_id"] == replacement and correction["statement"] in row["evidence"]["finding"]
+                       for row in beliefs)
+            assert not any(row["claim_version_id"] == str(version) for row in beliefs)
             assert client.post(path, json=correction, headers=headers).status_code == 404
             with connect(ops_dsn) as conn:
                 assert conn.execute(
@@ -282,3 +289,74 @@ def test_employee_routes_screen_responses_and_correct_current_belief(
             conn.execute("DELETE FROM ops.claim WHERE claim_key = %s", (code,))
             conn.execute("DELETE FROM ops.evidence_item WHERE id = ANY(%s)", ([item, source],))
 
+
+
+def test_obligation_scope_and_due_filter() -> None:
+    from unittest.mock import MagicMock
+
+    from ops.answer.router import _structured
+
+    conn = MagicMock()
+    employee = uuid4()
+    owner = AnswerRequest(question="Who decides on PPS approval?")
+    assert not _structured(conn, employee, owner, "owner_or_decider", ())
+    assert not _structured(conn, employee, owner, "owner_or_decider", (11,))
+    conn.execute.assert_not_called()
+    owner = AnswerRequest(question="Who owns overdue work on ABC-123?")
+    _structured(conn, employee, owner, classify(owner.question), (11,))
+    args = conn.execute.call_args.args[1]
+    assert args["owned"] and args["overdue"] and args["nodes"] == [11]
+    for question, overdue in [("What is overdue?", True), ("逾期", True), ("Open obligations", False)]:
+        _structured(conn, employee, AnswerRequest(question=question), classify(question), ())
+        assert conn.execute.call_args.args[1]["overdue"] is overdue
+
+
+def test_coverage_periods() -> None:
+    from datetime import timedelta
+
+    from ops.answer.router import _period
+
+    assert _period("Changes since 2026-12-20", AT) == (datetime(2026, 12, 20, tzinfo=UTC), AT)
+    assert _period("Trace the last 7 days", AT) == (AT - timedelta(days=7), AT)
+    assert _period("What changed last month?", AT) is None
+    assert _period("What changed on 2026-13-01?", AT) is None
+
+
+def test_coverage_requires_continuous_matching_windows(ops_db: retrieve.DB) -> None:
+    from ops.answer.router import _uncovered
+
+    question = "What changed on 2025-01-02?"
+    for day, expected in [(1, True), (2, False)]:
+        ops_db.execute("""
+            INSERT INTO ops.coverage_window
+              (connector, scope_key, window_start, window_end, upstream_count, held_count)
+            VALUES ('designflow', 'stage_transitions', %s, %s, 5, 5)
+        """, (datetime(2025, 1, day, 5, tzinfo=UTC), datetime(2025, 1, day + 1, 5, tzinfo=UTC)))
+        assert _uncovered(ops_db, "what_changed", question) is expected
+
+
+def test_configured_answer_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    from ops.answer import models
+
+    monkeypatch.setattr(models, "screen_only", lambda _: True)
+    monkeypatch.setattr(models, "seat_model", lambda _, stage: f"configured-{stage}")
+    monkeypatch.setattr(models, "embed_texts", lambda texts, settings: [[1.0] * 1024])
+    chat = MagicMock(return_value={"choices": [{"message": {"content": '{"indices":[0]}'}}]})
+    monkeypatch.setattr(models, "post_chat_with_rescue", chat)
+    seat = models.configured_seat()
+    assert seat and seat.embed and seat.rerank and seat.synthesize
+    vector = seat.embed("work")
+    assert vector and len(vector) == 1024
+    purpose = Purpose("trace_work", (("Sourcing", None),), (11,))
+    candidates = [MagicMock()]
+    candidates[0].sentence.model_dump.return_value = {"finding": "Sample started."}
+    for hook in (seat.rerank, seat.synthesize):
+        assert hook("work", purpose, candidates).indices == [0]
+        payload = chat.call_args.args[0]
+        assert payload["model"] == "configured-answer"
+        assert "Sourcing" in payload["messages"][1]["content"]
+    assert chat.call_count == 2
+    chat.return_value = {"choices": [{"message": {"content": '{"indices":[88]}'}}]}
+    assert list(seat.synthesize("work", purpose, candidates).indices) == [0]

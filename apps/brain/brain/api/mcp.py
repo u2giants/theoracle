@@ -230,12 +230,20 @@ def _summary(cap: Capability) -> dict[str, Any]:
     return {"name": cap.name, "summary": cap.description.split(". ")[0], "answer_generating": cap.costly}
 
 
+def _capabilities() -> dict[str, Capability]:
+    # Legacy deployments have no operational schema. Advertise only installed capabilities.
+    with get_pool().connection() as conn:
+        if conn.execute("SELECT to_regclass('ops.query_trace') IS NOT NULL").fetchone() == (True,):
+            return CAPABILITIES | mcp_capabilities.OPS_CAPABILITIES
+    return CAPABILITIES
+
+
 def _tool_health(_args: dict[str, Any]) -> dict[str, Any]:
     settings = get_settings()
     return {
         "status": "ok",
         "read_only": True,
-        "capabilities": len(CAPABILITIES),
+        "capabilities": len(_capabilities()),
         "usage_today": usage_today(),
         "ceilings": {
             "calls_per_day": settings.oracle_mcp_max_calls_per_day,
@@ -245,7 +253,7 @@ def _tool_health(_args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_list(_args: dict[str, Any]) -> dict[str, Any]:
-    return {"capabilities": [_summary(c) for c in sorted(CAPABILITIES.values(), key=lambda c: c.name)]}
+    return {"capabilities": [_summary(c) for c in sorted(_capabilities().values(), key=lambda c: c.name)]}
 
 
 def _tool_search(args: dict[str, Any]) -> dict[str, Any]:
@@ -258,17 +266,20 @@ def _tool_search(args: dict[str, Any]) -> dict[str, Any]:
         raise RpcError(INVALID_PARAMS, "limit must be an integer") from exc
     words = [w for w in query.replace("_", " ").split() if w]
     scored = []
-    for cap in CAPABILITIES.values():
+    available = _capabilities()
+    for cap in available.values():
         hay = " ".join((cap.name.replace("_", " "), cap.description, " ".join(cap.keywords))).lower()
         score = sum(hay.count(w) for w in words) + (5 if query in cap.name else 0)
         if score:
             scored.append((score, cap.name))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    return {"matches": [_summary(CAPABILITIES[name]) for _, name in scored[:limit]]}
+    return {"matches": [_summary(available[name]) for _, name in scored[:limit]]}
 
 
 def _capability(name: Any) -> Capability:
     cap = CAPABILITIES.get(str(name or ""))
+    if cap is None and isinstance(name, str) and name in mcp_capabilities.OPS_CAPABILITIES:
+        cap = _capabilities().get(name)
     if cap is None:
         raise RpcError(INVALID_PARAMS, f"unknown capability: {str(name)[:80]!r}")
     return cap
@@ -430,4 +441,4 @@ def delete_mcp() -> Response:
 
 # Register the read-only capabilities (#768 Step 7.2). Imported last because
 # that module imports Capability and register from here.
-from brain.api import mcp_capabilities  # noqa: E402, F401
+from brain.api import mcp_capabilities  # noqa: E402
