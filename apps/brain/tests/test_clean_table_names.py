@@ -229,6 +229,30 @@ def test_a_name_something_rests_on_keeps_its_last_place(db: Any) -> None:
     assert "a foreign shop" not in _names(db)
 
 
+def test_finding_ids_and_both_keys_of_a_correction_keep_names(db: Any) -> None:
+    source_id, skipped, _ = _sales(db)
+    found = _name(db, "Person", "reported")
+    renamed = _name(db, "Person", "renamed")
+    paired = _name(db, "Person", "paired")
+    for name, entity in [("reported", found), ("renamed", renamed), ("paired", paired)]:
+        _mention(db, skipped[0], "Person", name, entity)
+    _alias(db, "Person", "old name", renamed)
+    db.execute(
+        "INSERT INTO cmap.community (level, title, findings, entity_ids, graph_version) "
+        "VALUES (0, 't', %s, '{}', 1)",
+        (Json([{"text": "x", "entity_ids": [found], "source_ids": []}]),),
+    )
+    db.execute(
+        "INSERT INTO cmap.correction (target_kind, target_key, action, payload) "
+        "VALUES ('entity', 'old name|Person', 'split', %s)",
+        (Json({"pair": "paired|Person"}),),
+    )
+    db.commit()
+    assert count(source_id)["names_that_keep_a_last_place"] == 3
+    act(source_id)
+    assert {"reported", "renamed", "paired"} <= _names(db)
+
+
 def test_links_and_the_rows_a_model_reads_are_left_alone(db: Any) -> None:
     source_id, skipped, read = _sales(db)
     for chunk_id, name in ((skipped[0], "from"), (skipped[0], "to"), (read, "in a read row")):
@@ -310,6 +334,8 @@ def test_a_file_that_must_not_be_cleaned_is_refused(
     names = tmp_path / "names.txt"
     names.write_text("\n".join(f"name {n}" for n in range(1000)), encoding="utf-8")
     never = next(iter(clean_table_names.NEVER))
+    with pytest.raises(Refused, match="never cleaned"):
+        act(never.upper())
     monkeypatch.setattr(sys, "argv", ["x", never, "--act", "--keep-names", str(names)])
     with pytest.raises(SystemExit):
         clean_table_names.main()
@@ -394,6 +420,29 @@ def test_undo_of_two_files_in_either_order(db: Any, first: int) -> None:
     # Its own mention's verdict, and those of the two read rows about it.
     assert len(halfway["resolve_decision"]) == 3
     undo(files[1 - first][0])
+    assert _state(db) == before
+    assert _saved(db) == [0, 0, 0, 0]
+
+
+def test_undo_waits_for_the_other_files_candidate(db: Any) -> None:
+    first, skipped, _ = _sales(db, "decision-first")
+    second, other, _ = _sales(db, "decision-second")
+    shop = _name(db, "Customer", "shop")
+    candidate = _name(db, "Customer", "candidate")
+    _mention(db, skipped[0], "Customer", "shop", shop)
+    _mention(db, other[0], "Customer", "candidate", candidate)
+    db.execute(
+        "INSERT INTO cmap.resolve_decision (mention_id, candidate_entity_id, decided_same) "
+        "SELECT id, %s, false FROM cmap.mention WHERE entity_id = %s",
+        (candidate, shop),
+    )
+    db.commit()
+    before = _state(db)
+    act(first)
+    act(second)
+    undo(first)
+    assert _saved(db)[-1] == 1
+    undo(second)
     assert _state(db) == before
     assert _saved(db) == [0, 0, 0, 0]
 

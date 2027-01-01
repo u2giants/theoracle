@@ -35,6 +35,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from psycopg import sql
 
@@ -173,9 +174,22 @@ def _stay(conn: Any, source_id: str, ids: list[str], keep: frozenset[str]) -> se
         return {row[0] for row in conn.execute(query, params).fetchall()}
 
     stay = first(_RESTS_ON_SQL, {"ids": ids})
-    in_use = first(_FINDING_NAMES_SQL) | first(_GLOSSARY_SQL)
+    findings = first(_FINDING_NAMES_SQL)
+    in_use = findings | first(_GLOSSARY_SQL)
     corrected = first(
-        "SELECT target_key FROM cmap.correction WHERE active AND target_kind = 'entity'"
+        "SELECT unnest(ARRAY[target_key, payload->>'pair']) FROM cmap.correction "
+        "WHERE active AND target_kind = 'entity'"
+    )
+    # An earlier part may already have removed the alias the correction used.
+    stay.update(
+        first(
+            "SELECT entity_id::text FROM ("
+            "SELECT entity_id, normalized_name, entity_type FROM cmap.entity_alias UNION ALL "
+            "SELECT entity_id, normalized_name, entity_type FROM cmap.removed_entity_alias"
+            ") a WHERE entity_id = ANY(%s::uuid[]) "
+            "AND (normalized_name || '|' || entity_type) = ANY(%s::text[])",
+            (ids, list(corrected)),
+        )
     )
     names = conn.execute(_NAMES_SQL, {"ids": ids, "source": source_id}).fetchall()
     # A character stored as a product or paper, but known as a licensed name elsewhere.
@@ -191,6 +205,7 @@ def _stay(conn: Any, source_id: str, ids: list[str], keep: frozenset[str]) -> se
         if (
             described_elsewhere
             or kind in LICENSED
+            or entity_id in findings
             or name.lower() in in_use
             or _plain(name) in keep
             or f"{normalize_name(name, kind)}|{kind}" in corrected
@@ -378,6 +393,7 @@ def _in_parts(
 
 def _passages_to_clean(conn: Any, source_id: str) -> list[str]:
     """The passages to clean, or ``Refused``."""
+    source_id = str(UUID(source_id))
     if source_id in NEVER:
         raise Refused("this file is a record of item facts and is never cleaned")
     if not conn.execute(
