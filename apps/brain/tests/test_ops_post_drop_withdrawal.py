@@ -50,17 +50,15 @@ def post_drop_dsn(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
                 patch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", "true")
                 patch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
                 get_settings.cache_clear()
-                try:
-                    migrate_cmap()
-                    migrate(dsn)
-                    with connect(dsn) as conn:
-                        conn.execute(_EMPLOYEE_STUBS_SQL)
-                        drop = SQL_DIR / "decommission" / "010_drop_retired_cmap_graphrag.sql"
-                        conn.execute(drop.read_text(encoding="utf-8"))
-                    yield dsn
-                finally:
-                    get_settings.cache_clear()
+                migrate_cmap()
+                migrate(dsn)
+                with connect(dsn) as conn:
+                    conn.execute(_EMPLOYEE_STUBS_SQL)
+                    drop = SQL_DIR / "decommission" / "010_drop_retired_cmap_graphrag.sql"
+                    conn.execute(drop.read_text(encoding="utf-8"))
+                yield dsn
         finally:
+            get_settings.cache_clear()
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
 
 
@@ -115,13 +113,17 @@ def test_party_person_lookup_post_drop(
     post_drop_dsn: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Exercise the schema guard even when the legacy freeze is switched off.
-    monkeypatch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", "false")
+    # Use a nested context so teardown restores before post_drop_dsn's patch undoes,
+    # avoiding leaking BRAIN_LEGACY_GRAPHRAG_FROZEN=true into later tests.
+    with monkeypatch.context() as patch:
+        patch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", "false")
+        get_settings.cache_clear()
+        with connect(post_drop_dsn) as conn:
+            assert conn.execute(
+                "SELECT to_regclass('cmap.entity_alias'), to_regclass('cmap.entity')"
+            ).fetchone() == (None, None)
+            assert parties._person_entity(conn, str(uuid4())) == (None, "")
     get_settings.cache_clear()
-    with connect(post_drop_dsn) as conn:
-        assert conn.execute(
-            "SELECT to_regclass('cmap.entity_alias'), to_regclass('cmap.entity')"
-        ).fetchone() == (None, None)
-        assert parties._person_entity(conn, str(uuid4())) == (None, "")
 
 
 @pytest.mark.usefixtures("storage")
