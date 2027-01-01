@@ -2171,7 +2171,10 @@ def test_a_calculation_that_loses_a_source_during_the_check_is_worked_out_again(
         {
             "answer_md": f"- {product_claim}\n\n{claims[-1]}",
             "citations": [],
-            "unknowns": [],
+            "unknowns": [
+                "Why did Product have 1 exception among 2 decisions?",
+                "Should we review exceptions in Licensing first?",
+            ],
         },
         get_settings(),
         {},
