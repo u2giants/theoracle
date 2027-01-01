@@ -46,6 +46,12 @@ Evidence: docs/architecture.md
 
 <!-- kb-decision {"id":"oracle.oracle-components-architecture-oracle-component-boundaries","kind":"incident","scope":"oracle-components-architecture","authority":"application","date":"2026-12-19","status":"settled","source":"docs/architecture.md#components","terms":["oracle components","service boundaries"],"bindings":["docs/architecture.md"],"includes":["Oracle separates its core services and API boundaries according to docs/architecture.md."],"excludes":["Do not bypass canonical sources or modify unrelated scopes."],"exception_to":[],"supersedes":[]} -->
 
+The operational Master Spine writes nodes and events in batches of at most 1,000 distinct records per statement. Each sync keeps all batches in one transaction, and event reconciliation deactivates missing versions only after the complete replacement scope is written.
+
+Evidence: apps/brain/tests/test_ops_master_spine.py
+
+<!-- kb-decision {"id":"oracle.ops-spine-sync-batch-limits-step-4-4-sync-batch-limits","kind":"incident","scope":"ops-spine-sync-batch-limits","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["Step 4.4","Master Spine","event reconciliation","batch limits"],"bindings":[],"includes":["The operational Master Spine writes nodes and events in batches of at most 1,000 distinct records per statement. Each sync keeps all batches in one transaction, and event reconciliation deactivates missing versions only after the complete replacement scope is written."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
 ## Google Colab GPU batch offload (`#664`)
 
 High-volume `relations` backfills and open-weight/QLoRA evaluations (`plan_colab_gpu_offload.md`) run on ephemeral Google Colab GPU runtimes without placing Colab in any live user or Teams request path:

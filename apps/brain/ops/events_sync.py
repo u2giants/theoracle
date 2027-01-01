@@ -20,6 +20,7 @@ APPROVAL_STAGES = (
     "concept approval", "PPS approval", "pre-production approval",
     "production approval", "buyer approval",
 )
+_EVENT_BATCH_SIZE = 1000
 _STAGE_NAMES = {name.casefold(): name for name in (*APPROVAL_STAGES, "Sample", "Group of Samples")}
 
 
@@ -98,28 +99,34 @@ def sync_events(
         keys.append(key)
     if not payload:
         return []
+    # Preserve a consistent order when locking event keys across batches.
+    ordered_payload = [payload[key] for key in sorted(payload)]
+    saved = []
     with conn.transaction():
-        saved = conn.execute(
-            """
-            INSERT INTO ops.event
-                (activity, occurred_at, actor_node_id, record_ref_json, external_event_key, basis)
-            SELECT activity, occurred_at, actor, ref, event_key, 'recorded'
-            FROM jsonb_to_recordset(%s) AS x(
-                activity text, occurred_at timestamptz, actor bigint, ref jsonb, event_key text
-            ) ORDER BY event_key
-            ON CONFLICT (external_event_key) DO UPDATE SET record_ref_json = EXCLUDED.record_ref_json
-            WHERE ops.event.basis = 'recorded' AND ops.event.evidence_span_id IS NULL
-              AND (ops.event.activity, ops.event.occurred_at, ops.event.actor_node_id,
-                   ops.event.record_ref_json - 'active') IS NOT DISTINCT FROM
-                  (EXCLUDED.activity, EXCLUDED.occurred_at, EXCLUDED.actor_node_id,
-                   EXCLUDED.record_ref_json - 'active')
-            RETURNING external_event_key, id, (record_ref_json->>'subject_node_id')::bigint,
-                      record_ref_json->'related_subjects'
-            """,
-            (Jsonb(list(payload.values())),),
-        ).fetchall()
-        if len(saved) != len(payload):
-            raise ValueError("source event ID was reused for a different event")
+        for offset in range(0, len(ordered_payload), _EVENT_BATCH_SIZE):
+            batch = ordered_payload[offset:offset + _EVENT_BATCH_SIZE]
+            batch_saved = conn.execute(
+                """
+                INSERT INTO ops.event
+                    (activity, occurred_at, actor_node_id, record_ref_json, external_event_key, basis)
+                SELECT activity, occurred_at, actor, ref, event_key, 'recorded'
+                FROM jsonb_to_recordset(%s) AS x(
+                    activity text, occurred_at timestamptz, actor bigint, ref jsonb, event_key text
+                ) ORDER BY event_key COLLATE "C"
+                ON CONFLICT (external_event_key) DO UPDATE SET record_ref_json = EXCLUDED.record_ref_json
+                WHERE ops.event.basis = 'recorded' AND ops.event.evidence_span_id IS NULL
+                  AND (ops.event.activity, ops.event.occurred_at, ops.event.actor_node_id,
+                       ops.event.record_ref_json - 'active') IS NOT DISTINCT FROM
+                      (EXCLUDED.activity, EXCLUDED.occurred_at, EXCLUDED.actor_node_id,
+                       EXCLUDED.record_ref_json - 'active')
+                RETURNING external_event_key, id, (record_ref_json->>'subject_node_id')::bigint,
+                          record_ref_json->'related_subjects'
+                """,
+                (Jsonb(batch),),
+            ).fetchall()
+            if len(batch_saved) != len(batch):
+                raise ValueError("source event ID was reused for a different event")
+            saved.extend(batch_saved)
         subjects: list[tuple[int, int, str]] = []
         for _, event_id, subject_id, related in saved:
             subjects.append((event_id, subject_id, "subject"))

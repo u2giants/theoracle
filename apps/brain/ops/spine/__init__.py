@@ -8,6 +8,8 @@ from psycopg import Connection
 from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
+_NODE_BATCH_SIZE = 1000
+
 
 @dataclass(frozen=True)
 class MasterRecord:
@@ -30,7 +32,7 @@ class Identifier:
 def sync_nodes(
     conn: Connection[TupleRow], source: str, rows: Iterable[MasterRecord]
 ) -> dict[tuple[str, str], int]:
-    """Upsert approved projections by stable source ID in one batch."""
+    """Upsert approved projections by stable source ID in bounded batches."""
     batch: dict[tuple[str, str], MasterRecord] = {}
     for row in rows:
         if not isinstance(row.source_id, str) or not row.source_id.strip():
@@ -49,43 +51,50 @@ def sync_nodes(
         }
         for (kind, code), row in sorted(batch.items())
     ]
+    nodes: dict[tuple[str, str], int] = {}
     # A stable source key is a permanent identifier. Dated codes use separate namespaces.
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('ops.spine'), hashtext(%s))", (source,))
-        result = conn.execute(
-            """
-            WITH incoming AS MATERIALIZED (
-                SELECT * FROM jsonb_to_recordset(%s) AS x(
-                    kind text, namespace text, code text, name text, attributes jsonb, active bool
+        # PostgreSQL underestimates the size of jsonb_to_recordset in the joins below.
+        for offset in range(0, len(payload), _NODE_BATCH_SIZE):
+            result = conn.execute(
+                """
+                WITH incoming AS MATERIALIZED (
+                    SELECT * FROM jsonb_to_recordset(%s) AS x(
+                        kind text, namespace text, code text, name text, attributes jsonb, active bool
+                    )
+                ), existing AS MATERIALIZED (
+                    SELECT x.*, i.node_id FROM incoming x JOIN ops.identifier i
+                      ON i.namespace = x.namespace AND i.raw_code = x.code
+                     AND i.valid_from = '-infinity' AND i.valid_to IS NULL
+                ), fresh AS MATERIALIZED (
+                    SELECT x.*, nextval(pg_get_serial_sequence('ops.node', 'id')) AS node_id
+                    FROM incoming x LEFT JOIN existing e USING (namespace, code)
+                    WHERE e.node_id IS NULL
+                ), updated AS (
+                    UPDATE ops.node n SET display_name = e.name, attributes_json = e.attributes,
+                        active = e.active, updated_at = clock_timestamp()
+                    FROM existing e
+                    -- Bound the target scan even when the planner underestimates existing.
+                    WHERE n.id = ANY (ARRAY(SELECT node_id FROM existing))
+                    AND n.id = e.node_id
+                    AND (n.display_name, n.attributes_json, n.active)
+                        IS DISTINCT FROM (e.name, e.attributes, e.active)
+                ), inserted AS (
+                    INSERT INTO ops.node (id, kind, display_name, attributes_json, active)
+                    OVERRIDING SYSTEM VALUE
+                    SELECT node_id, kind, name, attributes, active FROM fresh RETURNING id
+                ), identified AS (
+                    INSERT INTO ops.identifier (namespace, raw_code, normalized_code, node_id)
+                    SELECT namespace, code, lower(code), node_id FROM fresh JOIN inserted ON id = node_id
                 )
-            ), existing AS MATERIALIZED (
-                SELECT x.*, i.node_id FROM incoming x JOIN ops.identifier i
-                  ON i.namespace = x.namespace AND i.raw_code = x.code
-                 AND i.valid_from = '-infinity' AND i.valid_to IS NULL
-            ), fresh AS MATERIALIZED (
-                SELECT x.*, nextval(pg_get_serial_sequence('ops.node', 'id')) AS node_id
-                FROM incoming x LEFT JOIN existing e USING (namespace, code)
-                WHERE e.node_id IS NULL
-            ), updated AS (
-                UPDATE ops.node n SET display_name = e.name, attributes_json = e.attributes,
-                    active = e.active, updated_at = clock_timestamp()
-                FROM existing e WHERE n.id = e.node_id
-                AND (n.display_name, n.attributes_json, n.active)
-                    IS DISTINCT FROM (e.name, e.attributes, e.active)
-            ), inserted AS (
-                INSERT INTO ops.node (id, kind, display_name, attributes_json, active)
-                OVERRIDING SYSTEM VALUE
-                SELECT node_id, kind, name, attributes, active FROM fresh RETURNING id
-            ), identified AS (
-                INSERT INTO ops.identifier (namespace, raw_code, normalized_code, node_id)
-                SELECT namespace, code, lower(code), node_id FROM fresh JOIN inserted ON id = node_id
+                SELECT kind, code, node_id FROM existing UNION ALL
+                SELECT kind, code, node_id FROM fresh
+                """,
+                (Jsonb(payload[offset:offset + _NODE_BATCH_SIZE]),),
             )
-            SELECT kind, code, node_id FROM existing UNION ALL
-            SELECT kind, code, node_id FROM fresh
-            """,
-            (Jsonb(payload),),
-        )
-        return {(kind, code): node_id for kind, code, node_id in result}
+            nodes.update(((kind, code), node_id) for kind, code, node_id in result)
+    return nodes
 
 
 def sync_identifiers(conn: Connection[TupleRow], rows: Iterable[Identifier]) -> None:
