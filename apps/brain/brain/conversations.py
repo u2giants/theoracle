@@ -212,13 +212,16 @@ def record_turn(
 
 
 def refresh_unanswered() -> dict[str, int]:
-    """Ask the longest-waiting questions again, as the person who asked them."""
+    """Clear withdrawn answers and recheck waiting questions while GraphRAG is active."""
     with get_pool().connection() as conn:
         # An answer resting on a source that is gone is not kept either.
         conn.execute(
             "UPDATE cmap.conversation_turn t SET answer_md = '' "
             f"WHERE t.answer_md <> '' AND NOT {_SOURCES_LIVE}"
         )
+        conn.commit()
+        if get_settings().brain_legacy_graphrag_frozen:
+            return {"asked_again": 0, "answered": 0}
         due = conn.execute(
             "SELECT * FROM (SELECT DISTINCT ON (g.id, c.id) g.id::text, "
             "  COALESCE(t.rechecked_at, t.created_at) AS waiting_since, t.id::text, "

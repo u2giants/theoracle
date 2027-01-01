@@ -61,7 +61,7 @@ _QUOTABLE = {"workspace_doc", "business_rule", "clickup_public_task",
              "clickup_doc_restricted", "uploaded_file_restricted"}
 _WORK_KINDS = ["item", "sales_order", "production_po", "sample_batch", "approval_submission", "shipment"]
 _NEW_YORK = ZoneInfo("America/New_York")
-_TOKENS = re.compile(r"[\w]+(?:[./#-][\w]+)*#?", re.UNICODE)
+_TOKENS = re.compile(r"\w+(?:[./#-]\w+)*#?", re.ASCII)
 _NON_CODE = re.compile(
     r"\d+(?:\.\d+)?[\s-]*(?:days?\b|weeks?\b|months?\b|years?\b|hours?\b|天|周|个月|年|小时)"
     r"|[23]D\s+sampling\b",
@@ -88,11 +88,13 @@ def resolve(conn: DB, keys: Sequence[str]) -> tuple[int, ...]:
 def question_keys(question: str) -> list[str]:
     keys = []
     for token in _TOKENS.finditer(question):
-        if not any(ch.isdigit() for ch in token[0]):
+        value = token[0]
+        if not (any(ch.isdigit() for ch in value) and any(ch.isalpha() for ch in value)
+                or value.isdigit() and len(value) >= 4):
             continue
         non_code = _NON_CODE.match(question, token.start())
         if non_code is None or non_code.end() < token.end():
-            keys.append(token[0])
+            keys.append(value)
     return keys
 
 

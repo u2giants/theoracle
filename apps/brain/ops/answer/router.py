@@ -210,7 +210,7 @@ def answer(
         with conn.transaction():
             file_id = int(request.file_id) if request.file_id else None
             historical = request.valid_as_of is not None or request.known_as_of is not None
-            if file_id is None and not historical:
+            if file_id is None and not historical and not request.code:
                 file_id = search_stage(conn, deadline, "file_binding",
                                        lambda: retrieve.resolve_file(conn, employee, request.question), None)
             if file_id is not None:
@@ -235,7 +235,9 @@ def answer(
                     question=request.question, nodes=nodes, exact_key_only=not subject_available,
                 ), []) if (subject_available or request.code is None) else []
                 corrections: list[Verified] = [row for _, row in beliefs if row.corrected]
-                if historical or corrections:
+                if request.code and not nodes:
+                    abstention = "not_recorded"
+                elif historical or corrections:
                     historical_rows: list[Verified] = [row for _, row in beliefs]
                     final = (historical_rows if historical else corrections)[:12]
                 elif structured and shape in ("trace_work", "what_changed", "stage_variance", "blast_radius"):
@@ -274,10 +276,11 @@ def answer(
                     )
             elif monotonic() >= deadline:
                 abstention = "search_timed_out"
-            elif file_id is not None or evidence_rejected:
-                abstention = "not_recorded"
-            else:
-                abstention = "not_collected_in_coverage" if _uncovered(conn, shape) else "not_recorded"
+            elif abstention is None:
+                if file_id is not None or evidence_rejected:
+                    abstention = "not_recorded"
+                else:
+                    abstention = "not_collected_in_coverage" if _uncovered(conn, shape) else "not_recorded"
     except (QueryCanceled, TimeoutError):
         logger.info("ops_stage_dropped stage=answer reason=timeout")
         final = []

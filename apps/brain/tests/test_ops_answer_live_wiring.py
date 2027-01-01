@@ -195,8 +195,30 @@ def test_unknown_work_code_preserves_subject_scope(
     assert result.sentences == []
 
 
+def test_explicit_unknown_work_code_abstains_despite_matching_passage(ops_db: retrieve.DB) -> None:
+    employee = uuid4()
+    question = "What happened to the fixture shipment?"
+    evidence(ops_db, "workspace_doc", "The fixture shipment was delayed.")
+    assert retrieve.hybrid(ops_db, employee, question, None)
+
+    result = answer(ops_db, employee, AnswerRequest(question=question, code="UNKNOWN-99999"))
+    assert result.sentences == []
+    assert result.abstention == "not_recorded"
+
+
+@pytest.mark.parametrize(("question", "keys"), [
+    ("Show the top 10 overdue obligations", []),
+    ("对比15天预算", []),
+    ("Show 3 samples for PO-123 SO1234 ITEM-242 UNKNOWN-99999 SKU001 10042 001234",
+     ["PO-123", "SO1234", "ITEM-242", "UNKNOWN-99999", "SKU001", "10042", "001234"]),
+    ("追踪PO-502的状态", ["PO-502"]),
+])
+def test_question_keys_distinguish_codes_from_counts_and_durations(question: str, keys: list[str]) -> None:
+    assert retrieve.question_keys(question) == keys
+
+
 @pytest.mark.parametrize("question", [
-    "Show median actual against a 15-day budget", "对比 15天 预算",
+    "Show median actual against a 15-day budget", "对比 15天 预算", "对比15天预算",
     "Show stage variance for 3D sampling over 10 days",
 ])
 def test_duration_does_not_block_stage_findings(
