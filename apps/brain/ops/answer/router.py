@@ -1,6 +1,8 @@
 """Route employee questions and record text-free query telemetry."""
 
+import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from time import monotonic
@@ -8,17 +10,24 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from psycopg.errors import QueryCanceled
-from pydantic import Field
+from pydantic import AwareDatetime, Field, model_validator
 
 from ops.answer import retrieve
 from ops.answer.rerank import Embedder, Purpose, Selector, select
-from ops.answer.verify import ContractModel, Sentence, Verified
+from ops.answer.retrieve import Sentence
+from ops.answer.verify import ContractModel, OpsID, Said, Verified
+from ops.db import ledger_access
 from ops.events_sync import APPROVAL_STAGES
 from ops.privacy import (
     EvidenceWithheld,
     check_ops_evidence_access,
     current_ops_rights_version,
 )
+
+logger = logging.getLogger(__name__)
+QUESTION_LIMIT = 2000
+SEARCH_SECONDS = 5
+FILE_PAGE_SIZE = 12
 
 type Shape = Literal[
     "trace_work", "open_obligations", "stage_variance", "blast_radius",
@@ -29,10 +38,27 @@ type Abstention = PublicAbstention | Literal["withheld_no_existence_leak"]
 
 
 class AnswerRequest(ContractModel, str_strip_whitespace=True):
-    question: Annotated[str, Field(min_length=1, max_length=2000)]
+    question: Annotated[str, Field(min_length=1, max_length=QUESTION_LIMIT)]
     shape: Shape | None = None
     code: Annotated[str, Field(min_length=1, max_length=160)] | None = None
     slip_days: Annotated[float, Field(gt=0, le=3650)] | None = None
+    valid_as_of: AwareDatetime | None = None
+    known_as_of: AwareDatetime | None = None
+    file_id: OpsID | None = None
+    after_span_id: OpsID | None = None
+
+    @model_validator(mode="after")
+    def require_file_for_continuation(self) -> "AnswerRequest":
+        if any(value is not None and int(value) >= 2**63 for value in (self.file_id, self.after_span_id)):
+            raise ValueError("file and span IDs must fit in a bigint")
+        if self.after_span_id is not None and self.file_id is None:
+            raise ValueError("after_span_id requires file_id")
+        return self
+
+
+class FileContinuation(ContractModel):
+    file_id: OpsID
+    after_span_id: OpsID
 
 
 class AnswerResponse(ContractModel):
@@ -40,6 +66,7 @@ class AnswerResponse(ContractModel):
     sentences: list[Sentence]
     abstention: PublicAbstention | None
     message: str | None
+    continuation: FileContinuation | None = None
 
 
 @dataclass(frozen=True)
@@ -73,7 +100,7 @@ def classify(question: str) -> Shape:
 
 
 def _structured(
-    conn: retrieve.DB, employee: UUID, request: AnswerRequest, shape: Shape, nodes: tuple[int, ...],
+    conn: retrieve.DB, employee: UUID | None, request: AnswerRequest, shape: Shape, nodes: tuple[int, ...],
 ) -> list[Verified]:
     if shape in ("trace_work", "what_changed"):
         return retrieve.timeline(conn, employee, nodes, recent=shape == "what_changed")
@@ -94,7 +121,10 @@ def _structured(
     return []
 
 
-def respond(shape: Shape, evidence: list[Verified], abstention: Abstention | None) -> AnswerResponse:
+def respond(
+    shape: Shape, evidence: list[Verified], abstention: Abstention | None,
+    continuation: FileContinuation | None = None,
+) -> AnswerResponse:
     if abstention == "withheld_no_existence_leak":
         abstention = "not_recorded"
     messages: dict[PublicAbstention, str] = {
@@ -102,8 +132,8 @@ def respond(shape: Shape, evidence: list[Verified], abstention: Abstention | Non
         "not_collected_in_coverage": "Oracle has no verified collection coverage for this question.",
         "search_timed_out": "The search timed out. Please try again.",
     }
-    return AnswerResponse(shape=shape, sentences=[v.sentence for v in evidence],
-                          abstention=abstention, message=messages[abstention] if abstention else None)
+    return AnswerResponse(shape=shape, sentences=[Sentence.model_validate(v.sentence, from_attributes=True) for v in evidence],
+                          abstention=abstention, message=messages[abstention] if abstention else None, continuation=continuation)
 
 
 def _uncovered(conn: retrieve.DB, shape: Shape) -> bool:
@@ -111,16 +141,42 @@ def _uncovered(conn: retrieve.DB, shape: Shape) -> bool:
     # matching item exists. A withheld record is never probed to classify a miss.
     if shape not in ("trace_work", "what_changed", "stage_variance"):
         return False
-    return conn.execute(
-        """
-        SELECT NOT EXISTS (SELECT FROM ops.coverage_window WHERE connector IN ('designflow', 'coldlion')
-          AND scope_key = 'stage_transitions' AND upstream_count = held_count)
-        """,
-    ).fetchone() == (True,)
+    with ledger_access(conn):
+        return conn.execute(
+            """
+            SELECT NOT EXISTS (
+                SELECT FROM ops.coverage_window WHERE connector IN ('designflow', 'coldlion')
+                  AND scope_key = 'stage_transitions' AND upstream_count = held_count
+            )
+            """,
+        ).fetchone() == (True,)
 
 
-def answer(conn: retrieve.DB, employee: UUID, request: AnswerRequest, seat: Seat | None = None) -> AnswerResponse:
+def search_stage[T](
+    conn: retrieve.DB, deadline: float, name: str, run: Callable[[], T], fallback: T,
+) -> T:
+    """Roll back a stalled stage so completed sections and later requests can proceed."""
+    remaining = deadline - monotonic()
+    if remaining > 0:
+        try:
+            with conn.transaction():
+                conn.execute("SELECT set_config('statement_timeout', %s, true)",
+                             (f"{max(1, int(remaining * 1000))}ms",))
+                result = run()
+                conn.execute("SET LOCAL statement_timeout = '5s'")
+                return result
+        except (QueryCanceled, TimeoutError):
+            pass
+    logger.info("ops_stage_dropped stage=%s reason=timeout", name)
+    return fallback
+
+
+def answer(
+    conn: retrieve.DB, employee: UUID | None, request: AnswerRequest, seat: Seat | None = None,
+    *, record_cost: Callable[[Decimal], None] | None = None,
+) -> AnswerResponse:
     started = monotonic()
+    deadline = started + SEARCH_SECONDS
     shape = request.shape or classify(request.question)
     version = current_ops_rights_version(conn)
     if version is None:
@@ -129,49 +185,98 @@ def answer(conn: retrieve.DB, employee: UUID, request: AnswerRequest, seat: Seat
     final: list[Verified] = []
     cost = Decimal(0)
     retrieval_ms = 0
+    continuation = None
+
     try:
         with conn.transaction():
-            conn.execute("SET LOCAL statement_timeout = '5s'")
-            keys = [request.code] if request.code else retrieve.question_keys(request.question)
-            nodes = retrieve.resolve(conn, keys)
-            purpose = Purpose(shape, retrieve.roles(conn, employee), nodes)
-            # A scope that did not resolve must never widen to all obligations or cohorts.
-            structured = _structured(conn, employee, request, shape, nodes) if not keys or nodes else []
-            vector = seat.embed(request.question) if seat and seat.embed else None
-            hybrid = retrieve.hybrid(conn, employee, request.question, vector)
-            retrieval_ms = round((monotonic() - started) * 1000)
-            ranked, rerank_cost = select(seat.rerank if seat else None, request.question, purpose, hybrid, 12)
-            cost += rerank_cost
-            if shape == "rule_vs_practice":
-                ranked.sort(key=lambda v: v.sentence.badge != "Certified Business Rule")
-            candidates = [*structured[:12], *ranked]
-            final, synthesis_cost = select(
-                seat.synthesize if seat else None, request.question, purpose, candidates, 12,
-            )
-            cost += synthesis_cost
+            file_id = int(request.file_id) if request.file_id else None
+            historical = request.valid_as_of is not None or request.known_as_of is not None
+            if file_id is None and not historical:
+                file_id = search_stage(conn, deadline, "file_binding",
+                                       lambda: retrieve.resolve_file(conn, employee, request.question), None)
+            if file_id is not None:
+                page: list[Verified] = search_stage(conn, deadline, "file_spans", lambda: retrieve.file_page(
+                    conn, employee, file_id, int(request.after_span_id) if request.after_span_id else None,
+                    FILE_PAGE_SIZE + 1,
+                ), [])
+                final = page[:FILE_PAGE_SIZE]
+                if len(page) > FILE_PAGE_SIZE:
+                    receipt = final[-1].sentence.citations[0]
+                    if isinstance(receipt, Said):
+                        continuation = FileContinuation(file_id=str(file_id), after_span_id=receipt.evidence_span_id)
+            else:
+                keys = [request.code] if request.code else retrieve.question_keys(request.question)
+                nodes: tuple[int, ...] = search_stage(conn, deadline, "work_binding", lambda: retrieve.resolve(conn, keys), ())
+                structured: list[Verified] = search_stage(conn, deadline, "structured", lambda: _structured(
+                    conn, employee, request, shape, nodes,
+                ), []) if not historical and (not keys or nodes) else []
+                beliefs: list[tuple[int, retrieve.BeliefEvidence]] = search_stage(conn, deadline, "beliefs", lambda: retrieve.visible_beliefs(
+                    conn, employee, valid_as_of=request.valid_as_of, known_as_of=request.known_as_of,
+                    question=request.question, nodes=nodes,
+                ), [])
+                corrections: list[Verified] = [row for _, row in beliefs if row.corrected]
+                if historical or corrections:
+                    historical_rows: list[Verified] = [row for _, row in beliefs]
+                    final = (historical_rows if historical else corrections)[:12]
+                else:
+                    purpose = Purpose(shape, search_stage(conn, deadline, "roles",
+                                                           lambda: retrieve.roles(conn, employee), ()), nodes)
+                    vector = seat.embed(request.question) if seat and seat.embed and monotonic() < deadline else None
+                    hybrid: list[Verified] = search_stage(conn, deadline, "hybrid", lambda: retrieve.hybrid(
+                        conn, employee, request.question, vector or None,
+                    ), [])
+                    if len(hybrid) < 60 and retrieve.is_restricted(conn):
+                        hybrid.extend(search_stage(conn, deadline, "private_references", lambda:
+                                                   retrieve.private_matches(conn, employee, request.question, vector or None), []))
+                    retrieval_ms = round((monotonic() - started) * 1000)
+                    ranked, rerank_cost = select(seat.rerank if seat and monotonic() < deadline else None,
+                                                  request.question, purpose, hybrid, 12)
+                    cost += rerank_cost
+                    if shape == "rule_vs_practice":
+                        ranked.sort(key=lambda v: v.sentence.badge != "Certified Business Rule")
+                    candidates = [*structured[:12], *ranked, *(row for _, row in beliefs)]
+                    final, synthesis_cost = select(
+                        seat.synthesize if seat and monotonic() < deadline else None,
+                        request.question, purpose, candidates, 12,
+                    )
+                    cost += synthesis_cost
+
             if final:
-                check_ops_evidence_access(
-                    conn, (eid for result in final for eid in result.evidence_ids), employee, version,
-                )
+                # These are receipt checks, including restricted span IDs and private references.
+                with ledger_access(conn):
+                    check_ops_evidence_access(
+                        conn, (eid for result in final for eid in result.evidence_ids), employee, version,
+                    )
+            elif monotonic() >= deadline:
+                abstention = "search_timed_out"
+            elif file_id is not None:
+                abstention = "not_recorded"
             else:
                 abstention = "not_collected_in_coverage" if _uncovered(conn, shape) else "not_recorded"
     except (QueryCanceled, TimeoutError):
+        logger.info("ops_stage_dropped stage=answer reason=timeout")
         final = []
+        continuation = None
         abstention = "search_timed_out"
     except EvidenceWithheld:
         final = []
+        continuation = None
         abstention = "withheld_no_existence_leak"
 
     ids = sorted({eid for value in final for eid in value.evidence_ids})
-    conn.execute(
-        """
-        INSERT INTO ops.query_trace
-          (id, employee_id, evidence_ids, retrieval_ms, total_ms, model_seat,
-           token_cost_usd, rights_version, abstention_code)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        (uuid4(), employee, ids, retrieval_ms, round((monotonic() - started) * 1000),
-         seat.name if seat else None, cost, version, abstention),
-    )
-    return respond(shape, final, abstention)
-
+    if record_cost is not None:
+        record_cost(cost)
+    # Service calls have no employee ID. MCP records their usage in its own ledger.
+    if employee is not None:
+        with ledger_access(conn):
+            conn.execute(
+                """
+                INSERT INTO ops.query_trace
+                  (id, employee_id, evidence_ids, retrieval_ms, total_ms, model_seat,
+                   token_cost_usd, rights_version, abstention_code)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (uuid4(), employee, ids, retrieval_ms, round((monotonic() - started) * 1000),
+                 seat.name if seat else None, cost, version, abstention),
+            )
+    return respond(shape, final, abstention, continuation)

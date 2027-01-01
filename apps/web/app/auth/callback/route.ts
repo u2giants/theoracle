@@ -1,17 +1,5 @@
-// OAuth / magic-link callback — spec Part 4.4 implementation.
-//
-// 1. Exchange the code for a session.
-// 2. Resolve the verified user.
-// 3. Call linkOrRejectEmployee — looks up an employee_identities row by
-//    (auth_provider, auth_user_id); if none exists, falls back to matching
-//    employees.email to bootstrap a new identity row. Updates last_login_at.
-//    See DECISIONS.md D2.multi-identity.
-// 4. Redirect:
-//      ok       → /map (or the requested page)
-//      denied   → /denied
-//      hijack   → /denied?reason=hijack_attempt
-
 import { NextResponse, type NextRequest } from 'next/server';
+import { cookies } from 'next/headers';
 import { linkOrRejectEmployee } from '@oracle/auth/link';
 import {
   authProvider, cookieOptions, finishEntraLogin, FLOW_COOKIE, getEntraConfig, linkEntraEmployee,
@@ -20,11 +8,20 @@ import {
 import { IMPERSONATION_COOKIE } from '@/lib/impersonation-core';
 import { getServerSupabase } from '@/lib/supabase/server';
 import { signInReturnPath } from '@/lib/sign-in-return';
+import { clearSessionCookies } from '../session';
 
 export async function GET(request: NextRequest) {
   const url = new URL(request.url);
   if (authProvider() === 'entra') {
-    const config = getEntraConfig();
+    let config: ReturnType<typeof getEntraConfig>;
+    try {
+      config = getEntraConfig();
+    } catch {
+      const response = new NextResponse('Microsoft sign-in is unavailable. Please try again.', { status: 503 });
+      response.headers.set('Cache-Control', 'no-store');
+      response.cookies.set(FLOW_COOKIE, '', cookieOptions(0, '/auth/callback'));
+      return response;
+    }
     const result = await finishEntraLogin(
       config, url.searchParams, request.cookies.get(FLOW_COOKIE)?.value,
       linkEntraEmployee,
@@ -41,63 +38,49 @@ export async function GET(request: NextRequest) {
     return response;
   }
 
+  function denied(reason: string, extraCookies: { name: string }[] = []) {
+    const target = new URL('/denied', url.origin);
+    target.searchParams.set('reason', reason);
+    const response = NextResponse.redirect(target);
+    clearSessionCookies(request, response, extraCookies);
+    return response;
+  }
+
   const code = url.searchParams.get('code');
+  if (!code) return denied('no_code');
 
-  // Diagnostics — when an OAuth provider denies/errors it usually sends ?error=…
-  // back instead of a code.
-  if (!code) {
-    const oauthError = url.searchParams.get('error');
-    const oauthErrorDescription = url.searchParams.get('error_description');
-    const oauthErrorUri = url.searchParams.get('error_uri');
-    console.error('[auth/callback] no code in callback');
-    if (oauthError) {
-      console.error('[auth/callback] provider error:', {
-        error: oauthError,
-        description: oauthErrorDescription,
-        uri: oauthErrorUri,
-      });
-    }
-    return NextResponse.redirect(new URL('/denied?reason=no_code', url.origin));
+  try {
+    const supabase = await getServerSupabase();
+    const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+    if (exchangeError) return denied('exchange_failed');
+
+    const { data, error } = await supabase.auth.getUser();
+    const user = data.user;
+    const rejectSession = async (reason: string) => {
+      // The exchange may have just created cookies absent from the incoming request.
+      const names = (await cookies()).getAll();
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Clear browser credentials even when the provider is unreachable.
+      }
+      return denied(reason, names);
+    };
+    if (error || !user) return await rejectSession('no_user');
+    if (!user.email || !user.email_confirmed_at) return await rejectSession('unverified_email');
+
+    const link = await linkOrRejectEmployee({
+      authUserId: user.id,
+      email: user.email,
+      authProvider: resolveAuthProvider(user),
+      authProviderSubject: typeof user.user_metadata?.sub === 'string' ? user.user_metadata.sub : user.id,
+    });
+    if (!link.ok) return await rejectSession(link.reason);
+    const target = signInReturnPath(url.searchParams.get('return_to') ?? url.searchParams.get('next')) ?? '/map';
+    const response = NextResponse.redirect(new URL(target, url.origin));
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
+  } catch {
+    return denied('sign_in_unavailable', await cookies().then((jar) => jar.getAll()).catch(() => []));
   }
-
-  const supabase = await getServerSupabase();
-
-  const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
-  if (exchangeError) {
-    console.error('[auth/callback] exchangeCodeForSession failed', exchangeError);
-    return NextResponse.redirect(
-      new URL('/denied?reason=exchange_failed', url.origin),
-    );
-  }
-
-  const { data: userData, error: userError } = await supabase.auth.getUser();
-  if (userError || !userData.user) {
-    return NextResponse.redirect(new URL('/denied?reason=no_user', url.origin));
-  }
-
-  const user = userData.user;
-  if (!user.email || !user.email_confirmed_at) {
-    return NextResponse.redirect(
-      new URL('/denied?reason=unverified_email', url.origin),
-    );
-  }
-
-  const link = await linkOrRejectEmployee({
-    authUserId: user.id,
-    email: user.email,
-    authProvider: resolveAuthProvider(user),
-    authProviderSubject:
-      typeof user.user_metadata?.sub === 'string'
-        ? (user.user_metadata.sub as string)
-        : user.id,
-  });
-
-  if (!link.ok) {
-    // Drop the session so a denied user doesn't sit on the cookie.
-    await supabase.auth.signOut();
-    return NextResponse.redirect(new URL(`/denied?reason=${link.reason}`, url.origin));
-  }
-
-  const target = signInReturnPath(url.searchParams.get('next')) ?? '/map';
-  return NextResponse.redirect(new URL(target, url.origin));
 }

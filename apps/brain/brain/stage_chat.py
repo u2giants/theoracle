@@ -109,3 +109,27 @@ def stage_chat(
     if parse is not None:
         return llm.post_chat_json_body(payload, stage=stage, parse=parse, **options)
     return llm.post_chat_with_rescue(payload, stage=stage, **options)
+
+
+def ops_chat(
+    stage: str,
+    messages: list[dict[str, Any]],
+    settings: Settings,
+    *,
+    model: str,
+    backup: str | None,
+    error_cls: type[Exception],
+    timeout: float,
+    max_tokens: int = 192,
+) -> dict[str, Any]:
+    """Send a chat request for an Oracle v4 ``ops_*`` seat with its configured backup."""
+    return llm.post_chat_with_rescue(
+        {"model": model, "max_tokens": max_tokens, "messages": messages},
+        settings=settings,
+        timeout=timeout,
+        error_cls=error_cls,
+        label=stage,
+        stage=stage,
+        fallback_model=backup,
+        _allow_model_fallback=bool(backup),
+    )
