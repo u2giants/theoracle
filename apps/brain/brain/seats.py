@@ -10,6 +10,7 @@ database (local dev, tests) the local page seat and env seat still apply.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import threading
@@ -37,6 +38,8 @@ _shared_model_routes: dict[str, str] = {}
 _shared_model_fallbacks: dict[str, str] = {}
 _shared_stage_fallbacks: dict[str, str] = {}
 _shared_provider_keys: dict[str, str] = {}
+_meta_key_generations = 0
+_meta_sealed_snapshot: tuple[tuple[str, str], ...] = ()
 _shared_cache_at = 0.0
 _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
@@ -195,6 +198,20 @@ def screen_provider_key(settings: Settings, provider_id: str) -> str | None:
         return _shared_provider_keys.get(provider_id) or None
 
 
+def meta_credential_generation(key: str | None) -> str:
+    """Identify an exact Meta credential within the verified POP Admin snapshot."""
+    with _shared_lock:
+        generation = _meta_key_generations
+    return hashlib.sha256(f"{generation}:{key or ''}".encode()).hexdigest()
+
+
+def ops_seat(settings: Settings, feature: str) -> tuple[str | None, str | None]:
+    """Operational features have no legacy, environment or hardcoded model defaults."""
+    _shared_ai_seats(settings)
+    with _shared_lock:
+        return _shared_cache.get(feature), _shared_stage_fallbacks.get(feature)
+
+
 def _shared_backend_config(settings: Settings) -> tuple[str | None, str, str] | None:
     """Return shared AI backend credentials, or None when unconfigured."""
     supa_url = (settings.supabase_url or "").strip()
@@ -245,6 +262,7 @@ def _refresh_shared_seats(
     settings: Settings, shared_url: str | None, supa_url: str, supa_key: str,
 ) -> dict[str, str]:
     global _shared_cache_at, _shared_next_attempt_at, _shared_provider_rules_cache
+    global _meta_key_generations, _meta_sealed_snapshot
     try:
         payload = (
             read_runtime_config(shared_url) if shared_url
@@ -260,9 +278,9 @@ def _refresh_shared_seats(
                 key = str(row.get("feature_key") or "").strip()
                 model = str(row.get("primary_model") or "").strip()
                 fallback_model = str(row.get("fallback_model") or "").strip()
-                if key in STAGES and model:
+                if (key in STAGES or key.startswith("ops_")) and model:
                     next_seats[key] = model
-                if key in STAGES and fallback_model:
+                if (key in STAGES or key.startswith("ops_")) and fallback_model:
                     next_stage_fallbacks[key] = fallback_model
         rules_payload = payload.get("provider_rules")
         provider_rules = (
@@ -293,7 +311,21 @@ def _refresh_shared_seats(
             if isinstance(keys_payload, list) else None
         )
         with _shared_lock:
-            if next_keys is not None:
+            if next_keys is not None and isinstance(keys_payload, list):
+                meta_snapshot = tuple(sorted(
+                    (str(row["provider_id"]), hashlib.sha256(json.dumps(
+                        {field: row.get(field) for field in ("iv_b64", "ciphertext_b64", "auth_tag_b64")},
+                        sort_keys=True,
+                    ).encode()).hexdigest())
+                    for row in keys_payload if isinstance(row, dict)
+                    and row.get("provider_id") in ("meta", "meta-backup")
+                    and next_keys.get(row["provider_id"])
+                ))
+                if meta_snapshot != _meta_sealed_snapshot or any(
+                    next_keys.get(name) != _shared_provider_keys.get(name) for name in ("meta", "meta-backup")
+                ):
+                    _meta_key_generations += 1
+                _meta_sealed_snapshot = meta_snapshot
                 _shared_provider_keys.clear()
                 _shared_provider_keys.update(next_keys)
             if isinstance(routes_payload, list):

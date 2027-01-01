@@ -350,7 +350,7 @@ def zero_retention_models() -> frozenset[str]:
         return models
 
 
-def _keep_no_text(payload: dict[str, Any]) -> dict[str, Any]:
+def _keep_no_text(payload: dict[str, Any], task_scopes: Iterable[str] = ()) -> dict[str, Any]:
     """Ask for hosts that keep no text, when the model has one (owner, 2026-12-23).
 
     A model without such a host, or a call pinned to one host, stays as it was.
@@ -365,6 +365,10 @@ def _keep_no_text(payload: dict[str, Any]) -> dict[str, Any]:
     if host_defaults := _MODEL_HOST_DEFAULTS.get(_model_key(payload.get("model"))):
         # A caller's own setting still wins.
         return {**payload, "provider": {**host_defaults, **provider}}
+    # The approved Voyage embedding endpoint can be absent from OpenRouter's ZDR catalog.
+    # Keep explicit callers' pins and central host exclusions in force.
+    if "embedding" in task_scopes and _model_key(payload.get("model")) == "voyageai/voyage-4-lite":
+        return payload
     if "zdr" in provider or provider.get("allow_fallbacks") is False:
         return payload
     if _model_key(payload.get("model")) not in zero_retention_models():
@@ -380,13 +384,14 @@ def apply_to_payload(
     payload: dict[str, Any], task_scopes: Iterable[str]
 ) -> dict[str, Any]:
     """Apply the last validated rules before sending an OpenRouter request."""
+    task_scopes = tuple(task_scopes)
     try:
         model = str(payload.get("model") or "")
         rules = shared_provider_rules(get_settings())
         if rules is None:
             raise ProviderRegistryUnavailable("OpenRouter provider rules are temporarily unavailable")
         if not rules:
-            return _keep_no_text(payload)
+            return _keep_no_text(payload, task_scopes)
         provider, tips = resolve_directive(
             model,
             task_scopes,
@@ -397,7 +402,7 @@ def apply_to_payload(
         out = _apply_tips(payload, tips)
         if provider is not None:
             out["provider"] = provider
-        return _keep_no_text(out)
+        return _keep_no_text(out, task_scopes)
     except ProviderRegistryUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - unexpected registry bugs must not break inference
@@ -405,7 +410,7 @@ def apply_to_payload(
             "OpenRouter provider directives unavailable; continuing without directives: %s",
             type(exc).__name__,
         )
-        return _keep_no_text(payload)
+        return _keep_no_text(payload, task_scopes)
 
 
 def _http_reporting(settings: Settings) -> tuple[str, str] | None:

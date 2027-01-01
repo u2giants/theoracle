@@ -507,6 +507,41 @@ def rebuild_obligations(
         return result
 
 
+def deliver_once(
+    conn: Connection[TupleRow], alert_key: str, send: Callable[[], None],
+    *, authorized: Callable[[], bool] | None = None,
+) -> str:
+    """Commit the send reservation before calling an endpoint without idempotency.
+
+    An ambiguous delivery is terminal. A replacement worker must never send it again.
+    """
+    with conn.transaction():
+        conn.execute(
+            """UPDATE ops.alert_outbox SET outcome = 'unknown', updated_at = clock_timestamp()
+               WHERE outcome = 'dispatching' AND updated_at < clock_timestamp() - interval '2 minutes'"""
+        )
+        claimed = conn.execute(
+            """INSERT INTO ops.alert_outbox (alert_key, outcome) VALUES (%s, 'dispatching')
+               ON CONFLICT DO NOTHING RETURNING alert_key""", (alert_key,),
+        ).fetchone()
+    if claimed is None:
+        return "duplicate"
+    with conn.transaction():
+        outcome = "suppressed"
+        if authorized is None or authorized():
+            try:
+                send()
+            except Exception:
+                outcome = "unknown"
+            else:
+                outcome = "delivered"
+        conn.execute(
+            """UPDATE ops.alert_outbox SET outcome = %s, updated_at = clock_timestamp()
+               WHERE alert_key = %s AND outcome = 'dispatching'""", (outcome, alert_key),
+        )
+    return outcome
+
+
 def verify_before_alert(
     conn: Connection[TupleRow], request_key: str, *, cutoff_at: datetime, verifier_fn: Verifier
 ) -> Verification:

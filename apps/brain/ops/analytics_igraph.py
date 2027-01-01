@@ -2,12 +2,13 @@
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from uuid import UUID
 
 import igraph
 from psycopg import Connection
 from psycopg.rows import TupleRow, class_row
+from psycopg.types.json import Jsonb
 
 from ops.graph_store import support_employee
 
@@ -92,3 +93,19 @@ def analyze_workspace_snapshot(edges: Sequence[SnapshotEdge]) -> WorkspaceAnalyt
         tuple(RoleMisroutes(role, tuple(sorted(sources)))
               for role, sources in sorted(misroutes.items()) if len(sources) > 1),
     )
+
+def refresh_workspace_analytics(conn: Connection[TupleRow], employee_id: UUID) -> bool:
+    """Publish one private, employee-scoped snapshot only if its rights still match."""
+    row = conn.execute("SELECT rights_version FROM ops.privacy_state WHERE singleton").fetchone()
+    assert row is not None
+    version = row[0]
+    snapshot = analyze_workspace_snapshot(load_workspace_snapshot(conn, employee_id=employee_id))
+    conn.execute("SELECT rights_version FROM ops.privacy_state WHERE singleton FOR SHARE")
+    return conn.execute(
+        """INSERT INTO ops.workspace_analytics (employee_id, rights_version, snapshot)
+           SELECT %s, rights_version, %s FROM ops.privacy_state
+           WHERE singleton AND rights_version = %s
+           ON CONFLICT (employee_id) DO UPDATE SET rights_version = EXCLUDED.rights_version,
+               snapshot = EXCLUDED.snapshot, refreshed_at = clock_timestamp()
+           RETURNING employee_id""", (employee_id, Jsonb(asdict(snapshot)), version),
+    ).fetchone() is not None
