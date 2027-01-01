@@ -102,7 +102,7 @@ def test_all_seats_resolve_pop_admin_assignments(
 
 @pytest.mark.parametrize("shared_backend", ["empty", "unavailable", "disabled"])
 def test_unconfigured_seats_fail_closed(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    settings: Settings, monkeypatch: pytest.MonkeyPatch,
     shared_backend: str,
 ) -> None:
     read = Mock(return_value={"assignments": [], "provider_rules": [], "model_routes": []})
@@ -119,17 +119,15 @@ def test_unconfigured_seats_fail_closed(
     monkeypatch.setattr(seats, "_fetch_shared_ai_payload", rest_lookup)
     legacy_lookup = Mock(side_effect=AssertionError("unexpected legacy lookup"))
     monkeypatch.setattr(seats, "_db_seats", legacy_lookup)
+    logged_errors: list[str] = []
+    monkeypatch.setattr(seats.logger, "error", lambda _msg, stage, *_a: logged_errors.append(stage))
     for key, spec in resolve_all_ops_seats(partial(seats.ops_seat_assignment, settings)).items():
         assert (spec.primary_model, spec.fallback_model) == (None, None)
         assert seats.stage_model(settings, key) is None
         # A primary with a legacy runner-up must still have no v4 fallback.
         assert seats.stage_fallback_model(settings, key, primary_model="gpt-6-luna") is None
     required = set(EXPECTED_CATEGORIES) - {"ops_rerank"}
-    assert {
-        r.args[0]
-        for r in caplog.records
-        if r.levelname == "ERROR" and r.name == "brain.seats" and r.args
-    } == required
+    assert set(logged_errors) == required
     rest_lookup.assert_not_called()
     legacy_lookup.assert_not_called()
     assert read.call_count == (0 if shared_backend == "disabled" else 1)

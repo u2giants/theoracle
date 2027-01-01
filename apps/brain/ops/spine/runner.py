@@ -215,9 +215,13 @@ def main() -> None:
     interval = parser.parse_args().interval_seconds
     if not 0 <= interval <= 1800:
         parser.error("interval must be between 0 and 1800 seconds")
-    designflow_dsn = os.environ["OPS_SPINE_DESIGNFLOW_DATABASE_URL"]
-    oracle_dsn = os.environ["OPS_SPINE_ORACLE_SOURCE_DATABASE_URL"]
-    coldlion_dsn = os.environ.get("OPS_SPINE_COLDLION_DATABASE_URL", designflow_dsn)
+    designflow_dsn = os.environ.get("OPS_SPINE_DESIGNFLOW_DATABASE_URL") or os.environ["DFLOW_DIRECTORY_DATABASE_URL"]
+    oracle_dsn = os.environ.get("OPS_SPINE_ORACLE_SOURCE_DATABASE_URL") or os.environ["DATABASE_URL"]
+    coldlion_dsn = (
+        os.environ.get("OPS_SPINE_COLDLION_DATABASE_URL")
+        or os.environ.get("ORDER_HISTORY_DATABASE_URL")
+        or designflow_dsn
+    )
     while True:
         rules = load_shared_rules()
         with ExitStack() as stack:
