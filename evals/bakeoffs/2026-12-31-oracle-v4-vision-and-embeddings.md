@@ -1,11 +1,13 @@
 ---
 summary: "Stage 7B.2 results for standard images, swimlane diagrams and nine bilingual 1,024-dimensional embedding models."
 kind: decision
-status: current
+status: stale
 read-when: choosing or verifying an Oracle v4 vision or embedding model
 ---
 
 # Oracle v4 vision and embeddings (2026-12-31)
+
+> **Superseded (2027-01-01):** Replaced by [2027-01-01-oracle-v4-full-slate-vision-embeddings.md](2027-01-01-oracle-v4-full-slate-vision-embeddings.md), which runs all 7 standard vision and 7 diagram configs at uniform high token caps on exact owner-locked routes (Straitly Gemini 3.8 Flash, Straitly Muse Spark Contributor, OpenRouter Qwen `:batch`) plus all 9 embeddings.
 
 Date (EST) · 2026-12-31. Albert named the owner-locked slates in [Stage 7B.1](../../plan_oracle_greenfield_operational_brain.md) ([#3358](https://github.com/u2giants/theoracle/issues/3358), parent [#3324](https://github.com/u2giants/theoracle/issues/3324)).
 

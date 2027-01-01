@@ -1,9 +1,11 @@
 ---
 summary: "Stage 7B.2 results for triage, attachment gating, private papers, meeting fluff and question routing."
 kind: decision
-status: current
-read-when: choosing an Oracle v4 decision-first model or tracing its qualification
+status: stale
+read-when: auditing the partial 2026-12-31 Stage 7B run superseded by 2027-01-01-oracle-v4-full-slate-decision-first-seats.md
 ---
+
+> **Superseded (2027-01-01):** Replaced by the full-slate run in [2027-01-01-oracle-v4-full-slate-decision-first-seats.md](2027-01-01-oracle-v4-full-slate-decision-first-seats.md).
 
 # Oracle v4 decision-first seats (2026-12-31)
 

@@ -1,9 +1,11 @@
 ---
 summary: "Stage 7B.2 results for blind verification, bounded answer selection, evaluation grading, private cuts and credential screening."
 kind: decision
-status: current
-read-when: choosing an Oracle v4 verification, answer, grading or privacy model
+status: stale
+read-when: auditing the partial 2026-12-31 Stage 7B run superseded by 2027-01-01-oracle-v4-full-slate-verify-answer-grade-privacy.md
 ---
+
+> **Superseded (2027-01-01):** Replaced by the full-slate run in [2027-01-01-oracle-v4-full-slate-verify-answer-grade-privacy.md](2027-01-01-oracle-v4-full-slate-verify-answer-grade-privacy.md).
 
 # Oracle v4 verification, answers, grading and privacy (2026-12-31)
 
