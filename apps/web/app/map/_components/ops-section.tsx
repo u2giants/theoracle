@@ -21,22 +21,22 @@ export function OpsSection<T>({
   load: (signal: AbortSignal) => Promise<T>;
   children: (value: T) => ReactNode;
 }) {
-  const [state, setState] = useState<{ value: T } | { failed: true }>();
+  const [state, setState] = useState<{ load: typeof load; value: T } | { load: typeof load; failed: true }>();
   useEffect(() => {
     const controller = new AbortController();
-    setState(undefined);
     load(controller.signal).then((value) => {
-      if (!controller.signal.aborted) setState({ value });
+      if (!controller.signal.aborted) setState({ load, value });
     }).catch(() => {
-      if (!controller.signal.aborted) setState({ failed: true });
+      if (!controller.signal.aborted) setState({ load, failed: true });
     });
     return () => controller.abort();
   }, [load]);
+  const current = state?.load === load ? state : undefined;
 
   return <section className="min-w-0 space-y-3">
     <h2 className="text-lg font-semibold">{title}</h2>
-    {!state ? <p role="status">Loading…</p> : 'failed' in state
+    {!current ? <p role="status">Loading…</p> : 'failed' in current
       ? <p role="alert">Oracle could not load this section. Please try again.</p>
-      : children(state.value)}
+      : children(current.value)}
   </section>;
 }
