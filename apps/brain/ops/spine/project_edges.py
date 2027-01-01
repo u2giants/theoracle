@@ -87,12 +87,12 @@ WITH recorded AS MATERIALIZED (
     SELECT i.id, w.event_id, 'recorded-spine:' || w.event_id
     FROM inserted i JOIN wanted w ON (i.from_node_id, i.rel_type, i.to_node_id) = (w.src, w.rel, w.dst)
 )
-SELECT count(*) FROM inserted
+SELECT count(*) FROM wanted
 """
 
 
 def sync_recorded_edges(conn: Connection[TupleRow]) -> int:
-    """Return new edge versions. Preserve earlier receipts when source links change."""
+    """Return active recorded edge count. Preserve earlier receipts when source links change."""
     with conn.transaction():
         lock_graph_writes(conn)
         # This runs before autovacuum can see the spine writes. Stale estimates

@@ -192,7 +192,8 @@ def test_project_recorded_edges_and_follow_the_work(ops_db: retrieve.DB) -> None
         VALUES ('fixture.sku', 'ITEM-SKU-242', 'item-sku-242', %s, clock_timestamp())
         """, (item,))
     assert sync_recorded_edges(ops_db) == 7
-    assert sync_recorded_edges(ops_db) == 0
+    assert sync_recorded_edges(ops_db) == 7
+    assert ops_db.execute("SELECT count(*) FROM ops.edge").fetchone() == (7,)
     assert set(ops_db.execute("""
         SELECT from_node_id, rel_type, to_node_id, event_id
         FROM ops.edge JOIN ops.edge_support ON edge_id = ops.edge.id
@@ -212,5 +213,5 @@ def test_project_recorded_edges_and_follow_the_work(ops_db: retrieve.DB) -> None
 
     ops_db.execute("UPDATE ops.event SET record_ref_json = record_ref_json || '{\"active\":false}' WHERE id = %s",
                    (line_event,))
-    assert sync_recorded_edges(ops_db) == 0
+    assert sync_recorded_edges(ops_db) == 4
     assert ops_db.execute("SELECT count(*) FROM ops.edge WHERE status = 'superseded'").fetchone() == (3,)
