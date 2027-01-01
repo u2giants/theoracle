@@ -42,6 +42,7 @@ from brain.extract.structured import (
     parse_clickup_header,
 )
 from brain.extract.tables import save_plan, source_plan, without_blank_columns
+from brain.function_assign import load_functions, sort_passage
 from brain.intake import email_files, held_files
 from brain.intake.private_papers import closed_as_private
 from brain.job_usage import record_job_usage
@@ -842,6 +843,8 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
     prior_calls = int(checkpoint.get("frontier_calls", 0))
     counters = _CallCounters(settings, prior_calls)
 
+    with get_pool().connection() as conn:
+        functions = load_functions(conn)
     header = _clickup_header_chunk(source_id)
     read = generation if sliced else _source_generation(source_id)
     table = source_plan(source_id, read[0] if read else None)
@@ -890,7 +893,8 @@ def handle_classify_extract(  # noqa: C901 - over the limit before the check exi
     def _one(
         chunk_id: str, text: str, classify_done: dict[str, Any] | None
     ) -> ChunkOutcome:
-        """Extract, embed and store one chunk; its result is safe at once."""
+        """Sort, extract, embed and store one chunk; its result is safe at once."""
+        sort_passage(chunk_id, functions, settings)
         outcome = with_retries(
             lambda: _process_chunk(chunk_id, text, counters, classify_done),
             f"flat extraction of chunk {chunk_id}",

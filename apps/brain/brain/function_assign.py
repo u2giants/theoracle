@@ -1,7 +1,7 @@
 """Function assignment for sources, chunks and entities (repair plan C2).
 
-Job ``function_assign`` (queued after ``resolve``) classifies every chunk
-against the curated function list (``cmap.function``, repair C1) with a model
+A passage is sorted just before its costly reading (``sort_passage``, #3115). Job
+``function_assign`` (queued after ``resolve``) classifies every chunk still unsorted against the curated function list (``cmap.function``, repair C1) with a model
 call on the flat seat — multi-label, 0–3 functions with weights — then rolls
 the chunk rows up: a source's functions are the weighted union of its chunks'
 rows, an entity's functions are the weighted union of the chunks that mention
@@ -904,6 +904,32 @@ def _classify_and_write(
             item["text"] = reuse.words_now(conn, item["chunk_id"])
         return _classify_and_write(item, functions, known, prompt_hash, cfg)
     return written
+
+
+def sort_passage(chunk_id: str, functions: list[dict[str, Any]], cfg: Settings) -> None:
+    """Sort one passage before it is read, with the request job ``function_assign`` sends.
+
+    Its own request: asked together with the passage kind, both answers changed
+    (#3115). Whatever fails here is left to the job, never to the reading.
+    """
+    if not functions or not decisions_available(cfg):
+        return
+    try:
+        prompt_hash = function_assign_prompt_hash()
+        with get_pool().connection() as conn:
+            rows = conn.execute(
+                "SELECT c.id::text, c.text, c.locator, s.department_hint, s.origin, "
+                "c.source_id::text FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+                "WHERE c.id = %s AND NOT EXISTS (SELECT 1 FROM cmap.extraction e "
+                "  WHERE e.chunk_id = c.id AND e.stage = 'function' AND e.prompt_hash = %s)",
+                (chunk_id, prompt_hash),
+            ).fetchall()
+            items = _with_speakers(conn, rows)
+        known = {item["key"]: item["id"] for item in functions}
+        for item in items:
+            _classify_and_write(item, functions, known, prompt_hash, cfg)
+    except Exception as exc:  # noqa: BLE001 - the job sorts it later
+        logger.warning("passage %s not sorted before its reading: %s", chunk_id, exc)
 
 
 def entity_counts(conn: Any) -> dict[str, dict[str, int]]:
