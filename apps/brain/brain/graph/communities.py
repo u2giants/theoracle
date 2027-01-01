@@ -3613,7 +3613,8 @@ def blank_reports(conn: psycopg.Connection) -> list[str]:
 
     Blanked or never written, or a department showing a stand-in. The company
     report is left to the night's build, so its stand-in waits for it. One
-    waiting for a private-line check comes back by itself.
+    waiting for a private-line check comes back by itself, unless the version
+    it waits for is not coming (``private_reports.LEFT_TO_REPAIR``).
     """
     return [
         str(row[0])
@@ -3622,7 +3623,8 @@ def blank_reports(conn: psycopg.Connection) -> list[str]:
             "AND c.level < 2 "
             "AND c.graph_version = (SELECT max(graph_version) FROM cmap.community) "
             "AND (c.level <> 1 OR c.id IN (SELECT id FROM cmap.function WHERE active)) "
-            "AND NOT EXISTS (SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id) "
+            "AND NOT EXISTS (SELECT 1 FROM cmap.held_report h WHERE h.community_id = c.id "
+            f"AND NOT COALESCE({private_reports.LEFT_TO_REPAIR}, false)) "
             "ORDER BY 1"
         ).fetchall()
     ]
@@ -3632,7 +3634,8 @@ def repair_allowed(conn: psycopg.Connection) -> bool:
     """Whether another repair may run before the next full build (#3070).
 
     A repair reads the whole map, as a build does, so there is one. If it failed,
-    or a report it wrote was refused, there is one more.
+    or a report it wrote was refused, there is one more. So is there when held
+    reports were left to it after the last one: a later closing gets its own.
     """
     runs = conn.execute(
         "SELECT state = 'failed' "
@@ -3642,7 +3645,16 @@ def repair_allowed(conn: psycopg.Connection) -> bool:
         "WHERE kind = 'communities' AND state = 'done' "
         "AND NOT COALESCE(payload ? 'repair', false)), '-infinity')"
     ).fetchall()
-    return not runs or (len(runs) == 1 and bool(runs[0][0]))
+    if not runs or (len(runs) == 1 and bool(runs[0][0])):
+        return True
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM cmap.held_report h JOIN cmap.community c ON c.id = h.community_id "
+            f"WHERE c.content_hash IS NULL AND {private_reports.LEFT_TO_REPAIR} "
+            "AND h.held_at + interval '30 minutes' > (SELECT max(created_at) FROM cmap.job "
+            "WHERE kind = 'communities' AND payload ? 'repair') LIMIT 1"
+        ).fetchone()
+    )
 
 
 def _joined_into(conn: psycopg.Connection, gone: set[str]) -> dict[str, str]:
@@ -3684,7 +3696,10 @@ def _topics_as_grouping(
     }
     held = {
         str(row[0])
-        for row in conn.execute("SELECT community_id::text FROM cmap.held_report").fetchall()
+        for row in conn.execute(
+            "SELECT h.community_id::text FROM cmap.held_report h "
+            f"WHERE NOT COALESCE({private_reports.LEFT_TO_REPAIR}, false)"
+        ).fetchall()
     }
     rows = [row for row in _previous_l0_rows(conn) if row["row_id"] in shown]
     # A name joined into another since the build takes the topic with it.

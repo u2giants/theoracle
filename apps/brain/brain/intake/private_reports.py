@@ -1178,8 +1178,45 @@ _HELD_SQL = (
 )
 
 
+# The versions a held report ``h`` still waits for, of conversations with a
+# message left (one with none is asked about by the check).
+_MISSING = (
+    "FROM unnest(h.removed) r JOIN cmap.source s ON s.id = r "
+    "WHERE h.replaced->>r::text = r::text AND EXISTS (SELECT 1 FROM cmap.intake_item i "
+    "WHERE i.origin = s.origin AND i.thread_key = s.external_ref "
+    "AND i.retracted_at IS NULL)"
+)
+# A held report ``h`` the repair run writes instead (#520): after 30 minutes it
+# still waits, every version it waits for is of a closed or withdrawn source, and
+# nothing is queued to read any of those conversations. One with a version on its
+# way is left, so that it is not paid for twice.
+LEFT_TO_REPAIR = (
+    "(h.held_at < now() - interval '30 minutes' "
+    f"AND EXISTS (SELECT 1 {_MISSING}) "
+    f"AND NOT EXISTS (SELECT 1 {_MISSING} AND ("
+    "s.visibility_scope = 'workspace' AND s.retracted_at IS NULL OR EXISTS ("
+    "SELECT 1 FROM cmap.job j WHERE j.kind = 'intake_ingest' "
+    "AND (j.state = 'running' OR j.state = 'queued' "
+    "AND j.run_after <= now() + interval '30 minutes') "
+    "AND j.payload->>'origin' = s.origin "
+    "AND starts_with(s.external_ref, j.payload->>'thread_prefix')) "
+    # Changed or not yet judged: the hourly sweep reads it without its own job.
+    "OR EXISTS (SELECT 1 FROM cmap.intake_thread t WHERE t.origin = s.origin "
+    "AND t.thread_key = s.external_ref "
+    "AND (t.verdict = 'pending' OR t.updated_at > t.ingested_at)))))"
+)
+
+
 def _check(cfg: Settings, community_id: str) -> str:
     with get_pool().connection() as conn:
+        # A build or repair that wrote the row since has made the held text moot:
+        # it could not be put back, so nothing is asked about it.
+        if conn.execute(
+            "DELETE FROM cmap.held_report h USING cmap.community c WHERE c.id = h.community_id "
+            "AND h.community_id = %s AND c.content_hash IS NOT NULL RETURNING 1",
+            (community_id,),
+        ).fetchone():
+            return "gone"
         row = conn.execute(_HELD_SQL, (community_id,)).fetchone()
     if row is None:
         return "gone"
@@ -1195,14 +1232,7 @@ def _check(cfg: Settings, community_id: str) -> str:
         with get_pool().connection() as conn:
             emptied = _emptied(conn, sorted(targets & removed))
     if targets & removed - emptied:
-        with get_pool().connection() as conn:
-            # A build that wrote the row since has made the held text moot.
-            moot = conn.execute(
-                "DELETE FROM cmap.held_report h USING cmap.community c WHERE c.id = h.community_id "
-                "AND h.community_id = %s AND c.content_hash IS NOT NULL RETURNING 1",
-                (community_id,),
-            ).fetchone()
-        return "gone" if moot else "waiting_rebuild"
+        return "waiting_rebuild"
     lost = emptied | {old for old, new in final.items() if new in emptied}
     # Nothing is left of what it read: there is nothing to ask.
     alone = bool(lost) and {final.get(s, s) for s in source_ids} <= lost

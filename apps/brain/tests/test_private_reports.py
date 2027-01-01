@@ -1054,3 +1054,82 @@ def test_a_private_cut_stays_one_when_the_rest_is_deleted(
 
     text = str(_shown(db, report)[0])
     assert ORDINARY in text and RETOLD not in text
+
+
+def _held_for_a_version(db: Any, visibility: str = "quarantined") -> tuple[str, str, str]:
+    """A report blanked and held 31 minutes ago for a conversation's new version."""
+    name = str(uuid4())
+    source = db.execute(
+        "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes, read_state, "
+        "origin, external_ref, visibility_scope) VALUES "
+        "('transcript', %s, %s, %s, 10, 'read', 'email', %s, %s) RETURNING id::text",
+        (name, f"cmap/test/{name}", f"sha-{name}", name, visibility),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.intake_item (origin, thread_key, external_id, sent_at) "
+        "VALUES ('email', %s, %s, now())",
+        (name, name),
+    )
+    report = db.execute(
+        "INSERT INTO cmap.community (level, entity_ids, graph_version, source_ids) "
+        "VALUES (0, '{}', 1, %s::uuid[]) RETURNING id::text",
+        ([source],),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.held_report (community_id, report_md, findings, incomplete, entity_ids, "
+        "source_ids, closed, replaced, stored, removed, held_at) VALUES (%s, 'x', '[]', false, '{}', "
+        "%s::uuid[], '{}', jsonb_build_object(%s::text, %s::text), false, %s::uuid[], "
+        "now() - interval '31 minutes')",
+        (report, [source], source, source, [source]),
+    )
+    return report, source, name
+
+
+def _repair_takes(db: Any) -> list[str]:
+    from brain.graph.communities import blank_reports
+
+    return blank_reports(db)
+
+
+def test_a_report_waiting_for_a_version_that_is_not_coming_goes_to_the_repair(
+    db: Any,
+) -> None:
+    report, _source, _name = _held_for_a_version(db)
+    assert _repair_takes(db) == [report]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE cmap.held_report SET held_at = now() - interval '29 minutes'",
+        # A new version is on its way: its conversation is queued to be read.
+        "INSERT INTO cmap.job (kind, payload) SELECT 'intake_ingest', "
+        "jsonb_build_object('origin', 'email', 'thread_prefix', external_ref) "
+        "FROM cmap.source",
+        "INSERT INTO cmap.intake_thread (origin, thread_key) "
+        "SELECT 'email', external_ref FROM cmap.source",
+        "UPDATE cmap.source SET visibility_scope = 'workspace'",
+        # Its conversation has no message left: the check asks about it.
+        "UPDATE cmap.intake_item SET retracted_at = now()",
+    ],
+)
+def test_a_report_that_can_still_come_back_is_left_to_the_check(
+    db: Any, change: str
+) -> None:
+    _held_for_a_version(db)
+    db.execute(change)
+    assert _repair_takes(db) == []
+
+
+def test_a_later_closing_gets_a_repair_of_its_own(db: Any) -> None:
+    from brain.graph.communities import repair_allowed
+
+    db.execute(
+        "INSERT INTO cmap.job (kind, payload, state, created_at, finished_at) VALUES "
+        "('communities', '{\"repair\": true}', 'done', now() - interval '20 minutes', now())"
+    )
+    assert not repair_allowed(db)
+    _held_for_a_version(db)  # left to the repair only since that run
+    assert repair_allowed(db)
+    db.execute("UPDATE cmap.job SET created_at = now()")
+    assert not repair_allowed(db)
