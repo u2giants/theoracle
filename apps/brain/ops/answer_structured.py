@@ -32,7 +32,8 @@ def _format(
             ORDER BY cutoff_at DESC, id DESC LIMIT 1
         )
         SELECT r.id, coalesce(f.detail_json->'coverage', r.coverage_summary_json),
-               f.sample_size, f.summary, f.total_days_lost, f.median_actual_days, n.display_name
+               f.sample_size, f.summary, f.total_days_lost, f.median_actual_days,
+               coalesce(f.detail_json->>'subject_name', n.display_name)
         FROM selected r LEFT JOIN LATERAL (
             SELECT * FROM ops.finding WHERE calc_run_id = r.id AND finding_kind = %(kind)s
               AND (%(stages)s::text[] IS NULL OR stage_name = ANY(%(stages)s))
@@ -63,7 +64,7 @@ def _format(
 
 
 def _days(value: Decimal) -> str:
-    return format(round(value, 2), "f").rstrip("0").rstrip(".")
+    return format(round(value, 2), "f").rstrip("0").rstrip(".") or "0"
 
 
 def overdue_answer(conn: Connection[TupleRow], *, calc_run_id: int | None = None) -> StructuredAnswer:
