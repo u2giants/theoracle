@@ -108,11 +108,22 @@ def _structured(
     if shape in ("open_obligations", "owner_or_decider"):
         return retrieve.obligations(conn, employee, nodes)
     if shape == "stage_variance":
-        stage = next((name for name in (*APPROVAL_STAGES, "Group of Samples", "Sample", "3D sampling")
-                      if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", request.question, re.IGNORECASE)), None)
-        return [row.verified for row in retrieve.stage_findings(
-            conn, employee, "stage_overrun_cohort", nodes, stage=stage,
-        )]
+        matched = [
+            name for name in (*APPROVAL_STAGES, "Group of Samples", "Sample", "3D sampling")
+            if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", request.question, re.IGNORECASE)
+        ]
+        if len(matched) <= 1:
+            return [row.verified for row in retrieve.stage_findings(
+                conn, employee, "stage_overrun_cohort", nodes, stage=matched[0] if matched else None,
+            )]
+        rows = [
+            row for stage in matched
+            for row in retrieve.stage_findings(conn, employee, "stage_overrun_cohort", nodes, stage=stage)
+        ]
+        by_evidence: dict[tuple[int, ...], Verified] = {}
+        for row in sorted(rows, key=lambda row: row.days_lost, reverse=True):
+            by_evidence.setdefault(row.verified.evidence_ids, row.verified)
+        return list(by_evidence.values())
     if shape == "blast_radius":
         slip = request.slip_days
         if slip is None and (match := re.search(r"(\d+(?:\.\d+)?)\s*(?:days?\b|天)", request.question, re.I)):
@@ -220,27 +231,26 @@ def answer(
                 if historical or corrections:
                     historical_rows: list[Verified] = [row for _, row in beliefs]
                     final = (historical_rows if historical else corrections)[:12]
+                elif structured and shape in ("trace_work", "what_changed", "stage_variance", "blast_radius"):
+                    retrieval_ms = round((monotonic() - started) * 1000)
+                    final = [*structured[:12], *(row for _, row in beliefs)][:12]
                 else:
                     purpose = Purpose(shape, search_stage(conn, deadline, "roles",
                                                            lambda: retrieve.roles(conn, employee), ()), nodes)
-                    ranked: list[Verified] = []
-                    if structured and shape in ("trace_work", "what_changed", "stage_variance", "blast_radius"):
-                        retrieval_ms = round((monotonic() - started) * 1000)
-                    else:
-                        vector = seat.embed(request.question) if seat and seat.embed and monotonic() < deadline else None
-                        hybrid: list[Verified] = search_stage(conn, deadline, "hybrid", lambda: retrieve.hybrid(
-                            conn, employee, request.question, vector or None,
-                        ), [])
-                        if len(hybrid) < 60 and retrieve.is_restricted(conn):
-                            hybrid.extend(search_stage(conn, deadline, "private_references", lambda:
-                                                       retrieve.private_matches(conn, employee, request.question, vector or None), []))
-                        retrieval_ms = round((monotonic() - started) * 1000)
-                        ranked, rerank_cost = select(seat.rerank if seat and monotonic() < deadline else None,
-                                                      request.question, purpose, hybrid, 12)
-                        cost += rerank_cost
-                        evidence_rejected = bool(hybrid and not ranked)
-                        if shape == "rule_vs_practice":
-                            ranked.sort(key=lambda v: v.sentence.badge != "Certified Business Rule")
+                    vector = seat.embed(request.question) if seat and seat.embed and monotonic() < deadline else None
+                    hybrid: list[Verified] = search_stage(conn, deadline, "hybrid", lambda: retrieve.hybrid(
+                        conn, employee, request.question, vector or None,
+                    ), [])
+                    if len(hybrid) < 60 and retrieve.is_restricted(conn):
+                        hybrid.extend(search_stage(conn, deadline, "private_references", lambda:
+                                                   retrieve.private_matches(conn, employee, request.question, vector or None), []))
+                    retrieval_ms = round((monotonic() - started) * 1000)
+                    ranked, rerank_cost = select(seat.rerank if seat and monotonic() < deadline else None,
+                                                  request.question, purpose, hybrid, 12)
+                    cost += rerank_cost
+                    evidence_rejected = bool(hybrid and not ranked)
+                    if shape == "rule_vs_practice":
+                        ranked.sort(key=lambda v: v.sentence.badge != "Certified Business Rule")
                     candidates = [*structured[:12], *ranked, *(row for _, row in beliefs)]
                     final, synthesis_cost = select(
                         seat.synthesize if seat and monotonic() < deadline else None,
