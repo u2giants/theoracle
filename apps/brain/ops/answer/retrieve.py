@@ -90,11 +90,8 @@ def question_keys(question: str) -> list[str]:
     for token in _TOKENS.finditer(question):
         value = token[0]
         if not (any(ch.isdigit() for ch in value) and any(ch.isalpha() for ch in value)
-                or value.isdigit() and len(value) >= 4):
-            continue
-        if re.fullmatch(r"\d+(?:\.\d+)?", token[0]) and not re.search(
-            r"(?:\b(?:PO|SO|SKU|order|item|shipment|code)|#)\s*$", question[:token.start()], re.I,
-        ):
+                or value.isdigit() and len(value) >= 4
+                and not (len(value) == 4 and value.startswith(("19", "20")))):
             continue
         non_code = _NON_CODE.match(question, token.start())
         if non_code is None or non_code.end() < token.end():

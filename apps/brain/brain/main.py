@@ -111,7 +111,9 @@ def _live_ops_seat(settings: Settings) -> Seat:
             response = httpx.post(
                 f"{embed.OPENROUTER_BASE_URL}/embeddings",
                 headers={"Authorization": f"Bearer {api_key}"},
-                json=embed._embeddings_payload(texts, settings, model, input_type="query"),
+                json=embed.with_input_type(
+                    embed._embeddings_payload(texts, settings, model), model, "query"
+                ),
                 timeout=2.0,
             )
             response.raise_for_status()

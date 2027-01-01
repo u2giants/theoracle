@@ -29,26 +29,59 @@ from ops.triage import ModelProvenance, TriageDecision
 
 def test_embeddings_payload_sets_provider_input_type() -> None:
     cfg = Settings()
-    pplx_doc = embed._embeddings_payload(
-        ["hello"], cfg, "perplexity/pplx-embed-v2-context-9b", input_type="document"
+    pplx_doc = embed.with_input_type(
+        embed._embeddings_payload(["hello"], cfg, "perplexity/pplx-embed-v2-context-9b"),
+        "perplexity/pplx-embed-v2-context-9b",
+        "document",
     )
     assert pplx_doc["input_type"] == "document"
-    pplx_q = embed._embeddings_payload(
-        ["hello"], cfg, "perplexity/pplx-embed-v2-context-9b", input_type="query"
+    pplx_q = embed.with_input_type(
+        embed._embeddings_payload(["hello"], cfg, "perplexity/pplx-embed-v2-context-9b"),
+        "perplexity/pplx-embed-v2-context-9b",
+        "query",
     )
     assert pplx_q["input_type"] == "query"
-    cohere_q = embed._embeddings_payload(
-        ["hello"], cfg, "cohere/embed-5-pro", input_type="query"
+    cohere_q = embed.with_input_type(
+        embed._embeddings_payload(["hello"], cfg, "cohere/embed-5-pro"),
+        "cohere/embed-5-pro",
+        "query",
     )
     assert cohere_q["input_type"] == "search_query"
-    cohere_doc = embed._embeddings_payload(
-        ["hello"], cfg, "cohere/embed-5-pro", input_type="document"
+    cohere_doc = embed.with_input_type(
+        embed._embeddings_payload(["hello"], cfg, "cohere/embed-5-pro"),
+        "cohere/embed-5-pro",
+        "document",
     )
     assert cohere_doc["input_type"] == "search_document"
-    openai_doc = embed._embeddings_payload(
-        ["hello"], cfg, "openai/text-embedding-3-large", input_type="document"
+    openai_doc = embed.with_input_type(
+        embed._embeddings_payload(["hello"], cfg, "openai/text-embedding-3-large"),
+        "openai/text-embedding-3-large",
+        "document",
     )
     assert "input_type" not in openai_doc
+
+
+def test_live_triage_screens_all_windows_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    def fake_window(_settings: Settings, _model: str, _backup: str | None, window: str) -> tuple[TriageDecision, ModelProvenance]:
+        seen.append(window)
+        verdict = "yes" if "PRIVATE_MARKER" in window else "no"
+        return (
+            TriageDecision(
+                private_talk_verdict=verdict,  # type: ignore[arg-type]
+                is_operations=True,
+                business_domain="production",
+                is_automated_alert=False,
+            ),
+            ModelProvenance("test/ops_triage", "openrouter"),
+        )
+
+    monkeypatch.setattr(entry, "_triage_one_window", fake_window)
+    long_body = ("business line " * 800) + " PRIVATE_MARKER"
+    decision, _ = entry._run_live_triage(Settings(), "test/ops_triage", None, long_body)
+    assert len(seen) >= 2
+    assert decision.private_talk_verdict == "yes"
 
 
 def test_history_bridge_rules_sources_privacy_and_idempotency(ops_db: Any) -> None:
@@ -178,6 +211,16 @@ def test_history_bridge_rules_sources_privacy_and_idempotency(ops_db: Any) -> No
     assert redact_mail(ops_db, payload, employee_id=allowed_emp) == payload
     with pytest.raises(EvidenceWithheld):
         redact_mail(ops_db, payload, employee_id=other_emp)
+
+    # Narrowing permissions on source updates existing ops item on replay
+    ops_db.execute(
+        "UPDATE cmap.source SET allowed_employee_ids = %s WHERE id = %s",
+        ([other_emp], restricted_sid),
+    )
+    bridge_sources(ops_db)
+    with pytest.raises(EvidenceWithheld):
+        redact_mail(ops_db, payload, employee_id=allowed_emp)
+    assert redact_mail(ops_db, payload, employee_id=other_emp) == payload
 
     # OPS-14: ok attachment is bridged as mail (raw_display_allowed=False, credentials redacted); rejected & quarantined excluded
     ok_row = ops_db.execute(

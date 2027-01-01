@@ -133,15 +133,27 @@ def _upsert_prechunked_item(
     safe_ext = intake_bridge.safe_key(external_id)
     safe_channel = intake_bridge.safe_key(mailbox_or_channel)
     safe_copy = intake_bridge.safe_key(provider_copy_id)
+    allowed = list(allowed_employee_ids) if allowed_employee_ids is not None else None
     existing = conn.execute(
-        "SELECT id, retracted_at, erased_at, quarantined FROM ops.evidence_item "
-        "WHERE origin = %s AND external_id = %s",
+        "SELECT id, retracted_at, erased_at, quarantined, visibility_scope, allowed_employee_ids "
+        "FROM ops.evidence_item WHERE origin = %s AND external_id = %s",
         (origin, safe_ext),
     ).fetchone()
     if existing is not None:
         evidence_id = int(existing[0])
         if existing[1] is not None or existing[2] is not None or existing[3]:
             return evidence_id, False, 0
+        perms_changed = (
+            existing[4] != visibility_scope or existing[5] != allowed
+        )
+        if perms_changed:
+            lock_graph_writes(conn)
+            conn.execute(
+                "UPDATE ops.evidence_item SET visibility_scope = %s, allowed_employee_ids = %s "
+                "WHERE id = %s AND (visibility_scope IS DISTINCT FROM %s "
+                "OR allowed_employee_ids IS DISTINCT FROM %s)",
+                (visibility_scope, allowed, evidence_id, visibility_scope, allowed),
+            )
         has_span = conn.execute(
             "SELECT 1 FROM ops.evidence_span WHERE evidence_id = %s LIMIT 1",
             (evidence_id,),
@@ -150,7 +162,6 @@ def _upsert_prechunked_item(
             return evidence_id, False, 0
 
     digest = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
-    allowed = list(allowed_employee_ids) if allowed_employee_ids is not None else None
     lock_graph_writes(conn)
     conn.execute(
         "INSERT INTO ops.evidence_item "
@@ -338,7 +349,7 @@ _ELIGIBLE_SOURCE_PREDICATE = """
     AND (s.origin IS NULL OR s.origin IN ('email', 'teams_chat', 'clickup', 'teams_meeting'))
     AND NOT (coalesce(s.origin, '') IN ('email', 'teams_chat', 'clickup') AND s.kind = 'transcript')
     AND (
-        s.origin NOT IN ('email', 'teams_chat')
+        coalesce(s.origin, '') NOT IN ('email', 'teams_chat')
         OR EXISTS (
             SELECT 1 FROM cmap.source_parent_link l
             WHERE l.source_id = s.id
@@ -425,48 +436,48 @@ def bridge_sources(
                     skipped += 1
             continue
 
-        with conn.transaction():
-            for (
-                sid,
-                generation,
-                origin,
-                kind,
-                title,
-                filename,
-                _path,
-                scope,
-                allowed,
-                provider_type,
-                eff_date,
-                created_at,
-            ) in rows:
-                chunks = chunk_map[sid]
-                if not chunks:
-                    skipped += 1
-                    continue
-                resolved_origin = _source_origin(origin, provider_type, str(scope or "workspace"))
-                ext_id = f"source:{sid}"
-                body, chunk_spans = _chunk_spans(
-                    chunks,
-                    said_at=_effective_timestamp(eff_date, created_at),
-                )
-                if not body:
-                    skipped += 1
-                    continue
-                meta: dict[str, Json] = {
-                    "source_generation": str(generation),
-                    "bridged_from": "cmap.source",
-                    "kind": sanitize_text(str(kind or "")),
-                }
-                if title:
-                    meta["title"] = sanitize_text(str(title))
-                if filename:
-                    meta["filename"] = sanitize_text(str(filename))
-                allowed_uuids = (
-                    tuple(UUID(str(value)) for value in allowed)
-                    if allowed is not None
-                    else None
-                )
+        for (
+            sid,
+            generation,
+            origin,
+            kind,
+            title,
+            filename,
+            _path,
+            scope,
+            allowed,
+            provider_type,
+            eff_date,
+            created_at,
+        ) in rows:
+            chunks = chunk_map[sid]
+            if not chunks:
+                skipped += 1
+                continue
+            resolved_origin = _source_origin(origin, provider_type, str(scope or "workspace"))
+            ext_id = f"source:{sid}"
+            body, chunk_spans = _chunk_spans(
+                chunks,
+                said_at=_effective_timestamp(eff_date, created_at),
+            )
+            if not body:
+                skipped += 1
+                continue
+            meta: dict[str, Json] = {
+                "source_generation": str(generation),
+                "bridged_from": "cmap.source",
+                "kind": sanitize_text(str(kind or "")),
+            }
+            if title:
+                meta["title"] = sanitize_text(str(title))
+            if filename:
+                meta["filename"] = sanitize_text(str(filename))
+            allowed_uuids = (
+                tuple(UUID(str(value)) for value in allowed)
+                if allowed is not None
+                else None
+            )
+            with conn.transaction():
                 _, written, added_spans = _upsert_prechunked_item(
                     conn,
                     origin=resolved_origin,
@@ -560,9 +571,32 @@ def bridge_sheets(
                 items += 1
                 continue
             sheet_links = conn.execute(
-                "SELECT locator->'read_sheets' FROM cmap.source_parent_link "
-                "WHERE source_id = %s AND retracted_at IS NULL "
-                "AND (origin <> 'email' OR locator->>'email_file_text' = %s)",
+                """
+                SELECT l.locator->'read_sheets' FROM cmap.source_parent_link l
+                WHERE l.source_id = %s
+                  AND l.retracted_at IS NULL
+                  AND l.locator->'acl'->>'scope' IS DISTINCT FROM 'quarantined'
+                  AND (
+                      l.origin <> 'email'
+                      OR (
+                          l.locator->>'email_file_text' = %s
+                          AND EXISTS (
+                              SELECT 1 FROM cmap.intake_item i
+                              JOIN cmap.mail_occurrence o
+                                ON o.intake_item_id = i.id AND o.removed_at IS NULL
+                              LEFT JOIN cmap.mailbox_freshness f
+                                ON f.tenant_id = o.tenant_id AND f.mailbox = o.mailbox
+                              WHERE i.origin = 'email'
+                                AND i.external_id = l.parent_id
+                                AND i.retracted_at IS NULL
+                                AND NOT i.restricted_review
+                                AND NOT i.suppress_recollect
+                                AND i.drop_reason IS DISTINCT FROM 'secret'
+                                AND f.state IS DISTINCT FROM 'denied'
+                          )
+                      )
+                  )
+                """,
                 (sid, _OPS14_READ),
             ).fetchall()
             conn.commit()
@@ -771,7 +805,7 @@ def _bridge_message_batch(
 def bridge_messages(
     conn: Connection[TupleRow],
     *,
-    batch_size: int = 250,
+    batch_size: int = 50,
     dry_run: bool = False,
     limit: int | None = None,
     origins: Sequence[str] = ("email", "teams_chat", "clickup"),
@@ -937,7 +971,7 @@ def run_bridge(
     dsn: str | None = None,
     *,
     stages: Sequence[StageName] = ALL_STAGES,
-    batch_size: int = 250,
+    batch_size: int = 50,
     dry_run: bool = False,
     limit: int | None = None,
 ) -> BridgeCounts:
@@ -997,7 +1031,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=",".join(ALL_STAGES),
         help="Comma-separated stages: rules,sources,sheets,messages",
     )
-    parser.add_argument("--batch-size", type=int, default=250)
+    parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
