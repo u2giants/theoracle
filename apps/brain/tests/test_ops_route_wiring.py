@@ -216,7 +216,7 @@ def test_lifespan_wires_pop_admin_model_assignments(monkeypatch: pytest.MonkeyPa
         return {"choices": [{"message": {"content": "[0]"}}], "usage": {"cost": 0.01}}
 
     monkeypatch.setattr(main.httpx, "post", embed_response)
-    monkeypatch.setattr(main.llm, "post_chat_with_rescue", select_response)
+    monkeypatch.setattr(main.stage_chat.llm, "post_chat_with_rescue", select_response)
     app = FastAPI(lifespan=main._lifespan)
     with TestClient(app):
         seat = app.state.ops_answer_seat
