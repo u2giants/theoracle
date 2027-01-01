@@ -48,6 +48,12 @@ Evidence: apps/brain/tests/test_ops_post_drop_withdrawal.py
 
 <!-- kb-decision {"id":"oracle.oracle-v4-stage-8-3-glossary-drift-glossary-drift-after-graphrag-retirement","kind":"incident","scope":"oracle-v4-stage-8-3-glossary-drift","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["glossary drift","legacy GraphRAG freeze","Stage 8.3"],"bindings":[],"includes":["With the legacy GraphRAG freeze enabled, the glossary drift worker still reads retained passages and known terms but skips the disagreement query backed by retired graph tables."],"excludes":[],"exception_to":[],"supersedes":[]} -->
 
+An unresolved work code keeps corrections, obligations and stage variance scoped to that code. Duration phrases and 3D sampling leave company-wide stage questions eligible for structured answers.
+
+Evidence: apps/brain/tests/test_ops_answer_live_wiring.py
+
+<!-- kb-decision {"id":"oracle.ops-answer-work-code-scope-oracle-work-code-answer-scope","kind":"incident","scope":"ops-answer-work-code-scope","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["work code","stage variance","open obligations","corrections"],"bindings":[],"includes":["Company-wide structured answers for unscoped questions with duration phrases."],"excludes":["Corrections, obligations and stage findings from unrelated work when an explicit code cannot be resolved."],"exception_to":[],"supersedes":[]} -->
+
 ## Google Colab GPU batch offload (`#664`)
 
 High-volume `relations` backfills and open-weight/QLoRA evaluations (`plan_colab_gpu_offload.md`) run on ephemeral Google Colab GPU runtimes without placing Colab in any live user or Teams request path:

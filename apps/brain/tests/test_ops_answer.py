@@ -99,6 +99,29 @@ def test_acl_rrf_zh_private_and_rule_status(ops_db: retrieve.DB) -> None:
     assert [row.evidence_ids for row in semantic] == [(private,)]
 
 
+def test_restricted_timeline_only_shows_visible_active_events(ops_db: retrieve.DB) -> None:
+    employee, other = uuid4(), uuid4()
+    work = node(ops_db, "item")
+    visible = evidence(ops_db, "workspace_doc", "Fixture visible activity.")
+    hidden = evidence(ops_db, "clickup_doc_restricted", "Fixture restricted activity.", allowed=other)
+    superseded = evidence(ops_db, "workspace_doc", "Fixture superseded activity.")
+    for item_id, active in ((visible, None), (hidden, True), (superseded, False)):
+        event_id = insert_id(ops_db, """
+            INSERT INTO ops.event (activity, basis, occurred_at, evidence_span_id, record_ref_json)
+            VALUES ('Fixture activity', 'said', %s, %s, %s) RETURNING id
+        """, AT, one_span(ops_db, item_id), Jsonb({"active": active}) if active is not None else None)
+        ops_db.execute("INSERT INTO ops.event_subject (event_id, node_id) VALUES (%s, %s)", (event_id, work))
+
+    with ops_db.transaction(force_rollback=True):
+        ops_db.execute("SET LOCAL ROLE oracle_ops")
+        result, = retrieve.timeline(ops_db, employee, (work,))
+        assert result.evidence_ids == (visible,)
+        receipt, = result.sentence.citations
+        assert isinstance(receipt, Said)
+        assert receipt.quote == "Fixture visible activity."
+        assert retrieve.is_restricted(ops_db)
+
+
 def test_graph_hops_and_computation_survive_output_privacy_check(ops_db: retrieve.DB) -> None:
     employee, other = uuid4(), uuid4()
     production, order, shipment = [node(ops_db, kind) for kind in ("production_po", "sales_order", "shipment")]
