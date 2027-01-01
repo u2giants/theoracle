@@ -13,7 +13,7 @@ from psycopg import Connection
 from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
-SQL_VERSION = "stage-conformance-v1"
+SQL_VERSION = "stage-conformance-v2"
 MIN_COHORT_SIZE = 10
 SECONDS_PER_DAY = Decimal(86400)
 type Cohort = tuple[str, str | None, int | None, int | None]
@@ -36,6 +36,8 @@ class StageEvent:
     licensor: int | None
     expectation_id: int | None
     budget: Decimal | None
+    subject_name: str
+    subject_active: bool
 
     @property
     def cohort(self) -> Cohort:
@@ -86,14 +88,17 @@ def _load_events(conn: Connection[TupleRow], cutoff: datetime) -> list[StageEven
             SELECT e.id, s.node_id, e.occurred_at,
                    ref->>'stage_name', ref->>'attempt_key', ref->>'connector',
                    ref->>'coverage_scope', ref->>'phase', ref->>'product_type',
-                   (ref->>'vendor_factory')::bigint, (ref->>'licensor')::bigint, x.id, x.budget_days
+                   (ref->>'vendor_factory')::bigint, (ref->>'licensor')::bigint, x.id, x.budget_days,
+                   n.display_name, n.active
             FROM ops.event e JOIN ops.event_subject s ON s.event_id = e.id AND s.qualifier = 'subject'
+            JOIN ops.node n ON n.id = s.node_id
             CROSS JOIN LATERAL (SELECT e.record_ref_json AS ref) AS src
             LEFT JOIN ops.expectation_version x
               ON ref->>'phase' = 'started' AND x.expectation_kind = 'plm.stage_duration'
              AND x.scope_key = ref->>'expectation_scope' AND x.stage_name = ref->>'stage_name'
              AND e.occurred_at >= x.valid_from AND e.occurred_at < coalesce(x.valid_to, 'infinity')
             WHERE e.basis = 'recorded' AND e.evidence_span_id IS NULL AND e.occurred_at <= %s
+              AND ref->>'active' IS DISTINCT FROM 'false'
               AND ref->>'phase' IN ('started', 'completed', 'cancelled')
               AND ref->>'attempt_key' IS NOT NULL AND ref->>'stage_name' IS NOT NULL
               AND ref->>'connector' IS NOT NULL AND ref->>'coverage_scope' IS NOT NULL
@@ -130,6 +135,8 @@ def _spans(
             unresolved += 1
             continue
         if finish is not None and finish.phase == "cancelled":
+            continue
+        if finish is None and not start.subject_active:
             continue
         left = start.occurred_at.astimezone(UTC)
         end = finish.occurred_at.astimezone(UTC) if finish else cutoff
@@ -192,6 +199,7 @@ def run_conformance(
         raise ValueError("a timezone-aware cutoff and FDR in (0, 1] are required")
     cutoff = cutoff_at.astimezone(UTC)
     with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('ops.master_spine_runner'))")
         events = _load_events(conn, cutoff)
         windows: list[Window] = list(conn.execute(
             """
@@ -202,6 +210,39 @@ def run_conformance(
             """,
             (cutoff,),
         ))
+        return _store_run(conn, cutoff, fdr, events, windows)
+
+
+def replay_conformance(conn: Connection[TupleRow], run_id: int) -> int:
+    """Recalculate solely from the cited run's versioned operands."""
+    with conn.transaction():
+        row = conn.execute("""
+            SELECT cutoff_at, params_json, coverage_summary_json
+            FROM ops.calc_run WHERE id = %s AND sql_version = %s AND calc_kind = 'stage_conformance'
+            """, (run_id, SQL_VERSION)).fetchone()
+        if row is None:
+            raise ValueError("calculation has no supported operand receipt")
+        cutoff, params, coverage = row
+        events = [
+            StageEvent(
+                event[0], event[1], datetime.fromisoformat(event[2]), event[3], event[4],
+                event[5], event[6], event[7], event[8], event[9], event[10], event[11],
+                Decimal(event[12]) if event[12] is not None else None, event[13], event[14],
+            )
+            for event in params["event_operands"]
+        ]
+        windows: list[Window] = [
+            (key, connector, scope, datetime.fromisoformat(start), datetime.fromisoformat(end), upstream, held)
+            for key, connector, scope, start, end, upstream, held in coverage["window_operands"]
+        ]
+        return _store_run(conn, cutoff.astimezone(UTC), Decimal(params["fdr"]), events, windows)
+
+
+def _store_run(
+    conn: Connection[TupleRow], cutoff: datetime, fdr: Decimal, events: list[StageEvent],
+    windows: list[Window],
+) -> int:
+    with conn.transaction():
         spans, unresolved = _spans(events, windows, cutoff)
         cohorts: dict[Cohort, list[Span]] = defaultdict(list)
         for span in spans:
@@ -210,7 +251,25 @@ def run_conformance(
         tested = [group for group in cohorts.values() if len(group) >= MIN_COHORT_SIZE]
         p_values = [_sign_test([span.excess for span in group]) for group in tested]
         q_values = _bh(p_values)
-        params = {"fdr": str(fdr), "minimum_n": MIN_COHORT_SIZE, "cutoff_at": cutoff.isoformat()}
+        params = {
+            "fdr": str(fdr), "minimum_n": MIN_COHORT_SIZE, "cutoff_at": cutoff.isoformat(),
+            "inclusion_filters": {
+                "basis": "recorded", "requires_source_record": True, "include_inactive_revisions": False,
+                "subject_qualifier": "subject", "phase": ["started", "completed", "cancelled"],
+                "required_fields": ["attempt_key", "stage_name", "connector", "coverage_scope"],
+                "expectation": "plm.stage_duration effective at attempt start",
+                "open_requires_continuous_reconciled_coverage": True,
+                "open_requires_active_subject": True,
+                "cohort_dimensions": ["stage", "product_type", "vendor_factory", "licensor"],
+            },
+            "event_operands": [
+                [e.id, e.node_id, e.occurred_at.astimezone(UTC).isoformat(),
+                 e.stage, e.attempt, e.connector, e.coverage_scope, e.phase, e.product_type,
+                 e.vendor_factory, e.licensor, e.expectation_id,
+                 str(e.budget) if e.budget is not None else None, e.subject_name, e.subject_active]
+                for e in events
+            ],
+        }
         summary = _combine_coverage(spans)
         run_coverage = {
             **summary,
@@ -218,10 +277,14 @@ def run_conformance(
             "unresolved_attempts": unresolved,
             "uncovered_attempts": sum(not span.coverage["complete"] for span in spans),
             "tested_cohorts": len(tested),
+            "window_operands": [
+                [key, connector, scope, start.astimezone(UTC).isoformat(), end.astimezone(UTC).isoformat(),
+                 upstream, held]
+                for key, connector, scope, start, end, upstream, held in windows
+            ],
         }
         digest = sha256(json.dumps(
-            [params, [tuple(vars(event).values()) for event in events], windows],
-            default=str, separators=(",", ":"), sort_keys=True,
+            [params, run_coverage["window_operands"]], separators=(",", ":"), sort_keys=True,
         ).encode()).hexdigest()
         row = conn.execute(
             """
@@ -261,7 +324,7 @@ def run_conformance(
                 span.budget, span.days, None, None, None, span.excess,
                 f"{start.stage} is overdue.",
                 Jsonb({"coverage": span.coverage, "start_event_id": start.id,
-                       "expectation_version_id": start.expectation_id}),
+                       "expectation_version_id": start.expectation_id, "subject_name": start.subject_name}),
             ))
 
         findings.sort(key=lambda finding: Decimal(str(finding[11])), reverse=True)
