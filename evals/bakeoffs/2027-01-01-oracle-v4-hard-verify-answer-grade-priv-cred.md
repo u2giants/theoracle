@@ -7,7 +7,7 @@ read-when: choosing or changing Oracle v4 models for ops_blind_verify, ops_answe
 
 # Oracle v4 hard stress test — blind verify, answer selection, grading, privacy cuts, and credential screening (2027-01-01)
 
-Date (EST) · 2027-01-01. Harder, larger-sample tie-breaker stress test requested by Albert Hazan (2027-01-01 10:41 AM EST) to break ties from the initial full-slate run ([2027-01-01-oracle-v4-full-slate-verify-answer-grade-privacy.md](2027-01-01-oracle-v4-full-slate-verify-answer-grade-privacy.md)), tracking [#3358](https://github.com/u2giants/theoracle/issues/3358) (parent [#3324](https://github.com/u2giants/theoracle/issues/3324)).
+Date (EST) · 2027-01-01. Harder, larger-sample tie-breaker stress test requested by Albert Hazan (2027-01-01 10:41 AM EST) across verification, answer selection, grading, privacy cuts, and credential screening (earlier small-sample records were deleted by owner ruling on 2027-01-01), tracking [#3358](https://github.com/u2giants/theoracle/issues/3358) (parent [#3324](https://github.com/u2giants/theoracle/issues/3324)).
 
 ## Decision
 
@@ -104,8 +104,13 @@ Date (EST) · 2027-01-01. Harder, larger-sample tie-breaker stress test requeste
 | `openai/gpt-6-luna` (`low`) | generative | 93.2% / 93.2% | **3 / 3** | 0 / 0 | 0 | 0.688 | 0.0247 |
 | `mistralai/mistral-5-nano` (`low`) | generative | 93.2% / 93.2% | **3 / 3** | 0 / 0 | 0 | 0.610 | 0.0266 |
 
+### ScaleDown Summarize vs. Generative LLMs (query distillation + card synopses, 4 cases × 2 passes)
+
+Rejected `scaledown/summarize` (5/8 pass, 20.8 s p50, $0.0090/1k) in favor of `z-ai/glm-5.3-flash` low (8/8 pass, 0 privacy leaks, **0.495 s p50 — 42× faster**, $0.0153/1k) or `deepseek/deepseek-v4.1-flash-1214` fp8+ (8/8 pass, 0.658 s, $0.0300/1k).
+
 ## Evidence archive
 
 - Archive path: `Dropbox/ai/bake-offs/theoracle/2027-01-01-oracle-v4-hard-verify-answer-grade-priv-cred.zip`
 - File count: `3` (harness script, summary JSON, raw per-case outputs)
 - SHA-256 (first 16 hex chars): `759082b6c340a128`
+- ScaleDown Summarize evidence archive: `Dropbox/ai/bake-offs/theoracle/2027-01-01-oracle-v4-full-slate-verify-answer-grade-privacy.zip` (`a90b661b9bc2ae38`)

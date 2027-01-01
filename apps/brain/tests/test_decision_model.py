@@ -48,12 +48,54 @@ def test_decisions_helpers() -> None:
     assert dec_mod.decision_model(unset) is None
     assert dec_mod.decisions_available(unset) is False
     assert dec_mod.is_decision_model("liquid/d1.3-ultra", unset) is True
+    assert dec_mod.is_decision_model("google/gemini-decision-2", unset) is True
+    assert dec_mod.is_decision_model("openrouter/google/gemini-decision-2", unset) is True
+    assert dec_mod.is_decision_model("nace/drex-max-v2.5", unset) is True
+    assert dec_mod.is_decision_model("subq/subq-snap-1.3", unset) is True
     assert dec_mod.is_decision_model("openai/gpt-6-luna", unset) is False
 
     enabled = Settings(openrouter_api_key="or-key", brain_decision_model=" custom/d-model ")
     assert dec_mod.decision_model(enabled) == "custom/d-model"
     assert dec_mod.decisions_available(enabled) is True
     assert dec_mod.is_decision_model("custom/d-model", enabled) is True
+
+
+def test_post_decision_gemini_uses_google_free_first_then_openrouter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from brain import google_free
+
+    monkeypatch.setattr(google_free, "_paused_until", 0.0)
+    monkeypatch.setattr(google_free, "google_free_api_key", lambda _s: "free-key")
+    room = {"ok": True}
+    monkeypatch.setattr(google_free, "_take", lambda _l, _t: room["ok"])
+    urls: list[str] = []
+
+    def fake_post(url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        urls.append(url)
+        if url == google_free.URL:
+            assert json["model"] == "gemini-decision-2"
+            return _make_response(200, {"answers": {"q": {"choice": "free_hit"}}})
+        assert json["model"] == "google/gemini-decision-2"
+        return _make_response(200, {"answers": {"q": {"choice": "paid_hit"}}})
+
+    monkeypatch.setattr(dec_mod.httpx, "post", fake_post)
+    monkeypatch.setattr(google_free.httpx, "post", fake_post)
+    settings = Settings(openrouter_api_key="or-test")
+    first = dec_mod.post_decision(
+        "state", {"q": {"type": "choice", "instructions": "x", "criteria": {"a": "b"}}},
+        settings=settings, model="openrouter/google/gemini-decision-2", label="ops_triage",
+    )
+    assert first["answers"]["q"]["choice"] == "free_hit"
+    assert urls == [google_free.URL]
+
+    room["ok"] = False
+    second = dec_mod.post_decision(
+        "state", {"q": {"type": "choice", "instructions": "x", "criteria": {"a": "b"}}},
+        settings=settings, model="google/gemini-decision-2", label="ops_triage",
+    )
+    assert second["answers"]["q"]["choice"] == "paid_hit"
+    assert urls == [google_free.URL, dec_mod.OPENROUTER_DECISIONS_URL]
 
 
 def test_post_decision_happy_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:

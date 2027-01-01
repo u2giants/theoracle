@@ -9,12 +9,12 @@ read-when: choosing or validating ops_rerank (60-to-12) or ops_embed (0.65 dista
 
 Date (EST) · 2027-01-01. Direct test of the two highest-priority production-fidelity gaps flagged during the `/ask-glm` (GLM-5.4) independent debate on [#3358](https://github.com/u2giants/theoracle/issues/3358) (parent [#3324](https://github.com/u2giants/theoracle/issues/3324)):
 
-1. **`ops_rerank` at real production scale:** `apps/brain/ops/answer/retrieve.py` and `router.py` rerank **60 candidates → top 12** under a **2-second timeout** (`apps/brain/brain/main.py:183-198`), whereas the prior 40 × 25 test ([2027-01-01-oracle-v4-large-rerank-40x25.md](2027-01-01-oracle-v4-large-rerank-40x25.md)) scored only 25 short passages → top 3.
+1. **`ops_rerank` at real production scale:** `apps/brain/ops/answer/retrieve.py` and `router.py` rerank **60 candidates → top 12** under a **2-second timeout** (`apps/brain/brain/main.py:183-198`); earlier smaller-sample rerank records were deleted on 2027-01-01 by owner ruling.
 2. **`ops_embed` under production's `<= 0.65` cosine distance cutoff:** `apps/brain/ops/answer/retrieve.py:166` drops every vector match with cosine distance `> 0.65`, which had never been scored across the 9 candidate embedding models.
 
 ## Decision
 
-- **`ops_rerank` (60 → 12, 2 s budget):**
+- **`ops_rerank` (60 → 12, 2 s budget) — Codex (GPT-6.3 Astra Low) Tie-Breaker Adoption Note (2027-01-01):** Although `z-ai/glm-5.3-flash` low scored highest on this 50 × 60 synthetic run (98% Top-1 vs 96% for `amazon/rerank-v1` — one question — and $0.228/1k), it exceeded `apps/brain/brain/main.py`'s live 2-second chat timeout on 6% of calls (3/50, silently falling back to unranked order). Per GPT-6.3 Astra Low's tie-breaker ruling, **keep `cohere/rerank-4-fast` primary and `amazon/rerank-v1` backup** on the dedicated `/rerank` path (0% >2 s) until Amazon vs. Cohere is confirmed on real 60-candidate queries.
   - **Winner:** **`z-ai/glm-5.3-flash` (`low`, OpenRouter)** — **98.0% Top-1, 94.0% Recall@2, 100.0% Recall@5, 100.0% Recall@12, 0.990 MRR**, 0 errors, **0.633 s p50** (2.172 s p95, only 6% >2 s, 0% >4 s), **$0.2278 per 1,000**. Even at 60 passages (~1,446 tokens/query), it beats every dedicated cross-encoder on Top-1 and Recall@2 while costing **9.2× less than `cohere/rerank-4-fast`** ($2.088/1k) and **4.4× less than `amazon/rerank-v1`** ($1.000/1k).
   - **Backup (LLM):** **`anthropic/claude-haiku-5.5` (`low`, OpenRouter)** — 96.0% Top-1, 90.0% R@2, 98.0% R@12, 0.980 MRR, 0 errors, 0.797 s p50, 1.062 s p95 (only 2% >2 s), $0.3105/1k.
   - **Backup (dedicated `/rerank` endpoint):** **`amazon/rerank-v1` (OpenRouter)** — 96.0% Top-1, 90.0% R@2, 100.0% R@12, 0.980 MRR, 0% >2 s, **$1.000/1k** (beats `cohere/rerank-4-fast` at half the price and ties `cohere/rerank-4-pro` at 2.6× lower cost).

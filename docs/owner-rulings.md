@@ -9,6 +9,21 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2027-01-01 ~4:12 PM EST — Gemini Decision 2 free AI Studio first, delete small-sample bake-offs, apply model changes & Astra tie-breaker
+
+Albert's exact words, typed in chat:
+
+"log these new results and delete the old results because they were wrong because they were based off of too-small a sample size. completely delete those records.
+make sure our usage of google gemini decision 2 goes first through our free daily alotment with google ai studio and then falls back to openrouter.
+make these model changes based on the new performance test.
+i am non-technical and don't understand what you and glm disagreed on, but let /ask-codex gpt-6.3 astra light be the tie-breaker"
+
+What this means:
+
+- **Google AI Studio free allotment first for ALL `google/gemini-decision-2` calls:** `apps/brain/brain/decisions.py:post_decision` now tries `google_free.post` (Google AI Studio free 10,000 calls/day Pacific allotment, default ON when the `google-free` key exists in POP Admin) before falling back to OpenRouter `/api/alpha/decisions`.
+- **Small-sample Stage 7B records deleted:** Removed the nine earlier 2026-12-31 and small-sample 2027-01-01 records from `evals/bakeoffs/` and `evals/bakeoffs/README.md`, keeping only the harder larger-sample records.
+- **Model changes applied with GPT-6.3 Astra Low tie-breaker:** Switched POP Admin `ops_vision_diagram` (`anthropic-direct/claude-sonnet-5-6`), `ops_vision_standard` (`meta-direct/muse-ember-1.1`), `ops_eval_grade` (`nace/drex-max-v2.5`), fixed chat-path compatibility on `ops_credential_screen` and `ops_blind_verify` (`anthropic-direct/claude-haiku-5-5` primary until decision-model code paths exist), updated backups to `nace/drex-max-v2.5` and `subq-direct/subq-savant-1.5`, and per GPT-6.3 Astra Low held `ops_rerank` (`cohere/rerank-4-fast` / `amazon/rerank-v1`), `ops_answer` (`anthropic-direct/claude-haiku-5-5`), and `ops_extract` until code wiring and targeted real-data verification complete.
+
 ## 2027-01-01 ~2:39 PM EST — Get The Oracle 100% working first, then secure it
 
 Albert's exact words, typed in chat:

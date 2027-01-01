@@ -7,7 +7,7 @@ read-when: choosing or verifying an Oracle v4 difficult-vision (complex swimlane
 
 # Oracle v4 difficult vision on real 14-lane swimlane diagram (2027-01-01)
 
-Date (EST) · 2027-01-01. Follow-up difficult-vision bake-off requested by Albert using POP's real 14-swimlane licensed workflow diagram (replacing the toy 4-lane synthetic diagrams in [2027-01-01-oracle-v4-full-slate-vision-embeddings.md](2027-01-01-oracle-v4-full-slate-vision-embeddings.md), which did not separate models). Parent issue [#3324](https://github.com/u2giants/theoracle/issues/3324), child [#3358](https://github.com/u2giants/theoracle/issues/3358).
+Date (EST) · 2027-01-01. Difficult-vision bake-off requested by Albert using POP's real 14-swimlane licensed workflow diagram (earlier small synthetic 4-lane records were deleted on 2027-01-01 by owner ruling). Parent issue [#3324](https://github.com/u2giants/theoracle/issues/3324), child [#3358](https://github.com/u2giants/theoracle/issues/3358).
 
 ## Decision
 
