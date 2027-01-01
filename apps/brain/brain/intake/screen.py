@@ -83,6 +83,27 @@ def safe_title(title: str | None) -> str | None:
     return None if contains_secret(title, None) else title
 
 
+_ENVELOPE_ONLY_RAW_KEYS = frozenset(
+    {"subject", "id", "conversationId", "parentFolderId", "receivedDateTime", "from", "sender"}
+)
+
+
+def _has_operational_raw(raw: Any) -> bool:
+    if not raw:
+        return False
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if key in _ENVELOPE_ONLY_RAW_KEYS:
+                continue
+            if key in ("uniqueBody", "body") and isinstance(value, dict):
+                content = str(value.get("content") or "").strip()
+                if content in ("", REDACTED_CREDENTIAL):
+                    continue
+            return True
+        return False
+    return True
+
+
 def screen_with_count(
     body_text: str | None, raw: Any, content_hash: str
 ) -> tuple[str, Any, str, str | None, int]:
@@ -90,7 +111,7 @@ def screen_with_count(
     body, body_count = _redact_text(body_text or "")
     clean_raw, raw_count = _redact_raw(raw)
     count = body_count + raw_count
-    if body_count and body.strip() == REDACTED_CREDENTIAL and not raw:
+    if body_count and body.strip() == REDACTED_CREDENTIAL and not _has_operational_raw(clean_raw):
         return "", {}, EMPTY_HASH, SECRET, count
     if count:
         content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
