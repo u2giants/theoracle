@@ -44,8 +44,7 @@ def test_a_table_that_follows_documents_is_not_called_free_of_them(db: Any) -> N
         ).fetchall()
     }
     free = {t for t in listed if REGISTER[t].kind in ("no_document_text", "written_by_a_person")}
-    # Item numbers and delay stages; the ids only say what was read.
-    assert free <= {"sample_delay"}
+    assert not free
 
 
 def test_each_rule_names_what_applies_it() -> None:

@@ -105,6 +105,16 @@ def permanently_gone(conn: Any, source_ids: Sequence[str]) -> bool:
     )
 
 
+def erase_intake_item_revisions(conn: Any, item_id: str) -> None:
+    """Clear prior mail content while retaining the revision receipts."""
+    if _exists(conn, "cmap.intake_item_revision"):
+        conn.execute(
+            "UPDATE cmap.intake_item_revision SET body_text = NULL, raw = NULL, erased_at = now() "
+            "WHERE intake_item_id = %s AND erased_at IS NULL",
+            (item_id,),
+        )
+
+
 def _forget_erased_answers(conn: Any, origin: str, external_id: str) -> None:
     """Delete the answer records of a permanently erased message (#2428).
 
@@ -112,12 +122,13 @@ def _forget_erased_answers(conn: Any, origin: str, external_id: str) -> None:
     makes an answer that is being recorded finish first, or see the erasure.
     """
     row = conn.execute(
-        "SELECT thread_key FROM cmap.intake_item WHERE origin = %s AND external_id = %s "
+        "SELECT thread_key, id::text FROM cmap.intake_item WHERE origin = %s AND external_id = %s "
         "AND withdrawal_reason = 'mandatory_erasure'",
         (origin, external_id),
     ).fetchone()
     if row is None:
         return
+    erase_intake_item_revisions(conn, row[1])
     ids = [
         str(found[0])
         for found in conn.execute(
@@ -422,6 +433,10 @@ def retract_or_delete_source_data(
         # First: a rule moves on before this source's records go. Out of time or locked,
         # its record goes with them, and the next decisions job quotes another message.
         within_limit(conn, AT_ONCE_MS, lambda: settle_rules(conn))
+    if _exists(conn, "cmap.sample_delay"):
+        from brain.late_samples import purge_withdrawn_sources
+
+        purge_withdrawn_sources(conn, ids)
     for regclass, sql in _LATER_INVALIDATIONS:
         if _exists(conn, regclass):
             if hard_delete and sql is CLEAR_TRACE_SQL:

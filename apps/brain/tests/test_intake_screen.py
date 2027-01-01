@@ -17,7 +17,7 @@ import pytest
 
 from brain.intake import clickup, gate, graph_chats, graph_mail
 from brain.intake.ingest import _turns
-from brain.intake.screen import EMPTY_HASH, contains_secret, screen
+from brain.intake.screen import EMPTY_HASH, REDACTED_CREDENTIAL, contains_secret, screen
 
 # Built at runtime so no credential-shaped literal sits in the repository.
 FAKE_KEY = "AKIA" + "Q" * 16
@@ -64,7 +64,10 @@ def test_screen_catches_every_field(where: str) -> None:
     else:
         raw["attachments"] = [{"name": f"{FAKE_KEY}.txt"}]
     out = screen(body, raw, "h")
-    assert out == ("", {}, EMPTY_HASH, "secret")
+    safe_body, safe_raw, digest, drop = out
+    assert REDACTED_CREDENTIAL in repr(out)
+    assert drop is None and digest != "h" and not contains_secret(safe_body, safe_raw)
+    assert "opaque-value" not in repr(safe_raw)
     assert FAKE_KEY not in repr(out) and "hunter" not in repr(out)
 
 
@@ -151,8 +154,7 @@ def test_mail_store_never_persists_credential_and_restart_keeps_it_out(db: Any) 
         good = graph_mail._item(mail("b2m2", "Approved, ship Friday."))
         th = graph_mail.Thread(KEY, "s", [bad, good])
         graph_mail.store(db, [th])
-        # Restart / replay: the same delta arrives again, and a later edit
-        # removes the credential; the row must stay blanked either way.
+        # Replaying the delta and then a clean edit cannot bring back the key.
         graph_mail.store(db, [th])
         clean_again = graph_mail._item(mail("b2m1", "edited, no key"))
         graph_mail.store(db, [graph_mail.Thread(KEY, "s", [clean_again, good])])
@@ -164,7 +166,7 @@ def test_mail_store_never_persists_credential_and_restart_keeps_it_out(db: Any) 
             ).fetchall()
         )
         assert FAKE_KEY not in dump
-        assert rows[0][1:] == ("", "{}", EMPTY_HASH, "secret")
+        assert rows[0][1] == "edited, no key" and rows[0][4] is None
         assert rows[1][1] == "Approved, ship Friday." and rows[1][4] is None
     finally:
         _cleanup(db)
@@ -178,7 +180,8 @@ def test_chat_store_never_persists_credential(db: Any) -> None:
         )
         graph_chats.store(db, [graph_chats.Thread(KEY, "chat", [it])])
         assert FAKE_KEY not in repr(_rows(db, "teams_chat"))
-        assert _rows(db, "teams_chat")[0][4] == "secret"
+        assert _rows(db, "teams_chat")[0][1] == f"key {REDACTED_CREDENTIAL}"
+        assert _rows(db, "teams_chat")[0][4] is None
     finally:
         _cleanup(db)
 

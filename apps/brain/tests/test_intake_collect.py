@@ -29,7 +29,7 @@ T0 = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def _reset(db: Any) -> None:
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.intake_roster")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.intake_roster CASCADE")
     db.execute(
         "UPDATE cmap.connector_state SET status = 'healthy', cursor = '{}'::jsonb, "
         "watermark_at = NULL, last_error = NULL, last_error_at = NULL, "

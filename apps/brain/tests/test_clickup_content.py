@@ -2524,7 +2524,7 @@ def test_targeted_refresh_respects_gate_budget_and_quarantine(
     from brain.config import Settings
     from brain.intake import collect
 
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     sid = None
     if case != "no_source":
         scope = "quarantined" if case == "quarantined" else "workspace"

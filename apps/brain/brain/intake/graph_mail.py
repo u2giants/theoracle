@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import json
 import random
 import re
 import time
@@ -45,7 +46,7 @@ from brain.graph_ms import GRAPH, GraphPagingError, get_retry, graph_pages, grap
 from brain.intake.clean import capture_body
 from brain.intake.passwords import strip_passwords
 from brain.intake.reopen import reopen_on_change
-from brain.intake.screen import safe_title, screen
+from brain.intake.screen import safe_title, screen_with_count
 from brain.intake.sizing import resolve_people
 from brain.read.chunk import count_tokens
 
@@ -621,24 +622,89 @@ def reconcile_mailbox(
 _ITEM_SQL = """
 INSERT INTO cmap.intake_item
   (origin, external_id, thread_key, author_ref, sent_at, body_text, raw, content_hash,
-   drop_reason)
+   drop_reason, updated_at)
 VALUES ('email', %(external_id)s, %(thread_key)s, %(author_ref)s,
-        %(sent_at)s, %(body_text)s, %(raw)s, %(content_hash)s, %(drop_reason)s)
-ON CONFLICT (origin, external_id) DO UPDATE SET
-  thread_key = EXCLUDED.thread_key,
-  author_ref = EXCLUDED.author_ref,
-  sent_at = EXCLUDED.sent_at,
-  body_text = EXCLUDED.body_text,
-  raw = EXCLUDED.raw,
-  content_hash = EXCLUDED.content_hash,
-  drop_reason = COALESCE(EXCLUDED.drop_reason, cmap.intake_item.drop_reason),
-  collected_at = now()
--- A row blanked by the secret rule (step 1.4) is never written back.
-WHERE cmap.intake_item.drop_reason IS DISTINCT FROM 'secret'
--- #768 1.2: a retracted item is never restored by re-collection.
-  AND NOT cmap.intake_item.suppress_recollect
-  AND cmap.intake_item.identity_basis IS NULL
+        %(sent_at)s, %(body_text)s, %(raw)s, %(content_hash)s, %(drop_reason)s, now())
+ON CONFLICT (origin, external_id) DO NOTHING
+RETURNING id
 """
+
+_REVISION_SQL = """
+INSERT INTO cmap.intake_item_revision
+  (intake_item_id, revision_no, content_hash, body_text, raw, redacted_credential_spans)
+VALUES (%s, %s, %s, %s, %s, %s)
+"""
+
+_COPY_FIELDS = {"id", "conversationId", "parentFolderId", "receivedDateTime"}
+
+
+def _revision_hash(body: str, raw: Any) -> str:
+    # Mailbox-specific routing metadata changes when the same message is delivered again.
+    content = {k: v for k, v in raw.items() if k not in _COPY_FIELDS} if isinstance(raw, dict) else raw
+    encoded = json.dumps([body, content], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _store_item(cur: Any, item: Item, key: str) -> None:
+    body, raw, _, drop, count = screen_with_count(item.body_text, item.raw, item.content_hash)
+    digest = _revision_hash(body, raw)
+    params = {
+        "external_id": item.external_id,
+        "thread_key": key,
+        "author_ref": safe_title(item.author_ref),
+        "sent_at": item.sent_at,
+        "body_text": body,
+        "raw": Json(raw),
+        "content_hash": digest,
+        "drop_reason": drop,
+    }
+    cur.execute(_ITEM_SQL, params)
+    inserted = cur.fetchone()
+    if inserted:
+        cur.execute(_REVISION_SQL, (inserted[0], 1, digest, body, Json(raw), count))
+        return
+
+    # Lock the parent before allocating a new revision number or checking withdrawal.
+    cur.execute(
+        "SELECT id, body_text, raw FROM cmap.intake_item "
+        "WHERE origin = 'email' AND external_id = %(external_id)s "
+        "AND drop_reason IS DISTINCT FROM 'secret' AND NOT suppress_recollect "
+        "AND retracted_at IS NULL AND withdrawal_reason IS DISTINCT FROM 'mandatory_erasure' "
+        "AND identity_basis IS NULL FOR UPDATE",
+        params,
+    )
+    existing = cur.fetchone()
+    if existing is None:
+        return
+    item_id, old_body, old_raw = existing
+    cur.execute(
+        "SELECT revision_no, content_hash FROM cmap.intake_item_revision "
+        "WHERE intake_item_id = %s ORDER BY revision_no DESC LIMIT 1",
+        (item_id,),
+    )
+    latest = cur.fetchone()
+    if latest is None:
+        prior_body, prior_raw, _, _, prior_count = screen_with_count(old_body, old_raw, "")
+        prior_hash = _revision_hash(prior_body, prior_raw)
+        if digest == prior_hash and not prior_count:
+            return
+        cur.execute(_REVISION_SQL, (item_id, 1, prior_hash, prior_body, Json(prior_raw), prior_count))
+        latest = (1, prior_hash)
+    else:
+        prior_count = 0
+    revision_no, previous_hash = latest
+    if digest == previous_hash and not prior_count:
+        return
+    if digest != previous_hash:
+        cur.execute(_REVISION_SQL, (item_id, revision_no + 1, digest, body, Json(raw), count))
+    cur.execute(
+        "UPDATE cmap.intake_item SET thread_key = %(thread_key)s, author_ref = %(author_ref)s, "
+        "sent_at = %(sent_at)s, body_text = %(body_text)s, raw = %(raw)s, "
+        "content_hash = %(content_hash)s, drop_reason = COALESCE(%(drop_reason)s, drop_reason), "
+        "collected_at = now(), updated_at = now() WHERE id = %(item_id)s",
+        {**params, "item_id": item_id},
+    )
+
 
 _THREAD_SQL = """
 INSERT INTO cmap.intake_thread
@@ -663,21 +729,7 @@ def store(
         for th in threads:
             key = resolve_email_thread_key(conn, th.thread_key, th.thread_key)
             for it in (() if copies_recorded else th.items):
-                # B2: screen credentials before anything is written.
-                body, raw, chash, drop = screen(it.body_text, it.raw, it.content_hash)
-                cur.execute(
-                    _ITEM_SQL,
-                    {
-                        "external_id": it.external_id,
-                        "thread_key": key,
-                        "author_ref": it.author_ref,
-                        "sent_at": it.sent_at,
-                        "body_text": body,
-                        "raw": Json(raw),
-                        "content_hash": chash,
-                        "drop_reason": drop,
-                    },
-                )
+                _store_item(cur, it, key)
             cur.execute(
                 _THREAD_SQL,
                 {

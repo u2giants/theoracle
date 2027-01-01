@@ -112,7 +112,7 @@ def _spend_cap(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _reset(db: Any) -> None:
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.message_file")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread, cmap.message_file CASCADE")
     db.commit()
 
 

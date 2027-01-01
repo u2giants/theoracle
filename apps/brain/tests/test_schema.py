@@ -85,6 +85,7 @@ EXPECTED_TABLES = {
     "interview_conversation",  # added by #604 (sql/034_interview_conversation.sql)
     "interview_turn",  # added by #604 (sql/034_interview_conversation.sql)
     "intake_item",  # added by #607 (sql/036_message_intake.sql)
+    "intake_item_revision",  # added by #3325 (sql/207_intake_item_revisions.sql)
     "mail_occurrence",  # B1 #768 (sql/067)
     "message_file",  # B3 #768 (sql/069)
     "mail_folder_cursor",  # B1 #768 (sql/067)
