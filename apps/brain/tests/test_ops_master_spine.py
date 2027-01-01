@@ -6,12 +6,14 @@ from decimal import Decimal
 import psycopg
 import pytest
 from psycopg.rows import TupleRow
+from psycopg.types.json import Jsonb
 from test_ops_isolation import ops_db as ops_db
 from test_ops_isolation import ops_dsn as ops_dsn
 
 from ops import spine
 from ops.migrate import migrate
 from ops.spine import Identifier, MasterRecord, sync_identifiers, sync_nodes
+from ops.spine.runner import read_clickup
 from ops.spine.sync_clickup import sync_clickup
 from ops.spine.sync_coldlion import sync_coldlion
 from ops.spine.sync_designflow import ITEM_SKU, DesignFlowIdentifier, sync_designflow
@@ -22,6 +24,31 @@ from ops.spine.sync_directory_and_rules import (
     sync_expectations,
     sync_rules,
 )
+
+
+@pytest.mark.parametrize(("before", "after", "expected"), [
+    ("Open", "DONE", ("open", "done")),
+    ({"type": "CUSTOM"}, {"type": "closed"}, ("custom", "closed")),
+    ("custom label", True, (None, None)),
+])
+def test_read_clickup_status_history(
+    ops_db: psycopg.Connection[TupleRow],
+    before: object,
+    after: object,
+    expected: tuple[str | None, str | None],
+) -> None:
+    ops_db.execute(
+        """
+        INSERT INTO cmap.clickup_task_event (event_key, task_id, kind, field, "before", "after", at)
+        VALUES ('fixture-transition', 'fixture-task', 'history', 'status', %s, %s, now())
+        """,
+        (Jsonb(before), Jsonb(after)),
+    )
+
+    change, = read_clickup(ops_db)
+    assert change.event_id == "fixture-transition"
+    assert change.change == "status"
+    assert (change.before_status, change.after_status) == expected
 
 
 def test_exact_master_identities_and_channels(ops_db: psycopg.Connection[TupleRow]) -> None:
