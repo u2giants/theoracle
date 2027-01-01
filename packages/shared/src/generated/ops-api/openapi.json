@@ -4,6 +4,16 @@
       "AnswerRequest": {
         "additionalProperties": false,
         "properties": {
+          "after_span_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpsID"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "code": {
             "anyOf": [
               {
@@ -16,6 +26,28 @@
               }
             ],
             "title": "Code"
+          },
+          "file_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpsID"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "known_as_of": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Known As Of"
           },
           "question": {
             "maxLength": 2000,
@@ -45,6 +77,18 @@
               }
             ],
             "title": "Slip Days"
+          },
+          "valid_as_of": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid As Of"
           }
         },
         "required": [
@@ -60,6 +104,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/PublicAbstention"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "continuation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileContinuation"
               },
               {
                 "type": "null"
@@ -157,6 +211,9 @@
       "Citation": {
         "anyOf": [
           {
+            "$ref": "#/components/schemas/SaidReceipt"
+          },
+          {
             "$ref": "#/components/schemas/Said"
           },
           {
@@ -232,6 +289,23 @@
         "title": "Coverage",
         "type": "object"
       },
+      "FileContinuation": {
+        "additionalProperties": false,
+        "properties": {
+          "after_span_id": {
+            "$ref": "#/components/schemas/OpsID"
+          },
+          "file_id": {
+            "$ref": "#/components/schemas/OpsID"
+          }
+        },
+        "required": [
+          "file_id",
+          "after_span_id"
+        ],
+        "title": "FileContinuation",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -247,6 +321,14 @@
       },
       "OpsID": {
         "pattern": "^[1-9][0-9]{0,18}$",
+        "type": "string"
+      },
+      "PatternSection": {
+        "enum": [
+          "variances",
+          "misrouted",
+          "beliefs"
+        ],
         "type": "string"
       },
       "PatternsResponse": {
@@ -408,6 +490,45 @@
         ],
         "type": "string"
       },
+      "SaidReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence_span_id": {
+            "$ref": "#/components/schemas/OpsID"
+          },
+          "kind": {
+            "const": "said",
+            "title": "Kind",
+            "type": "string"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/SaidOrigin"
+          },
+          "quote": {
+            "title": "Quote",
+            "type": "string"
+          },
+          "said_at": {
+            "format": "date-time",
+            "title": "Said At",
+            "type": "string"
+          },
+          "said_by": {
+            "title": "Said By",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "evidence_span_id",
+          "origin",
+          "said_at",
+          "quote",
+          "said_by"
+        ],
+        "title": "SaidReceipt",
+        "type": "object"
+      },
       "Sentence": {
         "additionalProperties": false,
         "properties": {
@@ -520,6 +641,13 @@
         ],
         "title": "WorkResponse",
         "type": "object"
+      },
+      "WorkSection": {
+        "enum": [
+          "timeline",
+          "dependencies"
+        ],
+        "type": "string"
       },
       "WorkedOut": {
         "additionalProperties": false,
@@ -703,6 +831,27 @@
         "operationId": "needsAttention",
         "parameters": [
           {
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "obligations",
+                    "stages",
+                    "projected"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Section"
+            }
+          },
+          {
             "in": "header",
             "name": "x-brain-token",
             "required": false,
@@ -755,6 +904,22 @@
       "get": {
         "operationId": "patterns",
         "parameters": [
+          {
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/PatternSection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Section"
+            }
+          },
           {
             "in": "header",
             "name": "x-brain-token",
@@ -817,6 +982,22 @@
               "minLength": 1,
               "title": "Code",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/WorkSection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Section"
             }
           },
           {

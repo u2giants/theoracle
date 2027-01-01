@@ -6,34 +6,54 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import cast
+from typing import Annotated, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from psycopg import Connection
 from psycopg.rows import TupleRow
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from ops.answer.verify import (
     PRIVATE_ORIGINS,
-    Citation,
     Coverage,
     PrivateOrigin,
     PrivateReference,
     Recorded,
     Said,
     SaidOrigin,
-    Sentence,
     SourceSystem,
     Verified,
     WorkedOut,
-    verified,
 )
+from ops.answer.verify import (
+    Sentence as BaseSentence,
+)
+from ops.db import ledger_access
 from ops.events_sync import APPROVAL_STAGES
 from ops.graph_store import Citation as GraphCitation
 from ops.traversal import BlastRadiusHop, blast_radius_bfs
 
 type DB = Connection[TupleRow]
+type Citation = SaidReceipt | Said | PrivateReference | Recorded | WorkedOut
+
+
+class SaidReceipt(Said):
+    said_by: str
+
+
+class Sentence(BaseSentence):
+    citations: Annotated[list[Citation], Field(min_length=1)]
+
+
+def verified(
+    finding: str, citation: Citation,
+    evidence_id: int, *, certified: bool = False,
+) -> Verified:
+    return Verified(Sentence(finding=finding, citations=[citation],
+                             badge="Certified Business Rule" if certified else "Observed Practice"),
+                    (evidence_id,))
+
 
 _SYSTEMS: dict[str, SourceSystem] = {"designflow": "DesignFlow", "coldlion": "ColdLion", "clickup": "ClickUp"}
 _QUOTABLE = {"workspace_doc", "business_rule", "clickup_public_task",
@@ -63,7 +83,9 @@ def question_keys(question: str) -> list[str]:
     return [word for word in _TOKENS.findall(question) if any(ch.isdigit() for ch in word)]
 
 
-def roles(conn: DB, employee: UUID) -> tuple[tuple[str, str | None], ...]:
+def roles(conn: DB, employee: UUID | None) -> tuple[tuple[str, str | None], ...]:
+    if employee is None:
+        return ()
     return tuple((row[0], row[1]) for row in conn.execute(
         """
         SELECT DISTINCT r.display_name, d.display_name
@@ -85,7 +107,11 @@ _HYBRID = """
 WITH eligible AS MATERIALIZED (
     SELECT s.id, s.evidence_id, s.fts, s.embedding, s.span_text,
            i.origin, coalesce(s.said_at, r.recorded_at) AS said_at,
-           a.raw_display_allowed,
+           a.raw_display_allowed, CASE WHEN a.raw_display_allowed THEN s.said_by END AS said_by,
+           (a.raw_display_allowed AND (lower(i.external_id) = lower(%(q)s) OR
+            lower(coalesce(r.raw_meta->>'title', r.raw_meta->>'filename', '')) = lower(%(q)s))) AS exact,
+           CASE WHEN a.raw_display_allowed
+                THEN lower(coalesce(r.raw_meta->>'title', r.raw_meta->>'filename', '')) ELSE '' END AS title,
            i.origin = 'business_rule' AND EXISTS (
                SELECT FROM ops.expectation_version x
                WHERE x.expectation_kind = 'business_rule' AND x.source_ref = i.external_id
@@ -97,19 +123,23 @@ WITH eligible AS MATERIALIZED (
     JOIN ops.evidence_revision r ON r.id = s.revision_id AND r.erased_at IS NULL
     CROSS JOIN LATERAL ops.evidence_access(i.id, %(employee)s) a
     WHERE a.usable_for_reasoning AND s.span_text IS NOT NULL
+      AND (NOT %(private_only)s OR NOT a.raw_display_allowed)
+      AND (%(file_id)s::bigint IS NULL OR i.id = %(file_id)s AND a.raw_display_allowed)
+      AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
       AND r.revision_no = (SELECT max(v.revision_no) FROM ops.evidence_revision v WHERE v.evidence_id = i.id)
 ), query AS (
     SELECT websearch_to_tsquery('pg_catalog.simple', %(q)s) AS ts,
            lower(%(q)s) AS phrase
 ), lexical AS (
-    SELECT id, row_number() OVER (ORDER BY score DESC, id) AS rank
+    SELECT id, row_number() OVER (ORDER BY exact DESC, score DESC, id) AS rank
     FROM (
-        SELECT e.id, ts_rank_cd(e.fts, q.ts) + greatest(
+        SELECT e.id, e.exact, ts_rank_cd(e.fts, q.ts) + greatest(
             public.word_similarity(q.phrase, lower(e.span_text)),
+            public.word_similarity(q.phrase, e.title),
             CASE WHEN strpos(lower(e.span_text), q.phrase) > 0 THEN 1 ELSE 0 END
         ) AS score
         FROM eligible e CROSS JOIN query q
-    ) scored WHERE score >= 0.18
+    ) scored WHERE exact OR score >= 0.18 OR %(file_id)s IS NOT NULL
     ORDER BY rank LIMIT 60
 ), semantic AS (
     SELECT id, row_number() OVER (
@@ -124,36 +154,44 @@ WITH eligible AS MATERIALIZED (
     GROUP BY id ORDER BY score DESC, id LIMIT 60
 )
 SELECT e.id, e.evidence_id, e.origin, e.said_at, e.raw_display_allowed,
-       CASE WHEN e.raw_display_allowed THEN e.span_text END, e.certified
-FROM fused f JOIN eligible e USING (id) ORDER BY f.score DESC, f.id
+       CASE WHEN e.raw_display_allowed THEN e.span_text END, e.certified, e.said_by
+FROM fused f JOIN eligible e USING (id) ORDER BY e.exact DESC, f.score DESC, f.id
 """
 
 
 def _said(
     span_id: int, evidence_id: int, origin: str, said_at: datetime, raw: bool, quote: str | None,
-) -> Said | PrivateReference | None:
+    said_by: str | None,
+) -> SaidReceipt | Said | PrivateReference | None:
     if not raw and origin in PRIVATE_ORIGINS:
         return PrivateReference(
             evidence_id=evidence_id, raw_withheld=True, origin=cast(PrivateOrigin, origin), said_at=said_at,
         )
     if raw and origin in _QUOTABLE and quote:
-        return Said(kind="said", evidence_span_id=str(span_id), origin=cast(
+        receipt = Said(kind="said", evidence_span_id=str(span_id), origin=cast(
             SaidOrigin, origin,
         ), said_at=said_at, quote=quote)
+        if said_by and len(said_by) <= 160 and not any(ord(char) < 32 for char in said_by):
+            return SaidReceipt(**receipt.model_dump(), said_by=said_by)
+        return receipt
     return None
 
 
-def hybrid(conn: DB, employee: UUID, question: str, vector: Sequence[float] | None) -> list[Verified]:
+def hybrid(
+    conn: DB, employee: UUID | None, question: str, vector: Sequence[float] | None, *,
+    file_id: int | None = None, after: int | None = None, private_only: bool = False,
+) -> list[Verified]:
     if vector is not None and (len(vector) != 1024 or not all(
         math.isfinite(value) and abs(value) <= 65504 for value in vector
     ) or not any(vector)):
         raise ValueError("embedding must be a nonzero finite halfvec(1024)")
     rows = conn.execute(_HYBRID, {
         "q": question, "employee": employee, "vector": str(list(vector)) if vector is not None else None,
+        "file_id": file_id, "after": after, "private_only": private_only,
     })
     results: list[Verified] = []
-    for span, evidence, origin, date, raw, quote, certified in rows:
-        citation = _said(span, evidence, origin, date, raw, quote)
+    for span, evidence, origin, date, raw, quote, certified, said_by in rows:
+        citation = _said(span, evidence, origin, date, raw, quote, said_by)
         if citation is not None:
             message = ("The rule passage addresses this question." if certified else
                        "This source addresses part of the question." if raw else
@@ -162,33 +200,119 @@ def hybrid(conn: DB, employee: UUID, question: str, vector: Sequence[float] | No
     return results
 
 
-def span_receipt(conn: DB, employee: UUID, span_id: int) -> tuple[Citation, int] | None:
+
+_FILE_ORIGINS = ("workspace_doc", "clickup_doc_restricted", "uploaded_file_restricted")
+_FILE_NAME = re.compile(r"[\w][\w .()-]{0,120}\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|png|jpe?g)\b", re.I)
+
+
+def is_restricted(conn: DB) -> bool:
+    return conn.execute("SELECT current_user = 'oracle_ops'").fetchone() == (True,)
+
+
+def private_matches(
+    conn: DB, employee: UUID | None, question: str, vector: Sequence[float] | None,
+) -> list[Verified]:
+    with ledger_access(conn):
+        return hybrid(conn, employee, question, vector, private_only=True)
+
+
+def resolve_file(conn: DB, employee: UUID | None, question: str) -> int | None:
+    quoted = re.findall(r'["“]([^"”]{1,240})["”]', question)
+    filenames = _FILE_NAME.findall(question)
+    rows = conn.execute(
+        """
+        SELECT DISTINCT i.id
+        FROM ops.evidence_item i
+        CROSS JOIN LATERAL ops.evidence_access(i.id, %s) access
+        JOIN LATERAL (
+            SELECT raw_meta FROM ops.evidence_revision
+            WHERE evidence_id = i.id AND erased_at IS NULL ORDER BY revision_no DESC LIMIT 1
+        ) r ON true
+        WHERE access.raw_display_allowed AND i.origin = ANY(%s)
+          AND ((lower(i.external_id) = ANY(%s)
+                 AND (i.origin <> 'workspace_doc' OR r.raw_meta ?| ARRAY['title', 'filename']))
+               OR lower(r.raw_meta->>'title') = ANY(%s)
+               OR EXISTS (SELECT FROM unnest(%s::text[]) names(name)
+                          WHERE lower(r.raw_meta->>'filename') = name OR
+                                right(name, length(r.raw_meta->>'filename') + 1)
+                                    = ' ' || lower(r.raw_meta->>'filename')))
+        LIMIT 2
+        """, (employee, list(_FILE_ORIGINS), [key.lower() for key in [question, *quoted]],
+              [key.lower() for key in [question, *quoted]],
+              [key.lower() for key in [question, *quoted, *filenames]]),
+    ).fetchall()
+    return int(rows[0][0]) if len(rows) == 1 else None
+
+
+def file_page(
+    conn: DB, employee: UUID | None, file_id: int, after: int | None, limit: int,
+) -> list[Verified]:
+    rows = conn.execute(
+        """
+        SELECT s.id, i.origin, coalesce(s.said_at, r.recorded_at), s.span_text, s.said_by
+        FROM ops.evidence_item i
+        CROSS JOIN LATERAL ops.evidence_access(i.id, %s) access
+        JOIN LATERAL (
+            SELECT id, recorded_at, erased_at FROM ops.evidence_revision
+            WHERE evidence_id = i.id ORDER BY revision_no DESC LIMIT 1
+        ) r ON r.erased_at IS NULL
+        JOIN ops.evidence_span s ON s.revision_id = r.id
+        WHERE i.id = %s AND i.origin = ANY(%s) AND access.raw_display_allowed
+          AND s.span_text IS NOT NULL
+          AND (%s::bigint IS NULL OR (s.id > %s AND EXISTS (
+            SELECT FROM ops.evidence_span previous WHERE previous.id = %s AND previous.revision_id = r.id
+          )))
+        ORDER BY s.id LIMIT %s
+        """, (employee, file_id, list(_FILE_ORIGINS), after, after, after, limit),
+    )
+    return [
+        verified("File passage.", citation, file_id)
+        for span, origin, at, quote, speaker in rows
+        if (citation := _said(span, file_id, origin, at, True, quote, speaker)) is not None
+    ]
+
+
+def span_receipt(conn: DB, employee: UUID | None, span_id: int) -> tuple[Citation, int] | None:
     row = conn.execute(
         """
         SELECT s.evidence_id, i.origin, coalesce(s.said_at, r.recorded_at),
-               a.raw_display_allowed, CASE WHEN a.raw_display_allowed THEN s.span_text END
+               a.raw_display_allowed, CASE WHEN a.raw_display_allowed THEN s.span_text END,
+               CASE WHEN a.raw_display_allowed THEN s.said_by END
         FROM ops.evidence_span s JOIN ops.evidence_item i ON i.id = s.evidence_id
         JOIN ops.evidence_revision r ON r.id = s.revision_id AND r.erased_at IS NULL
         CROSS JOIN LATERAL ops.evidence_access(i.id, %s) a
         WHERE s.id = %s AND a.usable_for_reasoning
         """, (employee, span_id),
     ).fetchone()
+    if row is None and is_restricted(conn):
+        # Restricted RLS excludes private spans. Fetch only the safe reference fields.
+        with ledger_access(conn):
+            row = conn.execute(
+                """
+                SELECT s.evidence_id, i.origin, coalesce(s.said_at, r.recorded_at), false, NULL, NULL
+                FROM ops.evidence_span s JOIN ops.evidence_item i ON i.id = s.evidence_id
+                JOIN ops.evidence_revision r ON r.id = s.revision_id AND r.erased_at IS NULL
+                CROSS JOIN LATERAL ops.evidence_access(i.id, %s) a
+                WHERE s.id = %s AND a.usable_for_reasoning AND NOT a.raw_display_allowed
+                """, (employee, span_id),
+            ).fetchone()
     if row is None:
         return None
-    evidence, origin, date, raw, quote = row
-    citation = _said(span_id, evidence, origin, date, raw, quote)
+    evidence, origin, date, raw, quote, said_by = row
+    citation = _said(span_id, evidence, origin, date, raw, quote, said_by)
     return (citation, evidence) if citation is not None else None
 
 
-def anchor(conn: DB, employee: UUID, key: str) -> int | None:
+def anchor(conn: DB, employee: UUID | None, key: str) -> int | None:
     """Register typed, company-wide system projections with the existing rights ledger."""
-    row = conn.execute(
-        """
-        INSERT INTO ops.evidence_item (origin, external_id, visibility_scope)
-        VALUES ('system_record', %s, 'company')
-        ON CONFLICT (origin, external_id) DO NOTHING RETURNING id
-        """, (key,),
-    ).fetchone()
+    with ledger_access(conn):
+        row = conn.execute(
+            """
+            INSERT INTO ops.evidence_item (origin, external_id, visibility_scope)
+            VALUES ('system_record', %s, 'company')
+            ON CONFLICT (origin, external_id) DO NOTHING RETURNING id
+            """, (key,),
+        ).fetchone()
     if row is not None:
         return int(row[0])
     row = conn.execute(
@@ -200,7 +324,7 @@ def anchor(conn: DB, employee: UUID, key: str) -> int | None:
     return int(row[0]) if row is not None else None
 
 
-def event(conn: DB, employee: UUID, event_id: int) -> tuple[Verified, datetime] | None:
+def event(conn: DB, employee: UUID | None, event_id: int) -> tuple[Verified, datetime] | None:
     row = conn.execute(
         """
         SELECT e.occurred_at, e.activity, e.evidence_span_id, e.basis,
@@ -244,7 +368,7 @@ def event(conn: DB, employee: UUID, event_id: int) -> tuple[Verified, datetime] 
     ), evidence), at
 
 
-def timeline(conn: DB, employee: UUID, nodes: tuple[int, ...], *, recent: bool = False) -> list[Verified]:
+def timeline(conn: DB, employee: UUID | None, nodes: tuple[int, ...], *, recent: bool = False) -> list[Verified]:
     if not nodes:
         return []
     ids = conn.execute(
@@ -252,7 +376,7 @@ def timeline(conn: DB, employee: UUID, nodes: tuple[int, ...], *, recent: bool =
         SELECT e.id FROM ops.event e WHERE e.occurred_at IS NOT NULL
           AND EXISTS (SELECT FROM ops.event_subject s WHERE s.event_id = e.id AND s.node_id = ANY(%s))
           AND (e.basis IN ('said', 'recorded') AND e.evidence_span_id IS NOT NULL AND EXISTS (
-               SELECT FROM ops.evidence_access(ops.span_evidence_id(e.evidence_span_id), %s) a
+               SELECT FROM ops.evidence_access((SELECT evidence_id FROM ops.evidence_span WHERE id = e.evidence_span_id), %s) a
                WHERE a.usable_for_reasoning
           ) OR e.evidence_span_id IS NULL AND e.basis = 'recorded'
             AND e.record_ref_json->>'connector' IN ('designflow', 'coldlion'))
@@ -268,11 +392,11 @@ def timeline(conn: DB, employee: UUID, nodes: tuple[int, ...], *, recent: bool =
     return list(reversed(results[:12])) if recent else results
 
 
-def _graph_receipt(conn: DB, employee: UUID, ref: GraphCitation) -> tuple[Citation, int] | None:
+def _graph_receipt(conn: DB, employee: UUID | None, ref: GraphCitation) -> tuple[Citation, int] | None:
     if ref.event_id is not None:
         result = event(conn, employee, ref.event_id)
         if result is not None:
-            return result[0].sentence.citations[0], result[0].evidence_ids[0]
+            return Sentence.model_validate(result[0].sentence, from_attributes=True).citations[0], result[0].evidence_ids[0]
         span = conn.execute("SELECT evidence_span_id FROM ops.event WHERE id = %s", (ref.event_id,)).fetchone()
         if span and span[0] is not None:
             return span_receipt(conn, employee, span[0])
@@ -295,9 +419,11 @@ def _graph_receipt(conn: DB, employee: UUID, ref: GraphCitation) -> tuple[Citati
 
 
 def dependencies(
-    conn: DB, employee: UUID, nodes: tuple[int, ...], slip: Decimal,
+    conn: DB, employee: UUID | None, nodes: tuple[int, ...], slip: Decimal,
     *, projected_only: bool = False,
 ) -> list[Verified]:
+    if employee is None:
+        return []
     results: list[Verified] = []
     for node in nodes:
         paths: dict[tuple[int, ...], list[tuple[Citation, int]]] = {(): []}
@@ -336,27 +462,28 @@ def _dependency_finding(
 
 
 def obligations(
-    conn: DB, employee: UUID, nodes: tuple[int, ...] = (), *, overdue: bool = False,
+    conn: DB, employee: UUID | None, nodes: tuple[int, ...] = (), *, overdue: bool = False,
 ) -> list[Verified]:
-    rows = conn.execute(
-        """
-        SELECT o.evidence_span_id, b.due_at, role.display_name, o.context_span_ids
-        FROM ops.obligation_state b JOIN ops.observation o ON o.id = b.opening_observation_id
-        JOIN ops.evidence_revision r ON r.id = o.revision_id AND r.erased_at IS NULL
-        LEFT JOIN ops.node role ON role.id = b.owner_role_node_id
-        CROSS JOIN LATERAL ops.evidence_access(o.evidence_id, %(employee)s) a
-        WHERE a.usable_for_reasoning AND b.state = 'open_in_held_evidence'
-          AND b.blind_verified AND b.alert_suppressed_reason IS NULL
-          AND (NOT %(overdue)s OR b.due_at < now())
-          AND (cardinality(%(nodes)s::bigint[]) = 0 OR b.confirmed_subject_node_ids && %(nodes)s)
-          AND NOT EXISTS (
-              SELECT FROM unnest(o.context_span_ids) s(id)
-              CROSS JOIN LATERAL ops.evidence_access(ops.span_evidence_id(s.id), %(employee)s) access
-              WHERE access.usable_for_reasoning IS DISTINCT FROM true
-          )
-        ORDER BY b.due_at NULLS LAST, b.id LIMIT 60
-        """, {"employee": employee, "overdue": overdue, "nodes": list(nodes)},
-    ).fetchall()
+    with ledger_access(conn):
+        rows = conn.execute(
+            """
+            SELECT o.evidence_span_id, b.due_at, role.display_name, o.context_span_ids
+            FROM ops.obligation_state b JOIN ops.observation o ON o.id = b.opening_observation_id
+            JOIN ops.evidence_revision r ON r.id = o.revision_id AND r.erased_at IS NULL
+            LEFT JOIN ops.node role ON role.id = b.owner_role_node_id
+            CROSS JOIN LATERAL ops.evidence_access(o.evidence_id, %(employee)s) a
+            WHERE a.usable_for_reasoning AND b.state = 'open_in_held_evidence'
+              AND b.blind_verified AND b.alert_suppressed_reason IS NULL
+              AND (NOT %(overdue)s OR b.due_at < now())
+              AND (cardinality(%(nodes)s::bigint[]) = 0 OR b.confirmed_subject_node_ids && %(nodes)s)
+              AND NOT EXISTS (
+                  SELECT FROM unnest(o.context_span_ids) s(id)
+                  CROSS JOIN LATERAL ops.evidence_access(ops.span_evidence_id(s.id), %(employee)s) access
+                  WHERE access.usable_for_reasoning IS DISTINCT FROM true
+              )
+            ORDER BY b.due_at NULLS LAST, b.id LIMIT 60
+            """, {"employee": employee, "overdue": overdue, "nodes": list(nodes)},
+        ).fetchall()
     results = []
     for span, due, role, context in rows:
         receipt = span_receipt(conn, employee, span)
@@ -384,7 +511,7 @@ class StageFinding:
 
 
 def stage_findings(
-    conn: DB, employee: UUID, kind: str, nodes: tuple[int, ...] = (),
+    conn: DB, employee: UUID | None, kind: str, nodes: tuple[int, ...] = (),
     *, stage: str | None = None, today: bool = False,
 ) -> list[StageFinding]:
     rows = conn.execute(
@@ -458,23 +585,24 @@ def stage_findings(
     return results
 
 
-def misrouted(conn: DB, employee: UUID) -> list[Verified]:
-    rows = conn.execute(
-        """
-        WITH usable AS (
-            SELECT DISTINCT ON (r.id, o.evidence_id) r.id AS role_id, r.display_name,
-                o.evidence_span_id, o.evidence_id
-            FROM ops.obligation_state b JOIN ops.observation o ON o.id = b.opening_observation_id
-            JOIN ops.node r ON r.id = b.owner_role_node_id AND r.active
-            CROSS JOIN LATERAL ops.evidence_access(o.evidence_id, %s) a
-            WHERE b.role_fit = 'mismatch' AND a.usable_for_reasoning
-            ORDER BY r.id, o.evidence_id, o.evidence_span_id
-        )
-        SELECT display_name, array_agg(evidence_span_id ORDER BY evidence_span_id)
-        FROM usable GROUP BY role_id, display_name HAVING count(*) > 1
-        ORDER BY count(*) DESC, role_id LIMIT 12
-        """, (employee,),
-    ).fetchall()
+def misrouted(conn: DB, employee: UUID | None) -> list[Verified]:
+    with ledger_access(conn):
+        rows = conn.execute(
+            """
+            WITH usable AS (
+                SELECT DISTINCT ON (r.id, o.evidence_id) r.id AS role_id, r.display_name,
+                    o.evidence_span_id, o.evidence_id
+                FROM ops.obligation_state b JOIN ops.observation o ON o.id = b.opening_observation_id
+                JOIN ops.node r ON r.id = b.owner_role_node_id AND r.active
+                CROSS JOIN LATERAL ops.evidence_access(o.evidence_id, %s) a
+                WHERE b.role_fit = 'mismatch' AND a.usable_for_reasoning
+                ORDER BY r.id, o.evidence_id, o.evidence_span_id
+            )
+            SELECT display_name, array_agg(evidence_span_id ORDER BY evidence_span_id)
+            FROM usable GROUP BY role_id, display_name HAVING count(*) > 1
+            ORDER BY count(*) DESC, role_id LIMIT 12
+            """, (employee,),
+        ).fetchall()
     results: list[Verified] = []
     for role, spans in rows:
         refs = [receipt for span in spans[:12] if (receipt := span_receipt(conn, employee, span)) is not None]
@@ -487,41 +615,72 @@ def misrouted(conn: DB, employee: UUID) -> list[Verified]:
     return results
 
 
+@dataclass(frozen=True)
+class BeliefEvidence(Verified):
+    corrected: bool
+
+
 def visible_beliefs(
-    conn: DB, employee: UUID, version: int | None = None,
-) -> list[tuple[int, Verified]]:
-    rows = conn.execute(
-        """
-        SELECT v.id, v.statement, s.id,
-               array_agg(m.evidence_span_id ORDER BY m.id),
-               array_agg(m.sheet_row_id ORDER BY m.id), array_agg(m.event_id ORDER BY m.id)
-        FROM ops.claim_version v JOIN ops.support_set s ON s.claim_version_id = v.id
-        JOIN ops.support_set_member m ON m.support_set_id = s.id
-        CROSS JOIN LATERAL ops.evidence_access(m.evidence_item_id, %(employee)s) a
-        WHERE v.status = 'current' AND v.known_from <= now() AND v.known_to IS NULL
-          AND v.valid_from <= now() AND (v.valid_to IS NULL OR now() < v.valid_to)
-          AND s.status = 'active' AND ops.live_support_set(s.id)
-          AND (%(version)s::bigint IS NULL OR v.id = %(version)s)
-        GROUP BY v.id, s.id
-        HAVING bool_and(a.raw_display_allowed OR m.evidence_item_id IS NULL)
-        ORDER BY v.id, s.id LIMIT 60
-        """, {"employee": employee, "version": version},
-    ).fetchall()
-    results: dict[int, Verified] = {}
-    for version_id, finding, _, spans, sheets, events in rows:
+    conn: DB, employee: UUID | None, version: int | None = None, *,
+    valid_as_of: datetime | None = None, known_as_of: datetime | None = None,
+    question: str | None = None, nodes: tuple[int, ...] = (),
+) -> list[tuple[int, BeliefEvidence]]:
+    with ledger_access(conn):
+        rows = conn.execute(
+            """
+            SELECT v.id, v.statement, s.id, v.correction_reason,
+                   array_agg(m.evidence_span_id ORDER BY m.id),
+                   array_agg(m.sheet_row_id ORDER BY m.id), array_agg(m.event_id ORDER BY m.id)
+            FROM ops.claim_version v
+            JOIN LATERAL (
+                WITH RECURSIVE lineage AS (
+                    SELECT v.id, v.replaces_claim_version_id, v.statement, 0 AS generation
+                    UNION ALL
+                    SELECT prior.id, prior.replaces_claim_version_id, prior.statement, l.generation + 1
+                    FROM lineage l JOIN ops.claim_version prior ON prior.id = l.replaces_claim_version_id
+                    WHERE prior.claim_id = v.claim_id AND l.generation < 32
+                )
+                SELECT id, statement FROM lineage
+                WHERE EXISTS (SELECT FROM ops.support_set ss WHERE ss.claim_version_id = lineage.id)
+                ORDER BY generation LIMIT 1
+            ) source ON true
+            JOIN ops.support_set s ON s.claim_version_id = source.id
+            JOIN ops.claim c ON c.id = v.claim_id
+            JOIN ops.support_set_member m ON m.support_set_id = s.id
+            CROSS JOIN LATERAL ops.evidence_access(m.evidence_item_id, %(employee)s) a
+            WHERE v.status <> 'blocked'
+              AND tstzrange(v.known_from, v.known_to, '[)') @> coalesce(%(known)s::timestamptz, statement_timestamp())
+              AND tstzrange(v.valid_from, v.valid_to, '[)') @> coalesce(%(valid)s::timestamptz, statement_timestamp())
+              AND (%(q)s::text IS NULL OR (
+                  (to_tsvector('pg_catalog.english', source.statement || ' ' || v.statement) @@
+                       websearch_to_tsquery('pg_catalog.english', %(q)s)
+                   OR lower(c.claim_key) = lower(%(q)s))
+                  AND (cardinality(%(nodes)s::bigint[]) = 0 OR c.subject_node_id = ANY(%(nodes)s::bigint[]))
+              ))
+              AND s.status = 'active' AND ops.live_support_set(s.id)
+              AND (%(version)s::bigint IS NULL OR v.id = %(version)s)
+            GROUP BY v.id, s.id
+            HAVING bool_and(a.raw_display_allowed OR m.evidence_item_id IS NULL)
+            ORDER BY v.id, s.id LIMIT 60
+            """, {"employee": employee, "version": version, "valid": valid_as_of, "known": known_as_of,
+                   "q": question, "nodes": list(nodes)},
+        ).fetchall()
+    results: dict[int, BeliefEvidence] = {}
+    for version_id, finding, _, reason, spans, sheets, events in rows:
         # Require the complete support set, with receipts for each witness.
         refs = [_graph_receipt(conn, employee, GraphCitation(*ref))
                 for ref in zip(spans, sheets, events, strict=True)]
         if refs and all(ref is not None and not isinstance(ref[0], PrivateReference) for ref in refs):
             checked = [ref for ref in refs if ref is not None]
-            results.setdefault(version_id, Verified(Sentence(
-                finding=finding, badge="Observed Practice", citations=[ref for ref, _ in checked],
-            ), tuple(evidence for _, evidence in checked)))
+            results.setdefault(version_id, BeliefEvidence(Sentence(
+                finding=f"{finding} Correction reason: {reason}" if reason else finding,
+                badge="Observed Practice", citations=[ref for ref, _ in checked],
+            ), tuple(evidence for _, evidence in checked), corrected=reason is not None))
     return list(results.items())
 
 
 
-def dependency_list(conn: DB, employee: UUID, nodes: tuple[int, ...]) -> list[Verified]:
+def dependency_list(conn: DB, employee: UUID | None, nodes: tuple[int, ...]) -> list[Verified]:
     if not nodes:
         return []
     rows = conn.execute(

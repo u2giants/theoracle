@@ -466,8 +466,26 @@ def _unname(node: Any, names: re.Pattern[str]) -> Any:
     }
 
 
+async def _buffer_screenable_response(response: Any) -> bytes:
+    body = bytearray()
+    async with asyncio.timeout(15):
+        async for chunk in response.body_iterator:
+            if len(body) + len(chunk) > 16 * 1024 * 1024:
+                raise ValueError("response exceeds screening limit")
+            body.extend(chunk)
+    return bytes(body)
+
+
+def _mcp_text_from_screened(payload: Any) -> None:
+    """Keep the MCP text and structured representations under the same rights check."""
+    for reply in payload if isinstance(payload, list) else [payload]:
+        result = reply.get("result") if isinstance(reply, dict) else None
+        if isinstance(result, dict) and "structuredContent" in result:
+            result["content"] = [{"type": "text", "text": json.dumps(result["structuredContent"])}]
+
+
 class MailPrivacyMiddleware(BaseHTTPMiddleware):
-    """Apply ``redact_mail`` to every JSON response. Fail closed on error."""
+    """Screen evidence before releasing response bytes."""
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
         from brain.db import page_connections
@@ -520,7 +538,8 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
             if has_ops:
                 if ops_built_at is None:
                     raise RuntimeError("operational rights were unavailable at request start")
-                if request is not None and request.headers.get("x-user-id"):
+                mcp_service = path == "/mcp" and getattr(request.state, "ops_employee_id", None) is None
+                if not mcp_service and request is not None and request.headers.get("x-user-id"):
                     from brain.api.deps import current_user
 
                     user = current_user(
@@ -546,17 +565,31 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
         rights = {"built_at": built_at}
         _REQUEST.set(rights)
         response = await call_next(request)
-        if "application/json" not in response.headers.get("content-type", ""):
+        media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        # Only the router's evidence-free documentation is served as HTML.
+        if path in ("/docs", "/redoc") and media_type == "text/html":
             return response
-        body = b"".join([chunk async for chunk in response.body_iterator])
+        if response.status_code in (204, 304) or getattr(request, "method", "") == "HEAD":
+            return Response(status_code=response.status_code, headers=dict(response.headers))
+        if media_type and media_type != "application/json" and not media_type.endswith("+json"):
+            return unavailable("unsupported evidence response format")
+        try:
+            body = await _buffer_screenable_response(response)
+        except Exception as exc:  # noqa: BLE001 - never publish an unchecked stream
+            return unavailable("response could not be screened (%s)", type(exc).__name__)
+        if not body and "location" not in response.headers and "content-disposition" not in response.headers:
+            return Response(status_code=response.status_code, headers=dict(response.headers))
+        if media_type != "application/json" and not media_type.endswith("+json"):
+            return unavailable("unsupported evidence response format")
+        if "location" in response.headers or "content-disposition" in response.headers:
+            return unavailable("unsupported evidence response headers")
         headers = {
             k: v for k, v in response.headers.items() if k.lower() != "content-length"
         }
         try:
             parsed = json.loads(body)
         except ValueError:
-            # Not JSON after all: no source references to redact.
-            return Response(body, status_code=response.status_code, headers=headers)
+            return unavailable("malformed JSON response")
         try:
             payload, moved_to = await asyncio.to_thread(screen, parsed)
             if moved_to is not None:
@@ -566,7 +599,10 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
                     moved_to,
                     say=NOT_SHOWN,
                 )
-            if payload is not parsed:
+            if path == "/mcp":
+                _mcp_text_from_screened(payload)
+                body = json.dumps(payload).encode("utf-8")
+            elif payload is not parsed:
                 body = json.dumps(payload).encode("utf-8")
         except Exception as exc:  # noqa: BLE001 - never leak raw mail on a failed check
             return unavailable("the privacy check failed (%s)", type(exc).__name__)

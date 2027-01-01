@@ -68,8 +68,10 @@ registerHooks({
 const { createAuthClient, getEntraConfig, resolveCurrentSession, startEntraLogin } =
   await import('@oracle/auth/server');
 const { verifyEntraIdToken } = await import('../../../packages/auth/src/entra.ts');
-const { readSession, FLOW_COOKIE, SESSION_COOKIE } = await import('../../../packages/auth/src/session.ts');
+const { readCookie, readSession, FLOW_COOKIE, SESSION_COOKIE } = await import('../../../packages/auth/src/session.ts');
 const { GET: callback } = await import('../app/auth/callback/route.ts');
+const { GET: startLogin } = await import('../app/auth/entra/route.ts');
+const { POST: signOut } = await import('../app/auth/signout/route.ts');
 const { NextRequest } = await import('next/server');
 const { brainPathAllowed } = await import('../lib/brain-proxy-policy.ts');
 const { auditImpersonation, authUserIdForEmployee, employeeById, getViewContext, impersonationSecret } =
@@ -137,6 +139,7 @@ async function useEntra(
   overrides: Partial<ReturnType<typeof claims>> = {},
   correctState = true,
   handleBrainRequest?: (url: URL, init: RequestInit) => Response,
+  linkFailure?: number,
 ) {
   for (const [key, value] of Object.entries({
     ...Object.fromEntries(Object.keys(process.env)
@@ -187,6 +190,7 @@ async function useEntra(
         assert.equal(init?.method, 'POST');
         assert.deepEqual(JSON.parse(String(init?.body)), { oid });
         if (!roster.listed || roster.employee.disabledAt) return new Response(null, { status: 403 });
+        if (linkFailure) return Response.json({ detail: "Fixture link failure." }, { status: linkFailure });
         roster.updates++;
         return Response.json({ id: roster.employee.id });
       }
@@ -424,4 +428,40 @@ test('Entra View as and employee admin actions use oracle-api without database o
   roster.employee.disabledAt = new Date();
   t.after(() => { roster.employee.disabledAt = null; });
   assert.equal(await getViewContext(), null);
+});
+
+test('Entra start validates return_to and sign-out expires browser credentials', async (t) => {
+  const { session } = await useEntra(t);
+  assert.ok(session);
+  const open = (target: string) => startLogin(new NextRequest(
+    origin + '/auth/entra?' + new URLSearchParams({ return_to: target }),
+  ));
+  const target = '/map/ops?view=proof#results';
+  const safe = open(target);
+  const unsafe = open('//other.example.test');
+  assert.equal(safe.status, 307);
+  assert.equal(readCookie(FLOW_COOKIE, safe.cookies.get(FLOW_COOKIE)?.value, config.sessionSecret)?.next, target);
+  assert.equal(readCookie(FLOW_COOKIE, unsafe.cookies.get(FLOW_COOKIE)?.value, config.sessionSecret)?.next, null);
+  const logout = await signOut(new NextRequest(origin + '/auth/signout', {
+    method: 'POST', headers: {
+      cookie: SESSION_COOKIE + '=' + session.value + '; sb-example-auth-token.0=legacy; unrelated=keep',
+    },
+  }));
+  assert.equal(logout.status, 303);
+  assert.equal(logout.headers.get('location'), origin + '/');
+  assert.equal(logout.headers.get('cache-control'), 'no-store');
+  for (const name of [SESSION_COOKIE, FLOW_COOKIE, IMPERSONATION_COOKIE, 'sb-example-auth-token.0']) {
+    assert.equal(logout.cookies.get(name)?.maxAge, 0);
+  }
+  assert.equal(logout.cookies.get('unrelated'), undefined);
+});
+
+test('an identity-link service failure clears the flow and returns a terminal error', async (t) => {
+  const { result, session } = await useEntra(t, {}, true, undefined, 503);
+  assert.ok(result.status >= 500);
+  assert.equal(result.headers.get('location'), null);
+  assert.equal(result.headers.get('cache-control'), 'no-store');
+  assert.equal(result.cookies.get(FLOW_COOKIE)?.maxAge, 0);
+  assert.equal(session, undefined);
+  assert.equal(await result.text(), 'Microsoft sign-in failed.');
 });

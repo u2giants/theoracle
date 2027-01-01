@@ -1,6 +1,6 @@
 """Typed, employee-authenticated endpoints for operational work."""
 
-from typing import Annotated, cast
+from typing import Annotated, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
@@ -8,10 +8,11 @@ from pydantic import Field
 
 from brain.api.deps import User, current_user
 from ops.answer import retrieve
+from ops.answer.retrieve import Sentence
 from ops.answer.router import AnswerRequest, AnswerResponse, Seat, answer
-from ops.answer.verify import ContractModel, OpsID, Sentence
+from ops.answer.verify import ContractModel, OpsID, Verified
 from ops.beliefs import correct_claim_version
-from ops.db import connect
+from ops.db import ledger_access, pooled
 from ops.graph_store import lock_graph_writes
 
 router = APIRouter(prefix="/ops", tags=["ops"])
@@ -51,57 +52,91 @@ class CorrectionResponse(ContractModel):
 
 @router.post("/answer", operation_id="answer")
 def ask(body: AnswerRequest, employee: Employee, request: Request) -> AnswerResponse:
-    seat = cast(Seat | None, getattr(request.app.state, "ops_answer_seat", None))
-    with connect() as conn:
-        return answer(conn, UUID(employee.employee_id), body, seat)
+    seat = answer_seat(request)
+    employee_id = UUID(employee.employee_id)
+    with pooled(restricted=True, employee_id=employee_id) as conn:
+        return answer(conn, employee_id, body, seat)
+
+
+def _sentence(row: Verified) -> Sentence:
+    return Sentence.model_validate(row.sentence, from_attributes=True)
+
+
+def answer_seat(request: Request) -> Seat | None:
+    return cast(Seat | None, getattr(request.app.state, "ops_answer_seat", None))
 
 
 @router.get("/needs-attention", operation_id="needsAttention")
-def needs_attention(employee: Employee) -> AttentionResponse:
+def needs_attention(
+    employee: Employee, section: Literal["obligations", "stages", "projected"] | None = None,
+) -> AttentionResponse:
     employee_id = UUID(employee.employee_id)
-    with connect() as conn:
-        overdue = retrieve.obligations(conn, employee_id, overdue=True)
-        stages = retrieve.stage_findings(conn, employee_id, "open_stage_overdue", today=True)
+    with pooled(restricted=True, employee_id=employee_id) as conn:
+        overdue = retrieve.obligations(conn, employee_id, overdue=True) if section in (None, "obligations") else []
+        stages = retrieve.stage_findings(
+            conn, employee_id, "open_stage_overdue", today=True,
+        ) if section in (None, "stages", "projected") else []
         projected: list[Sentence] = []
-        for stage in stages[:12]:
-            if stage.subject_node is not None:
-                for result in retrieve.dependencies(
-                    conn, employee_id, (stage.subject_node,), stage.days_lost, projected_only=True,
-                ):
-                    projected.append(Sentence(
-                        finding=result.sentence.finding,
-                        badge="Observed Practice",
-                        citations=[*result.sentence.citations, *stage.verified.sentence.citations],
-                    ))
+        if section in (None, "projected"):
+            for stage in stages[:12]:
+                if stage.subject_node is not None:
+                    for result in retrieve.dependencies(
+                        conn, employee_id, (stage.subject_node,), stage.days_lost, projected_only=True,
+                    ):
+                        projected.append(Sentence(
+                            finding=result.sentence.finding,
+                            badge="Observed Practice",
+                            citations=[*_sentence(result).citations, *_sentence(stage.verified).citations],
+                        ))
         return AttentionResponse(
-            overdue_obligations=[row.sentence for row in overdue],
-            stage_overdue=[row.verified.sentence for row in stages], projected_breaches=projected[:60],
+            overdue_obligations=[_sentence(row) for row in overdue],
+            stage_overdue=[_sentence(row.verified) for row in stages] if section != "projected" else [],
+            projected_breaches=projected[:60],
+        )
+
+
+type WorkSection = Literal["timeline", "dependencies"]
+
+
+def work_for(employee: UUID | None, code: str, section: WorkSection | None = None) -> WorkResponse:
+    with pooled(restricted=True, employee_id=employee) as conn:
+        nodes = retrieve.resolve(conn, (code,))
+        return WorkResponse(
+            timeline=[_sentence(row) for row in retrieve.timeline(conn, employee, nodes)]
+            if section != "dependencies" else [],
+            dependencies=[_sentence(row) for row in retrieve.dependency_list(conn, employee, nodes)]
+            if section != "timeline" else [],
         )
 
 
 @router.get("/work/{code}", operation_id="followWork")
-def follow_work(employee: Employee, code: Annotated[str, Path(min_length=1, max_length=160)]) -> WorkResponse:
-    employee_id = UUID(employee.employee_id)
-    with connect() as conn:
-        nodes = retrieve.resolve(conn, (code,))
-        return WorkResponse(
-            timeline=[row.sentence for row in retrieve.timeline(conn, employee_id, nodes)],
-            dependencies=[row.sentence for row in retrieve.dependency_list(conn, employee_id, nodes)],
+def follow_work(
+    employee: Employee, code: Annotated[str, Path(min_length=1, max_length=160)],
+    section: WorkSection | None = None,
+) -> WorkResponse:
+    return work_for(UUID(employee.employee_id), code, section)
+
+
+type PatternSection = Literal["variances", "misrouted", "beliefs"]
+
+
+def patterns_for(employee: UUID | None, section: PatternSection | None = None) -> PatternsResponse:
+    with pooled(restricted=True, employee_id=employee) as conn:
+        return PatternsResponse(
+            stage_variances=[_sentence(row.verified) for row in retrieve.stage_findings(
+                conn, employee, "stage_overrun_cohort",
+            )] if section in (None, "variances") else [],
+            misrouted_asks=[_sentence(row) for row in retrieve.misrouted(conn, employee)]
+            if section in (None, "misrouted") else [],
+            beliefs=[Belief(claim_version_id=str(version), evidence=_sentence(row))
+                     for version, row in retrieve.visible_beliefs(conn, employee)]
+            if section in (None, "beliefs") else [],
         )
 
 
 @router.get("/patterns", operation_id="patterns")
-def patterns(employee: Employee) -> PatternsResponse:
-    employee_id = UUID(employee.employee_id)
-    with connect() as conn:
-        return PatternsResponse(
-            stage_variances=[row.verified.sentence for row in retrieve.stage_findings(
-                conn, employee_id, "stage_overrun_cohort",
-            )],
-            misrouted_asks=[row.sentence for row in retrieve.misrouted(conn, employee_id)],
-            beliefs=[Belief(claim_version_id=str(version), evidence=row.sentence)
-                     for version, row in retrieve.visible_beliefs(conn, employee_id)],
-        )
+def patterns(employee: Employee, section: PatternSection | None = None) -> PatternsResponse:
+    return patterns_for(UUID(employee.employee_id), section)
 
 
 @router.post("/beliefs/{claim_version_id}/correct", operation_id="correctBelief")
@@ -114,14 +149,19 @@ def correct(
     version = int(claim_version_id)
     if version >= 2**63:
         raise HTTPException(404, "Not found")
-    with connect() as conn:
-        lock_graph_writes(conn)
-        # Serialize with operational rights changes through the correction transaction.
-        conn.execute("SELECT rights_version FROM ops.privacy_state WHERE singleton FOR SHARE")
+    with pooled(restricted=True, employee_id=employee_id, lane="worker") as conn:
+        with ledger_access(conn):
+            lock_graph_writes(conn)
+            # Hold through the visibility check and append in the same transaction.
+            conn.execute("SELECT rights_version FROM ops.privacy_state WHERE singleton FOR SHARE")
         if not retrieve.visible_beliefs(conn, employee_id, version):
             raise HTTPException(404, "Not found")
-        replacement = correct_claim_version(
-            conn, version, new_statement=body.statement, reason=body.reason, employee_id=employee_id,
-        )
+        with ledger_access(conn):
+            try:
+                replacement = correct_claim_version(
+                    conn, version, new_statement=body.statement, reason=body.reason, employee_id=employee_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(404, "Not found") from exc
         return CorrectionResponse(claim_version_id=str(replacement))
 

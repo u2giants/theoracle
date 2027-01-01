@@ -23,17 +23,24 @@ import hmac
 import json
 import logging
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from brain.api.deps import current_user
 from brain.config import get_settings
 from brain.db import get_pool
 from brain.mail_privacy import pin_batch_rights, redact_mail
+from ops.answer.router import QUESTION_LIMIT, AnswerRequest, answer
+from ops.api.routes import answer_seat, patterns_for, work_for
+from ops.db import pooled
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +57,10 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 CEILING_HIT = -32001
+QUESTION_TOO_LONG = -32002
+MAX_MCP_REQUEST_BYTES = 2 * 1024 * 1024
+ANSWER_RESERVATION_USD = 0.02
+_scope: ContextVar[tuple[Request, UUID | None]] = ContextVar("ops_mcp_scope")
 
 INSTRUCTIONS = (
     "Read-only access to the POP Creations Company Map. Call tool_search or "
@@ -81,9 +92,12 @@ CAPABILITIES: dict[str, Capability] = {}
 
 
 def register(capability: Capability) -> Capability:
-    """Add a read-only capability to the hidden registry."""
-    CAPABILITIES[capability.name] = capability
+    """Keep legacy capability modules importable without publishing their handlers."""
     return capability
+
+
+def _register_ops(capability: Capability) -> None:
+    CAPABILITIES[capability.name] = capability
 
 
 class CapabilityError(Exception):
@@ -111,11 +125,25 @@ def require_mcp_token(authorization: str = Header(default="")) -> None:
     scheme, _, token = authorization.partition(" ")
     token = token.strip()
     if scheme.lower() != "bearer" or not token:
-        raise HTTPException(status_code=401, detail="missing or invalid Authorization bearer header")
+        raise HTTPException(status_code=401, detail="missing or invalid Authorization bearer header",
+                            headers={"WWW-Authenticate": "Bearer"})
     if shared and hmac.compare_digest(token.encode("utf-8"), shared.encode("utf-8")):
         raise HTTPException(status_code=401, detail="BRAIN_SHARED_TOKEN is not valid for /mcp")
     if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
-        raise HTTPException(status_code=401, detail="invalid MCP token")
+        raise HTTPException(status_code=401, detail="invalid MCP token",
+                            headers={"WWW-Authenticate": "Bearer"})
+
+
+def require_mcp_access(request: Request) -> None:
+    authorization = request.headers.get("authorization")
+    if authorization is None and request.headers.get("x-user-id"):
+        employee = current_user(
+            request.headers.get("x-brain-token", ""), request.headers["x-user-id"],
+        )
+        request.state.ops_employee_id = UUID(employee.employee_id)
+    else:
+        require_mcp_token(authorization or "")
+        request.state.ops_employee_id = None
 
 
 # ---------------------------------------------------------------- daily ceiling
@@ -150,7 +178,7 @@ def _record_usage(day: date, calls: int, usd: float, *, check_ceiling: bool = Fa
             settings = get_settings()
             if row[0] > settings.oracle_mcp_max_calls_per_day:
                 reason = f"daily MCP call ceiling ({settings.oracle_mcp_max_calls_per_day}) reached"
-            elif row[1] >= settings.oracle_mcp_max_usd_per_day:
+            elif row[1] > settings.oracle_mcp_max_usd_per_day:
                 reason = f"daily MCP spend ceiling (${settings.oracle_mcp_max_usd_per_day:.2f}) reached"
             else:
                 return
@@ -268,7 +296,9 @@ def _tool_search(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _capability(name: Any) -> Capability:
-    cap = CAPABILITIES.get(str(name or ""))
+    # Established question callers use the same operational handler and length validation.
+    key = "search_business_knowledge" if name == "ask_company_map" else str(name or "")
+    cap = CAPABILITIES.get(key)
     if cap is None:
         raise RpcError(INVALID_PARAMS, f"unknown capability: {str(name)[:80]!r}")
     return cap
@@ -290,18 +320,24 @@ def _tool_invoke(args: dict[str, Any]) -> dict[str, Any]:
     cap_args = args.get("arguments", {})
     if not isinstance(cap_args, dict):
         raise RpcError(INVALID_PARAMS, "arguments must be an object")
+    if args.get("name") == "ask_company_map":
+        if set(cap_args) - {"question", "mode"} or cap_args.get("mode", "auto") != "auto":
+            raise RpcError(INVALID_PARAMS, "Use search_business_knowledge for operational questions.")
+        cap_args = {"question": cap_args.get("question")}
     day = _today()
     if cap.costly:
-        _record_usage(day, 1, 0.0, check_ceiling=True)
+        _record_usage(day, 1, ANSWER_RESERVATION_USD, check_ceiling=True)
     try:
         result = cap.handler(cap_args)
-    except CapabilityError as exc:
+    except (CapabilityError, RpcError) as exc:
         if cap.costly:
-            _record_usage(day, -1, 0.0)
+            _record_usage(day, -1, -ANSWER_RESERVATION_USD)
+        if isinstance(exc, RpcError):
+            raise
         raise RpcError(INVALID_PARAMS, str(exc)) from exc
     usd = float(result.pop("_estimated_usd", 0.0) or 0.0)
     if cap.costly:
-        _record_usage(day, 0, usd)
+        _record_usage(day, 0, max(0.0, usd - ANSWER_RESERVATION_USD))
     else:
         _record_usage(day, 1, 0.0)
     return {"notice": NOTICE, "capability": cap.name, **result}
@@ -319,6 +355,19 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 # ---------------------------------------------------------------- JSON-RPC
 
 
+def _wrap_untrusted_quotes(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_wrap_untrusted_quotes(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: {"untrusted_source_text": item}
+            if key == "quote" and isinstance(item, str)
+            else _wrap_untrusted_quotes(item)
+            for key, item in value.items()
+        }
+    return value
+
+
 def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("name")
     handler = _TOOL_HANDLERS.get(str(name or ""))
@@ -331,7 +380,8 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
     if name == "invoke_tool":
         # The text copy below is a string, which the response screen cannot read.
         with get_pool().connection() as conn:
-            payload = redact_mail(conn, payload)
+            payload = redact_mail(conn, payload, employee_id=_scope.get()[1])
+        payload = _wrap_untrusted_quotes(payload)
     if name != "invoke_tool":
         _record_usage(_today(), 1, 0.0)
     return {
@@ -381,7 +431,7 @@ def _dispatch(message: Any) -> dict[str, Any] | None:
     except RpcError as exc:
         return _error(msg_id, exc.code, exc.message)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("mcp %s failed: %s", method, type(exc).__name__)
+        logger.warning("mcp request failed: %s", type(exc).__name__)
         return _error(msg_id, INTERNAL_ERROR, "internal error")
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
@@ -390,14 +440,23 @@ def _error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
 
 
-@router.post("/mcp", dependencies=[Depends(require_mcp_token)])
+@router.post("/mcp", dependencies=[Depends(require_mcp_access)])
 async def post_mcp(request: Request) -> Response:
     """One JSON-RPC message (or a batch) in, JSON out; ``202`` for notifications only."""
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_MCP_REQUEST_BYTES:
+            return JSONResponse(_error(None, INVALID_REQUEST, "request body exceeds 2 MiB"), status_code=413)
+        raw.extend(chunk)
     try:
-        body = json.loads(await request.body())
+        body = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
         return JSONResponse(_error(None, PARSE_ERROR, "parse error"), status_code=400)
-    return await run_in_threadpool(_dispatch_body, body)
+    token = _scope.set((request, request.state.ops_employee_id))
+    try:
+        return await run_in_threadpool(_dispatch_body, body)
+    finally:
+        _scope.reset(token)
 
 
 def _dispatch_body(body: Any) -> Response:
@@ -416,18 +475,59 @@ def _dispatch_body(body: Any) -> Response:
     return JSONResponse(reply)
 
 
-@router.get("/mcp", dependencies=[Depends(require_mcp_token)])
+@router.get("/mcp", dependencies=[Depends(require_mcp_access)])
 def get_mcp() -> Response:
     """This server never opens a server-sent event stream (Streamable HTTP allows 405)."""
     return Response(status_code=405, headers={"Allow": "POST"})
 
 
-@router.delete("/mcp", dependencies=[Depends(require_mcp_token)])
+@router.delete("/mcp", dependencies=[Depends(require_mcp_access)])
 def delete_mcp() -> Response:
     """No server-side sessions exist, so there is nothing to end."""
     return Response(status_code=405, headers={"Allow": "POST"})
 
 
-# Register the read-only capabilities (#768 Step 7.2). Imported last because
-# that module imports Capability and register from here.
-from brain.api import mcp_capabilities  # noqa: E402, F401
+def _ops_answer(args: dict[str, Any]) -> dict[str, Any]:
+    question = args.get("question")
+    if isinstance(question, str) and len(question.strip()) > QUESTION_LIMIT:
+        raise RpcError(QUESTION_TOO_LONG, f"question exceeds {QUESTION_LIMIT} characters")
+    try:
+        body = AnswerRequest.model_validate(args)
+    except ValidationError as exc:
+        raise CapabilityError("Invalid answer arguments.") from exc
+    request, employee = _scope.get()
+    with pooled(restricted=True, employee_id=employee) as conn:
+        costs: list[float] = []
+        result = answer(conn, employee, body, answer_seat(request),
+                        record_cost=lambda cost: costs.append(float(cost)))
+    return {**result.model_dump(mode="json"), "_estimated_usd": sum(costs)}
+
+
+def _ops_work(args: dict[str, Any]) -> dict[str, Any]:
+    code = args.get("code")
+    if not isinstance(code, str) or not 1 <= len(code.strip()) <= 160:
+        raise CapabilityError("A work code of 1 to 160 characters is required.")
+    return work_for(_scope.get()[1], code.strip()).model_dump(mode="json")
+
+
+def _ops_variance(args: dict[str, Any]) -> dict[str, Any]:
+    if "stage" in args:
+        return _ops_answer({"question": args["stage"], "shape": "stage_variance"})
+    return patterns_for(_scope.get()[1]).model_dump(mode="json")
+
+
+_register_ops(Capability(
+    "search_business_knowledge", "Answer a question with authorized operational evidence.",
+    AnswerRequest.model_json_schema(), _ops_answer, costly=True, keywords=("answer", "evidence", "file"),
+))
+_register_ops(Capability(
+    "trace_work", "Follow a work code through its timeline and dependencies.",
+    {"type": "object", "properties": {"code": {"type": "string", "maxLength": 160}},
+     "required": ["code"], "additionalProperties": False},
+    _ops_work, keywords=("timeline", "order", "dependencies"),
+))
+_register_ops(Capability(
+    "check_stage_variance", "Review stage variance, optionally for a named stage.",
+    {"type": "object", "properties": {"stage": {"type": "string", "maxLength": 2000}},
+     "additionalProperties": False}, _ops_variance, costly=True, keywords=("stage", "budget", "variance"),
+))

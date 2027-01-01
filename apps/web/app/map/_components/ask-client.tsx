@@ -1,8 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { createOpsClient, type AnswerResponse, type Sentence } from '@oracle/shared';
-import { fromJSONSchema } from 'zod';
+import { type AnswerResponse, type Sentence } from '@oracle/shared';
+import { opsSectionClient } from './ops-section';
 import { NeedsAttention } from './needs-attention';
 import { FollowWork } from './follow-work';
 import { PatternsView } from './patterns-view';
@@ -548,7 +548,7 @@ export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
   );
 }
 
-const client = createOpsClient(fromJSONSchema);
+const client = opsSectionClient();
 const panels = ['Ask Oracle', 'Needs Attention', 'Follow the Work', 'Patterns & Recommendations'] as const;
 
 const systems = {
@@ -583,7 +583,10 @@ export function EvidenceList({ rows, empty }: { rows: Sentence[]; empty: string 
                 {'raw_withheld' in source ? (
                   <p>{systems[source.origin]} · {timestamp.format(new Date(source.said_at))}</p>
                 ) : source.kind === 'said' ? (
-                  <blockquote className="border-l-2 border-slate-400 pl-2">{source.quote}</blockquote>
+                  <>
+                    {'said_by' in source && <p>{source.said_by} · {timestamp.format(new Date(source.said_at))}</p>}
+                    <blockquote className="border-l-2 border-slate-400 pl-2">{source.quote}</blockquote>
+                  </>
                 ) : source.kind === 'recorded' ? (
                   <p>{source.system} · {source.record_key} · {timestamp.format(new Date(source.occurred_at))}</p>
                 ) : (
@@ -611,14 +614,16 @@ function OpsAskForm() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(false);
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function submit(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
     if (!question.trim() || pending) return;
+    const continuation = !event && answer?.continuation;
     setPending(true);
-    setAnswer(undefined);
+    if (!continuation) setAnswer(undefined);
     setError(false);
     try {
-      setAnswer(await client.answer({ question: question.trim() }));
+      const page = await client.answer({ question: question.trim(), ...(continuation || {}) });
+      setAnswer(continuation && answer ? { ...page, sentences: [...answer.sentences, ...page.sentences] } : page);
     } catch {
       setError(true);
     } finally {
@@ -631,7 +636,10 @@ function OpsAskForm() {
       <form className="space-y-3" onSubmit={submit}>
         <label className="block font-medium" htmlFor="ops-question">What do you need to decide?</label>
         <textarea id="ops-question" rows={3} maxLength={2000} required
-          className={inputClass} value={question} onChange={(event) => setQuestion(event.target.value)} />
+          className={inputClass} value={question} onChange={(event) => {
+            setQuestion(event.target.value);
+            setAnswer(undefined);
+          }} disabled={pending} />
         <button type="submit" className={buttonClass} disabled={pending || !question.trim()}>
           {pending ? 'Searching…' : 'Ask Oracle'}
         </button>
@@ -639,6 +647,8 @@ function OpsAskForm() {
       {error && <ErrorMessage />}
       {answer && <div aria-live="polite">
         <EvidenceList rows={answer.sentences} empty={answer.message ?? 'Not found.'} />
+        {answer.continuation && <button type="button" className={buttonClass} disabled={pending}
+          onClick={() => void submit()}>Read more of this file</button>}
       </div>}
     </div>
   );
@@ -663,8 +673,8 @@ export function Operations() {
       </nav>
       <section aria-label={panel}>
         {panel === 'Ask Oracle' && <OpsAskForm />}
-        {panel === 'Needs Attention' && <NeedsAttention client={client} />}
-        {panel === 'Follow the Work' && <FollowWork client={client} />}
+        {panel === 'Needs Attention' && <NeedsAttention />}
+        {panel === 'Follow the Work' && <FollowWork />}
         {panel === 'Patterns & Recommendations' && <PatternsView client={client} />}
       </section>
     </main>

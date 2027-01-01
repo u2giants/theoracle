@@ -1,10 +1,7 @@
-// Read-only Company Map MCP endpoint (#768 Step 7.1). A thin pass-through to
-// the brain's POST/GET /mcp: the caller's Authorization header (a bearer
-// ORACLE_MCP_TOKEN) is forwarded as-is and checked only by the brain. No
-// business logic lives here and the brain shared token is never attached.
-// Public URL: /api/mcp/mcp (the doubled segment is the Streamable-HTTP path).
-
+// Public MCP transport. The Brain enforces the read-only Ops contract and daily usage.
 import { NextResponse, type NextRequest } from 'next/server';
+
+import { dispatchOpsMcp } from '@/lib/mcp/ops';
 
 export const dynamic = 'force-dynamic';
 // Answer-generating capabilities can take a while.
@@ -36,23 +33,35 @@ async function handle(req: NextRequest, ctx: RouteContext): Promise<Response> {
     if (value) headers.set(name, value);
   }
 
-  const init: RequestInit = { method: req.method, headers, redirect: 'manual' };
-  if (req.method === 'POST') {
-    init.body = await req.text();
+  if (!headers.has('authorization') && req.headers.has('cookie')) {
+    try {
+      const { getViewContext } = await import('@/lib/auth-guard');
+      const context = await getViewContext();
+      if (context?.effectiveAuthUserId && process.env.BRAIN_SHARED_TOKEN) {
+        headers.set('x-user-id', context.effectiveAuthUserId);
+        headers.set('x-brain-token', process.env.BRAIN_SHARED_TOKEN);
+      }
+    } catch {
+      return NextResponse.json({ error: 'Sign-in could not be verified' }, { status: 503 });
+    }
   }
 
+  const forward = (body?: string) => fetch(`${base.replace(/\/+$/, '')}/mcp`, {
+    method: req.method, headers, body, redirect: 'manual', cache: 'no-store', signal: req.signal,
+  });
   let upstream: Response;
   try {
-    upstream = await fetch(`${base.replace(/\/+$/, '')}/mcp`, init);
+    upstream = req.method === 'POST' ? await dispatchOpsMcp(await req.text(), forward) : await forward();
   } catch {
     return NextResponse.json({ error: 'brain unreachable' }, { status: 502 });
   }
 
   const responseHeaders = new Headers();
-  for (const name of ['content-type', 'allow', 'mcp-session-id']) {
+  for (const name of ['content-type', 'allow', 'mcp-session-id', 'www-authenticate']) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }
+  responseHeaders.set('cache-control', 'no-store');
   return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
 }
 
@@ -61,5 +70,9 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 }
 
 export async function GET(req: NextRequest, ctx: RouteContext) {
+  return handle(req, ctx);
+}
+
+export async function DELETE(req: NextRequest, ctx: RouteContext) {
   return handle(req, ctx);
 }

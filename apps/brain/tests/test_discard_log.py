@@ -142,6 +142,10 @@ def test_no_second_try_when_the_first_took_too_long(
 def test_mcp_batch_checks_both_answers_against_original_rights(
     monkeypatch: pytest.MonkeyPatch, move_rights: bool,
 ) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
     from brain.api import mcp
 
     version = 7
@@ -159,10 +163,16 @@ def test_mcp_batch_checks_both_answers_against_original_rights(
     monkeypatch.setattr(mail_copies, "current_rights_version", lambda c: version)
     monkeypatch.setattr(mail_privacy, "redact_mail", _same)
     monkeypatch.setattr(mcp, "_dispatch", dispatch)
+    monkeypatch.setattr(mcp, "get_settings", lambda: SimpleNamespace(
+        oracle_mcp_token="discard-test-mcp", brain_shared_token="discard-test-brain",
+    ))
 
-    app = Starlette(routes=[Route("/mcp", mcp.post_mcp, methods=["POST"])])
+    app = FastAPI()
+    app.include_router(mcp.router)
     app.add_middleware(mail_privacy.MailPrivacyMiddleware)
-    got = TestClient(app).post("/mcp", json=["first", "second"])
+    got = TestClient(app).post(
+        "/mcp", json=["first", "second"], headers={"Authorization": "Bearer discard-test-mcp"},
+    )
     if not move_rights:
         assert got.json() == [{"answer": SECRET}, {"answer": SECRET}]
         return

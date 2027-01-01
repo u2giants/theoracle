@@ -1,28 +1,26 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
-import type { OpsClient, WorkResponse } from '@oracle/shared';
-import { buttonClass, ErrorMessage, EvidenceList, inputClass } from './ask-client';
+import { useCallback, useState, type FormEvent } from 'react';
+import { buttonClass, EvidenceList, inputClass } from './ask-client';
 
-export function FollowWork({ client }: { client: OpsClient }) {
+import { OpsSection, opsSectionClient } from './ops-section';
+
+const timeline = opsSectionClient('timeline');
+const dependencies = opsSectionClient('dependencies');
+
+export function FollowWork() {
   const [code, setCode] = useState('');
-  const [work, setWork] = useState<WorkResponse>();
-  const [pending, setPending] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [lookup, setLookup] = useState({ code: '', attempt: 0 });
+  const loadTimeline = useCallback((signal: AbortSignal) => (
+    timeline.followWork(lookup.code, signal)
+  ), [lookup]);
+  const loadDependencies = useCallback((signal: AbortSignal) => (
+    dependencies.followWork(lookup.code, signal)
+  ), [lookup]);
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!code.trim() || pending) return;
-    setPending(true);
-    setFailed(false);
-    setWork(undefined);
-    try {
-      setWork(await client.followWork(code.trim()));
-    } catch {
-      setFailed(true);
-    } finally {
-      setPending(false);
-    }
+    if (code.trim()) setLookup((previous) => ({ code: code.trim(), attempt: previous.attempt + 1 }));
   }
 
   return <div className="space-y-6">
@@ -34,22 +32,18 @@ export function FollowWork({ client }: { client: OpsClient }) {
       <div className="flex gap-2">
         <input id="ops-work-code" aria-describedby="ops-work-help" className={inputClass}
           required maxLength={160} value={code} onChange={(event) => setCode(event.target.value)} />
-        <button className={buttonClass + ' shrink-0'} type="submit" disabled={pending || !code.trim()}>
-          {pending ? 'Looking up…' : 'Find work'}
+        <button className={buttonClass + ' shrink-0'} type="submit" disabled={!code.trim()}>
+          Find work
         </button>
       </div>
     </form>
-    {failed && <ErrorMessage />}
-    {work && <div className="grid gap-6 lg:grid-cols-2" aria-live="polite">
-      <section className="min-w-0 space-y-3">
-        <h2 className="text-lg font-semibold">Timeline</h2>
-        <EvidenceList rows={work.timeline} empty="No timeline records found." />
-      </section>
-      <section className="min-w-0 space-y-3">
-        <h2 className="text-lg font-semibold">Dependencies and schedule slack</h2>
-        <EvidenceList rows={work.dependencies} empty="No dependencies found." />
-      </section>
+    {lookup.code && <div key={lookup.attempt} className="grid gap-6 lg:grid-cols-2" aria-live="polite">
+      <OpsSection title="Timeline" load={loadTimeline}>
+        {(work) => <EvidenceList rows={work.timeline} empty="No timeline records found." />}
+      </OpsSection>
+      <OpsSection title="Dependencies and schedule slack" load={loadDependencies}>
+        {(work) => <EvidenceList rows={work.dependencies} empty="No dependencies found." />}
+      </OpsSection>
     </div>}
   </div>;
 }
-
