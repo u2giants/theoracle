@@ -29,6 +29,7 @@ from brain.intake.graph_mail import snapshot_mail_copy
 from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import (
+    _exists,
     _queue_project,
     lock_intake_source_changes,
     queue_thread_reassembly,
@@ -564,14 +565,17 @@ def remove_occurrence(
     shared: frozenset[str] = frozenset()
     held_versions: frozenset[str] = frozenset()
     versions: list[tuple[str, bool]] = []
+    hold_reports = False
     if not live:
         versions = _thread_versions(conn, item_id)
         if junked:
             shared = _shared_files(conn, item_id, [sid for sid, _ in versions])
-            from brain.intake.private_reports import hold_removed  # noqa: PLC0415
+            hold_reports = _exists(conn, "cmap.held_report") and _exists(conn, "cmap.community")
+            if hold_reports:
+                from brain.intake.private_reports import hold_removed  # noqa: PLC0415
 
-            held_versions = frozenset(sid for sid, stands in versions if stands)
-            hold_removed(conn, sorted(held_versions))
+                held_versions = frozenset(sid for sid, stands in versions if stands)
+                hold_removed(conn, sorted(held_versions))
         else:
             _forget_waiting(conn, [sid for sid, _ in versions])
     _invalidate_item_sources(
@@ -585,7 +589,7 @@ def remove_occurrence(
         return "copy_removed"
     final_reason = "mandatory_erasure" if reason == "mandatory_erasure" else "last_copy"
     _withdraw(conn, item_id, final_reason, f"{tenant_id}:{mailbox}", evidence)
-    if junked and versions:
+    if hold_reports and versions:
         from brain.intake.private_reports import queue_check  # noqa: PLC0415
 
         queue_check(conn, [sid for sid, _ in versions])
@@ -674,7 +678,8 @@ def _shared_files(conn: Any, item_id: str, versions: list[str]) -> frozenset[str
 
 def _forget_waiting(conn: Any, source_ids: list[str]) -> None:
     """A report waiting on a deleted message does not outlive losing access or erasure."""
-    conn.execute("DELETE FROM cmap.held_report WHERE removed && %s::uuid[]", (source_ids,))
+    if source_ids and _exists(conn, "cmap.held_report"):
+        conn.execute("DELETE FROM cmap.held_report WHERE removed && %s::uuid[]", (source_ids,))
 
 
 def _erase_identical(
@@ -725,6 +730,8 @@ def _clear_reports(
     One log line says why, with ids and counts only, so blankings can be counted.
     ``source`` is the first of ``sources``.
     """
+    if not _exists(conn, "cmap.community"):
+        return 0
     ids = [
         str(row[0])
         for row in conn.execute(
@@ -775,8 +782,9 @@ def keep_replaced_reports(
     source, it could never come back (#520). ``only`` limits this to one report
     on the map.
     """
-    if not replaced_by:
+    if not replaced_by or not _exists(conn, "cmap.community"):
         return
+    update_held = only is None and _exists(conn, "cmap.held_report")
     for old, new in replaced_by.items():
         conn.execute(
             "UPDATE cmap.community SET "
@@ -790,7 +798,7 @@ def keep_replaced_reports(
             "AND (%(only)s::uuid IS NULL OR id = %(only)s::uuid)",
             {"old": old, "new": new, "old_id": old, "new_id": new, "only": only},
         )
-        if only is not None:
+        if not update_held:
             continue
         # An old copy that was itself the cut version hands that on to the new one.
         # One already listed as cut keeps its place, so its lines are still asked about.
@@ -857,18 +865,20 @@ def invalidate_reports(
     if source_ids is None or force_global:
         advance_rights_version(conn, map_change=True, global_change=True)
         _clear_reports(conn, "", reason="all_reports")
-        conn.execute("DELETE FROM cmap.held_report")
+        if _exists(conn, "cmap.held_report"):
+            conn.execute("DELETE FROM cmap.held_report")
         conn.execute(
             "UPDATE cmap.process_reality_snapshot SET invalidated_at = now() "
             "WHERE invalidated_at IS NULL"
         )
-        _queue_project(conn, {})
+        if _exists(conn, "cmap.relation"):
+            _queue_project(conn, {})
         return
 
     scoped_ids = sorted({str(sid) for sid in source_ids if sid})
     # A report waiting on the private-line check does not come back past this.
     withdrawn = [sid for sid in scoped_ids if sid not in keep_held]
-    if withdrawn:
+    if withdrawn and _exists(conn, "cmap.held_report"):
         conn.execute(
             "DELETE FROM cmap.held_report "
             "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",

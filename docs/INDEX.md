@@ -28,6 +28,7 @@ Read the summary; open a document only when it matches your task.
 | [evals/bakeoffs/2026-12-30-decision-models-descriptions.md](../evals/bakeoffs/2026-12-30-decision-models-descriptions.md) | current | A decision model that skips needless rewrites of name descriptions costs as much as it saves: rewriting is already cheap. | considering a filter in front of the name descriptions, or looking for savings in the resolve stage |
 | [evals/bakeoffs/2026-12-30-decision-models-private-talk.md](../evals/bakeoffs/2026-12-30-decision-models-private-talk.md) | current | D1.3 Ultra as first look, Ember on the rest: 0 of 79 private stretches and 1 of 236 made-up facts missed; saves about $1.60 to $2.70 a day. | changing the private-talk checks, their model or their cost |
 | [evals/bakeoffs/2026-12-30-ember-deepseek-1214.md](../evals/bakeoffs/2026-12-30-ember-deepseek-1214.md) | current | Muse Ember 1.1 against DeepSeek V4.1 Flash 1214 on name matching, descriptions and the answer check. DeepSeek at fp8 wins matching; Ember keeps the other two. | changing the model for name matching, name descriptions or the answer's sentence check |
+| [evals/bakeoffs/2026-12-31-ops-four-arm-trial.md](../evals/bakeoffs/2026-12-31-ops-four-arm-trial.md) | current | Stage 5.3 blind trial on 44 operational questions. Arm C won and Stage 8.1 will track obligations going forward. | checking the Stage 8.1 historical email reread decision or the Stage 5.3 four-arm results |
 
 ## living
 

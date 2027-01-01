@@ -12,6 +12,7 @@ from typing import Any
 
 from brain.db import lock_entity_writes
 from brain.extract.normalize import normalize_name
+from brain.intake.retract import _exists
 
 # Looked up by kind and name, the key of an alias. Through the entity it would read all
 # mentions of a common one again for each of its aliases (159,415 times 65, #2586);
@@ -29,6 +30,8 @@ WHERE a.entity_id = ANY(%s::uuid[]) AND a.source = 'resolve' AND NOT EXISTS (
 
 def touched_entities(conn: Any, source_id: str) -> set[str]:
     """Entities named by this source's mentions (call before deleting chunks)."""
+    if not _exists(conn, "cmap.mention"):
+        return set()
     return {
         str(row[0])
         for row in conn.execute(
