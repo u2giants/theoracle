@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from itertools import zip_longest
 from typing import Annotated, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -428,8 +429,7 @@ def dependencies(
 ) -> list[Verified]:
     if employee is None:
         return []
-    results: list[Verified] = []
-    findings_by_step: dict[int, set[str]] = {}
+    findings_by_step: dict[int, dict[tuple[int | None, str], Verified]] = {}
     for node in nodes:
         paths: dict[tuple[int, ...], list[tuple[Citation, int]]] = {(): []}
         for hop in blast_radius_bfs(conn, node, upstream_slip_days=slip, employee_id=employee):
@@ -445,34 +445,33 @@ def dependencies(
             # Descendants still need the receipts from paths omitted from the answer.
             if projected_only and hop.projected_slip is None:
                 continue
-            seen = findings_by_step.setdefault(hop.hop, set())
-            if len(seen) >= 6:
-                continue
-            finding = _dependency_finding(conn, hop, path)
-            if finding.sentence.finding in seen:
-                continue
-            seen.add(finding.sentence.finding)
-            results.append(finding)
-            if len(results) >= 60:
-                return results
-    return results
+            step = findings_by_step.setdefault(hop.hop, {})
+            if len(step) < 60:
+                identity, finding = _dependency_finding(conn, hop, path)
+                step.setdefault((identity, finding.sentence.finding), finding)
+    # Share the answer budget across steps, letting busy steps use spare slots.
+    steps = (step.values() for step in findings_by_step.values())
+    return [row for group in zip_longest(*steps) for row in group if row is not None][:60]
 
 
 def _dependency_finding(
     conn: DB, hop: BlastRadiusHop, path: list[tuple[Citation, int]],
-) -> Verified:
+) -> tuple[int | None, Verified]:
     # The edge is visible, but a ClickUp task title can still be private.
     node = conn.execute(
-        "SELECT CASE WHEN kind = 'clickup_task' THEN 'ClickUp task' ELSE display_name END "
+        "SELECT CASE WHEN kind = 'clickup_task' THEN 'ClickUp task' ELSE display_name END, kind "
         "FROM ops.node WHERE id = %s", (hop.node_id,),
     ).fetchone()
     name = node[0] if node else "Dependent work"
     projection = (f"{hop.projected_slip:.2f} days of projected delay" if hop.projected_slip is not None
                   else "deadline not known")
-    return Verified(Sentence(finding=f"{name} at step {hop.hop}: {projection}.",
-                             badge="Observed Practice", citations=[ref for ref, _ in path]),
-                    tuple(dict.fromkeys(evidence for _, evidence in path)))
-
+    # Repeated undated order lines share a SKU summary. Keep each actual projection separate.
+    identity = None if node and node[1] == "order_line" and hop.projected_slip is None else hop.node_id
+    return identity, Verified(
+        Sentence(finding=f"{name} at step {hop.hop}: {projection}.",
+                 badge="Observed Practice", citations=[ref for ref, _ in path]),
+        tuple(dict.fromkeys(evidence for _, evidence in path)),
+    )
 
 
 def obligations(
