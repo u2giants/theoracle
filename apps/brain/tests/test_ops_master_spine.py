@@ -117,5 +117,9 @@ def test_directory_roles_use_ids(ops_db: psycopg.Connection[TupleRow]) -> None:
 
 
 def test_stage_four_migrations_replay(ops_dsn: str, ops_db: psycopg.Connection[TupleRow]) -> None:
+    from ops.migrate import SQL_DIR
+
     migrate(ops_dsn, replay_all=True)
-    assert ops_db.execute("SELECT count(*) FROM ops.schema_file").fetchone() == (5,)
+    expected = len(list(SQL_DIR.glob("*.sql")))
+    assert expected >= 5
+    assert ops_db.execute("SELECT count(*) FROM ops.schema_file").fetchone() == (expected,)
