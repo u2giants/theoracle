@@ -677,9 +677,56 @@ def _extract_mail_body(reply: str | None, raw: object) -> str:
     return reply or ""
 
 
+_MESSAGE_ORIGINS = ("email", "teams_chat", "clickup")
+_MESSAGE_ELIGIBLE = """
+i.retracted_at IS NULL
+AND i.drop_reason IS NULL
+AND NOT i.restricted_review
+AND NOT i.suppress_recollect
+AND NOT EXISTS (
+    SELECT 1 FROM cmap.intake_thread t
+    JOIN cmap.source s ON s.id = t.source_id
+    WHERE t.origin = i.origin AND t.thread_key = i.thread_key
+      AND (s.quarantine_reason IS NOT NULL OR s.visibility_scope = 'quarantined')
+)
+"""
+
+
+def _validate_origins(origins: Sequence[str]) -> None:
+    if not origins or any(origin not in _MESSAGE_ORIGINS for origin in origins):
+        raise ValueError("Expected message origins from: " + ", ".join(_MESSAGE_ORIGINS))
+
+
+def _active_mail_copies(
+    conn: Connection[TupleRow], item_ids: list[UUID]
+) -> dict[UUID, list[tuple[str, str]]]:
+    mail_occ_by_item: dict[UUID, list[tuple[str, str]]] = {}
+    for iid, tenant, mailbox, provider_id in conn.execute(
+        """
+        SELECT o.intake_item_id, o.tenant_id, o.mailbox, o.provider_id
+        FROM cmap.mail_occurrence o
+        LEFT JOIN cmap.mailbox_freshness f
+          ON f.tenant_id = o.tenant_id AND f.mailbox = o.mailbox
+        WHERE o.intake_item_id = ANY(%s)
+          AND o.removed_at IS NULL
+          AND f.state IS DISTINCT FROM 'denied'
+        ORDER BY o.intake_item_id, o.tenant_id, o.mailbox, o.provider_id
+        """,
+        (item_ids,),
+    ).fetchall():
+        mail_occ_by_item.setdefault(iid, []).append(
+            (
+                intake_bridge.safe_key(f"{tenant}:{mailbox}"),
+                intake_bridge.safe_key(str(provider_id)),
+            )
+        )
+    return mail_occ_by_item
+
+
 def _bridge_message_batch(
     conn: Connection[TupleRow],
-    records: Sequence[tuple[Message, list[tuple[str, str]]]],
+    intake_origin: str,
+    records: Sequence[tuple[UUID, Message, list[tuple[str, str]]]],
 ) -> tuple[int, int, int, int]:
     """Insert a batch of historical messages + occurrences in one transaction.
 
@@ -688,9 +735,9 @@ def _bridge_message_batch(
     """
     if not records:
         return 0, 0, 0, 0
-    prepared: list[tuple[Message, str, list[Span], list[tuple[str, str]]]] = []
+    prepared: list[tuple[UUID, Message, str, list[Span], list[tuple[str, str]]]] = []
     skipped = 0
-    for msg, copies in records:
+    for iid, msg, copies in records:
         safe_msg = _sanitize_message(msg)
         digest = hashlib.sha256(safe_msg.body_text.encode("utf-8")).hexdigest()
         spans = split_reply(
@@ -699,14 +746,25 @@ def _bridge_message_batch(
         if not spans:
             skipped += 1
             continue
-        prepared.append((safe_msg, digest, spans, copies))
+        prepared.append((iid, safe_msg, digest, spans, copies))
     if not prepared:
         return 0, 0, 0, skipped
 
     items_added = spans_added = occ_added = 0
     with conn.transaction():
         lock_graph_writes(conn)
-        keys = [(msg.origin, msg.external_id) for msg, _, _, _ in prepared]
+        # Withdrawals can commit while we sanitize or wait for the graph lock.
+        eligible = [
+            row[0] for row in conn.execute(
+                f"SELECT i.id FROM cmap.intake_item i WHERE i.origin = %s "
+                f"AND i.id = ANY(%s) AND {_MESSAGE_ELIGIBLE}",
+                (intake_origin, [record[0] for record in prepared]),
+            ).fetchall()
+        ]
+        if not eligible:
+            return 0, 0, 0, skipped + len(prepared)
+        active = _active_mail_copies(conn, eligible) if intake_origin == "email" else {}
+        keys = [(msg.origin, msg.external_id) for _, msg, _, _, _ in prepared]
         existing_map: dict[tuple[str, str], tuple[int, bool]] = {}
         for origin, ext, eid, blocked in conn.execute(
             "SELECT origin, external_id, id, "
@@ -718,7 +776,12 @@ def _bridge_message_batch(
             existing_map[(str(origin), str(ext))] = (int(eid), bool(blocked))
 
         occ_rows: list[tuple[int, str, str, str]] = []
-        for safe_msg, digest, spans, copies in prepared:
+        for iid, safe_msg, digest, spans, copies in prepared:
+            if iid not in eligible or (intake_origin == "email" and iid not in active):
+                skipped += 1
+                continue
+            if intake_origin == "email":
+                copies = active[iid]
             existing = existing_map.get((safe_msg.origin, safe_msg.external_id))
             if existing is not None:
                 eid, blocked = existing
@@ -815,9 +878,10 @@ def bridge_messages(
     batch_size: int = 50,
     dry_run: bool = False,
     limit: int | None = None,
-    origins: Sequence[str] = ("email", "teams_chat", "clickup"),
+    origins: Sequence[str] = _MESSAGE_ORIGINS,
 ) -> tuple[int, int, int, int]:
     """Bridge eligible retained email, Teams chat, and ClickUp messages."""
+    _validate_origins(origins)
     total_items = total_spans = total_occ = total_skipped = 0
     remaining = limit
 
@@ -828,21 +892,12 @@ def bridge_messages(
             if page_limit <= 0:
                 break
             rows = conn.execute(
-                """
+                f"""
                 SELECT i.id, i.external_id, i.thread_key, i.author_ref, i.sent_at,
                        i.body_text, i.raw
                 FROM cmap.intake_item i
                 WHERE i.origin = %s
-                  AND i.retracted_at IS NULL
-                  AND i.drop_reason IS NULL
-                  AND NOT i.restricted_review
-                  AND NOT i.suppress_recollect
-                  AND NOT EXISTS (
-                      SELECT 1 FROM cmap.intake_thread t
-                      JOIN cmap.source s ON s.id = t.source_id
-                      WHERE t.origin = i.origin AND t.thread_key = i.thread_key
-                        AND (s.quarantine_reason IS NOT NULL OR s.visibility_scope = 'quarantined')
-                  )
+                  AND {_MESSAGE_ELIGIBLE}
                   AND (%s::uuid IS NULL OR i.id > %s::uuid)
                 ORDER BY i.id
                 LIMIT %s
@@ -855,30 +910,11 @@ def bridge_messages(
             if remaining is not None:
                 remaining -= len(rows)
 
-            mail_occ_by_item: dict[UUID, list[tuple[str, str]]] = {}
-            if intake_origin == "email":
-                item_ids = [row[0] for row in rows]
-                for iid, tenant, mailbox, provider_id in conn.execute(
-                    """
-                    SELECT o.intake_item_id, o.tenant_id, o.mailbox, o.provider_id
-                    FROM cmap.mail_occurrence o
-                    LEFT JOIN cmap.mailbox_freshness f
-                      ON f.tenant_id = o.tenant_id AND f.mailbox = o.mailbox
-                    WHERE o.intake_item_id = ANY(%s)
-                      AND o.removed_at IS NULL
-                      AND f.state IS DISTINCT FROM 'denied'
-                    ORDER BY o.intake_item_id, o.tenant_id, o.mailbox, o.provider_id
-                    """,
-                    (item_ids,),
-                ).fetchall():
-                    mail_occ_by_item.setdefault(iid, []).append(
-                        (
-                            intake_bridge.safe_key(f"{tenant}:{mailbox}"),
-                            intake_bridge.safe_key(str(provider_id)),
-                        )
-                    )
+            mail_occ_by_item = (
+                _active_mail_copies(conn, [row[0] for row in rows]) if intake_origin == "email" else {}
+            )
 
-            batch: list[tuple[Message, list[tuple[str, str]]]] = []
+            batch: list[tuple[UUID, Message, list[tuple[str, str]]]] = []
             for iid, external_id, thread_key, author_ref, sent_at, body_text, raw in rows:
                 if intake_origin == "email":
                     copies = mail_occ_by_item.get(iid, [])
@@ -910,7 +946,7 @@ def bridge_messages(
                             "bridged_from": "cmap.intake_item",
                         },
                     )
-                    batch.append((msg, copies))
+                    batch.append((iid, msg, copies))
                 elif intake_origin == "teams_chat":
                     body = body_text or ""
                     if not body.strip():
@@ -935,7 +971,7 @@ def bridge_messages(
                         teams_message_key=safe_ext,
                         raw_meta={"bridged_from": "cmap.intake_item"},
                     )
-                    batch.append((msg, [(channel, safe_ext)]))
+                    batch.append((iid, msg, [(channel, safe_ext)]))
                 else:
                     body = body_text or ""
                     if not body.strip():
@@ -959,14 +995,14 @@ def bridge_messages(
                         sent_at=sent_at,
                         raw_meta={"bridged_from": "cmap.intake_item"},
                     )
-                    batch.append((msg, [(channel, safe_ext)]))
+                    batch.append((iid, msg, [(channel, safe_ext)]))
 
             if dry_run:
                 total_items += len(batch)
-                total_occ += sum(len(copies) for _, copies in batch)
+                total_occ += sum(len(copies) for _, _, copies in batch)
                 continue
 
-            added_i, added_s, added_o, added_skip = _bridge_message_batch(conn, batch)
+            added_i, added_s, added_o, added_skip = _bridge_message_batch(conn, intake_origin, batch)
             total_items += added_i
             total_spans += added_s
             total_occ += added_o
@@ -990,9 +1026,10 @@ def run_bridge(
     batch_size: int = 50,
     dry_run: bool = False,
     limit: int | None = None,
-    message_origins: Sequence[str] = ("email", "teams_chat", "clickup"),
+    message_origins: Sequence[str] = _MESSAGE_ORIGINS,
 ) -> BridgeCounts:
     """Run selected historical bridge stages idempotently at $0 AI cost."""
+    _validate_origins(message_origins)
     counts = BridgeCounts()
     with connect(dsn) as conn:
         # Ensure each batch's `with conn.transaction():` commits at top level
@@ -1062,7 +1099,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--origins",
-        default="email,teams_chat,clickup",
+        default=",".join(_MESSAGE_ORIGINS),
         help="Comma-separated message origins: email,teams_chat,clickup",
     )
     args = parser.parse_args(argv)
@@ -1072,17 +1109,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         for stage in args.stages.split(",")
         if stage.strip() in ALL_STAGES
     )
-    selected_origins = tuple(
-        origin.strip()
-        for origin in args.origins.split(",")
-        if origin.strip() in ("email", "teams_chat", "clickup")
-    )
+    selected_origins = tuple(origin.strip() for origin in args.origins.split(","))
+    try:
+        _validate_origins(selected_origins)
+    except ValueError as exc:
+        parser.error(str(exc))
     counts = run_bridge(
         stages=selected or ALL_STAGES,
         batch_size=max(1, args.batch_size),
         dry_run=args.dry_run,
         limit=args.limit,
-        message_origins=selected_origins or ("email", "teams_chat", "clickup"),
+        message_origins=selected_origins,
     )
     print(counts)
 
