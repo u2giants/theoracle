@@ -9,6 +9,16 @@ read-when: Checking Oracle system intent, email privacy, or licensing judgment b
 
 Dated decisions by Albert (owner). Newest first. Quote his exact words.
 
+## 2027-01-01 ~2:18 PM EST — one-time Perplexity semantic re-embedding of 6-month Oracle history (Q51)
+
+Albert's exact words, typed in chat:
+
+"Spend ~$15 once for Perplexity semantic search on 6-month Oracle history"
+
+What the answer means:
+
+- **Q51, 6-month historical semantic search vectors.** Run a one-time deduplicated embedding backfill over the copied 6 months of eligible Oracle v4 operational history using POP Admin's configured `ops_embed` model (`perplexity/pplx-embed-v2-context-9b`), giving full semantic and English/Chinese retrieval across historical business rules, documents, attachments, Teams chats, ClickUp items, and emails without retroactively running LLM obligation extraction on historical email.
+
 ## 2027-01-01 ~10:56 AM EST — copy retained 6-month history into Oracle v4 and track new incoming messages (Q49)
 
 Albert's exact words, typed in chat:
