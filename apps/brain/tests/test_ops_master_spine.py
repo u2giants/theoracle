@@ -1,5 +1,6 @@
 """Master records keep exact, scoped and time-dependent identities."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -14,7 +15,7 @@ from ops import spine
 from ops.migrate import migrate
 from ops.spine import Identifier, MasterRecord, sync_identifiers, sync_nodes
 from ops.spine.runner import read_clickup
-from ops.spine.sync_clickup import sync_clickup
+from ops.spine.sync_clickup import sync_clickup, sync_task_history
 from ops.spine.sync_coldlion import sync_coldlion
 from ops.spine.sync_designflow import ITEM_SKU, DesignFlowIdentifier, sync_designflow
 from ops.spine.sync_directory_and_rules import (
@@ -49,6 +50,31 @@ def test_read_clickup_status_history(
     assert change.event_id == "fixture-transition"
     assert change.change == "status"
     assert (change.before_status, change.after_status) == expected
+
+
+@pytest.mark.parametrize("legacy", [(None, None), ("open", None), (None, "done")])
+def test_clickup_status_replay_fills_only_unknowns(
+    ops_db: psycopg.Connection[TupleRow], legacy: tuple[str | None, str | None],
+) -> None:
+    ops_db.execute("""
+        INSERT INTO cmap.clickup_task_event (event_key, task_id, kind, field, "before", "after", at)
+        VALUES ('transition', 'task', 'history', 'status', %s, %s, now())
+        """, (Jsonb({"type": "open"} if legacy[0] else "Open"),
+              Jsonb({"type": "done"} if legacy[1] else {"type": "DONE"})))
+    change, = read_clickup(ops_db)
+    previous = replace(change, before_status=legacy[0], after_status=legacy[1])
+    assert sync_task_history(ops_db, [previous]) == 1
+    [(event_id,)] = ops_db.execute("SELECT id FROM ops.event").fetchall()
+    with pytest.raises(ValueError, match="source event ID was reused"):
+        sync_task_history(ops_db, [replace(change, origin="webhook")])
+    assert sync_task_history(ops_db, [change]) == 1
+    assert sync_task_history(ops_db, [change]) == 1
+    assert ops_db.execute("""
+        SELECT id, record_ref_json #>> '{provenance,before_status}', record_ref_json #>> '{provenance,after_status}'
+        FROM ops.event
+        """).fetchall() == [(event_id, "open", "done")]
+    with pytest.raises(ValueError, match="source event ID was reused"):
+        sync_task_history(ops_db, [replace(change, after_status="closed")])
 
 
 def test_exact_master_identities_and_channels(ops_db: psycopg.Connection[TupleRow]) -> None:

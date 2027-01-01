@@ -115,10 +115,20 @@ def sync_events(
                 ) ORDER BY event_key COLLATE "C"
                 ON CONFLICT (external_event_key) DO UPDATE SET record_ref_json = EXCLUDED.record_ref_json
                 WHERE ops.event.basis = 'recorded' AND ops.event.evidence_span_id IS NULL
-                  AND (ops.event.activity, ops.event.occurred_at, ops.event.actor_node_id,
-                       ops.event.record_ref_json - 'active') IS NOT DISTINCT FROM
-                      (EXCLUDED.activity, EXCLUDED.occurred_at, EXCLUDED.actor_node_id,
-                       EXCLUDED.record_ref_json - 'active')
+                  AND (ops.event.activity, ops.event.occurred_at, ops.event.actor_node_id)
+                      IS NOT DISTINCT FROM (EXCLUDED.activity, EXCLUDED.occurred_at, EXCLUDED.actor_node_id)
+                  AND (ops.event.record_ref_json - 'active' = EXCLUDED.record_ref_json - 'active'
+                    OR (
+                      -- Older ClickUp imports missed strings and mixed-case types. Only fill nulls.
+                      EXCLUDED.activity = 'ClickUp status'
+                      AND EXCLUDED.record_ref_json @> '{"connector":"clickup","coverage_scope":"task_history"}'
+                      AND ops.event.record_ref_json IN (
+                        jsonb_set(EXCLUDED.record_ref_json, '{provenance,before_status}', 'null', false),
+                        jsonb_set(EXCLUDED.record_ref_json, '{provenance,after_status}', 'null', false),
+                        jsonb_set(jsonb_set(EXCLUDED.record_ref_json, '{provenance,before_status}', 'null', false),
+                                  '{provenance,after_status}', 'null', false)
+                      )
+                    ))
                 RETURNING external_event_key, id, (record_ref_json->>'subject_node_id')::bigint,
                           record_ref_json->'related_subjects'
                 """,
