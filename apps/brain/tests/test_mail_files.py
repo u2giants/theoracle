@@ -140,7 +140,7 @@ def _text_passes(monkeypatch: pytest.MonkeyPatch) -> None:
 def _reset(db: Any) -> None:
     db.execute(
         "TRUNCATE cmap.mail_occurrence, cmap.mailbox_freshness, cmap.mail_folder_cursor, "
-        "cmap.intake_item, cmap.intake_thread, cmap.message_file"
+        "cmap.intake_item, cmap.intake_thread, cmap.message_file CASCADE"
     )
     db.commit()
 

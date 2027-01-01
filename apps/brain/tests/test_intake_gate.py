@@ -337,7 +337,7 @@ def test_gate_pending_threads_batch_and_db_persistence(
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     for idx in range(20):
         key = f"th-{idx:02d}"
         db.execute(
@@ -413,7 +413,7 @@ def test_recheck_excludes_deterministic_too_short_drops(db: Any) -> None:
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     db.execute(
         "INSERT INTO cmap.intake_thread (origin, thread_key, title, verdict, gate_scores, gate_prompt_hash) "
         "VALUES "
@@ -447,7 +447,7 @@ def test_gate_limit_counts_only_threads_with_text(db: Any) -> None:
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     for key in ("th-a-empty", "th-b-empty", "th-c-text"):
         db.execute(
             "INSERT INTO cmap.intake_thread (origin, thread_key, title, started_at) "
@@ -475,7 +475,7 @@ def test_gate_pending_threads_sync_fallback_error_counting(
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     for idx in range(20):
         key = f"err-{idx:02d}"
         db.execute(
@@ -559,7 +559,7 @@ def test_gate_one_failed_verdict_save_keeps_the_others(
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     for idx in range(20):
         key = f"tk-{idx:02d}"
         db.execute(
@@ -646,7 +646,7 @@ def test_gate_runs_on_flex_and_leaves_failures_pending(
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     for idx in range(3):
         key = f"fx-{idx}"
         db.execute(
@@ -733,7 +733,7 @@ def test_gate_flex_credit_exhausted_falls_back_via_sync_chain(
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     for idx in range(2):
         key = f"fxc-{idx}"
         db.execute(
@@ -822,7 +822,7 @@ def test_reopen_and_reject_stale(
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
 
     def add(key: str, ext: str, body: str) -> None:
         db.execute(
@@ -940,7 +940,7 @@ def test_gate_uses_batch_when_the_seat_has_no_flex_tier(
     from brain.migrate import migrate
 
     migrate()
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     db.execute("INSERT INTO cmap.intake_thread (origin, thread_key, title) VALUES ('email', 'nf', 'S')")
     db.execute(
         "INSERT INTO cmap.intake_item (origin, external_id, thread_key, author_ref, sent_at, "

@@ -255,7 +255,7 @@ def _fresh_intake(request: pytest.FixtureRequest) -> None:
     if "db" not in request.fixturenames:
         return
     db = request.getfixturevalue("db")
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     db.commit()
 
 
@@ -972,7 +972,7 @@ def test_rag_only_upgrade_to_full_on_unchanged_content_queues_classify_extract(
 def test_never_ingested_kept_threads_come_first(db: Any) -> None:
     """#768: a whole-corpus run reaches new kept threads before re-walking old ones."""
 
-    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.intake_item, cmap.intake_thread CASCADE")
     sid = db.execute(
         "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
         "VALUES ('text', 'old', 'cmap/x/old.txt', 'sha-new-first', 1) RETURNING id"

@@ -188,7 +188,7 @@ def _copy(db: Any, name: str, box: str, text: str, history: str | None = None) -
 def test_a_copy_that_opens_another_invoice_is_held(
     db: Any, first: str, second: str, held: bool, where: str
 ) -> None:
-    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread CASCADE")
     texts = [
         ("zebra", f"all {link}") if where == "history" else (f"zebra {link}", "all")
         for link in (first, second)
@@ -223,7 +223,7 @@ def test_one_copy_read_twice_is_not_held_and_the_fuller_text_stays(
     second: tuple[str, str | None],
     after: tuple[str, str | None],
 ) -> None:
-    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread CASCADE")
     item = _copy(db, "m", "a", *first)
     if not first[0]:
         db.execute("UPDATE cmap.intake_item SET drop_reason = 'empty' WHERE id = %s", (item,))
@@ -239,7 +239,7 @@ def test_one_copy_read_twice_is_not_held_and_the_fuller_text_stays(
 
 @pytest.mark.parametrize("why", ["secret", "sender", "removed", "other mailbox"])
 def test_a_second_reading_is_still_held_for_a_real_contradiction(db: Any, why: str) -> None:
-    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread CASCADE")
     item = _copy(db, "m", "a", "zebra")
     if why == "sender":
         db.execute("UPDATE cmap.intake_item SET author_ref = 'other@example.test'")
@@ -263,7 +263,7 @@ def test_a_second_reading_is_still_held_for_a_real_contradiction(db: Any, why: s
 def test_a_copy_with_its_own_tracking_links_is_not_a_conflict(
     db: Any, text: str, history: str, held: bool
 ) -> None:
-    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread")
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread CASCADE")
     item = _copy(db, "m", "a", "zebra https://t1.co/a", "all https://t1.co/a")
     assert _copy(db, "m", "b", text, history) == item
     assert db.execute(
@@ -292,7 +292,7 @@ def boxes(
     monkeypatch.setattr(get_settings(), "brain_intake_collect_enabled", True)
     db.execute(
         "TRUNCATE cmap.mail_occurrence, cmap.mailbox_freshness, "
-        "cmap.intake_item, cmap.intake_thread"
+        "cmap.intake_item, cmap.intake_thread CASCADE"
     )
     db.execute(
         "INSERT INTO cmap.connector_state (origin) VALUES ('email') ON CONFLICT DO NOTHING"

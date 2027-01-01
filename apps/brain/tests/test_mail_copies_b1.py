@@ -32,7 +32,7 @@ T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 def _reset(db: Any) -> None:
     db.execute(
         "TRUNCATE cmap.mail_occurrence, cmap.mailbox_freshness, "
-        "cmap.mail_folder_cursor, cmap.intake_item, cmap.intake_thread"
+        "cmap.mail_folder_cursor, cmap.intake_item, cmap.intake_thread CASCADE"
     )
     db.commit()
 
