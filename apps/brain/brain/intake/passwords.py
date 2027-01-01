@@ -344,6 +344,14 @@ def _save_many(conn: Any, rows: list[tuple[str, tuple[tuple[int, int, int], ...]
     )
 
 
+def _password_stage(settings: Settings) -> str | None:
+    if stage_model(settings, "ops_credential_screen"):
+        return "ops_credential_screen"
+    if stage_model(settings, "flat"):
+        return "flat"
+    return None
+
+
 class _AskCallable:
     def __call__(
         self,
@@ -364,11 +372,12 @@ class _AskCallable:
             if hit is not None:
                 return _from_offsets(lines, hit[0]), hit[1]
         settings = cfg if cfg is not None else get_settings()
+        stage = _password_stage(settings) or "flat"
         marks: list[tuple[int, str]] | None = None
         for max_tokens in (6000, 12000):
             # No ``parse``: its error would quote the reply, and so the password.
             body = stage_chat(
-                "flat",
+                stage,
                 [{"role": "user", "content": prompt}],
                 settings,
                 max_tokens=max_tokens,
@@ -546,7 +555,7 @@ def strip_passwords(
     if not ask:
         return Removed(0, False)
     cfg = get_settings()
-    if not stage_model(cfg, "flat"):
+    if not _password_stage(cfg):
         raise PasswordCheckError("the password check has no model")
     blocks: list[tuple[list[int], tuple[str, ...], str, str]] = []
     for start in range(0, len(ask), LINES_PER_QUESTION):

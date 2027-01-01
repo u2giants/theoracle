@@ -54,6 +54,23 @@ def _rows(*texts: str) -> list[dict[str, Any]]:
     return [{"body_text": text, "raw": {}} for text in texts]
 
 
+@pytest.mark.parametrize("configured_stage", ["ops_credential_screen", "flat"])
+def test_strip_passwords_uses_the_configured_stage(
+    asked: list[str], monkeypatch: pytest.MonkeyPatch, configured_stage: str,
+) -> None:
+    monkeypatch.setattr(
+        passwords, "stage_model", lambda _settings, stage: {configured_stage: "test-model"}.get(stage)
+    )
+    chat = Mock(wraps=passwords.stage_chat)
+    monkeypatch.setattr(passwords, "stage_chat", chat)
+    rows = _rows("What is the password?", PW)
+
+    assert strip_passwords(rows)[:2] == (1, False)
+    assert rows[1]["body_text"] == PASSWORD_REMOVED
+    assert chat.call_count == 1
+    assert chat.call_args.args[0] == configured_stage
+
+
 def test_a_value_sent_alone_goes_and_the_rest_stays(asked: list[str]) -> None:
     rows = _rows("What is the password for the NAS?", PW, "Thanks, PO 4471 ships", f"({PW})")
     assert strip_passwords(rows)[:2] == (1, False)

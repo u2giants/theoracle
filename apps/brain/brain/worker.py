@@ -913,6 +913,11 @@ def _queue_structured_backfill_when_due() -> None:
 
 def _run_main_schedules(stop: threading.Event | None = None) -> None:
     """Queue any due main-lane periodic jobs and sweep stale conversations."""
+    legacy_schedules = (
+        maybe_queue_glossary_drift,
+        maybe_queue_eval_draft,
+        maybe_queue_curate_learnings,
+    )
     steps = (
         ("interview tick scheduling", maybe_queue_interview_tick),
         ("directory sync scheduling", maybe_queue_directory_sync),
@@ -946,6 +951,8 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
             logger.warning("drain state check failed: %s", exc)
             return
         try:
+            if fn in legacy_schedules and get_settings().brain_legacy_graphrag_frozen:
+                continue
             fn()
         except Exception as exc:
             logger.warning("%s failed: %s", label, exc)
