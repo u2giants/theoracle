@@ -1,0 +1,872 @@
+{
+  "components": {
+    "schemas": {
+      "AnswerRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "maxLength": 160,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "question": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          },
+          "shape": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Shape"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "slip_days": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 3650.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slip Days"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "AnswerRequest",
+        "type": "object"
+      },
+      "AnswerResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "abstention": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PublicAbstention"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "sentences": {
+            "items": {
+              "$ref": "#/components/schemas/Sentence"
+            },
+            "title": "Sentences",
+            "type": "array"
+          },
+          "shape": {
+            "$ref": "#/components/schemas/Shape"
+          }
+        },
+        "required": [
+          "shape",
+          "sentences",
+          "abstention",
+          "message"
+        ],
+        "title": "AnswerResponse",
+        "type": "object"
+      },
+      "AttentionResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "overdue_obligations": {
+            "items": {
+              "$ref": "#/components/schemas/Sentence"
+            },
+            "title": "Overdue Obligations",
+            "type": "array"
+          },
+          "projected_breaches": {
+            "items": {
+              "$ref": "#/components/schemas/Sentence"
+            },
+            "title": "Projected Breaches",
+            "type": "array"
+          },
+          "stage_overdue": {
+            "items": {
+              "$ref": "#/components/schemas/Sentence"
+            },
+            "title": "Stage Overdue",
+            "type": "array"
+          }
+        },
+        "required": [
+          "overdue_obligations",
+          "stage_overdue",
+          "projected_breaches"
+        ],
+        "title": "AttentionResponse",
+        "type": "object"
+      },
+      "Badge": {
+        "enum": [
+          "Certified Business Rule",
+          "Observed Practice"
+        ],
+        "type": "string"
+      },
+      "Belief": {
+        "additionalProperties": false,
+        "properties": {
+          "claim_version_id": {
+            "$ref": "#/components/schemas/OpsID"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/Sentence"
+          }
+        },
+        "required": [
+          "claim_version_id",
+          "evidence"
+        ],
+        "title": "Belief",
+        "type": "object"
+      },
+      "Citation": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Said"
+          },
+          {
+            "$ref": "#/components/schemas/PrivateReference"
+          },
+          {
+            "$ref": "#/components/schemas/Recorded"
+          },
+          {
+            "$ref": "#/components/schemas/WorkedOut"
+          }
+        ]
+      },
+      "CorrectionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "statement": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Statement",
+            "type": "string"
+          }
+        },
+        "required": [
+          "statement",
+          "reason"
+        ],
+        "title": "CorrectionRequest",
+        "type": "object"
+      },
+      "CorrectionResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "claim_version_id": {
+            "$ref": "#/components/schemas/OpsID"
+          }
+        },
+        "required": [
+          "claim_version_id"
+        ],
+        "title": "CorrectionResponse",
+        "type": "object"
+      },
+      "Coverage": {
+        "additionalProperties": false,
+        "properties": {
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "end": {
+            "format": "date-time",
+            "title": "End",
+            "type": "string"
+          },
+          "start": {
+            "format": "date-time",
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "complete"
+        ],
+        "title": "Coverage",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "OpsID": {
+        "pattern": "^[1-9][0-9]{0,18}$",
+        "type": "string"
+      },
+      "PatternsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "beliefs": {
+            "items": {
+              "$ref": "#/components/schemas/Belief"
+            },
+            "title": "Beliefs",
+            "type": "array"
+          },
+          "misrouted_asks": {
+            "items": {
+              "$ref": "#/components/schemas/Sentence"
+            },
+            "title": "Misrouted Asks",
+            "type": "array"
+          },
+          "stage_variances": {
+            "items": {
+              "$ref": "#/components/schemas/Sentence"
+            },
+            "title": "Stage Variances",
+            "type": "array"
+          }
+        },
+        "required": [
+          "stage_variances",
+          "misrouted_asks",
+          "beliefs"
+        ],
+        "title": "PatternsResponse",
+        "type": "object"
+      },
+      "PrivateOrigin": {
+        "enum": [
+          "mail",
+          "teams_chat",
+          "teams_file",
+          "clickup_private_task",
+          "clickup_private_file"
+        ],
+        "type": "string"
+      },
+      "PrivateReference": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence_id": {
+            "title": "Evidence Id",
+            "type": "integer"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/PrivateOrigin"
+          },
+          "raw_withheld": {
+            "const": true,
+            "title": "Raw Withheld",
+            "type": "boolean"
+          },
+          "said_at": {
+            "format": "date-time",
+            "title": "Said At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence_id",
+          "raw_withheld",
+          "origin",
+          "said_at"
+        ],
+        "title": "PrivateReference",
+        "type": "object"
+      },
+      "PublicAbstention": {
+        "enum": [
+          "not_recorded",
+          "not_collected_in_coverage",
+          "search_timed_out"
+        ],
+        "type": "string"
+      },
+      "Recorded": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "recorded",
+            "title": "Kind",
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "ops_evidence_id": {
+            "$ref": "#/components/schemas/OpsID"
+          },
+          "record_key": {
+            "title": "Record Key",
+            "type": "string"
+          },
+          "system": {
+            "$ref": "#/components/schemas/SourceSystem"
+          }
+        },
+        "required": [
+          "kind",
+          "ops_evidence_id",
+          "system",
+          "record_key",
+          "occurred_at"
+        ],
+        "title": "Recorded",
+        "type": "object"
+      },
+      "Said": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence_span_id": {
+            "$ref": "#/components/schemas/OpsID"
+          },
+          "kind": {
+            "const": "said",
+            "title": "Kind",
+            "type": "string"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/SaidOrigin"
+          },
+          "quote": {
+            "title": "Quote",
+            "type": "string"
+          },
+          "said_at": {
+            "format": "date-time",
+            "title": "Said At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "evidence_span_id",
+          "origin",
+          "said_at",
+          "quote"
+        ],
+        "title": "Said",
+        "type": "object"
+      },
+      "SaidOrigin": {
+        "enum": [
+          "workspace_doc",
+          "business_rule",
+          "clickup_public_task",
+          "clickup_doc_restricted",
+          "uploaded_file_restricted"
+        ],
+        "type": "string"
+      },
+      "Sentence": {
+        "additionalProperties": false,
+        "properties": {
+          "badge": {
+            "$ref": "#/components/schemas/Badge"
+          },
+          "citations": {
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            },
+            "minItems": 1,
+            "title": "Citations",
+            "type": "array"
+          },
+          "finding": {
+            "title": "Finding",
+            "type": "string"
+          }
+        },
+        "required": [
+          "finding",
+          "badge",
+          "citations"
+        ],
+        "title": "Sentence",
+        "type": "object"
+      },
+      "Shape": {
+        "enum": [
+          "trace_work",
+          "open_obligations",
+          "stage_variance",
+          "blast_radius",
+          "owner_or_decider",
+          "rule_vs_practice",
+          "what_changed",
+          "find_precedent"
+        ],
+        "type": "string"
+      },
+      "SourceSystem": {
+        "enum": [
+          "DesignFlow",
+          "ColdLion",
+          "ClickUp"
+        ],
+        "type": "string"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      },
+      "WorkResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "dependencies": {
+            "items": {
+              "$ref": "#/components/schemas/Sentence"
+            },
+            "title": "Dependencies",
+            "type": "array"
+          },
+          "timeline": {
+            "items": {
+              "$ref": "#/components/schemas/Sentence"
+            },
+            "title": "Timeline",
+            "type": "array"
+          }
+        },
+        "required": [
+          "timeline",
+          "dependencies"
+        ],
+        "title": "WorkResponse",
+        "type": "object"
+      },
+      "WorkedOut": {
+        "additionalProperties": false,
+        "properties": {
+          "calc_run_id": {
+            "$ref": "#/components/schemas/OpsID"
+          },
+          "cohort_n": {
+            "minimum": 1.0,
+            "title": "Cohort N",
+            "type": "integer"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/Coverage"
+          },
+          "kind": {
+            "const": "worked out",
+            "title": "Kind",
+            "type": "string"
+          },
+          "ops_evidence_id": {
+            "$ref": "#/components/schemas/OpsID"
+          }
+        },
+        "required": [
+          "kind",
+          "ops_evidence_id",
+          "calc_run_id",
+          "cohort_n",
+          "coverage"
+        ],
+        "title": "WorkedOut",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "Oracle Ops",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/ops/answer": {
+      "post": {
+        "operationId": "answer",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-brain-token",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Brain-Token",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnswerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ask",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/ops/beliefs/{claim_version_id}/correct": {
+      "post": {
+        "operationId": "correctBelief",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "claim_version_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[1-9][0-9]{0,18}$",
+              "title": "Claim Version Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-brain-token",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Brain-Token",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CorrectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CorrectionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Correct",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/ops/needs-attention": {
+      "get": {
+        "operationId": "needsAttention",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-brain-token",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Brain-Token",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttentionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Needs Attention",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/ops/patterns": {
+      "get": {
+        "operationId": "patterns",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-brain-token",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Brain-Token",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PatternsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patterns",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/ops/work/{code}": {
+      "get": {
+        "operationId": "followWork",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "code",
+            "required": true,
+            "schema": {
+              "maxLength": 160,
+              "minLength": 1,
+              "title": "Code",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-brain-token",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Brain-Token",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Follow Work",
+        "tags": [
+          "ops"
+        ]
+      }
+    }
+  }
+}

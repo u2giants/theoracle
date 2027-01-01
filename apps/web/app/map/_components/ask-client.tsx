@@ -1,6 +1,11 @@
 'use client';
 
 import Link from 'next/link';
+import { createOpsClient, type AnswerResponse, type Sentence } from '@oracle/shared';
+import { fromJSONSchema } from 'zod';
+import { NeedsAttention } from './needs-attention';
+import { FollowWork } from './follow-work';
+import { PatternsView } from './patterns-view';
 import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Button } from '@/components/ui/button';
@@ -539,6 +544,129 @@ export function AskClient({ isAdmin = false }: { isAdmin?: boolean }) {
         </button>{' '}
         <span role="status">{cleared}</span>
       </p>
+    </main>
+  );
+}
+
+const client = createOpsClient(fromJSONSchema);
+const panels = ['Ask Oracle', 'Needs Attention', 'Follow the Work', 'Patterns & Recommendations'] as const;
+
+const systems = {
+  mail: 'Email', teams_chat: 'Teams', teams_file: 'Teams',
+  clickup_private_task: 'ClickUp', clickup_private_file: 'ClickUp',
+} as const;
+
+const timestamp = new Intl.DateTimeFormat('en-US', {
+  month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit',
+  timeZone: 'America/New_York', timeZoneName: 'short',
+});
+const coverageDate = new Intl.DateTimeFormat('en-US', {
+  dateStyle: 'medium', timeZone: 'America/New_York',
+});
+
+export const buttonClass = 'rounded-lg bg-sky-800 px-4 py-2.5 font-medium text-white hover:bg-sky-900 disabled:opacity-50 dark:bg-sky-700';
+export const inputClass = 'w-full rounded-lg border border-slate-300 bg-transparent px-3 py-2.5 dark:border-slate-600';
+
+export function EvidenceList({ rows, empty }: { rows: Sentence[]; empty: string }) {
+  if (!rows.length) return <p className="text-sm text-slate-600 dark:text-slate-300">{empty}</p>;
+  return (
+    <ol className="space-y-3">
+      {rows.map(({ finding, badge, citations }, rowIndex) => (
+        <li key={rowIndex} className="rounded-xl border border-slate-200 p-4 dark:border-slate-700">
+          <span className={`inline-block rounded-full px-2.5 py-1 text-xs font-medium ${badge === 'Certified Business Rule'
+            ? 'bg-emerald-100 text-emerald-900' : 'bg-sky-100 text-sky-900'}`}>{badge}</span>
+          <p className="my-2 text-base">{finding}</p>
+          <ul aria-label="Evidence" className="grid gap-2 sm:grid-cols-2">
+            {citations.map((source, index) => (
+              <li key={index} className="min-w-0 rounded-lg bg-slate-100 p-3 text-sm break-words dark:bg-slate-800">
+                <p className="mb-1 font-medium capitalize">{'raw_withheld' in source ? 'said' : source.kind}</p>
+                {'raw_withheld' in source ? (
+                  <p>{systems[source.origin]} · {timestamp.format(new Date(source.said_at))}</p>
+                ) : source.kind === 'said' ? (
+                  <blockquote className="border-l-2 border-slate-400 pl-2">{source.quote}</blockquote>
+                ) : source.kind === 'recorded' ? (
+                  <p>{source.system} · {source.record_key} · {timestamp.format(new Date(source.occurred_at))}</p>
+                ) : (
+                  <p>Calculation {source.calc_run_id} · {source.cohort_n} in cohort<br />
+                    {coverageDate.format(new Date(source.coverage.start))} to {coverageDate.format(new Date(source.coverage.end))}
+                    {source.coverage.complete ? ' · complete coverage' : ' · partial coverage'}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+export function ErrorMessage() {
+  return <p role="alert" className="text-sm text-red-700 dark:text-red-300">Oracle could not complete the request. Please try again.</p>;
+}
+
+function OpsAskForm() {
+  const [question, setQuestion] = useState('');
+  const [answer, setAnswer] = useState<AnswerResponse>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!question.trim() || pending) return;
+    setPending(true);
+    setAnswer(undefined);
+    setError(false);
+    try {
+      setAnswer(await client.answer({ question: question.trim() }));
+    } catch {
+      setError(true);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      <form className="space-y-3" onSubmit={submit}>
+        <label className="block font-medium" htmlFor="ops-question">What do you need to decide?</label>
+        <textarea id="ops-question" rows={3} maxLength={2000} required
+          className={inputClass} value={question} onChange={(event) => setQuestion(event.target.value)} />
+        <button type="submit" className={buttonClass} disabled={pending || !question.trim()}>
+          {pending ? 'Searching…' : 'Ask Oracle'}
+        </button>
+      </form>
+      {error && <ErrorMessage />}
+      {answer && <div aria-live="polite">
+        <EvidenceList rows={answer.sentences} empty={answer.message ?? 'Not found.'} />
+      </div>}
+    </div>
+  );
+}
+
+export function Operations() {
+  const [panel, setPanel] = useState<(typeof panels)[number]>('Ask Oracle');
+
+  return (
+    <main className="mx-auto w-full max-w-6xl space-y-8 px-5 py-8 sm:px-8">
+      <header className="space-y-3">
+        <Link href="/map" className="text-sm font-medium text-sky-800 underline dark:text-sky-300">Company Map</Link>
+        <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Operations</h1>
+      </header>
+      <nav aria-label="Operations views" className="flex flex-wrap gap-2 border-b border-slate-200 pb-4 dark:border-slate-700">
+        {panels.map((name) => (
+          <button key={name} type="button" aria-pressed={panel === name} onClick={() => setPanel(name)}
+            className={`rounded-lg px-3 py-2 text-sm font-medium ${panel === name
+              ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+              : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}>{name}</button>
+        ))}
+      </nav>
+      <section aria-label={panel}>
+        {panel === 'Ask Oracle' && <OpsAskForm />}
+        {panel === 'Needs Attention' && <NeedsAttention client={client} />}
+        {panel === 'Follow the Work' && <FollowWork client={client} />}
+        {panel === 'Patterns & Recommendations' && <PatternsView client={client} />}
+      </section>
     </main>
   );
 }

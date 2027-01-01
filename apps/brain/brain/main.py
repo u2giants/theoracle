@@ -50,6 +50,7 @@ from brain.db import check_database, page_connections
 from brain.intake.private_talk import money_stop
 from brain.mail_privacy import MailPrivacyMiddleware
 from brain.provider_registry import flush_observations, observation_stats
+from ops.api.routes import router as ops_router
 
 
 @asynccontextmanager
@@ -105,6 +106,7 @@ app.include_router(recommend_router)
 app.include_router(relation_quality_router)
 app.include_router(process_reality_router)
 app.include_router(worker_router)
+app.include_router(ops_router)
 
 
 _health_graph_clients: dict[str, FalkorDB] = {}
