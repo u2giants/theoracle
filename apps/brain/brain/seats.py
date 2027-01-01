@@ -25,6 +25,7 @@ from psycopg import errors as pg_errors
 from brain.config import Settings
 from brain.db import get_pool
 from brain.shared_ai_store import read_runtime_config
+from ops.seats import OPS_V4_SEAT_KEYS
 
 # Embedding dimensionality lock: pgvector columns / HNSW indexes require 1536 /
 # BRAIN_EMBED_DIMS = 1024; do not change the embed stage output dimension casually.
@@ -45,6 +46,8 @@ _shared_next_attempt_at = 0.0
 _shared_lock = threading.Lock()
 # Held by the one thread that reads the shared settings (popcre/shared-db#8153).
 _shared_refresh_lock = threading.Lock()
+
+OPS_V4_STAGES = OPS_V4_SEAT_KEYS
 
 STAGES = (
     "vision",
@@ -70,11 +73,12 @@ STAGES = (
     "workflow_vision",
     "message_function",
     "private_talk",
+    *OPS_V4_STAGES,
 )
 
 # Stages that may stay empty: the feature is off (or falls back) without a model.
 OPTIONAL_STAGES = frozenset(
-    {"decision", "workflow_vision", "message_function", "relations_second", "resolve_match"}
+    {"decision", "workflow_vision", "message_function", "relations_second", "resolve_match", "ops_rerank"}
 )
 
 # Seats change rarely; a short cache keeps one lookup per call off the hot path
@@ -205,11 +209,20 @@ def meta_credential_generation(key: str | None) -> str:
     return hashlib.sha256(f"{generation}:{key or ''}".encode()).hexdigest()
 
 
-def ops_seat(settings: Settings, feature: str) -> tuple[str | None, str | None]:
-    """Operational features have no legacy, environment or hardcoded model defaults."""
+def ops_seat_assignment(settings: Settings, seat_name: str) -> tuple[str | None, str | None]:
+    """Read a v4 seat's primary and fallback from the same POP Admin snapshot."""
+    if seat_name not in OPS_V4_STAGES:
+        raise ValueError(f"unknown Oracle v4 seat {seat_name!r}")
+    if not screen_only(settings):
+        return None, None
     _shared_ai_seats(settings)
     with _shared_lock:
-        return _shared_cache.get(feature), _shared_stage_fallbacks.get(feature)
+        return _shared_cache.get(seat_name), _shared_stage_fallbacks.get(seat_name)
+
+
+def ops_seat(settings: Settings, feature: str) -> tuple[str | None, str | None]:
+    """Resolve an operational feature for the worker entry point."""
+    return ops_seat_assignment(settings, feature)
 
 
 def _shared_backend_config(settings: Settings) -> tuple[str | None, str, str] | None:
@@ -278,9 +291,11 @@ def _refresh_shared_seats(
                 key = str(row.get("feature_key") or "").strip()
                 model = str(row.get("primary_model") or "").strip()
                 fallback_model = str(row.get("fallback_model") or "").strip()
-                if (key in STAGES or key.startswith("ops_")) and model:
+                if key not in STAGES or (key in OPS_V4_STAGES and not shared_url):
+                    continue
+                if model:
                     next_seats[key] = model
-                if (key in STAGES or key.startswith("ops_")) and fallback_model:
+                if fallback_model:
                     next_stage_fallbacks[key] = fallback_model
         rules_payload = payload.get("provider_rules")
         provider_rules = (
@@ -426,6 +441,8 @@ def _db_seats() -> dict[str, str]:
 
 def env_model(settings: Settings, stage: str) -> str | None:
     """The env seat a stage used before the admin page could choose (None when screen-only)."""
+    if stage in OPS_V4_STAGES:
+        return None
     settings = _model_view(settings)
     if stage == "decision":
         return settings.brain_decision_model
@@ -474,6 +491,8 @@ def _resolve_stage(
     if screen_only(settings):
         model = seats.get(stage) or (seats.get("resolve") if stage == "resolve_match" else None)
         return (model, "page") if model else (None, "env")
+    if stage in OPS_V4_STAGES:
+        return None, "env"
     if stage == "relations_messages":
         if seats.get("relations_messages"):
             return seats["relations_messages"], "page"
@@ -514,14 +533,16 @@ def _resolve_stage(
 
 def stage_model(settings: Settings, stage: str) -> str | None:
     """The model a stage should call: POP Admin shared seat, else local page seat, else env seat."""
-    model, _source = _resolve_stage(settings, stage, _effective_seats(settings))
-    if not model and stage not in OPTIONAL_STAGES and screen_only(settings):
+    model = seat_model(settings, stage)
+    if not model and stage not in OPTIONAL_STAGES and (screen_only(settings) or stage in OPS_V4_STAGES):
         logger.error("POP Admin AI Settings has no model for stage %s", stage)
     return model
 
 
 def seat_model(settings: Settings, stage: str) -> str | None:
     """``stage_model`` without its error log, for listing every stage."""
+    if stage in OPS_V4_STAGES:
+        return ops_seat_assignment(settings, stage)[0]
     return _resolve_stage(settings, stage, _effective_seats(settings))[0]
 
 
@@ -572,7 +593,10 @@ def stage_fallback_model(
     primary_model: str | None = None,
     task_scopes: tuple[str, ...] = ("text",),
 ) -> str | None:
-    """Return the first keyed POP Admin or bake-off runner-up for a stage."""
+    """Return POP Admin's v4 fallback, or the first keyed runner-up for a legacy stage."""
+    if stage in OPS_V4_STAGES:
+        return ops_seat_assignment(settings, stage)[1]
+
     from brain.llm import _CLAUDE_VERSION_DOT, bare_model_id, has_provider_key  # noqa: PLC0415
 
     def _norm(model_name: str) -> str:
