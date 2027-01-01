@@ -125,7 +125,11 @@ def test_unconfigured_seats_fail_closed(
         # A primary with a legacy runner-up must still have no v4 fallback.
         assert seats.stage_fallback_model(settings, key, primary_model="gpt-6-luna") is None
     required = set(EXPECTED_CATEGORIES) - {"ops_rerank"}
-    assert {r.args[0] for r in caplog.records if r.levelname == "ERROR"} == required
+    assert {
+        r.args[0]
+        for r in caplog.records
+        if r.levelname == "ERROR" and r.name == "brain.seats" and r.args
+    } == required
     rest_lookup.assert_not_called()
     legacy_lookup.assert_not_called()
     assert read.call_count == (0 if shared_backend == "disabled" else 1)
