@@ -131,15 +131,18 @@ WITH eligible AS MATERIALIZED (
     SELECT websearch_to_tsquery('pg_catalog.simple', %(q)s) AS ts,
            lower(%(q)s) AS phrase
 ), lexical AS (
-    SELECT id, row_number() OVER (ORDER BY exact DESC, score DESC, id) AS rank
+    SELECT id, row_number() OVER (
+        ORDER BY exact DESC, text_rank + greatest(span_similarity, title_similarity, contains_phrase::int) DESC, id
+    ) AS rank
     FROM (
-        SELECT e.id, e.exact, ts_rank_cd(e.fts, q.ts) + greatest(
-            public.word_similarity(q.phrase, lower(e.span_text)),
-            public.word_similarity(q.phrase, e.title),
-            CASE WHEN strpos(lower(e.span_text), q.phrase) > 0 THEN 1 ELSE 0 END
-        ) AS score
+        SELECT e.id, e.exact, ts_rank_cd(e.fts, q.ts) AS text_rank,
+               public.word_similarity(q.phrase, lower(e.span_text)) AS span_similarity,
+               public.word_similarity(q.phrase, e.title) AS title_similarity,
+               strpos(lower(e.span_text), q.phrase) > 0 AS contains_phrase
         FROM eligible e CROSS JOIN query q
-    ) scored WHERE exact OR score >= 0.18 OR %(file_id)s IS NOT NULL
+    ) scored
+    WHERE exact OR text_rank > 0.05 OR contains_phrase OR title_similarity >= 0.45
+       OR span_similarity >= 0.45 OR %(file_id)s IS NOT NULL
     ORDER BY rank LIMIT 60
 ), semantic AS (
     SELECT id, row_number() OVER (
@@ -147,6 +150,7 @@ WITH eligible AS MATERIALIZED (
     ) AS rank
     FROM eligible
     WHERE %(vector)s::public.halfvec IS NOT NULL AND embedding IS NOT NULL
+      AND (embedding OPERATOR(public.<=>) %(vector)s::public.halfvec) <= 0.65
     ORDER BY rank LIMIT 60
 ), fused AS (
     SELECT id, sum(1.0 / (60 + rank)) AS score
