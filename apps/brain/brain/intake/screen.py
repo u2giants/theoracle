@@ -19,7 +19,9 @@ _CREDENTIAL_NAME = (
 )
 _NAMED = re.compile(rf"(?:{_AUTHORIZATION}|{_CREDENTIAL_NAME})", re.IGNORECASE)
 _MARKER = re.escape(REDACTED_CREDENTIAL)
-_VALUE = r'''"[^"\r\n]*"|'[^'\r\n]*'|[^\s<>"',;]+'''
+_LABEL = rf"""\b(?:{_AUTHORIZATION}|{_CREDENTIAL_NAME})\b["']?[ \t]*[:=]\s*"""
+# Keep punctuation inside a password unless it introduces another labeled field.
+_VALUE = rf'''"[^"\r\n]*"|'[^'\r\n]*'|(?:(?![,;]{_LABEL})[^\s<>"'])+'''
 _CREDENTIAL_SPAN = re.compile(
     rf"{_MARKER}"
     r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?"
@@ -29,7 +31,7 @@ _CREDENTIAL_SPAN = re.compile(
     r"|\bgh[pousr]_[A-Za-z0-9]{30,}"
     r"|\bxox[abpr]-[A-Za-z0-9-]{10,}"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    rf"""|\b(?:{_AUTHORIZATION}|{_CREDENTIAL_NAME})\b["']?[ \t]*[:=][ \t]*"""
+    rf"|{_LABEL}"
     rf"(?:{_MARKER}|(?:(?:bearer|basic)[ \t]+)?(?:{_VALUE}))",
     re.IGNORECASE,
 )
@@ -84,7 +86,11 @@ def safe_title(title: str | None) -> str | None:
 
 
 _ENVELOPE_ONLY_RAW_KEYS = frozenset(
-    {"subject", "id", "conversationId", "parentFolderId", "receivedDateTime", "from", "sender"}
+    {
+        "subject", "id", "conversationId", "parentFolderId", "receivedDateTime", "from",
+        "sender", "internetMessageId", "sentDateTime", "isDraft", "toRecipients",
+        "ccRecipients", "hasAttachments", "internetMessageHeaders", "@odata.etag", "changeKey",
+    }
 )
 
 
