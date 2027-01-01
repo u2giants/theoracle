@@ -99,6 +99,20 @@ def test_unknown_stage_is_refused(sent: list[Any]) -> None:
     assert sent == []
 
 
+@pytest.mark.parametrize("stage", ["ops_extract", "ops_blind_verify"])
+def test_operational_chat_keeps_its_seat_and_send_guard(stage: str, sent: list[Any]) -> None:
+    def before_send(_payload: dict[str, Any]) -> None:
+        pass
+
+    _send(stage, model=PRIMARY, fallback_model=STAGE_BACKUP, parse=json.loads, before_send=before_send)
+    (sender, payload, options), = sent
+    assert sender == "json"
+    assert payload["model"] == PRIMARY
+    assert options["stage"] == stage
+    assert options["fallback_model"] == STAGE_BACKUP
+    assert options["before_send"] is before_send
+
+
 def test_request_matches_previous_shape(
     sent: list[tuple[str, dict[str, Any], dict[str, Any]]],
 ) -> None:

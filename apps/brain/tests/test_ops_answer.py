@@ -168,8 +168,9 @@ def test_four_abstention_states_and_text_free_trace(ops_db: retrieve.DB) -> None
     }
     assert set(rows[0][0]) == {
         "id", "employee_id", "evidence_ids", "retrieval_ms", "total_ms", "model_seat",
-        "token_cost_usd", "rights_version", "abstention_code",
+        "token_cost_usd", "rights_version", "abstention_code", "recorded_at",
     }
+    assert all(row[0]["recorded_at"] for row in rows)
 
 
 def test_seated_selectors_receive_purpose_and_cannot_write_unverified_sentences(ops_db: retrieve.DB) -> None:

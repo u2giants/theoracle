@@ -16,6 +16,8 @@ from typing import Any
 from brain import llm, route_guard, seats
 from brain.config import Settings
 
+_OPERATIONAL_CHAT_STAGES = frozenset({"ops_extract", "ops_blind_verify"})
+
 
 def stage_chat(
     stage: str,
@@ -31,6 +33,7 @@ def stage_chat(
     reasoning: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
     model: str | None = None,
+    fallback_model: str | None = None,
     missing_model: str | None = None,
     parse: Callable[[str], Any] | None = None,
     task_scopes: tuple[str, ...] = ("text",),
@@ -41,8 +44,10 @@ def stage_chat(
 ) -> dict[str, Any]:
     """Send ``messages`` for ``stage`` and return the response body.
 
-    ``model`` overrides the stage's own model; the backup still comes from the
-    stage. ``missing_model`` is the caller's text for "no model is set".
+    ``model`` and ``fallback_model`` can pass the choices from a seat already
+    read by the caller. Operational stages require the caller to pass the
+    primary model from their operational seat.
+    ``missing_model`` is the caller's text for "no model is set".
     Options left as ``None`` are not sent. ``extra`` holds any other request
     field, such as ``provider``; it cannot replace the model or messages.
 
@@ -57,17 +62,18 @@ def stage_chat(
     (``llm.post_chat_json_body``). ``parse`` must raise ``error_cls`` for a bad
     reply: any other error is treated as a fault and is not re-asked.
     """
-    if stage not in seats.STAGES:
+    if stage not in seats.STAGES and stage not in _OPERATIONAL_CHAT_STAGES:
         raise ValueError(f"unknown model stage {stage!r}")
     if extra and extra.keys() & {"model", "messages"}:
         raise ValueError("extra must not set the model or messages")
-    model = model or seats.stage_model(settings, stage)
+    if not model and stage in seats.STAGES:
+        model = seats.stage_model(settings, stage)
     if not model:
         raise error_cls(
             missing_model or f"no model is set for stage {stage} on POP Admin AI Settings"
         )
     if never_model or tested_models is not None:
-        backup = seats.stage_fallback_model(
+        backup = fallback_model or seats.stage_fallback_model(
             settings, stage, primary_model=model, task_scopes=task_scopes
         )
         if never_model and backup and route_guard._norm_model(backup) == route_guard._norm_model(never_model):
@@ -97,6 +103,7 @@ def stage_chat(
         "label": label,
         "task_scopes": task_scopes,
         "before_send": before_send,
+        "fallback_model": fallback_model,
         "_allow_model_fallback": _allow_model_fallback,
     }
     if parse is not None:

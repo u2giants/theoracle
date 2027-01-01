@@ -40,6 +40,7 @@ from brain.main import app
 from brain.migrate import after_start_up, migrate
 from brain.passage_index import keep_signatures_cached, run_backfill
 from brain.seats import ops_seat
+from brain.stage_chat import stage_chat
 from brain.worker import (
     CLASSIFY_READER_KINDS,
     FRESH_READER_KINDS,
@@ -95,13 +96,15 @@ def _ask_ops[T](
         except (ValueError, ValidationError) as exc:
             raise _InvalidReply("invalid operational reply") from exc
 
-    reply = llm.post_chat_json_body(
-        {"model": model, "max_tokens": 2500, "messages": [
+    reply = stage_chat(
+        seat,
+        [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(evidence, default=str)},
-        ]},
-        settings=settings, timeout=25, error_cls=_InvalidReply, label=seat, stage=seat,
-        parse=parse, before_send=before_send, fallback_model=backup,
+        ],
+        settings, model=model, fallback_model=backup, timeout=25,
+        error_cls=_InvalidReply, label=seat, temperature=None, max_tokens=2500,
+        parse=parse, before_send=before_send,
     )
     return parse(llm.message_content(reply))
 
