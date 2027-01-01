@@ -215,36 +215,26 @@ def _post_embeddings_once(
 
 
 def _embeddings_payload(
-    texts: list[str], settings: Settings, model: str
+    texts: list[str],
+    settings: Settings,
+    model: str,
+    *,
+    input_type: str = "document",
 ) -> dict[str, Any]:
     """Embeddings request body with the shared provider rules applied."""
-    return apply_to_payload(
-        {
-            "model": model,
-            "input": texts,
-            # text-embedding-3-large defaults to 3072 dims; the schema and
-            # BRAIN_EMBED_DIMS contract is 1024, so it must be asked for.
-            "dimensions": settings.brain_embed_dims,
-        },
-        EMBED_SCOPES,
-    )
-
-
-def with_input_type(
-    payload: dict[str, Any], model: str, input_type: str | None
-) -> dict[str, Any]:
-    """Attach provider-required input_type without altering 3-arg _embeddings_payload callers."""
-    if not input_type:
-        return payload
-    lower = model.lower()
-    if lower.startswith(("perplexity/", "voyageai/", "mongodb/voyage")):
-        return {**payload, "input_type": input_type}
-    if lower.startswith("cohere/"):
-        return {
-            **payload,
-            "input_type": "search_query" if input_type == "query" else "search_document",
-        }
-    return payload
+    body: dict[str, Any] = {
+        "model": model,
+        "input": texts,
+        # text-embedding-3-large defaults to 3072 dims; the schema and
+        # BRAIN_EMBED_DIMS contract is 1024, so it must be asked for.
+        "dimensions": settings.brain_embed_dims,
+    }
+    lower = model.strip().lower()
+    if lower.startswith("perplexity/"):
+        body["input_type"] = "query" if input_type == "query" else "document"
+    elif lower.startswith("cohere/"):
+        body["input_type"] = "search_query" if input_type == "query" else "search_document"
+    return apply_to_payload(body, EMBED_SCOPES)
 
 
 def _embeddings_request(payload: dict[str, Any], settings: Settings) -> httpx.Response:

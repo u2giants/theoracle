@@ -1,13 +1,13 @@
 ---
-summary: "Full-slate Stage 7B.2 results for standard vision, swimlane diagrams (with Straitly & OpenRouter batch) and all 9 embeddings."
+summary: "Full-slate Stage 7B.2 vision and embeddings (superseded by harder 2027-01-01 runs)."
 kind: decision
-status: current
+status: stale
 read-when: choosing an Oracle v4 standard vision, swimlane diagram vision, or embedding model
 ---
 
 # Oracle v4 full-slate vision and embeddings (2027-01-01)
 
-> **Update (2027-01-01):** The `ops_vision_diagram` section below (tested on 2 synthetic 4-lane diagrams) is superseded by [2027-01-01-oracle-v4-gina-14lane-swimlane-vision.md](2027-01-01-oracle-v4-gina-14lane-swimlane-vision.md) on POP's real 14-lane workflow diagram, where `anthropic/claude-sonnet-5.6` low won 22/22, Straitly `gemini-3.8-flash` hit 21–22/22, and `stepfun/step-5` collapsed to 50–55% (rejected). The small 12-doc `ops_embed` section is superseded by the hard 320-passage × 60-query bilingual benchmark in [2027-01-01-oracle-v4-hard-embeddings-320x60.md](2027-01-01-oracle-v4-hard-embeddings-320x60.md), where `perplexity/pplx-embed-v2-context-9b` won #1 on accuracy (69.2% R@2) and `pplx-embed-v2-context-0.6b` ranked #2 (64.2% R@2). Standard vision remains current.
+> **Superseded (2027-01-01):** All three sections below are superseded by harder follow-up runs on the same day: (1) `ops_vision_standard` by the 12-document × 60-field stress test in [2027-01-01-oracle-v4-hard-vision-std-12x5.md](2027-01-01-oracle-v4-hard-vision-std-12x5.md), where `meta/muse-ember-1.1` low won 60/60 on both passes and `google/gemma-4-31b-it` dropped to 56–58/60; (2) `ops_vision_diagram` by [2027-01-01-oracle-v4-gina-14lane-swimlane-vision.md](2027-01-01-oracle-v4-gina-14lane-swimlane-vision.md) on POP's real 14-lane workflow diagram, where `anthropic/claude-sonnet-5.6` low won 22/22 and `stepfun/step-5` collapsed to 50–55%; and (3) `ops_embed` by the hard 320×60 bilingual benchmark in [2027-01-01-oracle-v4-hard-embeddings-320x60.md](2027-01-01-oracle-v4-hard-embeddings-320x60.md) plus the `<= 0.65` cutoff audit in [2027-01-01-oracle-v4-rerank-60to12-and-embed-cutoff.md](2027-01-01-oracle-v4-rerank-60to12-and-embed-cutoff.md), where `perplexity/pplx-embed-v2-context-9b` won #1 with zero recall loss under production's cutoff.
 
 Date (EST) · 2027-01-01. Re-run of the owner-locked slates in [Stage 7B.1](../../plan_oracle_greenfield_operational_brain.md) ([#3358](https://github.com/u2giants/theoracle/issues/3358), parent [#3324](https://github.com/u2giants/theoracle/issues/3324)), superseding [2026-12-31-oracle-v4-vision-and-embeddings.md](2026-12-31-oracle-v4-vision-and-embeddings.md) by testing every exact owner-specified route (Straitly direct, cheapest DeepSeek fp8, OpenRouter Batch API) across two full passes at uniform token budgets.
 

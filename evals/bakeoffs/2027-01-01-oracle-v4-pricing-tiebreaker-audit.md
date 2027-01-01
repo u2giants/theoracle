@@ -7,6 +7,8 @@ read-when: breaking score ties by official pricing, configuring POP Admin seats,
 
 # Oracle v4 verified pricing tiebreakers, 2-step triage, and Raven-1 ruling (2027-01-01)
 
+> **Update (2027-01-01):** Item 3 below (keeping `mongodb/voyage-4-lite` on `ops_embed`) is superseded by [2027-01-01-oracle-v4-hard-embeddings-320x60.md](2027-01-01-oracle-v4-hard-embeddings-320x60.md) and the `<= 0.65` cutoff audit in [2027-01-01-oracle-v4-rerank-60to12-and-embed-cutoff.md](2027-01-01-oracle-v4-rerank-60to12-and-embed-cutoff.md); per Albert's approval, `ops_embed` switched live to `perplexity/pplx-embed-v2-context-9b` (backup `perplexity/pplx-embed-v2-context-0.6b`) and all 621 stored `ops.evidence_span` passages were re-embedded.
+
 Date (EST) · 2027-01-01. Consolidates live official pricing pulled from OpenRouter (`/api/v1/models`, `/api/v1/embeddings/models`), Straitly (`/api/catalog`), Nace, SubQ, ScaleDown, Cohere/Amazon, and LangChain Raven-1, and applies verified pricing as the tiebreaker across all tied or within-margin-of-error Oracle v4 seats ([#3324](https://github.com/u2giants/theoracle/issues/3324), [#3358](https://github.com/u2giants/theoracle/issues/3358)).
 
 ## Decision

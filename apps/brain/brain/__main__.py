@@ -191,9 +191,7 @@ def _embed_ops_span_rows(
         response = httpx.post(
             f"{embed.OPENROUTER_BASE_URL}/embeddings",
             headers={"Authorization": f"Bearer {api_key}"},
-            json=embed.with_input_type(
-                embed._embeddings_payload(texts, settings, model), model, "document"
-            ),
+            json=embed._embeddings_payload(texts, settings, model, input_type="document"),
             timeout=15.0,
         )
         response.raise_for_status()

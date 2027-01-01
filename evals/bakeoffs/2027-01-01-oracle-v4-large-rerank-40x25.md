@@ -7,6 +7,8 @@ read-when: choosing or verifying an Oracle v4 search reranking (ops_rerank) mode
 
 # Oracle v4 large search reranking bake-off — 40 × 25 (2027-01-01)
 
+> **Update (2027-01-01):** Confirmed at full production scale (50 queries × 60 passages → top 12 under the 2 s budget) in [2027-01-01-oracle-v4-rerank-60to12-and-embed-cutoff.md](2027-01-01-oracle-v4-rerank-60to12-and-embed-cutoff.md): `z-ai/glm-5.3-flash` low remains #1 (98% Top-1, 94% R@2, 100% R@12, 0.633 s, $0.228/1k — 9.2× cheaper than Cohere and 4.4× cheaper than Amazon), `anthropic/claude-haiku-5.5` low and `amazon/rerank-v1` are backups, and `deepseek-1214` fp8+ and `mistral-5-nano` are eliminated at 60 passages due to 78–80% >2 s latency.
+
 Date (EST) · 2027-01-01. Larger-sample verification requested by Albert to double-check the 68× cost gap seen on the small 6×8 test in [2027-01-01-oracle-v4-full-slate-extract-rerank-4m.md](2027-01-01-oracle-v4-full-slate-extract-rerank-4m.md), testing 15 models (3 cross-encoders, 9 generative LLMs, 3 pointwise decision models) on 40 realistic POP operational queries × 25 candidate passages each. Parent issue [#3324](https://github.com/u2giants/theoracle/issues/3324), child [#3358](https://github.com/u2giants/theoracle/issues/3358).
 
 ## Decision

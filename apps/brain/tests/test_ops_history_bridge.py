@@ -29,34 +29,24 @@ from ops.triage import ModelProvenance, TriageDecision
 
 def test_embeddings_payload_sets_provider_input_type() -> None:
     cfg = Settings()
-    pplx_doc = embed.with_input_type(
-        embed._embeddings_payload(["hello"], cfg, "perplexity/pplx-embed-v2-context-9b"),
-        "perplexity/pplx-embed-v2-context-9b",
-        "document",
+    pplx_doc = embed._embeddings_payload(
+        ["hello"], cfg, "perplexity/pplx-embed-v2-context-9b", input_type="document"
     )
     assert pplx_doc["input_type"] == "document"
-    pplx_q = embed.with_input_type(
-        embed._embeddings_payload(["hello"], cfg, "perplexity/pplx-embed-v2-context-9b"),
-        "perplexity/pplx-embed-v2-context-9b",
-        "query",
+    pplx_q = embed._embeddings_payload(
+        ["hello"], cfg, "perplexity/pplx-embed-v2-context-9b", input_type="query"
     )
     assert pplx_q["input_type"] == "query"
-    cohere_q = embed.with_input_type(
-        embed._embeddings_payload(["hello"], cfg, "cohere/embed-5-pro"),
-        "cohere/embed-5-pro",
-        "query",
+    cohere_q = embed._embeddings_payload(
+        ["hello"], cfg, "cohere/embed-5-pro", input_type="query"
     )
     assert cohere_q["input_type"] == "search_query"
-    cohere_doc = embed.with_input_type(
-        embed._embeddings_payload(["hello"], cfg, "cohere/embed-5-pro"),
-        "cohere/embed-5-pro",
-        "document",
+    cohere_doc = embed._embeddings_payload(
+        ["hello"], cfg, "cohere/embed-5-pro", input_type="document"
     )
     assert cohere_doc["input_type"] == "search_document"
-    openai_doc = embed.with_input_type(
-        embed._embeddings_payload(["hello"], cfg, "openai/text-embedding-3-large"),
-        "openai/text-embedding-3-large",
-        "document",
+    openai_doc = embed._embeddings_payload(
+        ["hello"], cfg, "openai/text-embedding-3-large", input_type="document"
     )
     assert "input_type" not in openai_doc
 

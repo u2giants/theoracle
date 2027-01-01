@@ -203,7 +203,14 @@ def test_lifespan_wires_pop_admin_model_assignments(monkeypatch: pytest.MonkeyPa
         ],
     })
     monkeypatch.setattr(main.embed, "openrouter_api_key", lambda _: "fixture-provider-key")
-    monkeypatch.setattr(main.embed, "_embeddings_payload", lambda texts, _, model: {"model": model, "input": texts})
+    seen_input_types: list[str] = []
+    monkeypatch.setattr(
+        main.embed,
+        "_embeddings_payload",
+        lambda texts, _, model, input_type="document": (
+            seen_input_types.append(input_type) or {"model": model, "input": texts}
+        ),
+    )
 
     def embed_response(_url: str, *, json: dict, **_options: object):
         seen.append(json["model"])
@@ -232,3 +239,4 @@ def test_lifespan_wires_pop_admin_model_assignments(monkeypatch: pytest.MonkeyPa
         assert seat.rerank("Fixture", purpose, [row]).indices == [0]
         assert seat.synthesize("Fixture", purpose, [row]).indices == [0]
     assert seen == ["fixture-embed-model", "fixture-rerank-model", "fixture-answer-model"]
+    assert seen_input_types == ["query"]
