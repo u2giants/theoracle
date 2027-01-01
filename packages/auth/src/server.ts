@@ -10,9 +10,10 @@
 import { createServerClient, type CookieOptions } from '@supabase/ssr';
 import { createClient } from '@supabase/supabase-js';
 import WebSocket from 'ws';
+import { lookupEntraEmployee } from './entra';
 import { authProvider, cookieOptions, readSession, SESSION_COOKIE } from './session';
 
-export { finishEntraLogin, getEntraConfig, startEntraLogin } from './entra';
+export { finishEntraLogin, getEntraConfig, linkEntraEmployee, startEntraLogin } from './entra';
 export { authProvider, cookieOptions, FLOW_COOKIE, FLOW_SECONDS, SESSION_COOKIE } from './session';
 
 export type CookieAdapter = {
@@ -30,33 +31,33 @@ function requireEnv(name: string): string {
 
 const WebSocketTransport = WebSocket as unknown as typeof globalThis.WebSocket;
 
+async function getEntraSession(cookies: CookieAdapter) {
+  const cookie = cookies.getAll().find(({ name }) => name === SESSION_COOKIE);
+  const session = readSession(
+    cookie?.value, process.env.AUTH_SESSION_SECRET ?? '', process.env.ENTRA_TENANT_ID,
+  );
+  if (!session) return null;
+  const bound = await lookupEntraEmployee(session.employeeId, session.oid);
+  if (!bound) return null;
+  return {
+    employee: bound.employee,
+    user: {
+      id: bound.authUserId,
+      email: session.email,
+      email_confirmed_at: undefined,
+      user_metadata: { sub: undefined },
+      app_metadata: { provider: 'azure' },
+    },
+  };
+}
+
 export function createAuthClient(cookies: CookieAdapter) {
   if (authProvider() === 'entra') {
     return {
       auth: {
         async getUser() {
-          const cookie = cookies.getAll().find(({ name }) => name === SESSION_COOKIE);
-          const session = readSession(
-            cookie?.value, process.env.AUTH_SESSION_SECRET ?? '', process.env.ENTRA_TENANT_ID,
-          );
-          if (!session) return { data: { user: null }, error: null };
-          const { findEntraIdentity } = await import('./link');
-          const bound = await findEntraIdentity(session.oid);
-          if (!bound || bound.employee.id !== session.employeeId || bound.employee.disabledAt) {
-            return { data: { user: null }, error: null };
-          }
-          return {
-            data: {
-              user: {
-                id: bound.identity.authUserId,
-                email: session.email,
-                email_confirmed_at: undefined,
-                user_metadata: { sub: undefined },
-                app_metadata: { provider: 'azure' },
-              },
-            },
-            error: null,
-          };
+          const session = await getEntraSession(cookies);
+          return { data: { user: session?.user ?? null }, error: null };
         },
         async exchangeCodeForSession(_code: string) {
           return { error: new Error('Use the Entra callback for direct Microsoft sign-in') };
@@ -104,10 +105,15 @@ export function createServiceRoleClient() {
 }
 
 /**
- * Helper used by the /auth/callback route: given the current cookie store,
- * return { user, employee } if the employee is approved, else { error }.
+ * Resolve the current user. Direct Entra also returns the active employee
+ * profile from oracle-api.
  */
 export async function resolveCurrentSession(cookies: CookieAdapter) {
+  if (authProvider() === 'entra') {
+    const session = await getEntraSession(cookies);
+    if (!session) return { ok: false as const, reason: 'no_session' as const };
+    return { ok: true as const, ...session };
+  }
   const supabase = createAuthClient(cookies);
   const { data, error } = await supabase.auth.getUser();
   if (error || !data.user) {

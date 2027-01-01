@@ -14,7 +14,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { linkOrRejectEmployee } from '@oracle/auth/link';
 import {
-  authProvider, cookieOptions, finishEntraLogin, FLOW_COOKIE, getEntraConfig,
+  authProvider, cookieOptions, finishEntraLogin, FLOW_COOKIE, getEntraConfig, linkEntraEmployee,
   resolveAuthProvider, SESSION_COOKIE,
 } from '@oracle/auth/server';
 import { IMPERSONATION_COOKIE } from '@/lib/impersonation-core';
@@ -27,9 +27,7 @@ export async function GET(request: NextRequest) {
     const config = getEntraConfig();
     const result = await finishEntraLogin(
       config, url.searchParams, request.cookies.get(FLOW_COOKIE)?.value,
-      ({ oid, email }) => linkOrRejectEmployee({
-        authUserId: oid, email, authProvider: 'microsoft', entraOid: oid,
-      }),
+      linkEntraEmployee,
     );
     const response = result.ok
       ? NextResponse.redirect(new URL(signInReturnPath(result.next) ?? '/map', config.redirectUri))

@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import type { JsonWebKey } from 'node:crypto';
+import type { Employee } from '@oracle/db/schema';
 import {
   FLOW_COOKIE, FLOW_SECONDS, SESSION_COOKIE, SESSION_SECONDS,
   jsonObject, readCookie, signCookie, uuid,
@@ -122,8 +123,69 @@ export async function verifyEntraIdToken(
   return { oid: claims.oid.toLowerCase(), email, expiresAt: Number(claims.exp) };
 }
 
-type EntraLinker = (identity: { oid: string; email: string }) =>
-  Promise<{ ok: true; employee: { id: string; disabledAt: Date | null } } | { ok: false }>;
+async function entraApi(path: string, init?: RequestInit, query?: URLSearchParams) {
+  const base = process.env.BRAIN_BASE_URL;
+  const token = process.env.BRAIN_SHARED_TOKEN;
+  if (!base || !token) throw new EntraError(502);
+  const url = new URL(base);
+  const local = process.env.NODE_ENV !== 'production' && url.protocol === 'http:' &&
+    (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+  if ((url.protocol !== 'https:' && !local) || url.username || url.password ||
+      url.search || url.hash) throw new EntraError(502);
+  url.pathname = url.pathname.replace(/\/+$/, '') + '/internal/auth/entra/' + path;
+  if (query) url.search = query.toString();
+  const response = await fetch(url.toString(), {
+    ...init,
+    headers: { 'x-brain-token': token, ...init?.headers },
+    cache: 'no-store',
+    redirect: 'error',
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (response.status === 403) return null;
+  if (!response.ok) throw new EntraError(502);
+  return jsonObject(await response.json());
+}
+
+export async function linkEntraEmployee({ oid }: { oid: string }) {
+  const result = await entraApi('link', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ oid }),
+  });
+  if (!result) return null;
+  if (!uuid(result.id)) throw new EntraError(502);
+  return result.id;
+}
+
+function employeeDate(value: unknown): Date {
+  if (typeof value !== 'string') throw new EntraError(502);
+  const date = new Date(/(Z|[+-]\d\d:\d\d)$/.test(value) ? value : value + 'Z');
+  if (!Number.isFinite(date.getTime())) throw new EntraError(502);
+  return date;
+}
+
+export async function lookupEntraEmployee(employeeId: string, oid: string) {
+  if (!uuid(employeeId) || !uuid(oid)) return null;
+  const result = await entraApi('employee/' + employeeId, undefined, new URLSearchParams({ oid }));
+  if (!result) return null;
+  const { id, authUserId, email, name, role, department, departments, isAdmin, locale,
+    disabledAt, lastLoginAt, createdAt } = result;
+  if (id !== employeeId || !uuid(authUserId) || typeof email !== 'string' ||
+      typeof name !== 'string' || typeof role !== 'string' ||
+      (department !== null && typeof department !== 'string') ||
+      !Array.isArray(departments) || !departments.every((value) => typeof value === 'string') ||
+      typeof isAdmin !== 'boolean' || typeof locale !== 'string' || disabledAt !== null) {
+    throw new EntraError(502);
+  }
+  const employee: Employee = {
+    id: employeeId, email, name, role, department, departments, isAdmin, locale, disabledAt,
+    lastLoginAt: lastLoginAt === null ? null : employeeDate(lastLoginAt),
+    createdAt: employeeDate(createdAt),
+  };
+  return { employee, authUserId };
+}
+
+type EntraLinker = (identity: { oid: string }) => Promise<string | null>;
 
 export async function finishEntraLogin(
   config: EntraConfig,
@@ -155,13 +217,13 @@ export async function finishEntraLogin(
       if (!Array.isArray(jwks.keys)) throw new EntraError(502);
       return jwks.keys.map(jsonObject) as SigningJwk[];
     });
-    const result = await link(identity);
-    if (!result.ok || result.employee.disabledAt) throw new EntraError(403);
+    const employeeId = await link(identity);
+    if (!employeeId) throw new EntraError(403);
     const iat = Math.floor(Date.now() / 1000);
     const exp = Math.min(iat + SESSION_SECONDS, identity.expiresAt);
     if (exp <= iat) throw new EntraError(403);
     const cookie = signCookie(SESSION_COOKIE, {
-      employeeId: result.employee.id, email: identity.email, oid: identity.oid,
+      employeeId, email: identity.email, oid: identity.oid,
       tenantId: config.tenantId, iat, exp,
     }, config.sessionSecret);
     return { ok: true as const, cookie, maxAge: exp - iat,

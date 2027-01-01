@@ -14,6 +14,7 @@ from fastapi import FastAPI
 
 from brain import ai_cost
 from brain.api.answer import router as answer_router
+from brain.api.auth_entra import router as auth_entra_router
 from brain.api.authority import router as authority_router
 from brain.api.colab import router as colab_router
 from brain.api.constitution import router as constitution_router
@@ -79,6 +80,7 @@ app = FastAPI(
 # Owner ruling 2026-12-13 (#768 B1): no user reads raw mail on any route.
 app.add_middleware(MailPrivacyMiddleware)
 app.include_router(sources_router)
+app.include_router(auth_entra_router)
 app.include_router(structured_router)
 app.include_router(colab_router)
 app.include_router(flags_router)

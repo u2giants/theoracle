@@ -6,13 +6,17 @@ import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const roster = {
-  employee: { id: randomUUID(), disabledAt: null as Date | null },
+  employee: {
+    id: randomUUID(), disabledAt: null as Date | null,
+    email: 'employee@staff.example.test', name: 'Test Employee', role: 'Design',
+    department: null, departments: ['Design'], isAdmin: false, locale: 'en',
+    createdAt: '2026-01-01T00:00:00', lastLoginAt: null,
+  },
   identity: { id: randomUUID(), authUserId: randomUUID() },
   lookups: 0,
   updates: 0,
   listed: true,
 };
-Object.assign(globalThis, { oracleEntraRoster: roster });
 
 const webRoot = new URL('../', import.meta.url);
 const dbStub = 'oracle-test:db';
@@ -32,27 +36,13 @@ registerHooks({
   load(url, context, next) {
     if (url !== dbStub) return next(url, context);
     return { format: 'module', shortCircuit: true, source: `
-      const roster = globalThis.oracleEntraRoster;
-      const query = {
-        from: () => query, innerJoin: () => query, where: () => query,
-        limit: async () => {
-          roster.lookups++;
-          return roster.listed ? [{ employee: roster.employee, identity: roster.identity }] : [];
-        },
-      };
-      export const getPooledDb = () => ({
-        select: () => query,
-        update: () => ({
-          set: () => ({ where: () => {
-            roster.updates++;
-            return { returning: async () => [roster.employee] };
-          } }),
-        }),
-      });` };
+      export const getPooledDb = () => { throw new Error('Unexpected web database access'); };
+    ` };
   },
 });
 
-const { createAuthClient, getEntraConfig, startEntraLogin } = await import('@oracle/auth/server');
+const { createAuthClient, getEntraConfig, resolveCurrentSession, startEntraLogin } =
+  await import('@oracle/auth/server');
 const { verifyEntraIdToken } = await import('../../../packages/auth/src/entra.ts');
 const { readSession, FLOW_COOKIE, SESSION_COOKIE } = await import('../../../packages/auth/src/session.ts');
 const { GET: callback } = await import('../app/auth/callback/route.ts');
@@ -60,6 +50,8 @@ const { NextRequest } = await import('next/server');
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-rsa', alg: 'RS256', use: 'sig' };
 const origin = 'https://oracle.example.test';
+const brainOrigin = 'https://oracle-api.example.test';
+const brainToken = randomBytes(32).toString('hex');
 const oid = randomUUID();
 const config = {
   tenantId: randomUUID(),
@@ -111,6 +103,10 @@ async function useEntra(
   correctState = true,
 ) {
   for (const [key, value] of Object.entries({
+    DATABASE_URL: undefined,
+    DIRECT_URL: undefined,
+    BRAIN_BASE_URL: brainOrigin,
+    BRAIN_SHARED_TOKEN: brainToken,
     AUTH_PROVIDER: 'entra',
     ENTRA_TENANT_ID: config.tenantId,
     ENTRA_CLIENT_ID: config.clientId,
@@ -121,7 +117,8 @@ async function useEntra(
     NODE_ENV: 'production',
   })) {
     const before = process.env[key];
-    process.env[key] = value;
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
     t.after(() => {
       if (before === undefined) delete process.env[key];
       else process.env[key] = before;
@@ -132,6 +129,29 @@ async function useEntra(
   const nonce = flow.url.searchParams.get('nonce')!;
   const signed = token({ ...claims(nonce), ...overrides });
   const fetchMock = t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const target = new URL(url);
+    if (target.origin === brainOrigin) {
+      assert.equal(process.env.DATABASE_URL, undefined);
+      assert.equal(process.env.DIRECT_URL, undefined);
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get('x-brain-token'), brainToken);
+      assert.equal(headers.has('x-user-id'), false);
+      assert.equal(init?.redirect, 'error');
+      assert.equal(init?.cache, 'no-store');
+      roster.lookups++;
+      if (target.pathname === '/internal/auth/entra/link') {
+        assert.equal(init?.method, 'POST');
+        assert.deepEqual(JSON.parse(String(init?.body)), { oid });
+        if (!roster.listed || roster.employee.disabledAt) return new Response(null, { status: 403 });
+        roster.updates++;
+        return Response.json({ id: roster.employee.id });
+      }
+      assert.equal(target.pathname, '/internal/auth/entra/employee/' + roster.employee.id);
+      assert.equal(target.searchParams.get('oid'), oid);
+      assert.equal(init?.method ?? 'GET', 'GET');
+      if (!roster.listed || roster.employee.disabledAt) return new Response(null, { status: 403 });
+      return Response.json({ ...roster.employee, authUserId: roster.identity.authUserId });
+    }
     if (url.endsWith('/token')) {
       const body = init?.body as URLSearchParams;
       assert.equal(body.get('grant_type'), 'authorization_code');
@@ -155,7 +175,7 @@ async function useEntra(
   return { result, session };
 }
 
-test('callback uses PKCE and issues an HTTP-only, tamper-evident session', async (t) => {
+test('callback and session hydrate through oracle-api without a web database URL', async (t) => {
   const { result, session } = await useEntra(t);
   assert.equal(result.status, 307);
   assert.equal(result.headers.get('location'), origin + '/map?view=proof');
@@ -166,11 +186,16 @@ test('callback uses PKCE and issues an HTTP-only, tamper-evident session', async
   assert.equal(readSession('x' + session.value, config.sessionSecret, config.tenantId), null);
   assert.equal(readSession(session.value, config.sessionSecret, randomUUID()), null);
 
-  const guardClient = createAuthClient({
+  const cookies = {
     getAll: () => [{ name: SESSION_COOKIE, value: session.value }],
     setAll() {},
-  });
+  };
+  const guardClient = createAuthClient(cookies);
   assert.equal((await guardClient.auth.getUser()).data.user?.id, roster.identity.authUserId);
+  const hydrated = await resolveCurrentSession(cookies);
+  assert.ok(hydrated.ok && 'employee' in hydrated);
+  assert.equal(hydrated.employee.name, roster.employee.name);
+  assert.equal(hydrated.employee.createdAt.toISOString(), '2026-01-01T00:00:00.000Z');
   roster.employee.disabledAt = new Date();
   t.after(() => { roster.employee.disabledAt = null; });
   assert.equal((await guardClient.auth.getUser()).data.user, null);
@@ -188,6 +213,7 @@ test('test_disabled_and_guest_rejected', async (t) => {
   });
   for (const [name, override] of [
     ['foreign-domain guest', { email: 'guest@external.example.test', acct: 1 }],
+    ['member with foreign-domain email', { email: 'member@external.example.test' }],
     ['guest with company email', { acct: 1 }],
   ] as const) {
     await t.test(name, async (sub) => {
