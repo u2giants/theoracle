@@ -149,6 +149,7 @@ def test_ingest_reassembles_without_deleting_the_retracted_version(
         ("earlier-source", "full", True, "read", NOW),
         (True,),
         None,
+        ("cmap.held_report",),  # legacy held_report table check before arrived()
     ]
     # No report waits on the version before this one.
     conn.execute.return_value.fetchall.return_value = []
