@@ -431,7 +431,7 @@ def test_restricted_and_quarantined_visibility_across_serving_routes(
     finally:
         ans_mod._EMPLOYEE_ID.reset(tok)
 
-    # Shared FalkorDB projection and LIVE_SOURCE_SQL (MCP/process) exclude restricted & quarantined.
+    # The SQL graph reader and live-source filter exclude restricted and quarantined sources.
     projected_ids = {n["id"] for n in _load_entities(db)}
     assert pub_eid in projected_ids
     assert res_eid not in projected_ids

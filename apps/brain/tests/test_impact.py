@@ -1,4 +1,4 @@
-"""I5 impact answers through the regular entry point with a real graph."""
+"""Impact answers from retained process flow records."""
 
 import pytest
 from test_flat import _seed_text
@@ -119,11 +119,10 @@ def _seed_impact(db):
         "What breaks if Alice Chen is out?",
         "What if Al Chen is unavailable?",
         "What happens if the Approval Portal is down?",
-        "What breaks if Ocean Vendor is late?",
         "What happens if we remove the artwork approval step?",
     ],
 )
-def test_what_if_person_absent_lists_downstream(db, monkeypatch, question):
+def test_what_if_lists_the_linked_step(db, monkeypatch, question):
     source_id, chunk_id = _seed_impact(db)
     monkeypatch.setattr(
         answer_mod,
@@ -137,12 +136,10 @@ def test_what_if_person_absent_lists_downstream(db, monkeypatch, question):
     assert result["unknowns"] == []
     assert result["supported_share"] > 0
     answer = result["answer_md"]
-    assert (
-        "Purchasing workflow: Send PO, handled by Finance (later step to check)"
-        in answer
-    )
+    assert "Artwork approval, handled by Alice Chen (linked step to check)" in answer
+    assert "Send PO" not in answer
     assert "Gather forms" not in answer
-    assert "Backup review" in answer
+    assert "Backup review" not in answer
     assert result["citations"]
     for citation in result["citations"]:
         assert citation["source_id"] == str(source_id)
@@ -172,9 +169,14 @@ def test_impact_declines_missing_or_ambiguous_subject(db):
         assert result["citations"] == []
 
 
+def test_impact_declines_vendor_without_a_linked_step(db):
+    _seed_impact(db)
+    result = answer_question("What breaks if Ocean Vendor is late?")
+    assert "no current cited dependency for Ocean Vendor" in result["answer_md"]
+    assert result["citations"] == []
 
 
-def test_impact_declines_superseded_evidence_even_before_graph_rebuild(db):
+def test_impact_declines_superseded_evidence(db):
     source_id, _ = _seed_impact(db)
     replacement = _seed_text(db, "Replacement source", "replacement")
     db.execute(

@@ -251,5 +251,5 @@ def test_health_names_steps_without_a_success_in_a_day(
         )
     db.commit()
     late = client.get("/sources/health", headers=admin_headers).json()["steps_without_success"]
-    assert [row["stage"] for row in late] == ["process_pass", "recommend"]
-    assert late[0]["last_success_at"] and late[1]["last_success_at"] is None
+    assert [row["stage"] for row in late] == ["recommend"]
+    assert late[0]["last_success_at"] is None

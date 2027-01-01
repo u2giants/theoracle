@@ -6,8 +6,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
-import pytest
-
 from brain.config import get_settings
 from brain.extract.events import refresh_coverage, upsert_event
 from brain.intake.retract import retract_or_delete_source_data
@@ -42,9 +40,9 @@ def _ev(
 
 def _orders(db: Any, n: int, *, rework_every: int = 0) -> None:
     """Seed normalized milestones and complete coverage for synthetic cases."""
-    from brain.extract.events import refresh_coverage, upsert_event
-
-    source, chunk = _event_source(db, "Miner fixture")
+    source, chunk = _event_source(
+        db, f"Miner fixture ({n} orders)", "Sales order line entered\nPO sent to factory\nInvoiced"
+    )
     for i in range(n):
         key = f"9-{i}"
         line = f"{key}#1"
@@ -71,10 +69,10 @@ def _orders(db: Any, n: int, *, rework_every: int = 0) -> None:
     db.commit()
 
 
-def _event_source(db: Any, title: str) -> tuple[str, str]:
+def _event_source(db: Any, title: str, text: str) -> tuple[str, str]:
     from test_flat import _seed_text
 
-    source = _seed_text(db, title, title)
+    source = _seed_text(db, text, title)
     chunk = db.execute("SELECT id FROM cmap.chunk WHERE source_id = %s", (source,)).fetchone()[0]
     return source, str(chunk)
 
@@ -219,11 +217,12 @@ def test_mining_triggers_once_per_slice_on_new_events_only(db: Any) -> None:
 def test_coverage_regression_flags_snapshot_and_hides_it(db: Any, monkeypatch) -> None:
     monkeypatch.setattr(get_settings(), "brain_process_mining_enabled", True)
     _orders(db, 31)
-    compute_slice(db, "order", None)
+    assert compute_slice(db, "order", None)["coverage_qualified"]
     db.commit()
     db.execute(
-        "UPDATE cmap.process_event SET retracted_at = now() WHERE id IN (SELECT id "
-        "FROM cmap.process_event WHERE activity = 'Invoiced' LIMIT 5)"
+        "UPDATE cmap.process_event SET retracted_at = now() "
+        "WHERE origin = 'order_history' AND external_event_key = ANY(%s)",
+        ([f"9-{order}/{event}" for order in range(5) for event in (1, 2)],),
     )
     from brain.extract.events import prune_coverage
 
@@ -253,9 +252,6 @@ def test_process_mining_disabled_by_default() -> None:
     assert get_settings().brain_process_mining_enabled is False
 
 
-_ = (pytest, upsert_event, refresh_coverage)
-
-
 def test_replay_counts_and_order_line_membership(db: Any) -> None:
     """The miner's counts on the replay fixture equal the recorded PM4Py output,
     and every order-line case holds only its own order's events (as OCPA found)."""
@@ -272,7 +268,15 @@ def test_replay_counts_and_order_line_membership(db: Any) -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod.build(db)
+    expected_lines = {f"F-{order}#{line}" for order in range(6) for line in (1, 2)}
+    for line in sorted(expected_lines):
+        refresh_coverage(
+            db, scope="order_history", object_type="order_line", object_key=line,
+            activity_family="order_lifecycle", origin="order_history",
+            completeness_kind="partial_snapshot", function_id=None, assumptions={},
+        )
     cases, _ = load_cases(db, "order_line", None)
+    assert set(cases) == {("order_history", line) for line in expected_lines}
     counts = {
         f"{e['from']}|{e['to']}": e["occurrences"]
         for e in discover(cases, list(cases))["dfg_edges"]

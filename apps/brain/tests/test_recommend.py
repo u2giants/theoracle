@@ -14,7 +14,8 @@ import re
 from typing import Any
 
 import pytest
-from map_seed import UUID_RE, seed_map
+from map_seed import UUID_RE
+from test_map_api import seed_historical_reports
 
 from brain.recommend import recommend as rec_mod
 from brain.recommend.recommend import run_recommend
@@ -117,7 +118,7 @@ class FakeRecommend:
 
 
 def _seed(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    ids = seed_map(db, monkeypatch)
+    ids = seed_historical_reports(db, monkeypatch)
     word_embeddings(monkeypatch)
     return ids
 
