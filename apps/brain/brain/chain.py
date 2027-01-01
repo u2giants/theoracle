@@ -399,6 +399,15 @@ def steps_without_success(conn: Any) -> list[dict[str, Any]]:
 
 
 def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
+    # Consume frozen withdrawals in the same transaction as the full rebuild.
+    # An already running projection may have read the withdrawn data.
+    resumed = conn.execute(
+        "WITH pending AS (UPDATE cmap.worker_setting SET withdrawal_rebuild_pending = false "
+        "WHERE id AND withdrawal_rebuild_pending RETURNING id) "
+        "INSERT INTO cmap.job (kind) SELECT 'project' FROM pending "
+        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' AND state = 'queued')"
+    )
+    stats["project"] += resumed.rowcount
     # A step normally waits until the one before it is idle. Linking hardly ever
     # is, so no process pass started for three days (#520): after a day (a scan:
     # ``SCAN_EVERY_HOURS``) a step goes ahead with what is there.

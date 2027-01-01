@@ -899,6 +899,26 @@ def test_ingest_gates_pending_threads_and_routes_rag_only(
     assert ("classify_extract", rag_id) not in [(k, s) for k, s in jobs]
 
 
+def test_frozen_repeat_intake_keeps_indexed_source(
+    db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", "true")
+    get_settings.cache_clear()
+    fake_embeddings(monkeypatch)
+    _seed(db, "repeat", ["The team sends design files to the factory."])
+    assert ingest.run(get_settings(), run_gate=False)["created"] == 1
+    source_id = db.execute("SELECT id::text FROM cmap.source").fetchone()[0]
+    db.execute("DELETE FROM cmap.job")
+    db.commit()
+    handle_read_source({"id": None, "payload": {"source_id": source_id}})
+    assert ingest.run(get_settings(), run_gate=False)["unchanged"] == 1
+    assert db.execute("SELECT read_state, ingest_tier FROM cmap.source").fetchone() == (
+        "read",
+        "indexed_unextracted",
+    )
+    assert not db.execute("SELECT 1 FROM cmap.job WHERE kind = 'classify_extract'").fetchone()
+
+
 def test_rag_only_upgrade_to_full_on_unchanged_content_queues_classify_extract(
     db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

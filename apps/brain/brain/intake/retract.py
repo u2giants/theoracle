@@ -252,6 +252,7 @@ def _queue_project(conn: Any, payload: dict[str, Any]) -> None:
     from brain.config import get_settings  # noqa: PLC0415
 
     if get_settings().brain_legacy_graphrag_frozen:
+        conn.execute("UPDATE cmap.worker_setting SET withdrawal_rebuild_pending = true WHERE id")
         return
     conn.execute(
         "INSERT INTO cmap.job (kind, payload) SELECT 'project', %s "

@@ -1040,6 +1040,14 @@ def _write_ingested(
             and map_eligible
         )
         needs_extract = promoting_to_full and existing_read_state == "read"
+        # Preserve the healer's rollback marker even when the audience changes.
+        if (
+            ingest_tier == "full"
+            and (existing_tier == "indexed_unextracted" or needs_extract)
+            and get_settings().brain_legacy_graphrag_frozen
+        ):
+            ingest_tier = "indexed_unextracted"
+            needs_extract = False
         passages = 0
         if needs_extract:
             text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)

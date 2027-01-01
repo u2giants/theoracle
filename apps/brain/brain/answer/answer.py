@@ -5833,8 +5833,7 @@ def _local_answer(
         quotes = _quotes_for(chunks, include_history, passages_only=True)
     else:
         quotes = _quotes_for(chunks, include_history)
-    if not map_off:
-        _mark_disputed(chunks, quotes)
+    _mark_disputed(chunks, quotes)
     texts = [_passage_text(chunk) for chunk in chunks]
     graph_block = _render_graph(nodes, edges)
 
@@ -6617,8 +6616,7 @@ def _global_answer(
     chunks, quotes, chunk_strategies = _global_passages(
         question, include_history, settings, usage, retrieval
     )
-    if not map_off:
-        _mark_disputed(chunks, quotes)
+    _mark_disputed(chunks, quotes)
     quote_items = [_serialize_quote(quote) for quote in quotes]
     texts = [_passage_text(chunk) for chunk in chunks]
     ceiling = settings.brain_answer_context_tokens

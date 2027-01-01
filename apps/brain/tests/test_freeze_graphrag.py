@@ -92,6 +92,16 @@ def test_frozen_clickup_read_and_withdrawal(
         (list(FROZEN_GRAPHRAG_JOB_KINDS),),
     ).fetchone()[0] == 0
 
+    run_ensure_chain()
+    assert db.execute("SELECT count(*) FROM cmap.job WHERE kind = 'project'").fetchone() == (0,)
+    monkeypatch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", "false")
+    get_settings.cache_clear()
+    run_ensure_chain()
+    run_ensure_chain()
+    assert db.execute("SELECT state FROM cmap.job WHERE kind = 'project'").fetchall() == [
+        ("queued",)
+    ]
+
 
 def test_healing_resumes_indexed_sources_after_unfreeze(
     db: Any, monkeypatch: pytest.MonkeyPatch, freeze: None

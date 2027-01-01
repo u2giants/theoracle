@@ -35,12 +35,15 @@ def _must_skip(*_args: Any, **_kwargs: Any) -> None:
 
 
 @pytest.mark.parametrize("mode", ["local", "global"])
+@pytest.mark.parametrize("disputed", [False, True])
 def test_off_answers_use_verbatim_passages(
-    db: Any, monkeypatch: pytest.MonkeyPatch, mode: str
+    db: Any, monkeypatch: pytest.MonkeyPatch, mode: str, disputed: bool
 ) -> None:
     monkeypatch.setenv("BRAIN_ANSWER_MAP_MODE", "off")
     get_settings.cache_clear()
-    _index(db, SOP, "procedure")
+    procedure = _index(db, SOP, "procedure")
+    if disputed:
+        monkeypatch.setattr(answer_mod, "disputed_statements", lambda conn, ids: {procedure: [SOP]})
     _index(db, MESSAGE, "message", "teams_chat")
     for arm in ("_select_entities", "_graph_context", "_in_functions", "_load_reports"):
         monkeypatch.setattr(answer_mod, arm, _must_skip)
@@ -66,6 +69,7 @@ def test_off_answers_use_verbatim_passages(
     )
     assert {citation["quote"] for citation in actual["citations"]} == {SOP, MESSAGE}
     assert model.prompts
+    assert any(answer_mod.DISPUTED_NOTE in prompt for prompt in model.prompts) is disputed
     assert all(answer_mod.OPERATIONAL_PREFIX not in prompt for prompt in model.prompts)
     assert db.execute("SELECT count(*) FROM cmap.mention").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM cmap.relation").fetchone()[0] == 0
