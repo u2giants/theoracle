@@ -22,6 +22,7 @@ from brain.db import (
     end_job_reads,
 )
 from brain.entity_vector import run_backfill as run_entity_vector_backfill
+from brain.main import app
 from brain.migrate import after_start_up, migrate
 from brain.passage_index import keep_signatures_cached, run_backfill
 from brain.worker import (
@@ -73,8 +74,6 @@ class _Server(uvicorn.Server):
 
 
 def _serve(stop: threading.Event) -> None:
-    from brain.main import app
-
     # No log setup of its own, so a failed request reaches the kept log too (#2601).
     server = _Server(uvicorn.Config(app, host=HOST, port=PORT, log_config=None), stop)
     server.run()
