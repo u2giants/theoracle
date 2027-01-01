@@ -502,10 +502,12 @@ class MailPrivacyMiddleware(BaseHTTPMiddleware):
         def rights_versions() -> tuple[int, int | None]:
             with question_connections(), get_pool().connection() as conn:
                 legacy_version = current_rights_version(conn)
+                ops_version: int | None = None
                 try:
-                    from ops.privacy import current_ops_rights_version
+                    reg = conn.execute("SELECT to_regclass('ops.privacy_state')").fetchone()
+                    if reg is not None and reg[0] is not None:
+                        from ops.privacy import current_ops_rights_version
 
-                    with conn.transaction():
                         ops_version = current_ops_rights_version(conn)
                 except Exception:  # noqa: BLE001 - responses referring to ops are withheld
                     ops_version = None

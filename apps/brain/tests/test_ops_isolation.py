@@ -77,4 +77,5 @@ def test_ops_role_cannot_select_legacy_graph(ops_db: Any) -> None:
 
 def test_ops_sql_replays(ops_dsn: str, ops_db: Any) -> None:
     migrate(ops_dsn, replay_all=True)
-    assert ops_db.execute("SELECT count(*) FROM ops.schema_file").fetchone() == (3,)
+    expected = len(list(SQL_DIR.glob("*.sql")))
+    assert ops_db.execute("SELECT count(*) FROM ops.schema_file").fetchone() == (expected,)
