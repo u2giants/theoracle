@@ -23,6 +23,7 @@ OPS_KEY = f"ops/{uuid4()}/sheet.xlsx"
 OBJECT_UUID = "12345678-1234-4567-8123-123456789abc"
 LEGACY_UUID = "abcdef01-2345-6789-abcd-ef0123456789"
 FILE_DIGEST = "ab" * 32
+CLICKUP_DOC_PARENT = "clickup/docs/12345/doc-A/page_B"
 
 
 def _storage(handler: httpx.MockTransport | None = None) -> SpacesStorage:
@@ -39,6 +40,7 @@ def _storage(handler: httpx.MockTransport | None = None) -> SpacesStorage:
     f"email/files/{FILE_DIGEST}",
     f"teams_chat/files/{FILE_DIGEST}",
     f"clickup/attachments/12345/{FILE_DIGEST}",
+    CLICKUP_DOC_PARENT,
     f"{LEGACY_UUID}/{OBJECT_UUID}",
 ])
 def test_supported_namespaces_and_url_encoding(parent: str) -> None:
@@ -54,6 +56,16 @@ def test_supported_namespaces_and_url_encoding(parent: str) -> None:
 
     storage = _storage(httpx.MockTransport(handle))
     assert storage.download(f"{parent}/{filename}") == b"attachment"
+
+
+def test_upload_clickup_doc_version() -> None:
+    key = f"{CLICKUP_DOC_PARENT}/{FILE_DIGEST}.md"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/test-bucket/{key}"
+        return httpx.Response(200)
+
+    _storage(httpx.MockTransport(handle)).upload(key, b"# Fixture", "text/markdown")
 
 
 @pytest.mark.parametrize("key", [
@@ -86,6 +98,15 @@ def test_supported_namespaces_and_url_encoding(parent: str) -> None:
     f"clickup/attachments/12a/{FILE_DIGEST}/a.txt",
     f"clickup/attachments/１２/{FILE_DIGEST}/a.txt",
     f"clickup/attachments/123/{FILE_DIGEST}0/a.txt",
+    f"clickup/docs/../doc-A/page_B/{FILE_DIGEST}.md",
+    f"clickup/docs/12345/./page_B/{FILE_DIGEST}.md",
+    f"clickup/docs/12345/doc-A/%2e%2e/{FILE_DIGEST}.md",
+    f"clickup/docs/12345//page_B/{FILE_DIGEST}.md",
+    f"clickup/docs/12345/doc-A/page/B/{FILE_DIGEST}.md",
+    f"{CLICKUP_DOC_PARENT}/",
+    f"{CLICKUP_DOC_PARENT}/..",
+    f"{CLICKUP_DOC_PARENT}/file\\name.md",
+    f"{CLICKUP_DOC_PARENT}/file\x00.md",
 ])
 def test_uuid_key_enforcement(key: str) -> None:
     def refuse_request(request: httpx.Request) -> httpx.Response:

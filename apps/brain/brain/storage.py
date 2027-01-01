@@ -167,6 +167,7 @@ _OBJECT_KEY_PARENT = re.compile(
     rf"(?:cmap|ops|admin|{_UUID_SEGMENT})/{_UUID_SEGMENT}"
     rf"|(?:email|teams_chat)/files/{_SHA256_SEGMENT}"
     rf"|clickup/attachments/[0-9]+/{_SHA256_SEGMENT}"
+    r"|clickup/docs(?:/[0-9A-Za-z_-]+){3}"
 )
 _UNSAFE_FILENAME_CHAR = re.compile(r"[\\\x00-\x1f\x7f]")
 

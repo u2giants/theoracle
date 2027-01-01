@@ -166,11 +166,11 @@ def usage_today() -> dict[str, Any]:
 def _record_usage(day: date, calls: int, usd: float, *, check_ceiling: bool = False) -> None:
     with get_pool().connection() as conn:
         row = conn.execute(
-            "INSERT INTO cmap.mcp_usage (day, calls, estimated_usd) VALUES (%s, %s, %s) "
+            "INSERT INTO cmap.mcp_usage (day, calls, estimated_usd) VALUES (%s, %s, GREATEST(0, %s::real)) "
             "ON CONFLICT (day) DO UPDATE SET calls = cmap.mcp_usage.calls + EXCLUDED.calls, "
-            "estimated_usd = cmap.mcp_usage.estimated_usd + EXCLUDED.estimated_usd "
+            "estimated_usd = GREATEST(0, cmap.mcp_usage.estimated_usd + %s::real) "
             "RETURNING calls, estimated_usd",
-            (day, calls, usd),
+            (day, calls, usd, usd),
         ).fetchone()
         if check_ceiling:
             # This row includes our reservation. Raising rolls it back before
@@ -337,7 +337,7 @@ def _tool_invoke(args: dict[str, Any]) -> dict[str, Any]:
         raise RpcError(INVALID_PARAMS, str(exc)) from exc
     usd = float(result.pop("_estimated_usd", 0.0) or 0.0)
     if cap.costly:
-        _record_usage(day, 0, max(0.0, usd - ANSWER_RESERVATION_USD))
+        _record_usage(day, 0, usd - ANSWER_RESERVATION_USD)
     else:
         _record_usage(day, 1, 0.0)
     return {"notice": NOTICE, "capability": cap.name, **result}
