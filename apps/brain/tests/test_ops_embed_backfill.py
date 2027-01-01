@@ -4,13 +4,78 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Any
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import pytest
 from test_ops_isolation import ops_db as ops_db
 from test_ops_isolation import ops_dsn as ops_dsn
 
-from ops.embed_backfill import _pack_batches, run_embed_backfill
+from brain import embed
+from brain.config import Settings
+from ops.embed_backfill import (
+    _is_transient_provider_error,
+    _pack_batches,
+    make_openrouter_embedder,
+    run_embed_backfill,
+)
 from ops.intake_adapter import Message, ingest_message
+
+
+def test_transient_400_timeout_detection() -> None:
+    body = '{"error":{"message":"HTTP 400: failed to read response body: context deadline exceeded (Client.Timeout)","code":400}}'
+    assert _is_transient_provider_error(400, body) is True
+    assert _is_transient_provider_error(400, '{"error":{"message":"invalid model"}}') is False
+    assert _is_transient_provider_error(401, body) is False
+
+
+def test_openrouter_embedder_retries_and_splits_on_400_timeout() -> None:
+    settings = Settings(openrouter_api_key="test-key", database_url="postgresql://x/y")
+    embed_fn = make_openrouter_embedder(settings, "perplexity/pplx-embed-v2-context-9b")
+    timeout_resp = MagicMock(
+        status_code=400,
+        text='{"error":{"message":"context deadline exceeded (Client.Timeout)"}}',
+        headers={},
+    )
+    ok_calls: list[list[str]] = []
+
+    def fake_post(url: str, *, headers: Any, json: dict[str, Any], timeout: float) -> Any:
+        inp = list(json["input"])
+        if len(inp) > 1:
+            return timeout_resp
+        ok_calls.append(inp)
+        resp = MagicMock(status_code=200, text="{}", headers={})
+        resp.json.return_value = {
+            "data": [{"embedding": [0.1] * 1024}],
+            "usage": {"cost": "0.001"},
+        }
+        return resp
+
+    with (
+        patch("ops.embed_backfill.httpx.post", side_effect=fake_post),
+        patch("ops.embed_backfill.time.sleep"),
+        patch("ops.embed_backfill.log_openrouter_call"),
+        patch("ops.embed_backfill.embed._embeddings_payload", side_effect=lambda texts, *a, **kw: {"input": texts}),
+    ):
+        vecs, usd = embed_fn(["alpha", "beta"])
+    assert len(vecs) == 2
+    assert usd == Decimal("0.002")
+    assert ok_calls == [["alpha"], ["beta"]]
+
+
+def test_openrouter_embedder_raises_immediately_on_real_400() -> None:
+    settings = Settings(openrouter_api_key="test-key", database_url="postgresql://x/y")
+    embed_fn = make_openrouter_embedder(settings, "perplexity/pplx-embed-v2-context-9b")
+    bad_resp = MagicMock(status_code=400, text='{"error":{"message":"invalid parameter"}}', headers={})
+
+    with (
+        patch("ops.embed_backfill.httpx.post", return_value=bad_resp) as post_mock,
+        patch("ops.embed_backfill.log_openrouter_call"),
+        patch("ops.embed_backfill.embed._embeddings_payload", side_effect=lambda texts, *a, **kw: {"input": texts}),
+        pytest.raises(embed.EmbedError),
+    ):
+        embed_fn(["alpha"])
+    assert post_mock.call_count == 1
 
 
 def test_pack_batches_respects_text_and_char_caps() -> None:
