@@ -232,8 +232,8 @@ def answer(
                 ), []) if not historical and subject_available else []
                 beliefs: list[tuple[int, retrieve.BeliefEvidence]] = search_stage(conn, deadline, "beliefs", lambda: retrieve.visible_beliefs(
                     conn, employee, valid_as_of=request.valid_as_of, known_as_of=request.known_as_of,
-                    question=request.question, nodes=nodes,
-                ), []) if subject_available else []
+                    question=request.question, nodes=nodes, exact_key_only=not subject_available,
+                ), []) if (subject_available or request.code is None) else []
                 corrections: list[Verified] = [row for _, row in beliefs if row.corrected]
                 if historical or corrections:
                     historical_rows: list[Verified] = [row for _, row in beliefs]

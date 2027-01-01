@@ -649,6 +649,7 @@ def visible_beliefs(
     conn: DB, employee: UUID | None, version: int | None = None, *,
     valid_as_of: datetime | None = None, known_as_of: datetime | None = None,
     question: str | None = None, nodes: tuple[int, ...] = (),
+    exact_key_only: bool = False,
 ) -> list[tuple[int, BeliefEvidence]]:
     with ledger_access(conn):
         rows = conn.execute(
@@ -677,8 +678,8 @@ def visible_beliefs(
               AND tstzrange(v.known_from, v.known_to, '[)') @> coalesce(%(known)s::timestamptz, statement_timestamp())
               AND tstzrange(v.valid_from, v.valid_to, '[)') @> coalesce(%(valid)s::timestamptz, statement_timestamp())
               AND (%(q)s::text IS NULL OR (
-                  (to_tsvector('pg_catalog.english', source.statement || ' ' || v.statement) @@
-                       websearch_to_tsquery('pg_catalog.english', %(q)s)
+                  ((NOT %(exact_key_only)s AND to_tsvector('pg_catalog.english', source.statement || ' ' || v.statement) @@
+                       websearch_to_tsquery('pg_catalog.english', %(q)s))
                    OR lower(c.claim_key) = lower(%(q)s))
                   AND (cardinality(%(nodes)s::bigint[]) = 0 OR c.subject_node_id = ANY(%(nodes)s::bigint[]))
               ))
@@ -688,7 +689,7 @@ def visible_beliefs(
             HAVING bool_and(a.raw_display_allowed OR m.evidence_item_id IS NULL)
             ORDER BY v.id, s.id LIMIT 60
             """, {"employee": employee, "version": version, "valid": valid_as_of, "known": known_as_of,
-                   "q": question, "nodes": list(nodes)},
+                   "q": question, "nodes": list(nodes), "exact_key_only": exact_key_only},
         ).fetchall()
     results: dict[int, BeliefEvidence] = {}
     for version_id, finding, _, reason, spans, sheets, events in rows:
