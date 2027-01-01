@@ -9,7 +9,7 @@ import pytest
 from test_answer import answer_env, fake_embeds  # noqa: F401
 from test_process_events import _clickup_version, _task
 
-from brain import chain
+from brain import chain, worker
 from brain.chain import handle_ensure_chain, run_ensure_chain
 from brain.config import FROZEN_GRAPHRAG_JOB_KINDS, get_settings
 from brain.intake.clickup import header_text
@@ -24,6 +24,54 @@ def freeze(monkeypatch: pytest.MonkeyPatch):
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("frozen", ["true", "false"])
+def test_main_schedules_skip_retired_seat_polls(
+    monkeypatch: pytest.MonkeyPatch, frozen: str,
+) -> None:
+    monkeypatch.setenv("BRAIN_LEGACY_GRAPHRAG_FROZEN", frozen)
+    get_settings.cache_clear()
+    monkeypatch.setattr(worker, "is_draining", lambda: False)
+    retired = {
+        "maybe_queue_glossary_drift",
+        "maybe_queue_eval_draft",
+        "maybe_queue_curate_learnings",
+    }
+    retained = {
+        "maybe_queue_interview_tick",
+        "maybe_queue_directory_sync",
+        "maybe_queue_party_sync",
+        "maybe_queue_designflow_journey_sync",
+        "maybe_queue_business_rules_sync",
+        "maybe_queue_designflow_licensing_sync",
+        "maybe_queue_process_mining",
+        "_queue_structured_backfill_when_due",
+        "maybe_queue_intake",
+        "maybe_queue_meeting_sweep",
+        "maybe_queue_ensure_chain",
+        "maybe_queue_consultant_refresh",
+        "maybe_queue_proactive_tick",
+        "close_stale_threads",
+        "forget_old_repairs",
+        "keep_signatures_cached",
+        "check_daily_spending",
+    }
+    schedules = {name: Mock() for name in retired | retained}
+    for name, schedule in schedules.items():
+        monkeypatch.setattr(worker, name, schedule)
+    sweep = Mock()
+    monkeypatch.setattr(worker.conversation_mod, "sweep_conversations", sweep)
+
+    try:
+        worker._run_main_schedules()
+    finally:
+        get_settings.cache_clear()
+
+    expected = retained if frozen == "true" else retained | retired
+    for name, schedule in schedules.items():
+        assert schedule.call_count == (1 if name in expected else 0), name
+    sweep.assert_called_once_with()
 
 
 def test_frozen_jobs_are_not_reported_overdue(
