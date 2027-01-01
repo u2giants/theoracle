@@ -44,7 +44,6 @@ from psycopg.types.json import Json
 
 from brain import heartbeat, reuse
 from brain.config import Settings, get_settings
-from brain.contradictions import after_source_relations
 from brain.db import PASSAGE_KIND_SQL, current_lane, get_pool
 from brain.embed import embed_texts, vector_literal
 from brain.extract.flat import ENTITY_TYPES
@@ -2466,7 +2465,6 @@ def _finish_siblings(
         )
         if state != "failed":
             tally.any_sibling_succeeded = True
-            after_source_relations(sib.source_id)
             _after_decisions(sib.source_id)
         _settle_sibling(unsettled, sib.job_id, requeue=False)
 
@@ -2795,7 +2793,6 @@ def _finish_job_source(
     if state != "failed" or tally.any_sibling_succeeded:
         _enqueue_resolve()
     if state != "failed":
-        after_source_relations(this.source_id)
         _after_decisions(this.source_id)
 
 

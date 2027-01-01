@@ -340,7 +340,6 @@ def test_handle_relations_message_batch_three_rounds_and_missing_key_fallback(
     from tests.conftest import fake_embeddings
 
     fake_embeddings(monkeypatch)
-    monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
@@ -676,7 +675,6 @@ def test_handle_relations_coalesces_queued_message_jobs_into_three_batch_rounds(
     from tests.conftest import fake_embeddings
 
     fake_embeddings(monkeypatch)
-    monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("BRAIN_RELATIONS_FLEX", "false")
@@ -1147,7 +1145,6 @@ def test_flex_bundle_stops_at_window_cap(
     from tests.conftest import fake_embeddings
 
     fake_embeddings(monkeypatch)
-    monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setattr(rel_mod, "FLEX_BUNDLE_MAX_WINDOWS", 2)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-5.2")
@@ -1217,7 +1214,6 @@ def test_long_flex_thread_runs_one_slice_per_job(
     from tests.conftest import fake_embeddings
 
     fake_embeddings(monkeypatch)
-    monkeypatch.setattr(rel_mod, "after_source_relations", lambda _sid: None)
     monkeypatch.setattr(rel_mod, "FLEX_BUNDLE_MAX_WINDOWS", 2)
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier")
     monkeypatch.setenv("BRAIN_MESSAGE_RELATIONS_MODEL", "openai/gpt-5.2")

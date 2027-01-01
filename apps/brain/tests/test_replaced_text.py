@@ -3,22 +3,17 @@ kept and marked to be rewritten; every other withdrawal still blanks it."""
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
 import pytest
+from conftest import fake_embeddings
 from test_clickup_permissions import (
     ADMIN,
     PDF,
     _candidate,
     _ingest,
-)
-from test_communities import fake_embeddings
-from test_reports_survive_withdrawal import (
-    _fake,
-    _report,
-    _source,
-    _two_departments,
 )
 from test_resolve import (
     _described_pair,
@@ -32,8 +27,6 @@ from test_resolve import (
 )
 
 from brain import db as db_mod
-from brain.graph import communities as communities_mod
-from brain.graph.communities import run_communities
 from brain.intake import message_files, retract
 from brain.intake.retract import (
     quarantine_or_revoke_source,
@@ -45,6 +38,45 @@ from brain.translate import upsert_translation
 from brain.visibility import _set_visibility, replaced_visible_sql
 
 TEXT = "KEPT-SENTENCE"
+
+
+def _source(db: Any, title: str) -> str:
+    return str(
+        db.execute(
+            "INSERT INTO cmap.source (kind, title, origin, visibility_scope, map_eligible, storage_path, sha256, bytes) "
+            "VALUES ('pdf', %s, 'upload', 'workspace', true, '', gen_random_uuid()::text, 0) RETURNING id::text",
+            (title,),
+        ).fetchone()[0]
+    )
+
+
+def _report(
+    db: Any,
+    level: int,
+    body: str,
+    sources: list[str],
+    function_id: str | None = None,
+    row_id: str | None = None,
+) -> str:
+    findings = [{"kind": "rule", "text": body, "source_ids": sources}]
+    return str(
+        db.execute(
+            "INSERT INTO cmap.community (id, level, title, report_md, findings, entity_ids, "
+            "graph_version, content_hash, function_id, source_ids) VALUES "
+            "(COALESCE(%s::uuid, gen_random_uuid()), %s, %s, %s, %s::jsonb, '{}', 1, %s, "
+            "%s, %s::uuid[]) RETURNING id::text",
+            (
+                row_id,
+                level,
+                body,
+                f"# {body}\n\n{body}\n\n## Findings",
+                json.dumps(findings),
+                body,
+                function_id,
+                sources,
+            ),
+        ).fetchone()[0]
+    )
 
 
 def _row(db: Any, row_id: str) -> tuple[Any, ...]:
@@ -154,107 +186,12 @@ def test_a_report_that_only_waits_on_a_source_follows_it_too(db: Any) -> None:
     assert _row(db, report)[0] is None
 
 
-def test_a_new_copy_withdrawn_during_the_build_is_not_written_back(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    _two_departments(db)
-    _fake(monkeypatch)
-    run_communities()
-    old = str(
-        db.execute(
-            "SELECT unnest(source_ids)::text FROM cmap.community WHERE level = 0 LIMIT 1"
-        ).fetchone()[0]
-    )
-    new = _source(db, "new copy")
-    _replace(db, old, new)
-    fired: list[bool] = []
-
-    def hook(prompt: str) -> None:
-        if communities_mod.SCOPE_L0 in prompt and not fired:
-            fired.append(True)
-            retract_or_delete_source_data(db, [new])
-            db.commit()
-
-    _fake(monkeypatch, hook=hook)
-    run_communities()
-    assert fired
-    assert (
-        db.execute(
-            "SELECT count(*) FROM cmap.community WHERE report_md IS NOT NULL "
-            "AND (%s::uuid = ANY(source_ids) OR %s::uuid = ANY(rewrite_sources))",
-            (new, new),
-        ).fetchone()[0]
-        == 0
-    )
 
 
-def test_the_build_sweep_keeps_the_mark_until_the_new_copy_goes(db: Any) -> None:
-    report, old, new = _cited(db)
-    _replace(db, old, new)
-    communities_mod._repair_reports(db)
-    db.commit()
-    assert TEXT in _row(db, report)[0]
-    db.execute("UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (new,))
-    communities_mod._repair_reports(db)
-    db.commit()
-    assert _row(db, report)[0] is None
 
 
-def test_marked_topic_refreshes_title_and_translations_with_same_sources(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    _two_departments(db)
-    fake = _fake(monkeypatch)
-    run_communities()
-    topic = db.execute(
-        "UPDATE cmap.community SET rewrite_sources = source_ids "
-        "WHERE level = 0 AND cardinality(source_ids) > 0 RETURNING id::text"
-    ).fetchone()[0]
-    for field in ("title", "summary"):
-        upsert_translation("community", topic, field, "zh-CN", "旧内容", conn=db)
-    db.commit()
-    fake.title = "Revised approval process"
-    run_communities()
-    assert db.execute(
-        "SELECT title, rewrite_sources FROM cmap.community WHERE id = %s", (topic,)
-    ).fetchone() == (fake.title, None)
-    assert not db.execute(
-        "SELECT 1 FROM cmap.translation WHERE kind = 'community' "
-        "AND ref_id = %s AND lang = 'zh-CN'", (topic,)
-    ).fetchone()
 
 
-def test_the_next_build_rewrites_a_marked_report(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    _two_departments(db)
-    fake = _fake(monkeypatch)
-    run_communities()
-    old = str(
-        db.execute(
-            "SELECT unnest(source_ids)::text FROM cmap.community WHERE level = 0 LIMIT 1"
-        ).fetchone()[0]
-    )
-    # The same bytes under a new row, with no passages read yet.
-    new = _source(db, "new copy")
-    _replace(db, old, new)
-    marked = db.execute(
-        "SELECT count(*) FROM cmap.community WHERE rewrite_sources IS NOT NULL "
-        "AND report_md IS NOT NULL"
-    ).fetchone()[0]
-    db.rollback()
-    assert marked
-    waiting = "SELECT count(*) FROM cmap.community WHERE rewrite_sources IS NOT NULL"
-    # A topic written while a member's description still waits keeps waiting.
-    asked = fake.report_calls
-    run_communities()
-    assert fake.report_calls > asked
-    assert db.execute(waiting).fetchone()[0]
-    # The describe step rewrites the descriptions (tested below).
-    db.execute("UPDATE cmap.entity SET rewrite_sources = NULL")
-    db.commit()
-    run_communities()
-    assert db.execute(waiting).fetchone()[0] == 0
 
 
 def test_a_replaced_source_keeps_descriptions_until_rewritten(

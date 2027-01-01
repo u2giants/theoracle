@@ -348,7 +348,7 @@ def test_restricted_and_quarantined_visibility_across_serving_routes(
         drop_retracted_refs,
     )
     from brain.db import LIVE_SOURCE_SQL
-    from brain.graph.project import _load_entities
+    from brain.graph.sql_read import _load_entities
 
     pub_id, pub_cid, pub_eid, _ = _seed_source_graph(
         db,
@@ -431,7 +431,7 @@ def test_restricted_and_quarantined_visibility_across_serving_routes(
     finally:
         ans_mod._EMPLOYEE_ID.reset(tok)
 
-    # Shared FalkorDB projection and LIVE_SOURCE_SQL (MCP/process) exclude restricted & quarantined.
+    # The SQL graph reader and live-source filter exclude restricted and quarantined sources.
     projected_ids = {n["id"] for n in _load_entities(db)}
     assert pub_eid in projected_ids
     assert res_eid not in projected_ids
@@ -1662,113 +1662,6 @@ def test_content_resume_and_noop(
     del orig_retry
 
 
-def test_clickup_answer_requires_matching_source(
-    client: Any,
-    user_headers: dict[str, str],
-    db: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Employee /answer cites permitted ClickUp source accurately; withholds restricted/mismatched sources."""
-    from brain import llm
-    from brain.answer import answer as ans_mod
-    from brain.embed import vector_literal
-
-    vec = vector_literal([0.1] * 1024)
-    # 1. Matching workspace Doc page with unique SOP instruction.
-    pub_sid, pub_cid, _, _ = _seed_source_graph(
-        db,
-        title="Sample Room SOP",
-        sha256="sha_sop_match",
-        entity_name="SampleApprovalWorkflow",
-        visibility_scope="workspace",
-        provider_id="doc_sop:p1",
-    )
-    quote_ok = "Unique instruction: require written licensor signoff before pre-production sample dispatch."
-    db.execute(
-        "UPDATE cmap.chunk SET text = %s WHERE id = %s::uuid",
-        (quote_ok, pub_cid),
-    )
-    # 2. Misleading same-name unrelated file.
-    wrong_sid, wrong_cid, _, _ = _seed_source_graph(
-        db,
-        title="Sample Room SOP",
-        sha256="sha_sop_wrong",
-        entity_name="WarehouseBarcodePacking",
-        visibility_scope="workspace",
-        provider_id="att_wrong",
-    )
-    db.execute(
-        "UPDATE cmap.chunk SET text = %s WHERE id = %s::uuid",
-        ("Warehouse pallet labels use 4x6 thermal stock.", wrong_cid),
-    )
-    # 3. Restricted Doc page visible ONLY to ADMIN_EMP_ID (not OTHER_EMP_ID in user_headers).
-    res_sid, res_cid, _, _ = _seed_source_graph(
-        db,
-        title="Confidential Executive SOP",
-        sha256="sha_sop_restricted",
-        entity_name="ExecutiveOverridePolicy",
-        visibility_scope="restricted",
-        allowed_employee_ids=[ADMIN_EMP_ID],
-        provider_id="doc_secret:p1",
-    )
-    db.execute(
-        "UPDATE cmap.chunk SET text = %s WHERE id = %s::uuid",
-        ("Confidential executive override code OMEGA-99.", res_cid),
-    )
-    db.commit()
-
-    seen_prompts: list[str] = []
-
-    class _FakeGraph:
-        def query(self, *_a: Any, **_kw: Any) -> Any:
-            return type("Res", (), {"result_set": []})()
-
-    monkeypatch.setattr(ans_mod, "connect_graph", lambda *_a, **_kw: _FakeGraph())
-    monkeypatch.setattr(ans_mod, "embed_texts", lambda texts, *_a, **_kw: [[0.1] * 1024 for _ in texts])
-    monkeypatch.setattr(ans_mod, "stage_model", lambda _s, stage: "fake-model" if stage == "answer" else None)
-    monkeypatch.setattr(ans_mod, "load_functions", lambda _conn: [])
-    monkeypatch.setattr(ans_mod, "build_function_prompt", lambda *_a, **_kw: "")
-    monkeypatch.setattr(ans_mod, "load_active_rules", lambda _conn: [])
-    monkeypatch.setattr(ans_mod, "framing_block", lambda *_a, **_kw: "")
-
-    def fake_chat(body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        msgs = body.get("messages") or []
-        prompt_text = "\n".join(str(m.get("content") or "") for m in msgs)
-        seen_prompts.append(prompt_text)
-        # Try to cite both the legitimate public Doc and an unauthorized restricted source;
-        # answer composer must keep only what was visible and valid.
-        payload = json.dumps(
-            {
-                "answer_md": "Pre-production dispatch requires written licensor signoff [1].",
-                "citations": [
-                    {"n": 1, "source_id": pub_sid, "chunk_id": pub_cid, "quote": quote_ok},
-                    {"n": 2, "source_id": res_sid, "chunk_id": res_cid, "quote": "Confidential executive override code OMEGA-99."},
-                ],
-                "unknown": "",
-            }
-        )
-        return {"choices": [{"message": {"content": payload}}], "usage": {"total_tokens": 50}}
-
-    monkeypatch.setattr(llm, "post_chat_with_rescue", fake_chat)
-    monkeypatch.setattr(
-        ans_mod, "_run_checks",
-        lambda planned, _: ({index: "supported" for index, *_ in planned}, 0),
-    )
-
-    resp = client.post(
-        "/answer",
-        headers=user_headers,
-        json={"question": "What does SampleApprovalWorkflow require before pre-production sample dispatch?", "mode": "local"},
-    )
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    # Restricted content must NEVER enter the prompt context or surviving citations.
-    assert all("OMEGA-99" not in p for p in seen_prompts)
-    cited_sids = {c["source_id"] for c in (body.get("citations") or [])}
-    assert pub_sid in cited_sids
-    assert res_sid not in cited_sids
-    assert wrong_sid not in cited_sids
-    del vec
 
 
 

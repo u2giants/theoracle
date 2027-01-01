@@ -13,7 +13,6 @@ export default function globalSetup(): void {
     env: {
       ...process.env,
       DATABASE_URL: e2eEnv.databaseUrl,
-      FALKORDB_URL: e2eEnv.falkordbUrl,
       MAP_SEED_ALLOW: '1',
     },
     encoding: 'utf8',

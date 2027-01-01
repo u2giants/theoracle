@@ -1,9 +1,9 @@
 import { requireEmployee } from '@/lib/auth-guard';
-import { MapHome } from './_components/map-home';
+import { Operations } from './_components/ask-client';
 
 export const dynamic = 'force-dynamic';
 
 export default async function MapHomePage() {
-  const me = await requireEmployee();
-  return <MapHome isAdmin={me.isAdmin} />;
+  await requireEmployee();
+  return <Operations />;
 }

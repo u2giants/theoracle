@@ -288,20 +288,6 @@ def test_erasing_the_last_mention_does_not_publish_an_alias(db: Any) -> None:
     assert _spellings(db, name) == _spellings(db, name, READER) == expected
 
 
-def test_graph_replaces_a_stale_name_after_cleanup(db: Any, monkeypatch: Any) -> None:
-    from unittest.mock import Mock
-
-    from brain.answer import answer as answer_mod
-    from brain.config import get_settings
-
-    name, limited, _ = _seed(db)
-    _audience(db, limited, "restricted", [READER])
-    graph = Mock()
-    graph.query.return_value.result_set = []
-    monkeypatch.setattr(answer_mod, "connect_graph", lambda settings: graph)
-    stale = {"id": name, "type": "System", "name": LIMITED, "description": ""}
-    nodes, _ = answer_mod._graph_context([stale], get_settings(), [0.0] * 1024)
-    assert [node["name"] for node in nodes] == [OPEN]
 
 
 def test_process_title_uses_the_remaining_documents_spelling(db: Any) -> None:

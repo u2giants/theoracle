@@ -312,7 +312,7 @@ def test_worker_drain_api_auth_and_toggle(
 
 
 def test_priority_kinds_claimed_before_older_backlog(db: Any) -> None:
-    """#768: order import and process mining jump an older bulk backlog."""
+    """#768: DesignFlow journey sync and process mining jump an older bulk backlog."""
     db.execute(
         "INSERT INTO cmap.job (kind, payload, lane, created_at) "
         "VALUES ('read_source', '{}', %s, now() - interval '7 days')",
@@ -325,7 +325,7 @@ def test_priority_kinds_claimed_before_older_backlog(db: Any) -> None:
     ).fetchone()[0]
     sync_id = db.execute(
         "INSERT INTO cmap.job (kind, payload, lane, created_at) "
-        "VALUES ('order_history_sync', '{}', %s, now() - interval '1 minute') "
+        "VALUES ('designflow_journey_sync', '{}', %s, now() - interval '1 minute') "
         "RETURNING id::text",
         (MAIN_LANE,),
     ).fetchone()[0]

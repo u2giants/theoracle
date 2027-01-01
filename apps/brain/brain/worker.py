@@ -18,7 +18,6 @@ from brain import heartbeat
 from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
 from brain.config import FROZEN_GRAPHRAG_JOB_KINDS, get_settings
 from brain.consultant import handle_consultant_refresh, maybe_queue_consultant_refresh
-from brain.contradictions import handle_contradictions
 from brain.correction_triage import handle_triage_correction_note
 from brain.daily_spending import check_daily_spending
 from brain.db import (
@@ -47,10 +46,6 @@ from brain.extract.designflow_licensing import (
     maybe_queue_designflow_licensing_sync,
 )
 from brain.extract.flat import FlatProgress, handle_classify_extract
-from brain.extract.order_history import (
-    handle_order_history_sync,
-    maybe_queue_order_history_sync,
-)
 from brain.extract.relations import _is_billing_error, handle_relations
 from brain.extract.structured import (
     handle_structured_backfill,
@@ -58,8 +53,6 @@ from brain.extract.structured import (
 )
 from brain.function_assign import handle_function_assign
 from brain.glossary import handle_glossary_drift, maybe_queue_glossary_drift
-from brain.graph.communities import handle_communities
-from brain.graph.project import handle_project
 from brain.intake.business_rules import (
     handle_business_rules_sync,
     maybe_queue_business_rules_sync,
@@ -71,7 +64,6 @@ from brain.intake.ingest import (
     handle_intake_ingest,
     maybe_queue_intake,
 )
-from brain.intake.private_reports import handle_check_held_reports
 from brain.intake.private_talk import handle_check_private_messages
 from brain.intake.retract import handle_entity_orphans
 from brain.interview import conversation as conversation_mod
@@ -90,7 +82,6 @@ from brain.passage_index import keep_signatures_cached
 from brain.private_descriptions import handle_count_private_descriptions
 from brain.proactive import handle_proactive_tick, maybe_queue_proactive_tick
 from brain.process_mining import handle_process_mining, maybe_queue_process_mining
-from brain.process_pass import handle_process_pass
 from brain.questions import jobs_should_wait
 from brain.read.attachment_batch import POLL_SECONDS as ATTACHMENT_BATCH_POLL_SECONDS
 from brain.read.attachment_batch import AttachmentReadDeferred
@@ -125,10 +116,6 @@ HANDLERS: dict[str, Handler] = {
     # Queued before the passage fill got its own thread (#1920); nothing to do.
     "passage_index": lambda job: None,
     "function_assign": handle_function_assign,
-    "process_pass": handle_process_pass,
-    "contradictions": handle_contradictions,
-    "project": handle_project,
-    "communities": handle_communities,
     "recommend": handle_recommend,
     "evaluate": handle_evaluate,
     "a1_graph_capture": handle_a1_graph_capture,
@@ -138,7 +125,6 @@ HANDLERS: dict[str, Handler] = {
     "reembed": handle_reembed,
     "directory_sync": handle_directory_sync,
     "party_sync": handle_party_sync,
-    "order_history_sync": handle_order_history_sync,
     "designflow_journey_sync": handle_designflow_journey_sync,
     "business_rules_sync": handle_business_rules_sync,
     "designflow_licensing_sync": handle_designflow_licensing_sync,
@@ -158,7 +144,6 @@ HANDLERS: dict[str, Handler] = {
     "count_private_descriptions": handle_count_private_descriptions,
     "check_private_messages": handle_check_private_messages,
     "cut_private_messages": handle_cut_private_messages,
-    "check_held_reports": handle_check_held_reports,
     "finish_closing": handle_finish_closing,
 }
 
@@ -275,7 +260,6 @@ def set_draining(
 # (#768): a single scheduled run must not wait behind a bulk backlog of
 # per-source jobs. Within each group the order stays oldest first.
 PRIORITY_KINDS: tuple[str, ...] = (
-    "order_history_sync",
     "designflow_journey_sync",
     "business_rules_sync",
     "designflow_licensing_sync",
@@ -290,7 +274,6 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "intake_ingest",
     # The graph rebuild (about 3 minutes) waited 16 hours behind the read
     # backlog, so answers missed a day of linking (#768, 2026-12-08).
-    "project",
     # The staff directory sync (about 7 s) lifts people onto roles; it waited
     # over 24 hours behind the read backlog (#768, 2026-12-08).
     "directory_sync",
@@ -301,14 +284,11 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "ensure_chain",
     # The report build that follows each graph rebuild sat queued two days
     # behind about 10,000 reads while function reports went stale (#1165).
-    "communities",
     # Recommendations follow each report build; behind the decisions backlog
     # they starved while duplicate refreshes piled up (#1297).
     "recommend",
     # Both follow linking. Behind about 20,000 older decisions a new process pass
     # or contradiction scan would wait one to four days (#520).
-    "process_pass",
-    "contradictions",
     "relation_quality",
     # The hourly Teams transcript collection (about 6 minutes) sat queued from
     # 2026-12-22 behind about 29,000 mail reads and decisions (#593).
@@ -324,7 +304,6 @@ PRIORITY_KINDS: tuple[str, ...] = (
     "finish_closing",
     # Reports wait off view for it. It shares the cut's worker, so it runs after
     # a cut run has finished and asks each report once about all of its lines.
-    "check_held_reports",
 )
 
 
@@ -866,12 +845,8 @@ LINKER_KINDS: tuple[str, ...] = ("resolve",)
 # main worker they took ~51 of 60 minutes after the 2026-12-13 release and
 # decisions finished 4 an hour (#768).
 WHOLE_MAP_KINDS: tuple[str, ...] = (
-    "communities",
     "function_assign",
-    "project",
     "recommend",
-    "process_pass",
-    "contradictions",
     "relation_quality",
 )
 SCHEDULED_KINDS: tuple[str, ...] = tuple(
@@ -942,7 +917,6 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
         ("interview tick scheduling", maybe_queue_interview_tick),
         ("directory sync scheduling", maybe_queue_directory_sync),
         ("party sync scheduling", maybe_queue_party_sync),
-        ("order history sync scheduling", maybe_queue_order_history_sync),
         ("designflow journey sync scheduling", maybe_queue_designflow_journey_sync),
         ("business rules sync scheduling", maybe_queue_business_rules_sync),
         ("designflow licensing sync scheduling", maybe_queue_designflow_licensing_sync),

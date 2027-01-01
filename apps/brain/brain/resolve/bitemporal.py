@@ -46,7 +46,7 @@ def _out_of_step(conn: Any) -> tuple[list[str], list[str]]:
     #1921: comparing every relation by index probe passes the 2-minute limit.
     Find the differing rows in one pass, then update them by key.
     """
-    from brain.graph.project import bulk_read  # project imports this module
+    from brain.db import bulk_read  # project imports this module
 
     with bulk_read(conn):
         rows = conn.execute(

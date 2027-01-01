@@ -1,12 +1,4 @@
-"""Debounce of the resolve→project→function_assign→communities chain (issue #415).
-
-Several sources ingested within a short window must produce one ``resolve``
-and one ``communities`` run. The Map still updates within the stated bound:
-the chain starts ``DEBOUNCE_SECONDS`` after the last source's relations
-complete, ``MAX_DELAY_SECONDS`` from the first source of the batch at the
-latest, and the Map reflects the burst after that hold plus one chain run.
-No test calls a real model.
-"""
+"""Debounce relation bursts into one resolve and function assignment run."""
 
 from __future__ import annotations
 
@@ -42,7 +34,7 @@ def _response(**relation: Any) -> dict[str, Any]:
 
 
 class ChainFake:
-    """Replay judge, describe and community-report prompts."""
+    """Replay judge, describe and function assignment prompts."""
 
     def __init__(self) -> None:
         self.prompts: list[str] = []
@@ -198,7 +190,7 @@ def test_burst_of_sources_runs_the_chain_once(
     pipeline_env: Any,
 ) -> None:
     """Done-when: several sources ingested close together produce one resolve
-    and one communities run, and the Map updates within the stated bound."""
+    and one function assignment run within the stated bound."""
     reseed()  # the C1 function vocabulary the assignment job classifies against
     fake_scaledown(monkeypatch, "transcript.json")
     rel = fake_relations(monkeypatch)
@@ -206,6 +198,7 @@ def test_burst_of_sources_runs_the_chain_once(
     chain = ChainFake()
     monkeypatch.setattr(resolve_mod, "_post_chat", chain)
     monkeypatch.setattr(fa_mod, "_post_chat", chain)
+    monkeypatch.setattr(fa_mod, "_call_decision_classify", lambda *args, **kwargs: None)
 
     for title in ["burst one", "burst two", "burst three"]:
         response = client.post(
@@ -240,33 +233,19 @@ def test_burst_of_sources_runs_the_chain_once(
     db.execute("UPDATE cmap.job SET run_after = now() WHERE kind = 'resolve'")
     db.commit()
 
-    chain_kinds = _drain(
-        monkeypatch, ("resolve", "project", "function_assign", "communities")
-    )
-    # #1165: ``communities`` is a priority kind like ``project``, so it may
-    # run before ``function_assign``; its content hash covers function
-    # assignments, so the next build picks up any assignment that lands later.
-    assert chain_kinds[0] == "resolve"
-    assert chain_kinds.index("project") < chain_kinds.index("communities")
-    assert sorted(chain_kinds[1:]) == ["communities", "function_assign", "project"]
-    done = db.execute(
+    assert _drain(monkeypatch, ("resolve", "function_assign")) == ["resolve", "function_assign"]
+    assert db.execute(
         "SELECT kind, state FROM cmap.job "
-        "WHERE kind IN ('resolve', 'project', 'function_assign', 'communities')"
-    ).fetchall()
-    assert sorted(done) == [
-        ("communities", "done"),
-        ("function_assign", "done"),
-        ("project", "done"),
-        ("resolve", "done"),
-    ]
-    assert db.execute("SELECT count(*) FROM cmap.graph_version").fetchone()[0] >= 1
-    assert db.execute("SELECT count(*) FROM cmap.community").fetchone()[0] >= 1
+        "WHERE kind IN ('resolve', 'project', 'function_assign', 'communities') "
+        "ORDER BY kind"
+    ).fetchall() == [("function_assign", "done"), ("resolve", "done")]
+
 
 
 def test_stalled_chain_is_healed(db: Any) -> None:
     """Repair A2: work left behind is picked up without another upload."""
+    from graph_sql_seed import _mention
     from test_flat import _seed_text
-    from test_project import _mention
 
     from brain.chain import maybe_queue_ensure_chain, run_ensure_chain
 
@@ -327,8 +306,7 @@ def test_stalled_chain_is_healed(db: Any) -> None:
     assert run_ensure_chain()["resolve"] == 1
     assert _jobs() == [("resolve", None)]
 
-    # 3. A finished resolve with no projection after it, then a finished
-    #    projection with no summary build after it.
+    # A completed resolve without a following assignment is picked up.
     db.execute("DELETE FROM cmap.job")
     db.execute("DELETE FROM cmap.mention")
     db.execute(
@@ -336,141 +314,10 @@ def test_stalled_chain_is_healed(db: Any) -> None:
         "VALUES ('resolve', '{}', 'done', now() - interval '2 minutes', now() - interval '1 minute')"
     )
     db.commit()
-    assert run_ensure_chain()["project"] == 1
-    db.execute(
-        "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now() "
-        "WHERE kind = 'project'"
-    )
-    db.commit()
-    stats = run_ensure_chain()
-    # The build waits for no other step: one worker runs them in turn (#3070).
-    assert stats["function_assign"] == 1 and stats["communities"] == 1
-    db.execute(
-        "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now() "
-        "WHERE kind = 'function_assign'"
-    )
-    db.commit()
-    assert run_ensure_chain()["process_pass"] == 1
-    db.execute(
-        "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now() "
-        "WHERE kind = 'process_pass'"
-    )
-    db.commit()
-    assert run_ensure_chain()["contradictions"] == 1
-    db.execute(
-        "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now() "
-        "WHERE kind = 'contradictions'"
-    )
-    db.commit()
-    db.execute(
-        "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now() "
-        "WHERE kind = 'communities'"
-    )
-    db.commit()
-    assert not any(run_ensure_chain().values()), "a healthy chain is left alone"
+    assert run_ensure_chain()["function_assign"] == 1
+    assert _jobs() == [("function_assign", None)]
+    assert not any(run_ensure_chain().values()), "a queued assignment is not duplicated"
 
     # 4. The worker queues the healing job at most once an hour.
     assert maybe_queue_ensure_chain() is True
     assert maybe_queue_ensure_chain() is False
-
-
-def test_a_step_that_waited_a_day_does_not_wait_for_linking(db: Any) -> None:
-    """#520: linking is hardly ever idle, so the process pass never got a turn."""
-    from brain.chain import run_ensure_chain, steps_without_success
-
-    def add(kind: str, state: str, hours_ago: float, payload: str = "{}") -> None:
-        db.execute(
-            "INSERT INTO cmap.job (kind, payload, state, created_at, started_at, finished_at) "
-            "SELECT %s, %s::jsonb, %s, at, at, CASE WHEN %s IN ('done', 'failed') THEN at END "
-            "FROM (SELECT now() - make_interval(mins => %s) AS at) t",
-            (kind, payload, state, state, int(hours_ago * 60)),
-        )
-        db.commit()
-
-    for kind in ("project", "function_assign", "communities", "recommend"):
-        add(kind, "done", 1)
-    add("process_pass", "done", 70)
-    add("contradictions", "done", 70)
-    add("contradictions", "done", 1, '{"source_id": "x"}')  # one source is not the whole map
-    add("resolve", "done", 11)
-    add("resolve", "running", 0.5)
-    # Linking finished 11 hours ago: too short for both the scan (12) and the pass (24).
-    assert not any(run_ensure_chain().values())
-    db.commit()
-    late = steps_without_success(db)
-    db.commit()
-    assert [row["stage"] for row in late] == ["process_pass", "contradictions"]
-    assert all(row["last_success_at"] for row in late)
-
-    add("resolve", "done", 30)
-    add("contradictions", "queued", 1, '{"source_id": "y"}')
-    stats = run_ensure_chain()
-    assert {kind: n for kind, n in stats.items() if n} == {"process_pass": 1, "contradictions": 1}
-    # Not twice, and not again soon after a failure.
-    assert not any(run_ensure_chain().values())
-    db.execute(
-        "UPDATE cmap.job SET state = 'failed', finished_at = now() "
-        "WHERE state = 'queued' AND NOT payload ? 'source_id'"
-    )
-    db.commit()
-    assert not any(run_ensure_chain().values())
-
-
-def test_a_full_scan_follows_linking_at_most_twice_a_day(db: Any) -> None:
-    """New documents are still scanned, and the steps after it do not wait (#3004)."""
-    from brain.chain import run_ensure_chain
-
-    def done(kind: str, hours_ago: float, payload: str = "{}") -> None:
-        db.execute(
-            "INSERT INTO cmap.job (kind, payload, state, started_at, finished_at) "
-            "SELECT %s, %s::jsonb, 'done', at, at "
-            "FROM (SELECT now() - make_interval(mins => %s) AS at) t",
-            (kind, payload, int(hours_ago * 60)),
-        )
-        db.commit()
-
-    done("contradictions", 11)
-    done("resolve", 1)
-    for kind in ("function_assign", "process_pass", "project"):
-        done(kind, 0.5)
-    stats = run_ensure_chain()
-    assert (stats["contradictions"], stats["communities"]) == (0, 1)
-    db.execute(
-        "UPDATE cmap.job SET started_at = now() - interval '13 hours' "
-        "WHERE kind = 'contradictions'"
-    )
-    db.commit()
-    assert run_ensure_chain()["contradictions"] == 1
-    assert run_ensure_chain()["contradictions"] == 0
-
-
-def test_process_backlog_resumes_after_daily_cap_without_linking(db: Any) -> None:
-    """#2457: no resolve job arrives to restart the remaining documents."""
-    from brain.chain import run_ensure_chain
-
-    db.execute(
-        "INSERT INTO cmap.job (kind, state, payload, started_at, finished_at) "
-        "VALUES ('process_pass', 'done', %s::jsonb, now(), now())",
-        (json.dumps({"runs_per_day": 1, "stats": {"sources": 100, "left": 3, "failed": 0}}),),
-    )
-    db.commit()
-    assert run_ensure_chain()["process_pass"] == 0
-
-    db.execute(
-        "UPDATE cmap.job SET created_at = now() - interval '25 hours' "
-        "WHERE kind = 'process_pass'"
-    )
-    db.commit()
-    assert run_ensure_chain()["process_pass"] == 1
-    assert run_ensure_chain()["process_pass"] == 0
-    assert db.execute(
-        "SELECT payload FROM cmap.job WHERE kind = 'process_pass' AND state = 'queued'"
-    ).fetchall() == [({"runs_per_day": 1},)]
-
-    db.execute(
-        "UPDATE cmap.job SET state = 'done', started_at = now(), finished_at = now(), "
-        "payload = %s::jsonb WHERE kind = 'process_pass' AND state = 'queued'",
-        (json.dumps({"stats": {"left": 0, "failed": 0}}),),
-    )
-    db.commit()
-    assert run_ensure_chain()["process_pass"] == 0

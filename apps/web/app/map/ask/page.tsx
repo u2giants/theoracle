@@ -1,9 +1,5 @@
-import { requireEmployee } from '@/lib/auth-guard';
-import { AskClient } from '../_components/ask-client';
+import { redirect } from 'next/navigation';
 
-export const dynamic = 'force-dynamic';
-
-export default async function AskPage() {
-  const me = await requireEmployee();
-  return <AskClient isAdmin={me.isAdmin} />;
+export default function AskPage() {
+  redirect('/map');
 }

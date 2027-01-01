@@ -106,11 +106,6 @@ def delete_mapping(
             # Everything the mapping produced goes with it.
             if delete_mapping_rows(conn, row[0]):
                 prune_coverage(conn)
-                conn.execute(
-                    "INSERT INTO cmap.job (kind, payload) SELECT 'project', '{}'::jsonb "
-                    "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' "
-                    "AND state = 'queued')"
-                )
         conn.commit()
     if not n:
         raise HTTPException(status_code=404, detail="mapping not found")

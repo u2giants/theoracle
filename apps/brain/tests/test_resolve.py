@@ -28,7 +28,7 @@ from brain.db import get_pool
 from brain.embed import vector_literal
 from brain.extract.flat import handle_classify_extract
 from brain.extract.normalize import normalize_name
-from brain.graph.project import _load_entities
+from brain.graph.sql_read import _load_entities
 from brain.intake import retract
 from brain.intake.retract import handle_entity_orphans, retract_or_delete_source_data
 from brain.read.pipeline import _store_chunks
@@ -517,10 +517,12 @@ def test_cap_hit_then_rerun_describes_remaining(
     get_settings.cache_clear()
     db.execute("DELETE FROM cmap.job")
     db.commit()
-    # The names are linked, so the job is done: the next batch and the map follow.
+    # Once the names are linked, continue description and assign functions.
     handle_resolve({"payload": {}})
     queued = db.execute("SELECT kind FROM cmap.job WHERE state = 'queued'").fetchall()
-    assert {"resolve", "project"} <= {row[0] for row in queued}
+    kinds = {row[0] for row in queued}
+    assert {"resolve", "function_assign"} <= kinds
+    assert "project" not in kinds
     described = db.execute(
         "SELECT count(*) FROM cmap.entity WHERE described_at_count = mention_count"
     ).fetchone()[0]
@@ -604,8 +606,10 @@ def test_a_run_that_describes_nothing_does_not_queue_itself(
     handle_resolve({"payload": {}})
     assert calls == [1]
     queued = db.execute("SELECT kind FROM cmap.job WHERE state = 'queued'").fetchall()
-    assert "resolve" not in {row[0] for row in queued}
-    assert "project" in {row[0] for row in queued}
+    kinds = {row[0] for row in queued}
+    assert "resolve" not in kinds
+    assert "function_assign" in kinds
+    assert "project" not in kinds
 
 
 def test_frontier_tolerates_trailing_comma_and_fence(

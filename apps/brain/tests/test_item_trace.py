@@ -14,7 +14,6 @@ from psycopg.types.json import Jsonb
 from brain import function_assign, item_trace
 from brain.extract import designflow_licensing as dl
 from brain.extract.events import upsert_event
-from brain.extract.order_history import Order, ingest_order
 from brain.item_trace import build_item_trace, item_numbers
 
 NUMBER = "ZZ0TEST001"
@@ -172,14 +171,6 @@ def _seed_clickup_task(db: Any) -> None:
         )
 
 
-def _order() -> Order:
-    o = Order(key="ZZ-1", customer="CUST-1")
-    o.lines.append({"id": "l1", "line_no": 1, "sku": NUMBER, "po": "CPO",
-                    "created": datetime(2026, 2, 26, tzinfo=UTC), "qty": 240,
-                    "prod_ref": "PX9"})
-    o.picks["l1"].append("T9")
-    o.invoices["l1"].append(("INV9", date(2026, 5, 11)))
-    return o
 
 
 PRODUCTION = {"PX9": {"number": "PX9", "factory": None, "sent_po_date": date(2026, 3, 3),
@@ -187,29 +178,6 @@ PRODUCTION = {"PX9": {"number": "PX9", "factory": None, "sent_po_date": date(202
                       "actual_ship_date": None}}
 
 
-def test_item_trace_end_to_end_with_citations_and_named_gaps(db: Any) -> None:
-    _seed_clickup_task(db)
-    dl.ingest_item(db, _item())
-    ingest_order(db, _order(), PRODUCTION)
-    db.commit()
-    trace = build_item_trace(NUMBER.lower(), conn=db)
-    # An aligned invoice shows proof of delivery arrived (OPS-3); never completion.
-    assert trace["end_to_end"] is False
-    assert trace["delivery_status"] == "pod_received"
-    assert "Full received quantities are unverified" in trace["delivery_basis"]
-    assert [h["to_stage"] for h in trace["handoffs"]] == [
-        "Design", "Licensing approval", "Sampling", "Customer", "Production",
-        "Shipping", "Customer",
-    ]
-    for handoff in trace["handoffs"]:
-        cite = handoff["citation"]
-        assert cite["source_id"] and cite["quote"] and cite["event_id"]
-    gaps = " ".join(trace["missing_evidence"])
-    assert "does not name the factory" in gaps
-    assert "port-arrival" in gaps
-    assert "No customer-receipt record" in gaps
-    assert "1 ClickUp status changes have no known journey stage" in gaps
-    assert trace["records"]["designflow_items"] == ["designflow_item:91001"]
 
 
 def test_trace_never_names_a_task_an_employee_may_not_open(db: Any) -> None:

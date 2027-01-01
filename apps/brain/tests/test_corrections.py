@@ -15,13 +15,12 @@ from typing import Any
 
 import pytest
 from conftest import fake_embeddings
-from test_answer import _direction, fake_answer, fake_embeds
+from graph_sql_seed import _entity, _mention, _relation
+from test_answer import _direction
 from test_flat import _seed_text
-from test_project import _entity, _mention, _relation
 from test_resolve import _fake, _unit
 from test_resolve import _mention as _unresolved_mention
 
-from brain.answer.answer import answer_question
 from brain.api import entities
 from brain.config import get_settings
 from brain.corrections import (
@@ -31,9 +30,7 @@ from brain.corrections import (
 )
 from brain.db import get_pool, release_entity_write_lock, try_entity_write_lock
 from brain.embed import vector_literal
-from brain.graph import project as project_mod
-from brain.graph.project import run_project
-from brain.read.pipeline import _store_chunks
+from brain.graph import sql_read as project_mod
 from brain.resolve.resolve import run_resolve
 
 PERFORMS_KEY = relation_key(
@@ -134,121 +131,15 @@ def _point_embeddings(db: Any) -> None:
 # --------------------------------------------------------- the named gate
 
 
-def test_rejected_relation_gone_after_rebuild(db: Any) -> None:
-    """A rejected relation is excluded from the graph and stays gone on every
-    full rebuild (projection point, plan Phase G)."""
-    _seed_map(db, "g1reject")
-    run_project()
-    edges = _projected_edges()
-    assert ("Jessica Smith", "PERFORMS", "approval step") in edges
-    assert ("Jessica Smith", "CAUSES", "the sign-off stall") in edges
-
-    _write(
-        db,
-        target_kind="relation",
-        target_key=PERFORMS_KEY,
-        action="reject",
-        reason="She does not perform this step",
-    )
-    stats = run_project()
-    edges = _projected_edges()
-    assert ("Jessica Smith", "PERFORMS", "approval step") not in edges
-    # the rest of the map survives
-    assert ("Jessica Smith", "CAUSES", "the sign-off stall") in edges
-    assert stats["edges"] == 1
-
-    again = run_project()
-    edges = _projected_edges()
-    assert ("Jessica Smith", "PERFORMS", "approval step") not in edges
-    assert again["edges"] == 1
 
 
-def test_correction_survives_full_reread(db: Any) -> None:
-    """The correction still bites after a full re-read re-creates every entity
-    under new row ids — it keys on content, never on ids (Phase A drift)."""
-    first = _seed_map(db, "g1reread1")
-    _write(
-        db,
-        target_kind="relation",
-        target_key=PERFORMS_KEY,
-        action="reject",
-        reason="She does not perform this step",
-    )
-    run_project()
-    assert ("Jessica Smith", "PERFORMS", "approval step") not in _projected_edges()
-
-    # What a re-read does first: replace the passages, dropping entities that
-    # nothing mentions any more (repair A7) — then the same content is read
-    # back: same names, every row id new.
-    _store_chunks(first["source"], [])
-    db.commit()
-    assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 0, (
-        "re-read must have re-created entities, not kept the old rows"
-    )
-    second = _seed_map(db, "g1reread2")
-    assert first["entities"].isdisjoint(second["entities"])
-
-    run_project()
-    edges = _projected_edges()
-    assert ("Jessica Smith", "PERFORMS", "approval step") not in edges
-    assert ("Jessica Smith", "CAUSES", "the sign-off stall") in edges
-
-    # The correction is what removes the edge: undo it and the edge is back.
-    db.execute("UPDATE cmap.correction SET active = false")
-    db.commit()
-    run_project()
-    assert ("Jessica Smith", "PERFORMS", "approval step") in _projected_edges()
 
 
-def test_edit_replaces_fact_in_answers(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """An edited fact replaces the original wherever the answer assembles its
-    facts — even before a re-projection (answer point, plan Phase G)."""
-    _seed_map(db, "g1edit")
-    _point_embeddings(db)
-    run_project()
-    fake_embeds(monkeypatch, {})
-    fake = fake_answer(monkeypatch)
-
-    _write(
-        db,
-        target_kind="relation",
-        target_key=PERFORMS_KEY,
-        action="edit",
-        payload={"descriptions": ["Jessica approves the package"]},
-        reason="She approves, she does not review",
-    )
-    result = answer_question("Who reviews the licensing package?", mode="local")
-    assert result["mode_used"] == "local"
-    prompt = fake.prompts[0]
-    assert "Jessica approves the package" in prompt
-    assert "Jessica reviews the package" not in prompt
-    # the fact is still there, just edited — not deleted
-    assert "PERFORMS" in prompt
 
 
 # ------------------------------------------- the three points, beyond the gate
 
 
-def test_edit_replaces_edge_in_projection(db: Any) -> None:
-    """Projection point: an edited relation is replaced by its payload."""
-    _seed_map(db, "g1editproj")
-    _write(
-        db,
-        target_kind="relation",
-        target_key=PERFORMS_KEY,
-        action="edit",
-        payload={"descriptions": ["Jessica approves the package"]},
-    )
-    run_project()
-    graph = project_mod.connect(
-        __import__("brain.config", fromlist=["get_settings"]).get_settings()
-    )
-    rows = graph.query(
-        "MATCH (:Entity)-[r:PERFORMS]->(:Entity) RETURN r.descriptions"
-    ).result_set
-    assert rows and list(rows[0][0]) == ["Jessica approves the package"]
 
 
 def test_never_merge_pair_keeps_names_apart_on_reruns(
@@ -359,74 +250,20 @@ def test_resolve_writes_content_keyed_correction(
     assert row == ("reject", True)
 
 
-def test_rejected_entity_never_reaches_answers(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """Answer point: a rejected entity is never shown; a confirmed one ranks
-    first in the fact list."""
-    _seed_map(db, "g1entans")
-    _point_embeddings(db)
-    run_project()
-    _write(
-        db,
-        target_kind="entity",
-        target_key=entity_key("the sign-off stall", "Issue"),
-        action="reject",
-    )
-    _write(
-        db,
-        target_kind="entity",
-        target_key=entity_key("approval step", "Step"),
-        action="confirm",
-    )
-    fake_embeds(monkeypatch, {})
-    fake = fake_answer(monkeypatch)
-    answer_question("What is the approval step?", mode="local")
-    prompt = fake.prompts[0]
-    graph_block = prompt.split("ENTITIES:", 1)[1].split("QUOTES", 1)[0]
-    assert "the sign-off stall" not in graph_block
-    assert "CAUSES" not in graph_block
-    assert "approval step" in graph_block
-    # the confirmed fact ranks first in the ENTITIES block
-    entities_block = graph_block.split("EDGES:", 1)[0]
-    assert entities_block.strip().startswith("- [Step] approval step")
 
 
-def test_a_confirmed_line_is_dated_by_the_confirmation_and_ages(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    _seed_map(db, "olditem")
-    db.execute("UPDATE cmap.source SET effective_date = '2022-05-20'")
-    _point_embeddings(db)
-    run_project()
-    _write(db, target_kind="relation", target_key=PERFORMS_KEY, action="confirm")
-    fake_embeds(monkeypatch, {})
-    fake = fake_answer(monkeypatch)
-    answer_question("What is the approval step?", mode="local")
-    lines = fake.prompts[0].split("EDGES:", 1)[1].split("\n")
-    (confirmed,) = [line for line in lines if "-[PERFORMS]->" in line]
-    (other,) = [line for line in lines if "-[CAUSES]->" in line]
-    today = db.execute("SELECT max(at)::date FROM cmap.correction").fetchone()[0]
-    assert f"[latest evidence {today.isoformat()}]" in confirmed
-    assert "[latest evidence 2022-05-20, more than 18 months old" in other
-
-    db.execute("UPDATE cmap.correction SET at = '2023-01-10'")
-    db.commit()
-    answer_question("What is the approval step?", mode="local")
-    lines = fake.prompts[-1].split("EDGES:", 1)[1].split("\n")
-    (aged,) = [line for line in lines if "-[PERFORMS]->" in line]
-    assert "[latest evidence 2023-01-10, more than 18 months old" in aged
 
 
 # ------------------------------------------- #520 G4: feedback on an answer
 
 
 @pytest.fixture()
-def complain(db: Any, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Answer from one passage saying the Clerk owns the log; return the pieces."""
+def complain(db: Any, client: Any) -> Any:
+    """Seed a historical answer and submit feedback through the retained endpoint."""
     from flow_seed import entity, mention, relation, source
 
-    from brain.api import answer as api_answer
+    from brain import conversations
+    from brain.api.deps import current_user
 
     src = source(db, "Approval guide")
     clerk = mention(db, src, entity(db, "Clerk", "Role"), "Clerk", "Role", "Clerk owns the log")
@@ -447,19 +284,16 @@ def complain(db: Any, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         {"source_id": src, "chunk_id": chunk, "quote": quote}
         for quote in ("The Clerk  owns the log.", "The log is kept for a year")
     ]
-    monkeypatch.setattr(
-        api_answer, "answer_question",
-        lambda *_a, **_k: {"answer_md": "The clerk [1].", "citations": [dict(c) for c in citations],
-                           "answered": True},
-    )
-
     def _complain(
         headers: dict[str, str], kind: str = "wrong", note: str = "Ann does",
         citation: int | None = 1,
     ) -> Any:
-        turn = client.post(
-            "/answer", json={"question": "Who owns the log?"}, headers=headers
-        ).json()["turn_id"]
+        employee = current_user(headers["x-brain-token"], headers["x-user-id"])
+        conversation = conversations.open_conversation(None, employee.employee_id)
+        turn = conversations.record_turn(
+            conversation, "Who owns the log?",
+            {"answer_md": "The clerk [1].", "citations": citations, "answered": True},
+        )["turn_id"]
         response = client.post(
             f"/answer/turns/{turn}/feedback", headers=headers,
             json={"kind": kind, "note": note, "citation": citation},
@@ -514,7 +348,7 @@ def test_owner_feedback_creates_contradiction(
     db: Any, client: Any, complain: Any, user_headers: dict[str, str],
     admin_headers: dict[str, str],
 ) -> None:
-    from brain import contradictions
+    from brain import disagreement_read as contradictions
     from brain.answer import answer as answer_mod
     from brain.api import mcp_capabilities
 

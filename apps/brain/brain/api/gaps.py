@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from brain.api.deps import User, current_user, require_admin
 from brain.db import get_pool
-from brain.flow_understanding import load_main_flows
+from brain.flow_read import load_main_flows
 from brain.gaps import load_coverage, load_gaps, process_scores
 
 router = APIRouter()

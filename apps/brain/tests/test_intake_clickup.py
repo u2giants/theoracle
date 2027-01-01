@@ -526,9 +526,12 @@ def test_workspace_limit_stops_and_the_next_run_goes_on(
         path = request.url.path
         if path == "/api/v2/team":
             return httpx.Response(200, json={"teams": [TEAM]})
+        if path == f"/api/v2/team/{TEAM['id']}/space":
+            return httpx.Response(200, json={"spaces": []})
         if path.endswith("/comment"):
             comments_read.append(path.split("/")[-2])
             return httpx.Response(200, json={"comments": []})
+        assert path == f"/api/v2/team/{TEAM['id']}/task"
         page = int(request.url.params["page"])
         if request.url.params["archived"] == "true":
             return httpx.Response(200, json={"tasks": [], "last_page": True})

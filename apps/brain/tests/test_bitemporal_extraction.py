@@ -9,15 +9,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from graph_sql_seed import _entity, _mention, _relation
 from test_flat import _seed_text
-from test_project import _entity, _mention, _relation
 
 from brain.answer import answer as answer_mod
 from brain.config import Settings, get_settings
-from brain.contradictions import _disagreement_rows, entity_contradictions, list_rows
+from brain.disagreement_read import _disagreement_rows, entity_contradictions, list_rows
 from brain.embed import vector_literal
 from brain.extract import relations as rel_mod
-from brain.graph import project as project_mod
+from brain.graph import sql_read as project_mod
 from brain.intake.retract import retract_or_delete_source_data
 from brain.resolve import bitemporal
 from brain.resolve.bitemporal import expire_exclusive_relations
@@ -86,11 +86,11 @@ def test_exclusive_replacement_vs_corroboration_and_retraction_restore(db: Any) 
     described = {d for e in project_mod._load_edges(db) for d in e["descriptions"]}
     assert described == {"new owner"}
 
-    # Retraction marks the source at once and queues interval recomputation.
+    # Retraction marks the source without scheduling a retired graph rebuild.
     retract_or_delete_source_data(db, [new_src])
     db.commit()
     assert _state(db)["old owner"][1] == new_id
-    assert db.execute("SELECT 1 FROM cmap.job WHERE kind = 'project'").fetchone()
+    assert db.execute("SELECT 1 FROM cmap.job WHERE kind = 'project'").fetchone() is None
     assert (
         db.execute(
             "SELECT retracted_at IS NOT NULL FROM cmap.relation WHERE description = 'new owner'"

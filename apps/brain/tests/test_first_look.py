@@ -5,13 +5,12 @@ Every line here is invented.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 from brain.config import get_settings
-from brain.intake import first_look, private_reports, private_talk
+from brain.intake import first_look, private_talk
 from tests.test_private_talk import PRIVATE, asked  # noqa: F401  (fixture)
 
 BUSINESS = "PO 4471 ships Friday."
@@ -96,22 +95,6 @@ def test_a_share_of_the_clear_answers_is_read_again_and_a_miss_counts(
     assert looks["noted"] == [(question.sha, "message", 0.01, 1)]
 
 
-@pytest.mark.parametrize("error", [private_talk.PrivateTalkError, private_talk.UnusableReplyError])
-def test_a_reread_that_fails_is_the_same_error_as_without_the_look(
-    looks: dict[str, Any], monkeypatch: pytest.MonkeyPatch, error: type[Exception]
-) -> None:
-    def down(*_a: Any, **_k: Any) -> Any:
-        raise error("down")
-
-    monkeypatch.setattr(first_look, "REREAD", 1)
-    monkeypatch.setattr(private_talk, "_ask_seat", down)
-    monkeypatch.setattr(private_reports, "names", down)
-    monkeypatch.setattr(private_reports, "_cached", lambda _parts, _stored, ask: ask()[0])
-    with pytest.raises(error):
-        private_talk._ask(get_settings(), _question(BUSINESS))
-    with pytest.raises(error):
-        private_reports._asked(get_settings(), [BUSINESS], [PRIVATE], False)
-    assert len(looks["sent"]) == 2 and not looks["noted"]
 
 
 def test_an_answer_that_cannot_be_put_on_record_is_read_by_ember(
@@ -124,50 +107,8 @@ def test_an_answer_that_cannot_be_put_on_record_is_read_by_ember(
     assert private_talk._ask(get_settings(), _question(PRIVATE))[0] == {0: "health"}
 
 
-def test_a_report_is_looked_at_first_only_for_private_lines(
-    looks: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    read: list[Path] = []
-
-    def names(_cfg: Any, _report: Any, _lines: Any, path: Path) -> tuple[list[tuple[int, int]], float]:
-        read.append(path)
-        return [(0, 0)], 0.001
-
-    monkeypatch.setattr(private_reports, "names", names)
-    monkeypatch.setattr(private_reports, "_cached", lambda _parts, _stored, ask: ask()[0])
-    cfg = get_settings()
-    assert private_reports._asked(cfg, [BUSINESS], [PRIVATE], False) == []
-    assert looks["sent"][0][0] == (
-        f"REMOVED LINES (private talk):\n{PRIVATE}\n\nREPORT LINES:\n{BUSINESS}"
-    )
-    looks["p"] = 0.02
-    assert private_reports._asked(cfg, [BUSINESS], [PRIVATE], False) == [(0, 0)]
-    deleted = private_reports.DELETED_PATH
-    assert private_reports._asked(cfg, [BUSINESS], [PRIVATE], False, deleted) == [(0, 0)]
-    assert read == [private_reports.PROMPT_PATH, deleted] and len(looks["sent"]) == 2
 
 
-@pytest.mark.parametrize("cleared", [False, True])
-def test_lines_of_a_source_closed_as_private_get_no_first_look(
-    looks: dict[str, Any], monkeypatch: pytest.MonkeyPatch, cleared: bool
-) -> None:
-    kept: list[list[str]] = []
-
-    def cached(parts: list[str], _stored: bool, ask: Any) -> Any:
-        kept.append(parts)
-        return ask()[0]
-
-    monkeypatch.setattr(private_reports, "names", lambda *_a: ([(1, 0)], 0.001))
-    monkeypatch.setattr(private_reports, "_cached", cached)
-    monkeypatch.setattr(first_look, "cleared", lambda _sha: cleared)
-    paper = "The licence for the Harbor line ends in March."
-    body = ["That licence runs out in the spring."]
-    left = private_reports._judged(
-        get_settings(), ["Title"], body, [paper], False, whole=frozenset([paper])
-    )
-    assert left == body and kept and looks["sent"] == []
-    # A clear no kept from before the source was closed is not taken either.
-    assert all((parts[-1] == "closed") is cleared for parts in kept)
 
 
 def test_a_clear_no_is_on_record_without_text(db: Any) -> None:

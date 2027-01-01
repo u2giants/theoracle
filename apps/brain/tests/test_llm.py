@@ -1288,9 +1288,9 @@ def test_worker_marks_background_jobs_but_not_live_replies(
     from brain import worker
 
     seen: dict[str, bool] = {}
-    monkeypatch.setitem(worker.HANDLERS, "process_pass", lambda job: seen.__setitem__("bg", llm.is_background()))
+    monkeypatch.setitem(worker.HANDLERS, "process_mining", lambda job: seen.__setitem__("bg", llm.is_background()))
     monkeypatch.setitem(worker.HANDLERS, "interview_reply", lambda job: seen.__setitem__("live", llm.is_background()))
-    worker.run_handler({"kind": "process_pass"})
+    worker.run_handler({"kind": "process_mining"})
     worker.run_handler({"kind": "interview_reply"})
     assert seen == {"bg": True, "live": False}
 

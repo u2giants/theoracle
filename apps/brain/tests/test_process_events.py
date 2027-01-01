@@ -397,7 +397,7 @@ def test_ocel_journey_roundtrip_and_retraction(
         db.execute(
             "SELECT count(*) FROM cmap.job WHERE kind = 'project' AND state = 'queued'"
         ).fetchone()[0]
-        == 1
+        == 0
     )
 
 
@@ -495,20 +495,6 @@ def test_replace_chunks_preserves_other_sources(
     assert evidence(other, other_chunk) == other_evidence
 
 
-def test_object_links_projected_to_graph(
-    db: Any, client: Any, admin_headers: dict[str, str]
-):
-    from brain.graph.project import connect, run_project
-
-    _add(client, admin_headers, EVENT_MAPPING)
-    map_tabular_source(db, _seed_csv(db))
-    stats = run_project()
-    assert stats["object_links"] >= 8
-    result = connect().query(
-        "MATCH (a:ProcessObject)-[r:OBJECT_LINK {qualifier: 'fulfills'}]->(b) "
-        "RETURN a.key, b.key ORDER BY a.key"
-    )
-    assert result.result_set == [["SHP-1", "ORD-1#1"], ["SHP-2", "ORD-1#1"]]
 
 
 def test_event_col_map_validated(client: Any, admin_headers: dict[str, str]):

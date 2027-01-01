@@ -698,20 +698,12 @@ def test_handle_relations_sibling_failure_propagates_to_source_chain_ended(
                 chain_calls.append((sid, failed)) or False
             ),
         )
-        after_calls: list[str] = []
-        monkeypatch.setattr(
-            rel_mod,
-            "after_source_relations",
-            lambda sid: after_calls.append(sid),
-        )
         monkeypatch.setattr(rel_mod, "_enqueue_resolve", lambda: None)
 
         rel_mod.handle_relations({"id": jids[0], "payload": {"source_id": sids[0]}})
 
         assert (sids[1], True) in chain_calls
         assert (sids[0], False) in chain_calls
-        assert sids[1] not in after_calls
-        assert sids[0] in after_calls
     finally:
         get_settings.cache_clear()
 
@@ -1344,7 +1336,6 @@ def test_rerun_replaces_connections_only_as_each_replacement_is_saved(
         return rel.ChunkResult(chunk_id, known, payload, relations, [], (chunk_id,))
 
     monkeypatch.setattr(rel, "_process_window", process)
-    monkeypatch.setattr(rel, "after_source_relations", lambda _sid: None)
     job = {"payload": {"source_id": source_id}}
 
     with background_pricing(), pytest.raises(RelationsError, match="relations chunks failed"):

@@ -48,7 +48,6 @@ from brain.flow_words import follow_rebuilt_conversations, forget_flow_words
 from brain.intake.retract import (
     WRITTEN_FROM_OTHERS_SQL,
     _clear_orphan_entities,
-    _queue_project,
     lock_intake_source_changes,
     preclear_descriptions,
 )
@@ -219,7 +218,6 @@ def finish(conn: Any, source_id: str, *, names_only: bool = False) -> str:
     withdrawn, origin, ref = row
     if names_only:
         _clear_orphan_entities(conn, [source_id], keep_known=True)
-        _queue_project(conn, {})
     elif withdrawn:
         # A step stays while a live message of its conversation still says it.
         threads = conn.execute(

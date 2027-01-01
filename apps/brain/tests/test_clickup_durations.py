@@ -83,9 +83,10 @@ def duration_sources(db):
 
 @pytest.mark.parametrize("mode", ["local", "global"])
 def test_non_admin_answer_cites_clickup_durations(
-    monkeypatch, client, user_headers, duration_sources, mode
+    monkeypatch, user_headers, duration_sources, mode
 ):
     from brain.answer import answer as answer_mod
+    from brain.api.deps import current_user
 
     monkeypatch.setattr(
         answer_mod,
@@ -110,11 +111,8 @@ def test_non_admin_answer_cites_clickup_durations(
         }
 
     monkeypatch.setattr(answer_mod, "_ask", respond)
-    response = client.post(
-        "/answer", headers=user_headers, json={"question": QUESTION, "mode": mode}
-    )
-    assert response.status_code == 200
-    result = response.json()
+    employee = current_user(user_headers["x-brain-token"], user_headers["x-user-id"])
+    result = answer_mod.answer_question(QUESTION, mode, employee_id=employee.employee_id)
     assert "6.0 hours" in result["answer_md"]
     assert calc.CALC_TAG in result["answer_md"]
     assert result["citations"] == []

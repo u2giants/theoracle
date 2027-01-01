@@ -251,20 +251,6 @@ def _graph_entities_exist(conn: Any) -> bool:
     return all(_exists(conn, table) for table in ("cmap.entity", "cmap.mention"))
 
 
-def _queue_project(conn: Any, payload: dict[str, Any]) -> None:
-    """One ``project`` rebuild in this transaction, unless one already waits."""
-    from brain.config import get_settings  # noqa: PLC0415
-
-    if get_settings().brain_legacy_graphrag_frozen:
-        return
-    conn.execute(
-        "INSERT INTO cmap.job (kind, payload) SELECT 'project', %s "
-        "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'project' "
-        "AND state = 'queued')",
-        (Json(payload),),
-    )
-
-
 def lock_intake_source_changes(conn: Any) -> None:
     """Serialize thread assembly with item retraction and whole-source deletion."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('cmap.intake_source_changes'))")
@@ -291,7 +277,7 @@ def retract_or_delete_source_data(
 
     ``cut_by`` (old id -> new id) names versions that gave way only to the same
     conversation with private lines cut. Reports resting on them wait, off view,
-    until they are asked about those lines (``brain.intake.private_reports``).
+    until they are asked about those lines before rebuilding a report.
 
     ``live_threads`` (origin, thread key) are the conversations that keep other
     messages of these sources. A process step stays while one still says it.
@@ -375,7 +361,6 @@ def retract_or_delete_source_data(
             drop_reports_for_sources,
             keep_replaced_reports,
         )
-        from brain.intake.private_reports import hold
 
         keep_replaced_reports(conn, kept)  # first: a refill must see the new copy
         if hard_delete:  # erased text must not wait anywhere
@@ -384,8 +369,6 @@ def retract_or_delete_source_data(
                 "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
                 (ids, ids),
             )
-        elif cut_by:
-            hold(conn, cut_by)
         drop_reports_for_sources(
             conn,
             [i for i in ids if i not in kept],
@@ -473,12 +456,6 @@ def retract_or_delete_source_data(
         from brain.resolve.bitemporal import sync_relation_retraction
 
         sync_relation_retraction(conn, ids)
-    # The queued project recomputes the affected intervals and conflicts.
-    payload: dict[str, Any] = {"retracted_source_ids": ids}
-    if len(ids) == 1:
-        payload["removed_source_id"] = ids[0]
-    if have_relations:
-        _queue_project(conn, payload)
     if withdrawn:  # last: a running party sync may make this wait
         from brain.resolve.parties import forget_samples  # noqa: PLC0415
 

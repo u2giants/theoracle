@@ -10,9 +10,9 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from brain import contradictions, questions, reembed
+from brain import questions, reembed
 from brain.config import get_settings
-from brain.graph import project as project_mod
+from brain.graph import sql_read as project_mod
 from brain.resolve import parties, resolve, vector_files
 from brain.resolve.index import EntityVectorCache, ResolveIndex, get_entity_vector_cache
 from brain.resolve.vector_files import VectorFiles
@@ -114,24 +114,6 @@ def test_the_scan_and_a_load_finish_while_questions_never_stop(
     parties._SCANNED.clear()
 
 
-def test_the_contradiction_scan_steps_aside_between_its_reads(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """#1920: it read the map in one go, beside every question."""
-    steps: list[str] = []
-
-    class _Conn:
-        def execute(self, sql: str, params: Any = None) -> _Result:
-            if "canonical_name" in sql:
-                return _Result([])
-            # Two batches of chunk ids, then none.
-            chunks = {"00000000-0000-0000-0000-000000000000": "a", "a": "b"}
-            return _Result([(chunks[params[0]],)] if params[0] in chunks else [])
-
-    monkeypatch.setattr(contradictions, "_relations", lambda *a: steps.append("read") or [])
-    monkeypatch.setattr(contradictions, "pause_job_thread", lambda: steps.append("pause"))
-    contradictions._load_relations(_Conn(), MagicMock())
-    assert steps == ["read", "pause", "read", "pause"]
 
 
 class _Vectors:

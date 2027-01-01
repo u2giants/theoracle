@@ -23,7 +23,6 @@ from psycopg.types.json import Json
 
 from brain import db as db_mod
 from brain.config import Settings, get_settings
-from brain.contradictions import after_source_relations
 from brain.embed import vector_literal
 from brain.extract.flat import ENTITY_TYPES
 from brain.extract.relations import (
@@ -543,7 +542,6 @@ def persist_validated_items(
             )
             if sm_state != "failed":
                 _enqueue_resolve()
-                after_source_relations(source_id)
             completed_sources.append(source_id)
 
     return completed_sources

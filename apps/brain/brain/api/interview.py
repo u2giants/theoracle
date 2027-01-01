@@ -22,8 +22,8 @@ from brain.api.deps import (
     require_service,
 )
 from brain.config import get_settings
-from brain.contradictions import question_shown_sql
 from brain.db import enqueue_job, get_pool
+from brain.disagreement_read import question_shown_sql
 from brain.interview.inbound import (
     handle_inbound,
     is_active_employee,

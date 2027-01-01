@@ -31,7 +31,7 @@ from psycopg.types.json import Json
 from brain.api.flows import company_chain
 from brain.db import get_pool
 from brain.extract.normalize import normalize_name
-from brain.flow_understanding import is_stale, load_main_flows
+from brain.flow_read import is_stale, load_main_flows
 from brain.insights import open_contradictions
 from brain.visibility import visible_names, written_from_visible_sql
 

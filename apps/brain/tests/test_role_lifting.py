@@ -9,13 +9,11 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from test_flows import _grounded_step, _pick, _seed_flow_source, fake_process_pass
+from test_flows import _grounded_step, _pick, _seed_flow_source
 
-from brain import contradictions as cx
 from brain.config import get_settings
 from brain.extract.normalize import normalize_name
 from brain.migrate import build_concurrent_indexes
-from brain.process_pass import handle_process_pass
 from brain.resolve import roles
 from brain.resolve.roles import lift_done, lift_due, lift_person_roles
 
@@ -117,81 +115,8 @@ def _role_id(db: Any, role: str) -> str:
 # ------------------------------------------------------------------ tests
 
 
-def test_person_lifted_to_directory_role_in_flow_step(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """A messy thread's first name lands on the directory Role in the flow step."""
-    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
-    get_settings.cache_clear()
-    emp = _employee(db, "Quinn Sample", "Project Manager")
-    try:
-        person = _person(db, "Quinn Sample", "Quinn")
-        db.commit()
-        stats = lift_person_roles(db)
-        db.commit()
-        assert stats["directory"] == 1 and stats["inserted"] == 1
-        role = _role_id(db, "Project Manager")
-        row = db.execute(
-            "SELECT role_entity_id::text, origin FROM cmap.person_role_map "
-            "WHERE person_entity_id = %s",
-            (person,),
-        ).fetchone()
-        assert row == (role, "directory")
-
-        seeded = _seed_flow_source(db, "lift", PROCESS, [STEP])
-        _add_person_mention(db, seeded["source_id"], person, "Quinn")
-        fake_process_pass(monkeypatch, _flow_builder("Quinn"))
-        handle_process_pass({"payload": {"source_id": seeded["source_id"]}})
-
-        step = db.execute(
-            "SELECT performer_entity_id::text, performer_role_entity_id::text, "
-            "observed_person_entity_ids::text[] FROM cmap.flow_step"
-        ).fetchone()
-        assert step[0] == person, "performer_entity_id kept for compatibility"
-        assert step[1] == role
-        assert step[2] == [person]
-    finally:
-        _cleanup(db, [emp])
 
 
-def test_two_people_same_role_merge_onto_one_role_step(
-    monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """Two people in one Role doing one step agree: one step, both observed, no conflict."""
-    monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
-    get_settings.cache_clear()
-    emps = [
-        _employee(db, "Quinn Sample", "Project Manager"),
-        _employee(db, "Rowan Example", "Project Manager"),
-    ]
-    try:
-        quinn = _person(db, "Quinn Sample")
-        rowan = _person(db, "Rowan Example")
-        db.commit()
-        lift_person_roles(db)
-        db.commit()
-        first = _seed_flow_source(db, "pm-a", PROCESS, [STEP])
-        second = _seed_flow_source(
-            db, "pm-b", PROCESS, [STEP], entity_ids=first["entity_ids"]
-        )
-        _add_person_mention(db, first["source_id"], quinn, "Quinn Sample")
-        _add_person_mention(db, second["source_id"], rowan, "Rowan Example")
-        fake_process_pass(monkeypatch, _flow_builder("Quinn Sample"))
-        handle_process_pass({"payload": {"source_id": first["source_id"]}})
-        fake_process_pass(monkeypatch, _flow_builder("Rowan Example"))
-        handle_process_pass({"payload": {"source_id": second["source_id"]}})
-
-        rows = db.execute(
-            "SELECT performer_role_entity_id::text, observed_person_entity_ids::text[] "
-            "FROM cmap.flow_step"
-        ).fetchall()
-        assert len(rows) == 1, "one role-level step, not one per person"
-        assert rows[0][0] == _role_id(db, "Project Manager")
-        assert sorted(rows[0][1]) == sorted([quinn, rowan])
-        conflicts = db.execute("SELECT count(*) FROM cmap.contradiction").fetchone()[0]
-        assert conflicts == 0, "same role is agreement, not a performer conflict"
-    finally:
-        _cleanup(db, emps)
 
 
 def test_ambiguous_first_name_not_misassigned(db: Any) -> None:
@@ -411,76 +336,6 @@ def test_role_edges_read_by_their_index_give_the_same_lift(db: Any) -> None:
     db.rollback()
 
 
-def test_gap_target_uses_evidence_contributor_not_mention_count(db: Any) -> None:
-    """#474: the evidence contributor is suggested by name, not the most-mentioned person."""
-    topic = str(
-        db.execute(
-            "INSERT INTO cmap.entity (entity_type, canonical_name) "
-            "VALUES ('Process', 'Sample approval') RETURNING id::text"
-        ).fetchone()[0]
-    )
-    function_id = str(
-        db.execute(
-            "INSERT INTO cmap.function (key, name, description, aliases, sort) "
-            "VALUES ('licensing', 'Licensing', 'Approvals', ARRAY['Licensing']::text[], 10) "
-            "RETURNING id::text"
-        ).fetchone()[0]
-    )
-    db.execute(
-        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
-        "VALUES (%s, %s, 1.0, 'auto')",
-        (topic, function_id),
-    )
-    emps = [
-        _employee(db, "Mentioned Often", "Licensing Lead", "Licensing"),
-        _employee(db, "Quiet Contributor", "Licensing Coordinator", "Licensing"),
-    ]
-    try:
-
-        def source_with_mentions(
-            title: str, surfaces: list[tuple[str, str | None]]
-        ) -> str:
-            source_id = str(
-                db.execute(
-                    "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
-                    "VALUES ('text', %s, %s, %s, 10) RETURNING id::text",
-                    (title, f"cmap/test/{title}", f"sha-{title}"),
-                ).fetchone()[0]
-            )
-            chunk_id = db.execute(
-                "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
-                "VALUES (%s, 0, '{}'::jsonb, 'synthetic', 1) RETURNING id",
-                (source_id,),
-            ).fetchone()[0]
-            for surface, entity_id in surfaces:
-                db.execute(
-                    "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
-                    "normalized_name, quote, entity_id) VALUES (%s, 'Person', %s, %s, %s, %s)",
-                    (chunk_id, surface, surface.lower(), surface, entity_id),
-                )
-            return source_id
-
-        disputed = source_with_mentions(
-            "disputed", [("Mentioned Often", None)] * 5 + [("Sample approval", topic)]
-        )
-        own = source_with_mentions("own-notes", [("Sample approval", topic)])
-        db.execute(
-            "INSERT INTO cmap.teams_intake (employee_id, source_id, state) "
-            "VALUES (%s, %s, 'closed')",
-            (emps[1], own),
-        )
-        db.commit()
-        dept, person, target = cx.gap_target(db, [topic], [disputed])
-        assert dept == "Licensing"
-        assert person == "Quiet Contributor", "a name, never a job title"
-        assert target == emps[1]
-
-        db.execute("DELETE FROM cmap.teams_intake")
-        db.commit()
-        dept2, person2, target2 = cx.gap_target(db, [topic], [disputed])
-        assert (dept2, person2, target2) == ("Licensing", None, None)
-    finally:
-        _cleanup(db, emps)
 
 
 def test_accountable_role_view_is_deterministic(db: Any) -> None:

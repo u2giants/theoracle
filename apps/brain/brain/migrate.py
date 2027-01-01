@@ -12,8 +12,7 @@ from pathlib import Path
 import psycopg
 
 from brain.config import get_settings
-from brain.db import _CONCURRENT_INDEX, get_pool, run_sql
-from brain.graph.project import bulk_read
+from brain.db import _CONCURRENT_INDEX, bulk_read, get_pool, run_sql
 from brain.versions import recompute_if_due, recompute_relation_status
 
 logger = logging.getLogger(__name__)

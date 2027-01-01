@@ -2,7 +2,7 @@
 // Opens the map, clicks the licensing community, clicks the Jessica node on
 // the graph canvas, clicks a quote and lands on the transcript source with the
 // quoted chunk highlighted. Screenshots go to tests/__screenshots__/map/.
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { e2eEnv, SEED_FILE, WEB_DIR } from './map/env';
@@ -79,44 +79,10 @@ async function signInAsRestricted(context: BrowserContext): Promise<void> {
   }]);
 }
 
-async function nodePosition(page: Page, entityId: string): Promise<[number, number] | null> {
-  const raw =
-    (await page.getByTestId('community-graph').getAttribute('data-node-positions')) ?? '{}';
-  return (JSON.parse(raw) as Record<string, [number, number]>)[entityId] ?? null;
-}
-
-async function clickGraphNode(page: Page, entityId: string): Promise<void> {
-  // The dev server may hot-reload while screenshots are written, which
-  // restarts the layout; wait until the node's position holds still.
-  let settled: [number, number] | null = null;
-  await expect
-    .poll(
-      async () => {
-        const first = await nodePosition(page, entityId);
-        await page.waitForTimeout(750);
-        const second = await nodePosition(page, entityId);
-        settled =
-          first && second && first[0] === second[0] && first[1] === second[1] ? second : null;
-        return settled !== null;
-      },
-      { timeout: 45_000 },
-    )
-    .toBe(true);
-  const [x, y] = settled as unknown as [number, number];
-  const canvas = page.locator('[data-testid="community-graph"] canvas').first();
-  const box = await canvas.boundingBox();
-  if (!box) throw new Error('graph canvas has no box');
-  // Hover first: the graph picks the node under the pointer on its next
-  // frame, then the click selects it (what a person's mouse does too).
-  await page.mouse.move(box.x + x, box.y + y);
-  await page.waitForTimeout(400);
-  await page.mouse.click(box.x + x, box.y + y);
-}
-
 test('a sign-in link keeps the page and section it names (#1838)', async ({ page, context }) => {
-  const wanted = '/map/ask?tab=recent#results';
+  const wanted = '/map/sources?tab=recent#results';
   await page.goto(wanted);
-  const signInUrl = `/?${new URLSearchParams({ next: '/map/ask?tab=recent' })}#results`;
+  const signInUrl = `/?${new URLSearchParams({ next: '/map/sources?tab=recent' })}#results`;
   await expect(page).toHaveURL(signInUrl);
 
   // The emailed link must come back to the section, which only the browser knows.
@@ -139,58 +105,6 @@ test('a sign-in link keeps the page and section it names (#1838)', async ({ page
   await expect(page).toHaveURL('/map');
 });
 
-test('map → licensing community → Jessica → quote → highlighted transcript chunk', async ({
-  page,
-  context,
-}) => {
-  const ids = seed();
-  await signIn(context);
-
-  await page.goto('/map');
-  const card = page.locator(
-    `[data-testid="function-card"][data-function-id="${ids.licensing_function_id}"]`,
-  );
-  await expect(card).toBeVisible({ timeout: 60_000 });
-  await expect(page.getByTestId('top-issues').locator('li').first()).toBeVisible();
-  await page.screenshot({ path: resolve(SHOTS, '01-map-home.png'), fullPage: true });
-
-  // Repair C5: the card opens the function page; its report heading is the
-  // level-1 community title (the function name).
-  await card.click();
-  await expect(page).toHaveURL(new RegExp('/map/function/licensing'));
-  await expect(page.getByTestId('community-title')).toHaveText('Licensing approval');
-  await expect(page.getByTestId('finding').first()).toBeVisible();
-  await expect(page.getByTestId('stance-badge').first()).toBeVisible();
-  await expect(page.getByTestId('source-chip').first()).toBeVisible();
-  await expect(page.locator('[data-testid="community-graph"] canvas').first()).toBeVisible();
-  await page.screenshot({ path: resolve(SHOTS, '02-licensing-community.png'), fullPage: true });
-
-  await clickGraphNode(page, ids.jessica_id);
-  const drawer = page.getByTestId('entity-drawer');
-  await expect(drawer).toBeVisible();
-  await expect(drawer.getByTestId('entity-name')).toHaveText(ids.jessica_name);
-  await page.screenshot({ path: resolve(SHOTS, '03-jessica-drawer.png') });
-
-  const quote = drawer.locator(
-    `[data-testid="entity-quote"][data-source-id="${ids.transcript_id}"]`,
-  );
-  await expect(quote.first()).toBeVisible();
-  const chunkId = await quote.first().getAttribute('data-chunk-id');
-  expect(chunkId).toBeTruthy();
-  await quote.first().click();
-
-  await expect(page).toHaveURL(new RegExp(`/map/source/${ids.transcript_id}\\?chunk=${chunkId}`));
-  await expect(page.getByTestId('source-title')).toContainText('teams-approval');
-  const highlighted = page.locator(`[data-testid="source-chunk"][data-chunk-id="${chunkId}"]`);
-  await expect(highlighted).toHaveAttribute('data-highlighted', 'true');
-  await expect(highlighted).toBeInViewport();
-  await expect(page.locator('[data-testid="source-chunk"][data-highlighted="true"]')).toHaveCount(
-    1,
-  );
-  await page.screenshot({ path: resolve(SHOTS, '04-transcript-highlighted.png') });
-});
-
-// Plan step 11 done-when: the eval page shows a run on the fixture corpus.
 test('eval page shows runs, the per-question table and the change since last run', async ({
   page,
   context,
@@ -367,7 +281,7 @@ async function setE2eEmployeeAdmin(admin: boolean): Promise<void> {
     env: {
       ...process.env,
       DATABASE_URL: e2eEnv.databaseUrl,
-      FALKORDB_URL: e2eEnv.falkordbUrl,
+
     },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -542,7 +456,7 @@ async function b4SeedFailedJob(seed: boolean): Promise<void> {
     env: {
       ...process.env,
       DATABASE_URL: e2eEnv.databaseUrl,
-      FALKORDB_URL: e2eEnv.falkordbUrl,
+
     },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -590,7 +504,7 @@ async function s13SeedConnector(seed: boolean): Promise<void> {
     env: {
       ...process.env,
       DATABASE_URL: e2eEnv.databaseUrl,
-      FALKORDB_URL: e2eEnv.falkordbUrl,
+
     },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -691,7 +605,7 @@ async function c2SeedAssignments(assign: boolean): Promise<void> {
     env: {
       ...process.env,
       DATABASE_URL: e2eEnv.databaseUrl,
-      FALKORDB_URL: e2eEnv.falkordbUrl,
+
     },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -774,7 +688,7 @@ async function d2SeedVersions(seed: boolean): Promise<void> {
     env: {
       ...process.env,
       DATABASE_URL: e2eEnv.databaseUrl,
-      FALKORDB_URL: e2eEnv.falkordbUrl,
+
     },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -857,7 +771,7 @@ async function g2SeedMerge(seed: boolean): Promise<void> {
     env: {
       ...process.env,
       DATABASE_URL: e2eEnv.databaseUrl,
-      FALKORDB_URL: e2eEnv.falkordbUrl,
+
     },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -914,8 +828,6 @@ test('decisions page lists precedents with quote, source and stale badge', async
   context,
 }) => {
   await signIn(context);
-  await page.goto('/map');
-  await expect(page.getByTestId('decisions-link')).toBeVisible({ timeout: 60_000 });
   await page.goto('/map/decisions');
   await expect(page.getByTestId('decisions-page')).toBeVisible({ timeout: 60_000 });
   const row = page.getByTestId('decision-row').filter({ hasText: seed().decision_title });
@@ -959,55 +871,6 @@ test('contradictions page and entity section show the sources disagree', async (
 
 // Repair plan C5 gate: the map page is organised by function, and the path
 // company → function → process → source is clickable end to end.
-test('company map → function page → process → source', async ({ page, context }) => {
-  const ids = seed();
-  await signIn(context);
-
-  // Company map: the function card carries counts and its top open issues.
-  await page.goto('/map');
-  const card = page.locator(
-    `[data-testid="function-card"][data-function-id="${ids.licensing_function_id}"]`,
-  );
-  await expect(card).toBeVisible({ timeout: 60_000 });
-  await expect(card.getByTestId('function-card-open')).toContainText('1 open disagreement');
-  await expect(card.getByTestId('function-card-open')).toContainText('1 open gap');
-  await expect(
-    card.getByTestId('function-card-issue').filter({ hasText: ids.contradiction_summary }),
-  ).toBeVisible();
-
-  // Function page: report, processes, people, gaps and disagreements.
-  await card.click();
-  await expect(page).toHaveURL(new RegExp('/map/function/licensing'));
-  await expect(page.getByTestId('function-name')).toHaveText('Licensing approval');
-  await expect(page.getByTestId('community-title')).toHaveText('Licensing approval');
-  await expect(page.getByTestId('finding').first()).toBeVisible();
-  await expect(page.getByTestId('function-person').first()).toBeVisible();
-  await expect(page.getByTestId('function-gap').first()).toBeVisible();
-  await expect(
-    page.getByTestId('function-contradiction').filter({ hasText: ids.contradiction_summary }),
-  ).toBeVisible();
-  await page.screenshot({ path: resolve(SHOTS, '23-function-page.png'), fullPage: true });
-
-  // Process: its row links to the entity page and shows its source chips.
-  const process = page.locator(
-    `[data-testid="function-process"][data-process-id="${ids.licensing_process_id}"]`,
-  );
-  await expect(process).toBeVisible();
-  await expect(process.getByTestId('source-chip').first()).toBeVisible();
-  await expect(process.getByTestId('function-process-name')).toHaveText(ids.licensing_process_name);
-  await process.getByTestId('function-process-name').click();
-  await expect(page).toHaveURL(new RegExp(`/map/entity/${ids.licensing_process_id}`));
-  await expect(page.getByTestId('entity-panel')).toBeVisible({ timeout: 60_000 });
-
-  // Source: the entity's sources land on the transcript page.
-  const sourceChip = page.getByTestId('source-chip').first();
-  await sourceChip.click();
-  await expect(page.getByTestId('source-title')).toBeVisible({ timeout: 60_000 });
-  await page.screenshot({ path: resolve(SHOTS, '24-function-process-source.png'), fullPage: true });
-});
-
-// #768 Step 6.2: the constitution page shows the auto-drafted constitution,
-// the token counter and a suggested glossary term an admin can approve.
 test('constitution page shows draft, token counter and glossary review', async ({
   page,
   context,
@@ -1022,14 +885,13 @@ test('constitution page shows draft, token counter and glossary review', async (
     'conn.commit(); conn.close()';
   execFileSync('uv', ['run', 'python', '-c', script], {
     cwd: brainDir,
-    env: { ...process.env, DATABASE_URL: e2eEnv.databaseUrl, FALKORDB_URL: e2eEnv.falkordbUrl },
+    env: { ...process.env, DATABASE_URL: e2eEnv.databaseUrl },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await setE2eEmployeeAdmin(true);
   await signIn(context);
-  await page.goto('/map');
-  await page.getByTestId('constitution-link').click();
+  await page.goto('/map/constitution');
   await expect(page.getByTestId('constitution-page')).toBeVisible({ timeout: 60_000 });
   await expect(page.getByTestId('token-counter')).toContainText('/ 1000 tokens');
   const term = page.locator('[data-testid="glossary-term"][data-status="proposed"]');
@@ -1050,116 +912,13 @@ test('constitution page shows draft, token counter and glossary review', async (
     'the glossary could not be refreshed',
   );
   await expect(draft).toHaveValue('Unsaved constitution draft.');
-  await page.goto('/map/ask');
-  await expect(page.getByTestId('lens-select')).toBeVisible({ timeout: 60_000 });
-  await page.getByTestId('lens-select').selectOption('finance');
-  await page.screenshot({ path: resolve(SHOTS, '27-ask-lens.png'), fullPage: true });
 });
 
 // #768 Step 8.3: the ask page opens with the employee's starting point:
 // their role and three starter prompts built from the Company Map.
-test('ask page shows the onboarding starting point with three starter prompts', async ({
-  page,
-  context,
-}) => {
-  await signIn(context);
-  await page.goto('/map/ask');
-  const card = page.getByTestId('onboarding-card');
-  await expect(card).toBeVisible({ timeout: 60_000 });
-  await expect(card).toContainText('Your Company Map Starting Point');
-  await expect(page.getByTestId('onboarding-role')).toBeVisible();
-  await expect(page.getByTestId('starter-prompt')).toHaveCount(3);
-  await page.screenshot({ path: resolve(SHOTS, '28-onboarding-card.png'), fullPage: true });
-  const first = (await page.getByTestId('starter-prompt').first().textContent()) ?? '';
-  await page.getByTestId('starter-prompt').first().click();
-  await expect(page.getByRole('textbox', { name: 'Question' })).toHaveValue(first);
-  await page.getByRole('button', { name: 'Hide' }).click();
-  await expect(card).toBeHidden();
-});
-
-test('Ask warns about uncertain mail coverage for a failed check or an unverified mailbox', async ({
-  page,
-  context,
-}) => {
-  await signIn(context);
-  // Both cases return the same UNKNOWN_FRESHNESS response.
-  await page.route('**/api/brain/answer', (route) =>
-    route.fulfill({
-      json: {
-        answer_md: 'Licensing signs off.',
-        citations: [],
-        mode_used: 'local',
-        entities: [],
-        communities: [],
-        records_freshness: { behind: true, checked_through: null, behind_since: null },
-      },
-    }),
-  );
-  await page.goto('/map/ask');
-  await page.getByLabel('Question').fill('Who signs off PO-4471?');
-  await page.getByRole('button', { name: 'Ask' }).click();
-  await expect(page.getByTestId('records-freshness')).toHaveText(
-    'Mail coverage is uncertain. Recent events may not be reflected in this answer.',
-  );
-});
-
-test('C2: ask page shows calculation references beside direct citations on desktop and mobile', async ({ page, context }) => {
-  const ids = seed();
-  await signIn(context);
-  await page.route('**/api/brain/answer', (route) => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      answer_md: 'Synthetic count is 2 [1].',
-      citations: [{ source_id: ids.transcript_id, title: 'Synthetic transcript', chunk_id: null, quote: 'Synthetic evidence supports this count.', locator: null }],
-      calculations: [
-        { id: 'a1b2c3d4', kind: 'count', method: 'count', label: 'Exception count', scope: 'synthetic records', unit: 'records', result: 2, display_value: '2', denominator: 2, verified_at: '2026-12-17T15:30:00Z', input_record_count: 2, input_source_count: 1, input_sources: [{ source_id: ids.transcript_id, title: 'Synthetic transcript' }] },
-        { id: 'b2c3d4e5', kind: 'first_action', method: 'ranked first action by evidenced count', label: 'Recommended first action by evidenced count', scope: 'synthetic roll-up', unit: 'actions', result: 2, display_value: 'review exceptions in Design', denominator: 2, verified_at: '2026-12-17T15:30:00Z', input_record_count: 2, input_source_count: 1, input_sources: [{ source_id: ids.transcript_id, title: 'Synthetic transcript' }] },
-      ],
-      mode_used: 'local', entities: [], communities: [], unknowns: [],
-    }),
-  }));
-  await page.goto('/map/ask');
-  await page.getByLabel('Question').fill('What should be reviewed first?');
-  await page.getByRole('button', { name: 'Ask' }).click();
-  await expect(page.getByTestId('citation-marker')).toHaveAttribute('href', `/map/source/${ids.transcript_id}`);
-  const refs = page.getByTestId('calculation-references');
-  await expect(refs.getByTestId('calculation-reference')).toHaveCount(2);
-  await expect(refs).toContainText('ranked first action by evidenced count');
-  await expect(refs).toContainText('Scope: synthetic roll-up');
-  await expect(refs.getByTestId('calculation-verified-at').first()).toContainText('Dec 17');
-  const details = refs.getByTestId('calculation-inputs').first();
-  await details.locator('summary').press('Enter');
-  await expect(details.getByRole('link', { name: 'Synthetic transcript' })).toHaveAttribute('href', `/map/source/${ids.transcript_id}`);
-  await page.screenshot({ path: resolve(SHOTS, '31-ask-calculations.png'), fullPage: true });
-  await page.setViewportSize({ width: 390, height: 844 });
-  expect(await page.locator('html').evaluate((node) => (node as HTMLElement).scrollWidth)).toBeLessThanOrEqual(392);
-  await page.screenshot({ path: resolve(SHOTS, '32-ask-calculations-mobile.png'), fullPage: true });
-});
-
-test('C2: restricted employee verifies ask, flows, eval and cannot read private source', async ({ page, context }) => {
+test('C2: restricted employee can read flows and eval but cannot read a private source', async ({ page, context }) => {
   const ids = seed();
   await signInAsRestricted(context);
-  await page.route('**/api/brain/answer', (route) => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({
-      answer_md: 'Synthetic restricted-reader answer [1].',
-      citations: [{ source_id: ids.transcript_id, title: 'Synthetic transcript', chunk_id: null, quote: 'Synthetic permitted evidence.', locator: null }],
-      calculations: [{ id: 'c3d4e5f6', kind: 'count', method: 'count', label: 'Synthetic count', scope: 'permitted evidence', unit: 'records', result: 1, display_value: '1', denominator: 1, verified_at: '2026-12-17T15:30:00Z', input_record_count: 1, input_source_count: 1, input_sources: [{ source_id: ids.transcript_id, title: 'Synthetic transcript' }] }],
-      mode_used: 'local', entities: [], communities: [], unknowns: [], trace_id: 'synthetic-trace',
-      records_freshness: { checked_through: '2026-12-17T15:00:00Z', behind: false, behind_since: null },
-    }),
-  }));
-  await page.goto('/map/ask');
-  await page.getByLabel('Question').fill('What does the permitted record show?');
-  await page.getByRole('button', { name: 'Ask' }).click();
-  await expect(page.getByTestId('answer')).toContainText('Synthetic restricted-reader answer');
-  await expect(page.getByTestId('citation-marker')).toBeVisible();
-  await expect(page.getByTestId('calculation-references')).toBeVisible();
-  await expect(page.getByTestId('records-freshness')).toBeVisible();
-  await expect(page.getByTestId('retrieval-trace')).toHaveCount(0);
-
   await page.route('**/api/brain/item-journey/ZZ0SYN001', (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -1210,136 +969,6 @@ test('C2: restricted employee verifies ask, flows, eval and cannot read private 
   await expect(page.getByText('Executive restricted memo')).toBeVisible();
 });
 
-// #768 Step 5.2: the admin-only "Retrieval trace" drawer under an answer.
-// The answer call is stubbed (no model call); the trace row is a real
-// cmap.answer_trace row read back through the admin trace API.
-const TRACE_ID = '00000000-0000-4000-8000-0000000052d1';
-
-async function seedAnswerTrace(present: boolean): Promise<void> {
-  const { execFileSync } = await import('node:child_process');
-  const brainDir = resolve(WEB_DIR, '..', 'brain');
-  const item = (id: string, title: string, arms: string) =>
-    `{"id": "${id}", "kind": "chunk", "title": "${title}", "arms": [${arms}]}`;
-  const kept = `[${item('c1', 'Synthetic licensing procedure', '"vector", "lexical"')}, ${item('c2', 'Synthetic PO-4471 email', '"lexical"')}]`;
-  const dropped = `[${item('c3', 'Synthetic older memo', '"vector"')}]`;
-  const sql = present
-    ? `INSERT INTO cmap.answer_trace (id, surface, question_hash, mode_used, strategies_fired, ` +
-      `candidates_retrieved, items_kept_in_budget, items_dropped_by_budget, context_tokens, latency_ms) ` +
-      `VALUES ('${TRACE_ID}', 'web', 'synthetic', 'local', ARRAY['vector','lexical_en','lexical_simple'], ` +
-      `%s::jsonb, %s::jsonb, %s::jsonb, 1234, 2100) ON CONFLICT (id) DO NOTHING`
-    : `DELETE FROM cmap.answer_trace WHERE id = '${TRACE_ID}'`;
-  const params = present
-    ? `, (${JSON.stringify(kept.slice(0, -1) + ', ' + dropped.slice(1))}, ${JSON.stringify(kept)}, ${JSON.stringify(dropped)})`
-    : '';
-  const script =
-    "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL']); " +
-    `conn.execute(${JSON.stringify(sql)}${params}); conn.commit(); conn.close()`;
-  execFileSync('uv', ['run', 'python', '-c', script], {
-    cwd: brainDir,
-    env: { ...process.env, DATABASE_URL: e2eEnv.databaseUrl, FALKORDB_URL: e2eEnv.falkordbUrl },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-}
-
-test('admin sees the collapsed retrieval trace drawer under an answer', async ({
-  page,
-  context,
-}) => {
-  await seedAnswerTrace(true);
-  try {
-    await signIn(context);
-    await page.route('**/api/brain/answer', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          answer_md: 'Licensing signs off after the label proof.',
-          citations: [],
-          mode_used: 'local',
-          entities: [],
-          communities: [],
-          unknowns: [],
-          functions_consulted: [{ name: 'Licensing' }],
-          context_tokens: 1234,
-          trace_id: TRACE_ID,
-          strategies_fired: ['vector', 'lexical_en', 'lexical_simple'],
-        }),
-      }),
-    );
-    await page.goto('/map/ask');
-    await page.getByLabel('Question').fill('Who signs off PO-4471?');
-    await page.getByRole('button', { name: 'Ask' }).click();
-    const drawer = page.getByTestId('retrieval-trace');
-    await expect(drawer).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByTestId('trace-kept')).toHaveCount(0); // collapsed by default
-    const toggle = drawer.getByRole('button', { name: /Retrieval trace/ });
-    await page.route(
-      `**/api/brain/answer/traces/${TRACE_ID}`,
-      (route) => route.fulfill({ status: 404, body: 'Trace pending' }),
-      { times: 1 },
-    );
-    await toggle.click();
-    await expect(drawer.getByText(/Could not load the trace/)).toBeVisible();
-    await toggle.click();
-    await toggle.click();
-    await expect(page.getByTestId('trace-strategies')).toContainText('lexical_simple');
-    await expect(page.getByTestId('trace-retrieved')).toContainText('Retrieved: 3');
-    await expect(page.getByTestId('trace-kept')).toContainText('Kept in budget: 2');
-    await expect(page.getByTestId('trace-dropped')).toContainText('Synthetic older memo');
-    await page.screenshot({ path: resolve(SHOTS, '30-retrieval-trace.png'), fullPage: true });
-    await setE2eEmployeeAdmin(false);
-    await page.reload();
-    await page.getByLabel('Question').fill('Who signs off PO-4471?');
-    await page.getByRole('button', { name: 'Ask' }).click();
-    await expect(page.getByTestId('answer')).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByTestId('retrieval-trace')).toHaveCount(0);
-  } finally {
-    await setE2eEmployeeAdmin(true);
-    await seedAnswerTrace(false);
-  }
-});
-
-// #768 Step 9.2: the observed-reality view. The diagram and the accessible
-// list draw the same steps; an adversarial label stays plain text.
-test('map.spec.ts: journey diagram agrees with accessible evidence list', async ({
-  page,
-  context,
-}) => {
-  await signIn(context);
-  await page.goto('/map');
-  await expect(page.getByTestId('flows-link')).toBeVisible({ timeout: 60_000 });
-  await page.goto('/map/flows');
-  await expect(page.getByTestId('flows-page')).toBeVisible({ timeout: 60_000 });
-  const slice = page.getByTestId('reality-slice').first();
-  await expect(slice.getByTestId('reality-counts')).toContainText('30 complete cases');
-  await expect(slice.getByTestId('reality-counts')).toContainText('4');
-  // 80% zoom: only the main road.
-  await expect(slice.getByTestId('journey-step')).toHaveCount(2);
-  await expect(slice.getByTestId('journey-diagram')).toBeVisible();
-  await expect(
-    slice.locator('[data-testid="journey-diagram"] [data-element-id^="Task_"]'),
-  ).toHaveCount(3);
-  // 100%: every side road, including the adversarial label as text.
-  await page.getByTestId('coverage-slider').fill('2');
-  await expect(page.getByTestId('coverage-label')).toContainText('100%');
-  await expect(slice.getByTestId('journey-step')).toHaveCount(4);
-  await expect(slice.getByText('<script>x</script> & Co').first()).toBeVisible();
-  await expect(
-    slice.locator('[data-testid="journey-diagram"] [data-element-id^="Task_"]'),
-  ).toHaveCount(4);
-  expect(await slice.locator('[data-testid="journey-diagram"] script').count()).toBe(0);
-  await expect(slice.getByTestId('rules-table')).toContainText('PO before invoice');
-  await expect(slice.getByTestId('violation-quote').first()).toContainText('Invoice SYN-9');
-  // Toggle hides the reality view.
-  await page.getByTestId('reality-toggle').uncheck();
-  await expect(page.getByTestId('reality-slice')).toHaveCount(0);
-  await page.getByTestId('reality-toggle').check();
-  await page.screenshot({ path: resolve(SHOTS, '30-flows-reality.png'), fullPage: true });
-});
-
-// #520 E5: a process page draws its steps in order, one lane per performer,
-// and the company page says which stages and hand-offs are unknown.
 test('process flow renders in order with lanes, branch and unknown links', async ({
   page,
   context,
@@ -1440,94 +1069,6 @@ test('coverage page shows each score with its reasons and lets an admin drop a g
   await page.screenshot({ path: resolve(SHOTS, '34-coverage.png'), fullPage: true });
   await gap.getByRole('button', { name: `Does not matter: ${question}` }).click();
   await expect(gap).toHaveCount(0);
-});
-
-test('Ask keeps an unanswered question and later offers it, in the same conversation', async ({
-  page,
-  context,
-}) => {
-  await signIn(context);
-  const sent: { question: string; conversation_id?: string }[] = [];
-  await page.route('**/api/brain/conversations/answerable', (route) =>
-    route.fulfill({
-      json: { questions: [{ turn_id: 't1', question: 'Who approves toys?', conversation_id: 'c0' }] },
-    }),
-  );
-  await page.route('**/api/brain/conversations/turns/t1/seen', (route) =>
-    route.fulfill({ json: { seen: true } }),
-  );
-  await page.route('**/api/brain/answer', (route) => {
-    const body = route.request().postDataJSON();
-    sent.push(body);
-    return route.fulfill({
-      json: {
-        answer_md: "I couldn't verify an answer.",
-        citations: [],
-        mode_used: 'local',
-        entities: [],
-        communities: [],
-        conversation_id: body.conversation_id ?? 'c1',
-        noted: 'Oracle has kept your question.',
-      },
-    });
-  });
-  const seen = page.waitForRequest('**/api/brain/conversations/turns/t1/seen');
-  await page.goto('/map/ask');
-  await page.getByTestId('now-answerable').getByRole('button').click({ timeout: 60_000 });
-  await seen;
-  await expect(page.getByTestId('now-answerable')).toHaveCount(0);
-  await expect(page.getByTestId('noted')).toHaveText('Oracle has kept your question.');
-  await page.getByLabel('Question').fill('And shirts?');
-  await page.getByRole('button', { name: 'Ask', exact: true }).click();
-  await expect(page.getByTestId('noted')).toHaveCount(2);
-  expect(sent.map((body) => [body.question, body.conversation_id])).toEqual([
-    ['Who approves toys?', 'c0'],
-    ['And shirts?', 'c0'],
-  ]);
-  await page.screenshot({ path: resolve(SHOTS, '35-ask-kept.png'), fullPage: true });
-});
-
-test('an employee says what is wrong with an answer', async ({ page, context }) => {
-  await signIn(context);
-  await page.route('**/api/brain/answer', (route) =>
-    route.fulfill({
-      json: {
-        answer_md: 'The clerk owns the log.',
-        citations: ['The clerk owns the log.', 'The log is kept for a year.'].map((quote) => ({
-          source_id: 's1',
-          title: 'Approval guide',
-          chunk_id: 'k1',
-          quote,
-          locator: null,
-        })),
-        mode_used: 'local',
-        entities: [],
-        communities: [],
-        conversation_id: 'c1',
-        turn_id: 't9',
-      },
-    }),
-  );
-  let sent: unknown;
-  await page.route('**/api/brain/answer/turns/t9/feedback', (route) => {
-    sent = route.request().postDataJSON();
-    return route.fulfill({ json: { note_id: 'n1' } });
-  });
-  await page.goto('/map/ask');
-  await page.getByLabel('Question').fill('Who owns the log?');
-  await page.getByRole('button', { name: 'Ask', exact: true }).click();
-  const feedback = page.getByTestId('answer-feedback');
-  await feedback.getByRole('button', { name: 'Out of date' }).click({ timeout: 60_000 });
-  await feedback.getByLabel('Which statement?').selectOption({ index: 1 });
-  await feedback.getByLabel('What is right?').fill('Ann owns it since May.');
-  await page.screenshot({ path: resolve(SHOTS, '36-answer-feedback.png'), fullPage: true });
-  await feedback.getByRole('button', { name: 'Send' }).click();
-  await expect(feedback).toHaveText('Thank you. An admin reviews it, then Oracle learns it.');
-  expect(sent).toEqual({
-    kind: 'out_of_date',
-    note: 'Ann owns it since May.',
-    citation: 1,
-  });
 });
 
 test('a job page shows its steps with sources and can be printed', async ({ page, context }) => {
@@ -1631,7 +1172,7 @@ async function spendingReport(body: string | null): Promise<void> {
     'conn.commit(); conn.close()';
   execFileSync('uv', ['run', 'python', '-c', script, ...(body === null ? [] : [body])], {
     cwd: resolve(WEB_DIR, '..', 'brain'),
-    env: { ...process.env, DATABASE_URL: e2eEnv.databaseUrl, FALKORDB_URL: e2eEnv.falkordbUrl },
+    env: { ...process.env, DATABASE_URL: e2eEnv.databaseUrl },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
 }

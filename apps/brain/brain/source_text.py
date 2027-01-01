@@ -106,7 +106,7 @@ REGISTER: dict[str, Rule] = {
     "recommendation_event": Rule("written_by_a_person", "A decision and the note on it."),
     "open_question": Rule(
         "read_time", "Shown only to a reader of all its sources; unknown sources hide it.",
-        "brain.contradictions:question_shown_sql",
+        "brain.disagreement_read:question_shown_sql",
     ),
     "insight": Rule(
         "read_time", "Shown only to a reader of all its sources.", "brain.insights:load_insights",
@@ -116,7 +116,7 @@ REGISTER: dict[str, Rule] = {
     ),
     "contradiction": Rule(
         "read_time", "Shown only to a reader of both sides.",
-        "brain.contradictions:disagreement_evidence",
+        "brain.disagreement_read:disagreement_evidence",
     ),
     "conversation_turn": Rule(
         "read_time", "An answer is blanked when read, and daily, once a source closes.",

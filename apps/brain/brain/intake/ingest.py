@@ -639,10 +639,17 @@ def _sentences(turns: list[dict[str, Any]]) -> set[Sentence]:
     return found
 
 
-def _stored_sentences(conn: Any, source_id: str) -> set[Sentence]:
-    from brain.intake.private_reports import _turns as stored_version
+def _stored_version(conn: Any, source_id: str) -> tuple[str | None, list[dict[str, Any]]]:
+    """One stored version of a conversation: its title and its messages."""
+    title, path = conn.execute(
+        "SELECT title, storage_path FROM cmap.source WHERE id = %s", (source_id,)
+    ).fetchone()
+    data = json.loads(storage_mod.get_storage().download(path))
+    return title, data["turns"] if isinstance(data, dict) else data
 
-    title, turns = stored_version(conn, source_id)
+
+def _stored_sentences(conn: Any, source_id: str) -> set[Sentence]:
+    title, turns = _stored_version(conn, source_id)
     return _sentences(with_title(turns, title))
 
 
@@ -917,10 +924,6 @@ def _link_version(
         return
     if str(old_source) == source_id:
         return
-    if _exists(conn, "cmap.held_report"):
-        from brain.intake.private_reports import arrived  # noqa: PLC0415
-
-        arrived(conn, str(old_source), source_id)
     if stored_before:
         conn.execute(
             "WITH RECURSIVE history(id) AS ("

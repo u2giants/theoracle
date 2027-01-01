@@ -93,15 +93,11 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
             "citations": raw_citations,
         }
     )
-    nodes = [
-        {"id": "sample", "type": "Concept", "name": "Sample status", "description": ""}
-    ]
     select_chunks = Mock(return_value=[oversized, *records])
     stubs = {
         "get_pool": lambda: SimpleNamespace(connection=lambda: nullcontext(None)),
         "embed_texts": lambda *_: [[1.0]],
         "_select_entities": lambda *_: [],
-        "_graph_context": lambda *_: (nodes, []),
         "_select_chunks": select_chunks,
         "_expand_parent_threads": lambda *_: [neighbour],
         "_quotes_for": lambda *_: [],
@@ -126,7 +122,7 @@ def test_hybrid_budget_caps_shown_records_and_binds_citations(
     )
 
     prompt = ask.call_args.args[0]
-    assert select_chunks.call_args.kwargs["nodes"] == nodes
+    assert select_chunks.call_args.kwargs["nodes"] == []
     assert result["context_tokens"] <= 150
     assert prompt.count(answer.OPERATIONAL_PREFIX) == 5
     assert "oversized" not in prompt
@@ -158,7 +154,6 @@ def test_the_passage_search_starts_before_the_entity_step_ends(
         "_second_connection_free": lambda: True,
         "_search_beside": beside,
         "_select_entities": entities,
-        "_graph_context": lambda *_: ([], []),
         "_expand_parent_threads": lambda *_: [],
         "_quotes_for": lambda *_: [],
         "disagreement_lines": lambda *_, **__: [],
@@ -254,7 +249,6 @@ def test_targeted_exact_code_reaches_prompt_under_budget(
         "get_pool": lambda: SimpleNamespace(connection=lambda: nullcontext(conn)),
         "embed_texts": lambda *_: [[1.0]],
         "_select_entities": lambda *_: [],
-        "_graph_context": lambda *_: ([], []),
         "_lexical_arms": lambda *_, **__: ([process, other_process], ["lexical_en"]),
         "_named_document_hits": lambda *_, **__: [],
         "_matching_rules": lambda *_: [],
@@ -465,7 +459,6 @@ def test_operational_evidence_reaches_prompt_without_code(
     stubs = {
         "embed_texts": lambda *_: [[1.0]],
         "_select_entities": lambda *_: [],
-        "_graph_context": lambda *_: ([], []),
         "_expand_parent_threads": lambda *_: neighbours,
         "_quotes_for": lambda *_: [],
         "disagreement_lines": lambda *_, **__: [],

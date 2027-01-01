@@ -46,7 +46,6 @@ from brain.eval.run import (
 )
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
-from brain.graph.project import run_project
 from brain.resolve.resolve import run_resolve
 
 QUOTES_MARKER = "QUOTES (verbatim, each with its chunk_id):\n"
@@ -154,7 +153,6 @@ def _fixture_corpus(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         handle_relations({"payload": {"source_id": source_id}})
     _fake_resolve(monkeypatch)
     run_resolve()
-    run_project()
     _point_embeddings(db)
     # C2's contract in production: every chunk and entity carries at least one
     # function, so C4's router can scope the answer. The fixture corpus is all

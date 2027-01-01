@@ -68,6 +68,7 @@ from psycopg_pool import PoolTimeout
 
 from brain import entity_vector, passage_index
 from brain.answer import calc, check_backup, lexical, tidy
+from brain.answer.context_fit import _tokens
 from brain.answer.impact import scenario_subject, trace_impact
 from brain.answer.lenses import apply_prior, default_lens_trace, lens_block, lens_keys
 from brain.answer.numbers import (
@@ -79,7 +80,6 @@ from brain.authority import load_active_rules, rules_for
 from brain.clickup_durations import clickup_duration_items
 from brain.config import Settings, get_settings
 from brain.constitution import framing_block, framing_used, say_in_pop_words
-from brain.contradictions import disagreement_evidence, disagreement_lines
 from brain.corrections import (
     _RENAME_ALIAS_SOURCE,
     apply_edge_edit,
@@ -88,10 +88,11 @@ from brain.corrections import (
     load_corrections,
 )
 from brain.db import get_pool, page_connections
+from brain.disagreement_read import disagreement_evidence, disagreement_lines
 from brain.embed import embed_texts, vector_literal
 from brain.extract.relations import DEFAULT_MAX_FRONTIER_CALLS, _complete_items
 from brain.feedback import disputed_statements, same_statement
-from brain.flow_understanding import (
+from brain.flow_read import (
     STALE_DAYS,
     closed_steps,
     flow_named_by_open,
@@ -109,8 +110,6 @@ from brain.function_assign import (
 from brain.function_assign import (
     validate_response as validate_function_response,
 )
-from brain.graph.communities import EDGE_KIND_WEIGHTS, _tokens, edge_rank
-from brain.graph.project import connect as connect_graph
 from brain.intake.business_rules import rule_tag
 from brain.intake.retract import CLEAR_TRACE_SQL, permanently_gone
 from brain.item_journey import (
@@ -136,9 +135,7 @@ from brain.text_util import count_units, fold_key, sentence_slices, sentence_spa
 from brain.versions import superseded_source_ids
 from brain.visibility import (
     alias_visible_sql,
-    shown_descriptions,
     source_visible_sql,
-    visible_names,
 )
 
 _EMPLOYEE_ID: ContextVar[str | None] = ContextVar("_EMPLOYEE_ID", default=None)
@@ -199,7 +196,6 @@ CHUNK_SEARCH_S = 17.0
 # rank. Word matching ranks only this many matches, nearest to the question.
 LEXICAL_CANDIDATE_POOL = 60
 # Per-query bound on the graph store (ms); on failure the answer degrades.
-GRAPH_QUERY_TIMEOUT_MS = 15000
 _LENS: ContextVar[str | None] = ContextVar("answer_lens", default=None)
 _ANSWER_STAGE: ContextVar[str] = ContextVar("answer_stage", default="answer")
 # C2/#768: one end-to-end answer budget, well under the web's 300 s cap. Every
@@ -2507,38 +2503,6 @@ def _bounded_rows(
     return []
 
 
-def _in_functions(graph: Any, entity_ids: list[str], function_ids: list[str]) -> set[str]:
-    """Which of ``entity_ids`` the routed functions' answer may reach.
-
-    Their own entities, plus one hand-off or sequence step across the boundary.
-    Only the ids asked about are looked up (#1920): a function holds about
-    90,000 entities, and sending them all to the graph took longer than the step.
-    """
-    if not entity_ids:
-        return set()
-    boundary = [
-        (str(entity_id), str(other_id))
-        for entity_id, other_id in graph.query(
-            "MATCH (x:Entity)-[r:HANDS_OFF_TO|PRECEDES]-(a:Entity) "
-            "WHERE x.id IN $ids RETURN x.id, a.id",
-            {"ids": entity_ids},
-            timeout=GRAPH_QUERY_TIMEOUT_MS,
-        ).result_set
-    ]
-    asked = sorted({*entity_ids, *(other_id for _, other_id in boundary)})
-    with get_pool().connection() as conn:
-        members = {
-            str(row[0])
-            for row in conn.execute(
-                "SELECT entity_id::text FROM cmap.entity_function "
-                "WHERE entity_id = ANY(%s::uuid[]) "
-                "AND function_id = ANY(%s::uuid[]) AND weight >= %s",
-                (asked, function_ids, FUNCTION_WEIGHT_FLOOR),
-            ).fetchall()
-        }
-    return {entity_id for entity_id in entity_ids if entity_id in members} | {
-        entity_id for entity_id, other_id in boundary if other_id in members
-    }
 
 
 def _name_lookup_ready(conn: Any) -> bool:
@@ -3238,177 +3202,6 @@ def _nearest_by_signature(
     return sorted(entity_ids, key=lambda i: (-_estimate(i), i))[:GRAPH_EXACT_POOL]
 
 
-def _graph_context(
-    entities: list[dict[str, Any]],
-    settings: Settings,
-    vector: list[float],
-    function_ids: list[str] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Neighbourhood of the seeds, ranked by similarity × relation-kind weight.
-
-    C4: the old depth-2-by-global-popularity expansion is gone. Candidates
-    reachable in ≤ 2 hops are scored ``cosine(candidate, question) ×
-    relation-kind weight`` (hand-off and sequence kinds weigh double — the C3
-    cluster weights) and the top nodes are kept. When ``function_ids`` is set
-    (scoped mode) only the seeds and what ``_in_functions`` allows may enter —
-    never anything else.
-    """
-    ids = [entity["id"] for entity in entities]
-    graph = connect_graph(settings)
-    kind_score: dict[str, float] = {entity_id: 1.0 for entity_id in ids}
-    frontier = list(ids)
-    seen: set[str] = set(ids)
-    for _hop in range(2):
-        if not frontier:
-            break
-        rows = graph.query(
-            "MATCH (a:Entity)-[r]-(x:Entity) WHERE a.id IN $ids "
-            "RETURN a.id, x.id, type(r)",
-            {"ids": frontier},
-            timeout=GRAPH_QUERY_TIMEOUT_MS,
-        ).result_set
-        allowed: set[str] | None = None
-        if function_ids is not None:
-            # The seeds are always in.
-            reached = sorted({str(row[1]) for row in rows} - set(ids))
-            allowed = set(ids) | _in_functions(graph, reached, function_ids)
-        next_frontier: list[str] = []
-        for _from_id, to_id, rel_type in rows:
-            candidate = str(to_id)
-            if allowed is not None and candidate not in allowed:
-                continue
-            weight = EDGE_KIND_WEIGHTS.get(str(rel_type), 1.0)
-            if weight > kind_score.get(candidate, 0.0):
-                kind_score[candidate] = weight
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            next_frontier.append(candidate)
-        frontier = next_frontier
-    sims: dict[str, float] = {}
-    scored = seen
-    if seen:
-        with get_pool().connection() as conn:
-            if len(seen) > GRAPH_EXACT_POOL and entity_vector.signatures_ready(conn):
-                pool = _nearest_by_signature(conn, vector, sorted(seen), kind_score)
-                scored = set(pool) | set(ids)  # the seeds are always scored exactly
-            sim_rows = conn.execute(
-                # #1920: the narrow copy reads one page per entity.
-                "SELECT entity_id::text, 1 - (embedding <=> %s::halfvec(1024)) "
-                "FROM cmap.entity_vector WHERE entity_id = ANY(%s::uuid[])"
-                if entity_vector.ready(conn)
-                else "SELECT id::text, 1 - (embedding <=> %s::vector) FROM cmap.entity "
-                "WHERE id = ANY(%s::uuid[])",
-                (vector_literal(vector), sorted(scored)),
-            ).fetchall()
-        for entity_id, sim in sim_rows:
-            # An entity without an embedding (a person linked by name) scores 0.
-            sims[str(entity_id)] = float(sim) if sim is not None else 0.0
-
-    def _score(entity_id: str) -> float:
-        return sims.get(entity_id, 0.0) * kind_score.get(entity_id, 1.0)
-
-    ranked = sorted(scored, key=lambda entity_id: (-_score(entity_id), entity_id))[
-        :GRAPH_NODE_CAP
-    ]
-    ranked_ids = set(ranked)
-    nodes: list[dict[str, Any]] = []
-    for entity in entities:
-        if entity["id"] not in ranked_ids:
-            continue
-        nodes.append(
-            {
-                "id": entity["id"],
-                "type": entity["type"],
-                "name": entity["name"],
-                "description": entity["description"],
-            }
-        )
-    by_id = {node["id"] for node in nodes}
-    for entity_id in ranked:
-        if entity_id in by_id:
-            continue
-        rows = graph.query(
-            "MATCH (x:Entity {id: $id}) RETURN x.type, x.name, x.description",
-            {"id": entity_id},
-            timeout=GRAPH_QUERY_TIMEOUT_MS,
-        ).result_set
-        if not rows:
-            continue
-        node_type, name, description = rows[0]
-        nodes.append(
-            {
-                "id": entity_id,
-                "type": str(node_type),
-                "name": str(name),
-                "description": str(description or ""),
-            }
-        )
-    with get_pool().connection() as conn:
-        shown = shown_descriptions(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
-        # The graph keeps a name until it is rebuilt after its page closed (#2263).
-        named = visible_names(conn, [n["id"] for n in nodes], _EMPLOYEE_ID.get())
-    # ... and an old spelling, so the name comes from the database.
-    nodes = [{**node, "name": named[node["id"]]} for node in nodes if node["id"] in named]
-    for node in nodes:
-        if node["id"] not in shown:
-            node["description"] = ""
-    node_ids = [node["id"] for node in nodes]
-    edge_rows = graph.query(
-        "MATCH (a:Entity)-[r]->(b:Entity) "
-        "WHERE a.id IN $ids AND b.id IN $ids "
-        "RETURN a.id, b.id, type(r), r.weight, r.score, "
-        "r.authority_sources, r.source_roles, r.descriptions, r.stances, r.source_refs",
-        {"ids": node_ids},
-        timeout=GRAPH_QUERY_TIMEOUT_MS,
-    ).result_set
-    edges: list[dict[str, Any]] = []
-    for (
-        from_id,
-        to_id,
-        rel_type,
-        weight,
-        score,
-        authority_sources,
-        source_roles,
-        descriptions,
-        stances,
-        source_refs,
-    ) in edge_rows:
-        refs = source_refs
-        if isinstance(refs, str):
-            try:
-                refs = json.loads(refs)
-            except json.JSONDecodeError:
-                refs = []
-        if not isinstance(refs, list):
-            refs = []
-        edges.append(
-            {
-                "from": str(from_id),
-                "to": str(to_id),
-                "rel_type": str(rel_type),
-                "weight": int(weight or 0),
-                "score": float(score) if score is not None else float(weight or 0),
-                "authority_sources": int(authority_sources or 0),
-                "source_roles": [str(item) for item in (source_roles or [])],
-                "descriptions": [str(item) for item in (descriptions or [])],
-                "stances": str(stances or "{}"),
-                "source_refs": [
-                    {
-                        "source_id": str(ref.get("source_id") or ""),
-                        "chunk_id": str(ref.get("chunk_id") or ""),
-                        "quote": str(ref.get("quote") or ""),
-                    }
-                    for ref in refs
-                    if isinstance(ref, dict)
-                ],
-            }
-        )
-    edges = drop_retracted_refs(edges, employee_id=_EMPLOYEE_ID.get())
-    edges.sort(key=edge_rank, reverse=True)
-    edges = edges[:GRAPH_EDGE_CAP]
-    return _apply_fact_corrections(nodes[:GRAPH_NODE_CAP], edges)
 
 
 def drop_retracted_refs(
@@ -5777,27 +5570,9 @@ def _local_answer(
                 )
         if is_journey_question(question):
             early["journey"] = _prefetch(journey_items)
-        # C2/#768: a slow or failing graph store degrades the answer instead of failing it.
+        edge_sources: list[str] = []
         nodes: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
-        if not map_off:
-            nodes, edges = _optional(
-                "graph_context",
-                lambda: _graph_context(entities, settings, vector, function_ids),
-                ([], []),
-                strategies,
-                time.monotonic(),
-            )
-        # Strongest links first (``edges`` is ranked): the linked search works
-        # through them in that order, so a slow database still returns the best.
-        edge_sources = list(
-            dict.fromkeys(
-                ref["source_id"]
-                for edge in edges
-                for ref in edge["source_refs"]
-                if ref["source_id"]
-            )
-        )
         beside.graph_found(edge_sources, nodes)
     arms_started = time.monotonic()
     chunks = _optional(

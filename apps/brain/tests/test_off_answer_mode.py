@@ -42,7 +42,7 @@ def test_off_answers_use_verbatim_passages(
     get_settings.cache_clear()
     _index(db, SOP, "procedure")
     _index(db, MESSAGE, "message", "teams_chat")
-    for arm in ("_select_entities", "_graph_context", "_in_functions", "_load_reports"):
+    for arm in ("_select_entities", "_load_reports"):
         monkeypatch.setattr(answer_mod, arm, _must_skip)
     fake_embeds(monkeypatch, {})
     model = fake_answer(monkeypatch)

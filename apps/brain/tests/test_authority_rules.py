@@ -12,13 +12,13 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
+from graph_sql_seed import _entity, _mention, _relation
 from psycopg.errors import UniqueViolation
 from test_flat import _seed_text
-from test_project import _entity, _mention, _relation
 
 from brain.answer import answer as answer_mod
 from brain.api import authority as authority_api
-from brain.graph import project as project_mod
+from brain.graph import sql_read as project_mod
 from brain.scoring import (
     authority_multiplier,
     effective_authority_multiplier,

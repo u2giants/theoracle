@@ -200,7 +200,6 @@ def test_unconfigured_instance_queues_nothing(monkeypatch):
 def test_health_shows_report_totals_and_shutdown_flushes(monkeypatch):
     flushed = []
     monkeypatch.setattr(main, "check_database", lambda _settings: True)
-    monkeypatch.setattr(main, "check_graph", lambda _settings: True)
     monkeypatch.setattr(main, "flush_observations", lambda: flushed.append(True))
     with TestClient(main.app) as client:
         reports = client.get("/health").json()["provider_reports"]

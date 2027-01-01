@@ -18,6 +18,7 @@ from map_seed import (
     seed_contradictions,
     seed_map,
 )
+from psycopg.types.json import Jsonb
 
 from brain.api.map import (
     LINKS_TIMED_OUT,
@@ -29,9 +30,39 @@ from brain.relation_lookup import relation_ids_touching
 from brain.visibility import source_visible_sql
 
 
+def seed_historical_reports(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Supply persisted reports for readers after retirement of the report builder."""
+    ids = seed_map(db, monkeypatch)
+    source_ids = [ids["transcript_id"], ids["pdf_id"], ids["flowchart_id"]]
+
+    def findings(text: str) -> Jsonb:
+        return Jsonb([
+            {"text": text, "kind": "bottleneck", "stance": "practice", "source_ids": source_ids}
+        ])
+
+    db.execute(
+        "UPDATE cmap.community SET findings = %s WHERE id = %s",
+        (findings("Licensor sign-off is the bottleneck"), ids["licensing_community_id"]),
+    )
+    db.execute(
+        "INSERT INTO cmap.community (graph_version, level, title, report_md, "
+        "entity_ids, source_ids, findings) "
+        "SELECT graph_version, 2, 'Company overview', %s, entity_ids, source_ids, %s "
+        "FROM cmap.community WHERE id = %s "
+        "AND NOT EXISTS (SELECT 1 FROM cmap.community WHERE level = 2)",
+        (
+            "# Company overview\n\nLicensing sign-off delays artwork release.",
+            findings("Licensing sign-off stalls artwork release"),
+            ids["licensing_community_id"],
+        ),
+    )
+    db.commit()
+    return ids
+
+
 @pytest.fixture()
 def seeded(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    return seed_map(db, monkeypatch)
+    return seed_historical_reports(db, monkeypatch)
 
 
 @pytest.fixture()
@@ -77,7 +108,7 @@ def test_community_detail_has_findings_and_graph(
     ).json()
     assert body["title"] == LICENSING_TITLE
     stances = {finding["stance"] for finding in body["findings"]}
-    assert stances <= {"policy", "practice", "report", "inference"}
+    assert stances == {"practice"}
     chips = {
         source["id"] for finding in body["findings"] for source in finding["sources"]
     }
@@ -1003,9 +1034,15 @@ def test_entity_lookup_uses_indexes(db: Any) -> None:
     run_sql(SQL_DIR / "093_mention_entity_chunk_index.sql")
     run_sql(SQL_DIR / "167_retire_redundant_indexes.sql")
 
-    # Both mention indexes exist, as in production. On an empty table they cost
-    # the same, so give the planner enough names for the entity-first one to win.
-    _, chunk_id = _seed_rel_fixture(db, tag="lookup", title="Lookup Doc")
+    # Spread the mentions across chunks so a chunk-first index cannot locate a
+    # name by skipping over a single chunk key.
+    source_id, _ = _seed_rel_fixture(db, tag="lookup", title="Lookup Doc")
+    db.execute(
+        "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+        "SELECT %s::uuid, n + 1, '{}', 'synthetic chunk', 2 "
+        "FROM generate_series(1, 100) AS ordinals(n)",
+        (source_id,),
+    )
     db.execute(
         "INSERT INTO cmap.entity (id, entity_type, canonical_name, source_count) "
         "SELECT ('00000000-0000-4000-9200-' || lpad(i::text, 12, '0'))::uuid, "
@@ -1014,10 +1051,11 @@ def test_entity_lookup_uses_indexes(db: Any) -> None:
     db.execute(
         "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
         "normalized_name, quote, entity_id) "
-        "SELECT %s::uuid, 'System', 'lk-' || i::text, 'lk-' || i::text, 'q', "
+        "SELECT chunk.id, 'System', 'lk-' || i::text, 'lk-' || i::text, 'q', "
         "('00000000-0000-4000-9200-' || lpad((i %% 2000 + 1)::text, 12, '0'))::uuid "
-        "FROM generate_series(1, 20000) AS g(i)",
-        (chunk_id,),
+        "FROM generate_series(1, 20000) AS g(i) JOIN cmap.chunk AS chunk "
+        "ON chunk.source_id = %s::uuid AND chunk.ordinal = 1 + i %% 101",
+        (source_id,),
     )
     db.execute("ANALYZE cmap.mention")
 

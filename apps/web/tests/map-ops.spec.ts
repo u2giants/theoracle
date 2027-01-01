@@ -47,6 +47,8 @@ test('all four operations views, supported evidence and a one-step belief correc
 
   await page.goto('/map/ops');
   await expect(page.getByRole('heading', { name: 'Operations' })).toBeVisible();
+  await page.goto('/map');
+  await expect(page.getByRole('heading', { name: 'Operations' })).toBeVisible();
   await page.getByLabel('What do you need to decide?').fill('Which rule covers PPS approval?');
   await page.getByRole('region', { name: 'Ask Oracle' }).getByRole('button', { name: 'Ask Oracle' }).click();
   await expect(page.getByText('Certified Business Rule')).toBeVisible();

@@ -238,12 +238,12 @@ def test_import_folder_sets_department_hint(
     assert outside.status_code == 400
 
 
-def test_delete_removes_source_and_queues_project(
+def test_delete_removes_source_without_graph_rebuild(
     client: TestClient,
     admin_headers: dict[str, str],
     db,
 ) -> None:
-    """Delete drops the row and enqueues the graph rebuild."""
+    """Delete drops the source without scheduling a retired graph rebuild."""
     data = (FIXTURES_DIR / "sample-room-checklist.docx").read_bytes()
     created = _upload(client, admin_headers, "sample-room-checklist.docx", data)
     source_id = created.json()["id"]
@@ -255,8 +255,7 @@ def test_delete_removes_source_and_queues_project(
     queued = db.execute(
         "SELECT payload FROM cmap.job WHERE kind = 'project'"
     ).fetchone()
-    assert queued is not None
-    assert queued[0]["removed_source_id"] == source_id
+    assert queued is None
 
     missing = client.delete(f"/sources/{uuid4()}", headers=admin_headers)
     assert missing.status_code == 404

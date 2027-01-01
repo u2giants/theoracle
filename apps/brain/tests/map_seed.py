@@ -1,16 +1,7 @@
-"""Projected fixture map for the step-10 page tests (plan step 10).
+"""Seed historical Company Map rows from replayed source fixtures.
 
-``seed_map(db)`` runs the frozen fixtures (Teams transcript, procedure PDF,
-flowchart PNG) through flat extraction, relations, resolution, projection and
-communities with every model call replayed or faked, so the map has a
-licensing community holding Jessica, findings with stances and source chips,
-and quotes that land on the transcript. ``tests/test_map_api.py`` uses it, and
-the Playwright test seeds its own database by running this file directly::
-
-    DATABASE_URL=... FALKORDB_URL=... uv run python tests/map_seed.py
-
-which prints one JSON line with the ids the browser test needs. No call
-leaves the machine.
+The retired reports are stored directly so the retained API readers can be
+tested without the former builder. Running this file prints the fixture IDs.
 """
 
 from __future__ import annotations
@@ -39,98 +30,15 @@ from test_resolve import _fake as _fake_resolve  # noqa: E402
 from brain.config import get_settings  # noqa: E402
 from brain.extract.flat import handle_classify_extract  # noqa: E402
 from brain.extract.relations import handle_relations  # noqa: E402
-from brain.graph.communities import (  # noqa: E402
-    SCOPE_L0,
-    SCOPE_L1,
-    SCOPE_L2,
-    run_communities,  # noqa: E402
-)
-from brain.graph.project import run_project  # noqa: E402
-from brain.intake import report_check  # noqa: E402
-from brain.resolve import resolve as resolve_mod  # noqa: E402
 from brain.resolve.resolve import run_resolve  # noqa: E402
 
 FLOWCHART_FIXTURE = "licensing-approval-flowchart.png"
 LICENSING_TITLE = "Licensing approval"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-STANCES = ["policy", "practice", "report", "inference"]
-
-
-class MapReports:
-    """Deterministic community reports shaped like the frontier's answers.
-
-    A level-0 community whose context names Jessica, and a level-1 community
-    holding such a child, is titled "Licensing approval"; findings cite the
-    source ids the context offers.
-    """
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def __call__(
-        self, messages: list[dict[str, Any]], settings: Any, max_tokens: int = 4000
-    ) -> dict[str, Any]:
-        del settings
-        self.calls += 1
-        prompt = str(messages[-1]["content"])
-        if prompt.startswith("You are compressing"):
-            # Map-reduce batch summary (repair C3): compress to one line.
-            body = prompt.split("<<<", 1)[-1].rsplit(">>>", 1)[0]
-            summary = " ".join(body.split())[:400] or "empty batch"
-            return {
-                "choices": [{"message": {"content": json.dumps({"summary": summary})}}],
-                "usage": {"total_tokens": 5},
-            }
-        sources = list(dict.fromkeys(UUID_RE.findall(prompt)))
-        if SCOPE_L1 in prompt:
-            licensing = LICENSING_TITLE in prompt
-        else:
-            licensing = "jessica" in prompt.casefold()
-        if SCOPE_L2 in prompt:
-            title = "Company overview"
-            summary = "Licensing sign-off is the slowest hand-off across departments."
-            texts = [
-                "Licensing sign-off stalls artwork release",
-                "Buyers wait on approvals before raising purchase orders",
-            ]
-        elif SCOPE_L1 in prompt or SCOPE_L0 in prompt:
-            title = LICENSING_TITLE if licensing else f"Area {self.calls}"
-            summary = (
-                "The approval moves from Design to Licensing and stalls at sign-off."
-                if licensing
-                else "A smaller part of the operation."
-            )
-            texts = [
-                "Licensor sign-off is the bottleneck",
-                "The written procedure requires the Licensing Manager to record sign-off",
-            ]
-        else:
-            title = f"Area {self.calls}"
-            summary = ""
-            texts = []
-        findings = [
-            {
-                "text": text,
-                "kind": "bottleneck",
-                "stance": STANCES[index % len(STANCES)],
-                "source_ids": sources[: 3 - index] if sources else [],
-            }
-            for index, text in enumerate(texts)
-        ]
-        answer = {
-            "title": title,
-            "summary": summary,
-            "findings": findings,
-            "open_questions": [],
-        }
-        return {
-            "choices": [{"message": {"content": json.dumps(answer)}}],
-            "usage": {"total_tokens": 50},
-        }
 
 
 def seed_map(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Build the projected fixture map; return ids the page tests need."""
+    """Build the historical fixture map and return the page IDs."""
     monkeypatch.setenv("BRAIN_SCALEDOWN_ENABLED", "true")
     monkeypatch.setenv("SCALEDOWN_API_KEY", "test-scaledown-key")
     monkeypatch.setenv("BRAIN_FRONTIER_MODEL", "test/frontier-model")
@@ -147,7 +55,6 @@ def seed_map(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         handle_relations({"payload": {"source_id": source_id}})
     _fake_resolve(monkeypatch)
     run_resolve()
-    run_project()
     # Repair C3: level 1 is one report per function (row id = the function id,
     # title = the function name), so the fixture map needs a function to own
     # its licensing report. The corpus is one licensing-approval work stream,
@@ -174,10 +81,31 @@ def seed_map(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         (function_id,),
     )
     db.commit()
-    monkeypatch.setattr(resolve_mod, "_post_chat", MapReports())
-    # No private-talk model here; the check has its own tests.
-    monkeypatch.setattr(report_check, "private_texts", lambda texts, **kw: set())
-    run_communities()
+    version = db.execute(
+        "INSERT INTO cmap.graph_version (version, node_count, edge_count) VALUES (1, 0, 0) RETURNING version"
+    ).fetchone()[0]
+    for level, title, summary, finding, owner in (
+        (
+            1, LICENSING_TITLE, "The approval moves from Design to Licensing.",
+            "Licensor sign-off is the bottleneck", function_id,
+        ),
+        (
+            2, "Company overview", "Licensing sign-off delays artwork release.",
+            "Licensing sign-off stalls artwork release", None,
+        ),
+    ):
+        source_ids = [transcript, pdf, flowchart]
+        findings = [{"text": finding, "kind": "bottleneck", "stance": "practice",
+                     "source_ids": source_ids}]
+        db.execute(
+            "INSERT INTO cmap.community (id, graph_version, level, title, report_md, "
+            "entity_ids, source_ids, findings, function_id) "
+            "VALUES (COALESCE(%s::uuid, gen_random_uuid()), %s, %s, %s, %s, "
+            "ARRAY(SELECT id FROM cmap.entity), %s::uuid[], %s::jsonb, %s)",
+            (owner, version, level, title, f"# {title}\n\n{summary}",
+             source_ids, json.dumps(findings), owner),
+        )
+    db.commit()
     jessica = db.execute(
         "SELECT id, canonical_name FROM cmap.entity WHERE canonical_name ILIKE '%%jessica%%' "
         "ORDER BY source_count DESC LIMIT 1"

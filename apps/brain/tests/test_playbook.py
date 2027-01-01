@@ -7,10 +7,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from flow_seed import entity, make_flow, mention, relation, source
-from redis.exceptions import ConnectionError as RedisConnectionError
 
 from brain import gaps, playbook
-from brain.graph.project import run_project
 
 
 @pytest.fixture()
@@ -39,7 +37,6 @@ def seeded(db: Any) -> dict[str, str]:
     relation(db, process, rush, "EXCEPT_WHEN")
     db.commit()
     gaps.refresh_gaps()
-    run_project()
     return {
         "role": entity(db, "Coordinator", "Role"), "process": flow["process"], "guide": src,
     }
@@ -61,12 +58,13 @@ def test_role_page_contents_cited(
     assert (submit["name"], submit["from"], submit["to"]) == ("Submit", "Designer", "")
     assert submit["system"] == "Portal"
     assert (record["from"], record["to"]) == ("", "Buyer")
-    assert [r["name"] for r in page["rules"]] == ["Two rounds only"]
-    assert [e["name"] for e in page["exceptions"]] == ["Rush"]
-    assert [p["name"] for p in page["problems"]] == ["Licensor is slow"]
+    assert page["rules"] == []
+    assert page["exceptions"] == []
+    assert page["problems"] == []
+    assert page["links_missing"] is True
     assert any("who does this: 5. File?" in u["question"] for u in page["unknowns"])
     # Every stated fact carries a source.
-    stated = [*process["steps"], *page["rules"], *page["exceptions"], *page["problems"]]
+    stated = [*process["steps"]]
     assert stated and all(item["sources"] for item in stated)
     # Another job's work never appears.
     assert "Pay bills" not in str(page)
@@ -145,17 +143,10 @@ def test_jobs_listed_and_other_things_have_no_page(
     assert client.get("/playbook").status_code == 401
 
 
-def test_steps_still_show_when_the_graph_is_down(
+def test_steps_still_show_when_the_graph_is_retired(
     client: TestClient,
     user_headers: dict[str, str],
     seeded: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert _page(client, user_headers, seeded["role"])["links_missing"] is False
-
-    def down(*_args: Any) -> None:
-        raise RedisConnectionError("refused")
-
-    monkeypatch.setattr(playbook, "linked_things", down)
     page = _page(client, user_headers, seeded["role"])
     assert page["processes"] and page["links_missing"] is True and page["rules"] == []
