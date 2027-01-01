@@ -9,8 +9,9 @@ from psycopg.rows import TupleRow
 from test_ops_isolation import ops_db as ops_db
 from test_ops_isolation import ops_dsn as ops_dsn
 
+from ops import spine
 from ops.migrate import migrate
-from ops.spine import Identifier, MasterRecord, sync_identifiers
+from ops.spine import Identifier, MasterRecord, sync_identifiers, sync_nodes
 from ops.spine.sync_clickup import sync_clickup
 from ops.spine.sync_coldlion import sync_coldlion
 from ops.spine.sync_designflow import ITEM_SKU, DesignFlowIdentifier, sync_designflow
@@ -54,6 +55,37 @@ def test_exact_master_identities_and_channels(ops_db: psycopg.Connection[TupleRo
     assert ops_db.execute(
         "SELECT display_name FROM ops.node WHERE id = %s", (clickup["clickup_task", "task-1"],)
     ).fetchone() == ("task-1",)
+
+
+def test_node_batches_preserve_exact_identities(
+    ops_db: psycopg.Connection[TupleRow], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(spine, "_NODE_BATCH_SIZE", 2)
+    rows = [
+        MasterRecord("item", "001-A", "First item"),
+        MasterRecord("item", "1-A", "Second item"),
+        MasterRecord("item", "1-a", "Third item"),
+        MasterRecord("role", "1-A", "Role"),
+        MasterRecord("role", "2-B", "Second role"),
+    ]
+    nodes = sync_nodes(ops_db, "batch_fixture", [*rows, rows[0]])
+    assert nodes.keys() == {(row.kind, row.source_id) for row in rows}
+    assert len(set(nodes.values())) == len(rows)
+    assert sync_nodes(ops_db, "batch_fixture", reversed(rows)) == nodes
+    updated = MasterRecord("role", "2-B", "Updated role", active=False)
+    assert sync_nodes(ops_db, "batch_fixture", [*rows[:-1], updated]) == nodes
+    assert ops_db.execute(
+        "SELECT display_name, active FROM ops.node WHERE id = %s", (nodes["role", "2-B"],)
+    ).fetchone() == ("Updated role", False)
+    identifiers = ops_db.execute("""
+        SELECT namespace, raw_code, normalized_code, node_id
+        FROM ops.identifier WHERE namespace IN ('batch_fixture.item', 'batch_fixture.role')
+        """).fetchall()
+    assert sorted(identifiers) == sorted(
+        (f"batch_fixture.{kind}", code, code.lower(), node_id)
+        for (kind, code), node_id in nodes.items()
+    )
+    assert ops_db.execute("SELECT count(*) FROM ops.node").fetchone() == (len(rows),)
 
 
 def test_effective_periods_and_settled_rules(ops_db: psycopg.Connection[TupleRow]) -> None:

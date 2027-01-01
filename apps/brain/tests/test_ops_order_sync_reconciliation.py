@@ -9,6 +9,7 @@ from psycopg.rows import TupleRow
 from test_ops_isolation import ops_db as ops_db
 from test_ops_isolation import ops_dsn as ops_dsn
 
+from ops import events_sync
 from ops.answer_structured import overdue_answer
 from ops.conformance import replay_conformance, run_conformance
 from ops.events_sync import RecordedEvent, StageTransition, reconcile_events
@@ -149,7 +150,10 @@ def test_live_projections_reconcile_orders_and_switches(ops_db: psycopg.Connecti
     assert ops_db.execute("SELECT count(*) FROM ops.role_assignment WHERE valid_to IS NULL").fetchone() == (0,)
 
 
-def test_clickup_archive_and_delete_replay(ops_db: psycopg.Connection[TupleRow]) -> None:
+def test_clickup_archive_and_delete_replay(
+    ops_db: psycopg.Connection[TupleRow], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(events_sync, "_EVENT_BATCH_SIZE", 2)
     # OPS-11 includes archived tasks in company history and excludes explicitly deleted tasks.
     rows = [
         TaskChange("a", "archived", NOW, "status", "history"),
