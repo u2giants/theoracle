@@ -97,7 +97,13 @@ def _ask_ops[T](
 ) -> T:
     def parse(content: str) -> T:
         try:
-            return adapter.validate_python(llm.parse_json_reply(content))
+            parsed = llm.parse_json_reply(content)
+            try:
+                return adapter.validate_python(parsed)
+            except ValidationError:
+                if isinstance(parsed, dict) and isinstance(parsed.get("observations"), list):
+                    return adapter.validate_python(parsed["observations"])
+                raise
         except (ValueError, ValidationError) as exc:
             raise _InvalidReply("invalid operational reply") from exc
 
@@ -504,9 +510,21 @@ def _read_item(
 
     try:
         with llm.operational_usage() as usage:
+            schema_text = json.dumps(observation_list.json_schema(), separators=(",", ":"))
             drafts = _ask_ops(
-                settings, seat, model, backup, context.prompt + "\nReturn a JSON array of observations.",
-                asdict(context.data), observation_list, before_send,
+                settings,
+                seat,
+                model,
+                backup,
+                (
+                    context.prompt
+                    + "\nReturn ONLY a raw JSON array of observations (return [] if none), "
+                    "with no markdown fences or prose, matching this JSON Schema:\n"
+                    + schema_text
+                ),
+                asdict(context.data),
+                observation_list,
+                before_send,
             )
     except Exception as exc:
         rejected = not usage.unknown and not usage.host and (
