@@ -277,3 +277,39 @@ def test_a_common_code_alone_is_found_through_the_small_index(
     db.rollback()
 
     assert {hit["id"] for hit in hits} == held
+
+
+def test_common_code_outside_the_closest_texts_is_still_found(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(passage_index, "CANDIDATES", 1)
+    monkeypatch.setattr(A, "LEXICAL_COMMON_CODE", 1)
+    closest = _passage(db, "near", text="Shipment instructions.")
+    matches = {
+        _passage(db, f"far{n}", 3.0, text=f"MG06 field, row {n}.") for n in range(2)
+    }
+
+    meaning, words = _search(db, question="MG06")
+
+    assert meaning == {closest}
+    assert words == matches
+
+
+def test_only_searchable_holders_make_a_code_common(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for n in range(2):
+        _passage(db, f"public{n}", text=f"ZZ9ITEM01 row {n}", ingest_tier="full")
+    _passage(
+        db,
+        "restricted",
+        text="ZZ9ITEM01 hidden",
+        ingest_tier="full",
+        visibility_scope="restricted",
+        allowed_employee_ids=[ALICE],
+    )
+    _passage(db, "record", text="ZZ9ITEM01 elsewhere")
+    for n in range(3):
+        _passage(db, f"label{n}", text=f"MG06 row {n}", ingest_tier="full")
+
+    assert _codes_searched(db, "MG06 ZZ9ITEM01", monkeypatch) == ["zz9item01"]
