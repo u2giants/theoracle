@@ -5716,7 +5716,7 @@ def _local_answer(
     until ``BRAIN_ANSWER_CONTEXT_TOKENS`` is spent, and never past it.
     """
     include_history = is_history_question(question)
-    map_off = settings.brain_answer_map_mode == "off"
+    map_off = getattr(settings, "brain_answer_map_mode", "full") == "off"
     passage_function_ids = None if map_off else function_ids
     with _timed("embed"):
         vector = embed_texts([question], settings, usage)[0]
@@ -6541,7 +6541,7 @@ def _global_passages(
     if neighbours:
         strategies.append("parent_thread_expansion")
         chunks = chunks + neighbours
-    if settings.brain_answer_map_mode == "off":
+    if getattr(settings, "brain_answer_map_mode", "full") == "off":
         quotes = _quotes_for(chunks, include_history, passages_only=True)
     else:
         quotes = _quotes_for(chunks, include_history)
@@ -6564,7 +6564,7 @@ def _global_answer(
     so cross-company detail questions still cite verbatim source text.
     """
     include_history = is_history_question(question)
-    map_off = settings.brain_answer_map_mode == "off"
+    map_off = getattr(settings, "brain_answer_map_mode", "full") == "off"
     reports = [] if map_off else _load_reports(include_history)
     company_reports = [report for report in reports if report["level"] == 2]
     function_reports = [report for report in reports if report["level"] == 1]
