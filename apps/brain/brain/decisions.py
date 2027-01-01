@@ -16,12 +16,15 @@ from typing import Any
 
 import httpx
 
+from brain import google_free
 from brain.config import Settings, openrouter_api_key
 from brain.llm import (
     OPENROUTER_BASE_URL,
+    bare_model_id,
     classify_call_error,
     is_billing_refusal,
     log_openrouter_call,
+    strip_endpoint_prefix,
 )
 from brain.provider_registry import ProviderRegistryUnavailable, apply_to_payload
 from brain.route_guard import billing_recovered, report_billing_refusal
@@ -47,14 +50,22 @@ def decisions_available(settings: Settings) -> bool:
     return bool(decision_model(settings) and isinstance(key, str) and key.strip())
 
 
+def is_gemini_decision_model(model: str | None) -> bool:
+    """True when ``model`` names Google's Gemini Decision model."""
+    return bool(model) and bare_model_id(model or "").startswith("gemini-decision")
+
+
 def is_decision_model(
     model: str | None, settings: Settings | None = None
 ) -> bool:
-    """True if ``model`` names an OpenRouter Decisions model (e.g. ``liquid/d1*``)."""
+    """True if ``model`` names a Decision model (Liquid, Gemini Decision, Nace, SubQ Snap)."""
     cleaned = model.strip() if isinstance(model, str) else ""
     if not cleaned:
         return False
-    if cleaned.startswith("liquid/d1"):
+    stripped = strip_endpoint_prefix(cleaned)
+    if stripped.startswith(("liquid/d1", "nace/drex", "subq/subq-snap")) or is_gemini_decision_model(
+        cleaned
+    ):
         return True
     if settings is not None and cleaned == decision_model(settings):
         return True
@@ -73,14 +84,23 @@ def post_decision(
     task_scopes: tuple[str, ...] = ("text",),
     before_send: Callable[[dict[str, Any]], None] | None = None,
     backup_model: str | None = None,
+    try_google_free: bool = True,
 ) -> dict[str, Any]:
-    """POST one payload to OpenRouter ``/api/alpha/decisions`` and validate ``answers``.
+    """POST one decision payload, trying Google AI Studio free quota first for Gemini Decision 2.
 
+    Falls back to OpenRouter ``/api/alpha/decisions`` whenever Google's free daily
+    allotment is full, throttled, refused, or not configured.
     ``backup_model`` is what the caller asks next; it only words the billing alert.
     """
-    chosen = (model or decision_model(settings) or "").strip()
+    chosen = strip_endpoint_prefix((model or decision_model(settings) or "").strip())
     if not chosen:
         raise error_cls(f"{label}: BRAIN_DECISION_MODEL is not configured")
+    if try_google_free and is_gemini_decision_model(chosen):
+        free_reply = google_free.post(
+            state, questions, model=chosen, settings=settings, stage=label
+        )
+        if free_reply is not None:
+            return free_reply
     api_key = (openrouter_api_key(settings) or "").strip()
     if not api_key:
         raise error_cls(f"{label}: OPENROUTER_API_KEY is not configured")

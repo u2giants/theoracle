@@ -7,7 +7,7 @@ read-when: choosing or changing the Oracle v4 standard vision model (ops_vision_
 
 # Oracle v4 hard standard vision stress test — 12 dense scanned tables × 60 fields (2027-01-01)
 
-Date (EST) · 2027-01-01. Follow-up tie-breaker stress test requested by Albert Hazan in chat (2027-01-01 10:41 AM EST) to separate the three models that tied at 100%/100% on the initial 3-image run ([2027-01-01-oracle-v4-full-slate-vision-embeddings.md](2027-01-01-oracle-v4-full-slate-vision-embeddings.md)), tracking [#3358](https://github.com/u2giants/theoracle/issues/3358) (parent [#3324](https://github.com/u2giants/theoracle/issues/3324)).
+Date (EST) · 2027-01-01. Harder tie-breaker standard-vision stress test requested by Albert Hazan in chat (2027-01-01 10:41 AM EST; earlier 3-image records were deleted on 2027-01-01 by owner ruling), tracking [#3358](https://github.com/u2giants/theoracle/issues/3358) (parent [#3324](https://github.com/u2giants/theoracle/issues/3324)).
 
 ## Decision
 

@@ -92,6 +92,7 @@ def decide(
         data = post_decision(
             state, questions, settings=settings, timeout=TIMEOUT_SECONDS, error_cls=error_cls,
             label=STAGE, model=strip_endpoint_prefix(model), backup_model=backup,
+            try_google_free=False,
         )
         verdict = _verdict(data, question, model, settings)
     if verdict is None:

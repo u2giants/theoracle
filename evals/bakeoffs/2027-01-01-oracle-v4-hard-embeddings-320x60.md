@@ -7,7 +7,7 @@ read-when: choosing or verifying the Oracle v4 embedding model (ops_embed)
 
 # Oracle v4 hard bilingual embedding bake-off — 320 × 60 (2027-01-01)
 
-Date (EST) · 2027-01-01. Harder accuracy-first embedding bake-off requested by Albert after all nine models tied at 100% on the small 12-document test in [2027-01-01-oracle-v4-full-slate-vision-embeddings.md](2027-01-01-oracle-v4-full-slate-vision-embeddings.md). Tests all nine owner-locked embedding models at 1,024 dimensions (`halfvec(1024)` lock) across 320 realistic POP operational passages and 60 challenging queries (including 20 cross-lingual English↔Chinese queries and hard near-duplicate SKU/PO/container distractors). Parent issue [#3324](https://github.com/u2giants/theoracle/issues/3324), child [#3358](https://github.com/u2giants/theoracle/issues/3358).
+Date (EST) · 2027-01-01. Harder accuracy-first embedding bake-off requested by Albert (earlier small 12-document records were deleted on 2027-01-01 by owner ruling). Tests all nine owner-locked embedding models at 1,024 dimensions (`halfvec(1024)` lock) across 320 realistic POP operational passages and 60 challenging queries (including 20 cross-lingual English↔Chinese queries and hard near-duplicate SKU/PO/container distractors). Parent issue [#3324](https://github.com/u2giants/theoracle/issues/3324), child [#3358](https://github.com/u2giants/theoracle/issues/3358).
 
 ## Decision
 

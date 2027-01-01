@@ -162,10 +162,14 @@ def _free(monkeypatch: pytest.MonkeyPatch, status: int, body: Any, *, room: bool
     return sent
 
 
-def test_free_channel_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_free_channel_is_on_by_default_and_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = _free(monkeypatch, 200, _says({"c1": 1.0}))
     resolve_mod._Frontier(_settings()).judge(QUESTION)
-    assert sent == [dec_mod.OPENROUTER_DECISIONS_URL]
+    assert sent == [google_free.URL]
+
+    sent_off = _free(monkeypatch, 200, _says({"c1": 1.0}))
+    resolve_mod._Frontier(_settings(brain_google_free_daily_calls=0)).judge(QUESTION)
+    assert sent_off == [dec_mod.OPENROUTER_DECISIONS_URL]
 
 
 def test_free_answer_costs_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

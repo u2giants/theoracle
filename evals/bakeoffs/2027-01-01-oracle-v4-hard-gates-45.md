@@ -7,7 +7,7 @@ read-when: choosing or changing Oracle v4 models for ops_question_route, ops_att
 
 # Oracle v4 hard stress test — decision-first gates & 2-step front-door triage (2027-01-01)
 
-Date (EST) · 2027-01-01. Harder, larger-sample tie-breaker stress test requested by Albert Hazan (2027-01-01 10:41 AM EST) to break ties from the initial full-slate run ([2027-01-01-oracle-v4-full-slate-decision-first-seats.md](2027-01-01-oracle-v4-full-slate-decision-first-seats.md)) and directly test the recommended 2-step `ops_triage` split, tracking [#3358](https://github.com/u2giants/theoracle/issues/3358) (parent [#3324](https://github.com/u2giants/theoracle/issues/3324)).
+Date (EST) · 2027-01-01. Harder, larger-sample tie-breaker stress test requested by Albert Hazan (2027-01-01 10:41 AM EST) directly testing all decision-first gates and the 2-step `ops_triage` split (earlier small-sample records were deleted by owner ruling on 2027-01-01), tracking [#3358](https://github.com/u2giants/theoracle/issues/3358) (parent [#3324](https://github.com/u2giants/theoracle/issues/3324)).
 
 ## Decision
 
