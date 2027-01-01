@@ -916,6 +916,7 @@ def _run_main_schedules(stop: threading.Event | None = None) -> None:
     legacy_schedules = (
         maybe_queue_glossary_drift,
         maybe_queue_eval_draft,
+        maybe_queue_proactive_tick,
         maybe_queue_curate_learnings,
     )
     steps = (

@@ -515,15 +515,23 @@ def merge_identities(  # noqa: C901 - over the limit before the check existed
 
 def _person_entity(conn: Any, employee_id: str | None) -> tuple[str | None, str]:
     """Person entity and its lifted role name (048), if any."""
-    row = None
-    if employee_id:
-        from brain.intake.clickup_projection import _employee_alias
+    from brain.config import get_settings
 
-        row = conn.execute(
-            "SELECT a.entity_id::text FROM cmap.entity_alias a WHERE a.entity_type='Person' "
-            "AND a.normalized_name = %s LIMIT 2", (_employee_alias(employee_id),)
-        ).fetchall()
-    if not row or len(row) != 1:
+    if not employee_id or get_settings().brain_legacy_graphrag_frozen:
+        return None, ""
+    if conn.execute(
+        "SELECT to_regclass('cmap.entity_alias') IS NOT NULL "
+        "AND to_regclass('cmap.entity') IS NOT NULL"
+    ).fetchone() != (True,):
+        return None, ""
+
+    from brain.intake.clickup_projection import _employee_alias
+
+    row = conn.execute(
+        "SELECT a.entity_id::text FROM cmap.entity_alias a WHERE a.entity_type='Person' "
+        "AND a.normalized_name = %s LIMIT 2", (_employee_alias(employee_id),)
+    ).fetchall()
+    if len(row) != 1:
         return None, ""
     pid = row[0][0]
     role = conn.execute(

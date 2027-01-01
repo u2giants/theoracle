@@ -36,6 +36,7 @@ def test_main_schedules_skip_retired_seat_polls(
     retired = {
         "maybe_queue_glossary_drift",
         "maybe_queue_eval_draft",
+        "maybe_queue_proactive_tick",
         "maybe_queue_curate_learnings",
     }
     retained = {
@@ -51,7 +52,6 @@ def test_main_schedules_skip_retired_seat_polls(
         "maybe_queue_meeting_sweep",
         "maybe_queue_ensure_chain",
         "maybe_queue_consultant_refresh",
-        "maybe_queue_proactive_tick",
         "close_stale_threads",
         "forget_old_repairs",
         "keep_signatures_cached",

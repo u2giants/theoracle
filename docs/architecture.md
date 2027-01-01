@@ -54,6 +54,12 @@ Evidence: apps/brain/tests/test_ops_answer_live_wiring.py
 
 <!-- kb-decision {"id":"oracle.ops-answer-work-code-scope-oracle-work-code-answer-scope","kind":"incident","scope":"ops-answer-work-code-scope","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["work code","stage variance","open obligations","corrections"],"bindings":[],"includes":["Company-wide structured answers for unscoped questions with duration phrases."],"excludes":["Corrections, obligations and stage findings from unrelated work when an explicit code cannot be resolved."],"exception_to":[],"supersedes":[]} -->
 
+Directory sync still updates employee and role records after the Stage 8.3 drop. Directory graph seeding and role lifting, and party Person lookup, require an unfrozen legacy graph with both entity tables present. The legacy proactive tick is only scheduled with the freeze off.
+
+Evidence: apps/brain/tests/test_ops_post_drop_withdrawal.py
+
+<!-- kb-decision {"id":"oracle.oracle-v4-stage-8-3-scheduled-sync-scheduled-sync-after-graphrag-retirement","kind":"incident","scope":"oracle-v4-stage-8-3-scheduled-sync","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["directory sync","party sync","proactive tick","Stage 8.3"],"bindings":[],"includes":["Directory and party sync remain scheduled when GraphRAG is frozen."],"excludes":["Legacy proactive tick scheduling is skipped when GraphRAG is frozen."],"exception_to":[],"supersedes":[]} -->
+
 ## Google Colab GPU batch offload (`#664`)
 
 High-volume `relations` backfills and open-weight/QLoRA evaluations (`plan_colab_gpu_offload.md`) run on ephemeral Google Colab GPU runtimes without placing Colab in any live user or Teams request path:
