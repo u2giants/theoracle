@@ -119,9 +119,9 @@ services:
       - oracle-falkordb
     healthcheck:
       test: [CMD, python, -m, brain, --worker-ready]
-      interval: 5s
-      timeout: 3s
-      retries: 3
+      interval: 30s
+      timeout: 10s
+      retries: 5
       start_period: 30s
   oracle-falkordb:
     image: 'falkordb/falkordb:v4.20.7@sha256:13996aa523f0dd283f6bd6df6620b094dcea525452417c4d6ef9bef15dc9998d'
