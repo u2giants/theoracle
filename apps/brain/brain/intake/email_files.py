@@ -337,11 +337,19 @@ def may_read(source_id: str) -> bool:
             unavailable = True
             continue
         with get_pool().connection() as conn:
+            from ops import intake_bridge
+
             conn.execute(
                 "UPDATE cmap.source_parent_link SET "
                 "locator = locator || jsonb_build_object(%s::text, %s::text) WHERE id = %s",
                 (VERDICT, verdict[1], link_id),
             )
+            if intake_bridge.available(conn):
+                intake_bridge.receipt(
+                    conn, "email_attachment", f"{source_id}:{link_id}",
+                    "eligible" if verdict[0] else "denied",
+                    details={"policy": "OPS-14"},
+                )
             conn.commit()
         if verdict[0]:
             return True
@@ -428,9 +436,18 @@ def skip_unless_allowed(source_id: str) -> bool:
     """End a file's reading, keeping what it already has, unless it ``may_read``."""
     if may_read(source_id):
         return False
-    from brain.read.state import set_read_state  # noqa: PLC0415
+    from brain.db import get_pool
+    from ops import intake_bridge
 
-    set_read_state(source_id, "skipped", SKIPPED)
+    with get_pool().connection() as conn:
+        conn.execute(
+            "UPDATE cmap.source SET read_state = 'skipped', read_error = %s WHERE id = %s",
+            (SKIPPED, source_id),
+        )
+        if intake_bridge.available(conn):
+            intake_bridge.withdraw(conn, "mail", f"source:{source_id}")
+            intake_bridge.receipt(conn, "email_attachment", source_id, "denied", details={"policy": "OPS-14"})
+        conn.commit()
     return True
 
 

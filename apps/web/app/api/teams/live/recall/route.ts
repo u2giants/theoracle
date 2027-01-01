@@ -1,19 +1,19 @@
 // POST /api/teams/live/recall
 //
-// Recall.ai real-time transcript endpoint. Recall sends finalized
-// Verify the signature, return 202, and record finished transcripts in the
-// Company Map.
+// Recall.ai finished transcript endpoint. Acknowledge only after the Brain
+// durably stages the transcript, so Recall can retry an interrupted delivery.
 //
 // Company Map (plan step 12): when Recall reports a finished transcript
 // (`transcript.done` or `bot.done`), the final transcript is also recorded
-// in the brain as a `transcript` source, after the response is sent.
+// in the Brain for meeting review. Both events share its content deduplication.
 
-import { after, NextResponse, type NextRequest } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { verifyRecallRequest } from '@/lib/recall';
 import { finishedTranscriptRef, recordFinishedTranscript } from '@/lib/recall-cmap';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
+export const maxDuration = 110;
 
 export async function POST(req: NextRequest): Promise<Response> {
   const raw = await req.text();
@@ -25,8 +25,8 @@ export async function POST(req: NextRequest): Promise<Response> {
 
   try {
     verifyRecallRequest({ secret, headers: req.headers, payload: raw });
-  } catch (err) {
-    console.warn('[teams/live/recall] signature verification failed', err);
+  } catch {
+    console.warn('[teams/live/recall] signature verification failed');
     return NextResponse.json({ error: 'invalid_signature' }, { status: 400 });
   }
 
@@ -38,13 +38,15 @@ export async function POST(req: NextRequest): Promise<Response> {
   }
 
   if (finishedTranscriptRef(body)) {
-    after(async () => {
-      try {
-        await recordFinishedTranscript(body);
-      } catch (err) {
-        console.warn('[teams/live/recall] company map transcript capture failed', err);
+    try {
+      if (!(await recordFinishedTranscript(body))) {
+        // bot.done can precede transcript.done. Leave the callback retryable.
+        return NextResponse.json({ error: 'transcript_pending' }, { status: 503 });
       }
-    });
+    } catch {
+      console.warn('[teams/live/recall] meeting transcript capture failed');
+      return NextResponse.json({ error: 'transcript_capture_failed' }, { status: 503 });
+    }
   }
 
   return new NextResponse(null, { status: 202 });

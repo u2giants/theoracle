@@ -12,9 +12,20 @@ from psycopg import Connection
 from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
+from brain.intake.screen import _NAMED, REDACTED_CREDENTIAL
 from brain.read.office import SheetValue, iter_delimited_rows, iter_xlsx_rows
+from ops.graph_store import lock_graph_writes
+from ops.intake_adapter import sanitize_text
 
 type RowStatus = Literal["proposed", "final", "unverified", "mismatch"]
+
+
+def _safe_cell(value: SheetValue) -> SheetValue:
+    if isinstance(value, str):
+        return sanitize_text(value)
+    if isinstance(value, dict):
+        return {key: sanitize_text(part) for key, part in value.items()}
+    return value
 
 
 def _read_rows(
@@ -43,11 +54,14 @@ def store_sheet_rows(
     origin_system: str | None = None,
     as_of_date: date | None = None,
     row_status: RowStatus = "unverified",
+    allowed_sheets: frozenset[str] | None = None,
 ) -> int:
     """Replace the current workbook rows atomically, preserving sparse columns."""
     with conn.transaction(), conn.cursor() as cursor:
+        lock_graph_writes(conn)
         item = cursor.execute(
-            "SELECT id FROM ops.evidence_item WHERE id = %s AND erased_at IS NULL FOR UPDATE",
+            "SELECT id FROM ops.evidence_item WHERE id = %s AND erased_at IS NULL "
+            "AND retracted_at IS NULL AND NOT quarantined FOR UPDATE",
             (workbook_item_id,),
         ).fetchone()
         if item is None:
@@ -57,16 +71,24 @@ def store_sheet_rows(
         )
         count = 0
         for sheet_name, number, headers, cells in _read_rows(data, kind):
+            if allowed_sheets is not None and sheet_name not in allowed_sheets:
+                continue
+            safe_cells = {
+                col: REDACTED_CREDENTIAL
+                if isinstance(label := headers.get(col), str) and _NAMED.fullmatch(label.strip())
+                else _safe_cell(value)
+                for col, value in cells.items()
+            }
             cursor.execute(
                 "INSERT INTO ops.sheet_row (workbook_item_id, sheet_name, row_num, headers_json, "
                 "typed_cells_json, origin_system, as_of_date, row_status) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     workbook_item_id,
-                    sheet_name,
+                    sanitize_text(sheet_name),
                     number,
-                    Jsonb(headers),
-                    Jsonb(cells),
+                    Jsonb({col: _safe_cell(value) for col, value in headers.items()}),
+                    Jsonb(safe_cells),
                     origin_system,
                     as_of_date,
                     row_status,

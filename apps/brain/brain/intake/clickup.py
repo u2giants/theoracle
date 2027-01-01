@@ -43,6 +43,8 @@ from brain.intake.sizing import (
 )
 from brain.read.attachment_relevance import reconsider_task_design_skips
 from brain.read.chunk import count_tokens
+from ops import intake_bridge
+from ops.intake_adapter import Message
 
 ORIGIN = "clickup"
 SPEAKER = "ClickUp"
@@ -296,12 +298,20 @@ ON CONFLICT (origin, thread_key) DO UPDATE SET
 """
 
 
-def store_task(conn: psycopg.Connection, task: dict, items: list[dict]) -> None:
+def store_task(
+    conn: psycopg.Connection, task: dict, items: list[dict], *, ops_allowed: bool | None = None,
+) -> int:
     """Upsert one task's items and its thread; re-running changes nothing new."""
+    from brain.intake.retract import lock_intake_source_changes
+
+    ops_on = intake_bridge.available(conn)
+    if ops_on:
+        lock_intake_source_changes(conn)
+    searchable = 0
     for it in items:
         # B2: screen credentials before anything is written.
         body, raw, chash, drop = screen(it["body_text"], it["raw"], it["content_hash"])
-        conn.execute(
+        written = conn.execute(
             _UPSERT_ITEM,
             {
                 **it,
@@ -311,6 +321,17 @@ def store_task(conn: psycopg.Connection, task: dict, items: list[dict]) -> None:
                 "drop_reason": drop,
             },
         )
+        if ops_on and written.rowcount:
+            if drop or ops_allowed is False:
+                intake_bridge.withdraw(conn, "clickup_private_task", it["external_id"])
+            elif ops_allowed:
+                intake_bridge.publish(conn, Message(
+                    "clickup_private_task", it["external_id"], body,
+                    str(task.get("team_id") or "clickup"), it["external_id"],
+                    conversation_key=it["thread_key"], author=it["author_ref"],
+                    sent_at=it["sent_at"], restore_copy=True,
+                ))
+                searchable += bool(body.strip())
     times = [it["sent_at"] for it in items if it["sent_at"]]
     task_id = str(task["id"])
     title = safe_title(task.get("name"))
@@ -332,6 +353,7 @@ def store_task(conn: psycopg.Connection, task: dict, items: list[dict]) -> None:
     )
     if previous is None or previous[0] != title:
         reconsider_task_design_skips(conn, task_id)
+    return searchable
 
 
 def workspace_tasks(c: httpx.Client, team_id: str) -> Iterator[dict]:
@@ -373,7 +395,9 @@ def collect_workspace(
                     counts.comment_errors += 1
                     counts.unread.add(tid)
                 comments = []
-            yield task, task_items(task, with_replies(c, comments, counts))
+            yield {**task, "team_id": task.get("team_id") or team["id"]}, task_items(
+                task, with_replies(c, comments, counts)
+            )
 
 
 @dataclass

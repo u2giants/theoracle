@@ -22,6 +22,7 @@ from brain.read.pdfium_lock import pdfium_lock
 from brain.read.picture_secrets import PictureSecretError
 from brain.read.together import PICTURES_TOGETHER, Reading, read_together
 from brain.read.vision import (
+    _UNREADABLE,
     VisionError,
     build_visual_text,
     note_unreadable,
@@ -140,10 +141,10 @@ def _page_chunks(page: _Page, read: Reading | Exception | None) -> list[Chunk]:
     if read is None:
         return window_chunks(page.native, locator)
     if isinstance(read, Exception):
-        if page.needs_vision or not isinstance(read, VisionError):
+        if not isinstance(read, VisionError) or (page.needs_vision and _UNREADABLE.get() is None):
             raise read
         note_unreadable(
-            locator, f"A picture or drawing on this page could not be read ({read})."
+            locator, "A picture or drawing on this page could not be read."
         )
         return window_chunks(page.native, locator)
     locator["visual"] = True
@@ -208,25 +209,31 @@ def read_pdf(
                 f"PDF exceeds page limit ({total_pages} > {MAX_PDF_PAGES})"
             )
         for page_number in range(total_pages):
-            with pdfium_lock:
-                page = document[page_number]
-                try:
-                    textpage = page.get_textpage()
+            try:
+                with pdfium_lock:
+                    page = document[page_number]
                     try:
-                        native = _clean_native_text(textpage.get_text_range())
+                        textpage = page.get_textpage()
+                        try:
+                            native = _clean_native_text(textpage.get_text_range())
+                        finally:
+                            textpage.close()
+                        needs_vision = len(native.strip()) < PAGE_VISION_MIN_CHARS
+                        has_diagram = not needs_vision and (
+                            graphic_share(page) > PAGE_VISION_MIN_GRAPHIC_SHARE
+                        )
+                        png = (
+                            _render_page_png(page)
+                            if page_vision and (needs_vision or has_diagram)
+                            else None
+                        )
                     finally:
-                        textpage.close()
-                    needs_vision = len(native.strip()) < PAGE_VISION_MIN_CHARS
-                    has_diagram = not needs_vision and (
-                        graphic_share(page) > PAGE_VISION_MIN_GRAPHIC_SHARE
-                    )
-                    png = (
-                        _render_page_png(page)
-                        if page_vision and (needs_vision or has_diagram)
-                        else None
-                    )
-                finally:
-                    page.close()
+                        page.close()
+            except (pdfium.PdfiumError, OSError):
+                if _UNREADABLE.get() is None:
+                    raise
+                note_unreadable({"page": page_number + 1}, "PDF page could not be opened or rendered.")
+                continue
             if not page_vision and (needs_vision or has_diagram):
                 # C3: a visible capture gap, never a silent drop.
                 note_unreadable(

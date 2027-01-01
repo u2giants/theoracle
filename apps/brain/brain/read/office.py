@@ -1136,6 +1136,21 @@ def iter_delimited_rows(text: str, kind: str) -> Iterator[tuple[str, int, dict[i
         }
 
 
+def publish_workbook(
+    conn: Any, message: Any, data: bytes, kind: str, *, sheets: frozenset[str] | None = None,
+) -> int:
+    """Publish an eligible workbook after the caller verifies its source and rights."""
+    from ops.intake_bridge import workbook
+
+    if kind not in ("xlsx", "csv", "tsv"):
+        raise OfficeReadError("unsupported workbook format")
+    if kind in ("csv", "tsv"):
+        from brain.read.pipeline import _decode_text
+
+        data = _decode_text(data).encode("utf-8")
+    return workbook(conn, message, data, kind=kind, allowed_sheets=sheets)
+
+
 def read_delimited(text: str, kind: str) -> list[Chunk]:
     """Read CSV or TSV text into Markdown-table chunks, like a sheet.
 

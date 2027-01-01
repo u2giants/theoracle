@@ -19,7 +19,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -36,9 +36,14 @@ from brain.intake.retract import (
     thread_source_ids,
 )
 from brain.intake.screen import contains_secret, safe_title, screen_with_count
+from ops import intake_bridge
+from ops.intake_adapter import Message
 
 ORIGIN = "email"
-TEMPORARY = {"throttled", "timeout", "provider_outage", "collector_credential_expired"}
+TEMPORARY = {
+    "throttled", "timeout", "provider_outage",
+    "collector_credential_expired", "collector_credential_revoked",
+}
 DENIAL = {
     "grant_lost",
     "item_denied",
@@ -51,6 +56,46 @@ STICKY = {"mandatory_erasure", "unknown_legacy"}
 
 
 log = logging.getLogger(__name__)
+
+
+def _publish_copy(conn: Any, item_id: str, tenant: str, box: str, provider_id: str) -> bool:
+    from brain.intake.clean import html_to_text
+
+    if freshness(conn, tenant, box)["state"] == "denied":
+        return False
+    row = conn.execute(
+        "SELECT external_id, thread_key, author_ref, sent_at, body_text, "
+        "raw->'body'->>'content', raw->'body'->>'contentType', "
+        "raw->>'capture_gap', restricted_review OR suppress_recollect OR "
+        "drop_reason IS NOT DISTINCT FROM 'secret' OR retracted_at IS NOT NULL "
+        "FROM cmap.intake_item WHERE id = %s",
+        (item_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    external, thread, author, sent_at, reply, full, content_type, gap, blocked = row
+    if blocked:
+        intake_bridge.withdraw(conn, "mail", external)
+        return False
+    body = html_to_text(full) if full and content_type == "html" else full
+    intake_bridge.publish(conn, Message(
+        "mail", external, body or reply or "", f"{tenant}:{box}", provider_id,
+        conversation_key=thread, author=author, sent_at=sent_at,
+        raw_meta={"full_body": full is not None and not gap}, restore_copy=True,
+    ))
+    return True
+
+
+def _publish_survivors(conn: Any, item_id: str) -> None:
+    """Seed copies that predate the bridge before deciding the last copy is gone."""
+    for tenant, box, pid in conn.execute(
+        "SELECT o.tenant_id, o.mailbox, o.provider_id FROM cmap.mail_occurrence o "
+        "LEFT JOIN cmap.mailbox_freshness f USING (tenant_id, mailbox) "
+        "WHERE o.intake_item_id = %s AND o.removed_at IS NULL "
+        "AND f.state IS DISTINCT FROM 'denied' ORDER BY o.tenant_id, o.mailbox, o.provider_id",
+        (item_id,),
+    ).fetchall():
+        _publish_copy(conn, item_id, tenant, box, pid)
 
 
 def normalized_internet_id(value: str | None) -> str | None:
@@ -449,6 +494,14 @@ def record_occurrence(
     if restored:
         reopen_on_change(conn, ORIGIN, restored[0])
         queue_thread_reassembly(conn, ORIGIN, restored[0])
+    if intake_bridge.available(conn):
+        if prior is not None and prior[2] != item_id:
+            old = conn.execute(
+                "SELECT external_id FROM cmap.intake_item WHERE id = %s", (prior[2],)
+            ).fetchone()
+            if old:
+                intake_bridge.withdraw(conn, "mail", old[0], f"{tenant_id}:{mailbox}", provider_id)
+        _publish_copy(conn, item_id, tenant_id, mailbox, provider_id)
     return item_id
 
 
@@ -496,6 +549,11 @@ def remove_occurrence(
     if row is None:
         return "unknown"
     item_id = row[0]
+    if intake_bridge.available(conn):
+        _publish_survivors(conn, item_id)
+        external = conn.execute("SELECT external_id FROM cmap.intake_item WHERE id = %s", (item_id,)).fetchone()
+        if external:
+            intake_bridge.withdraw(conn, "mail", external[0], f"{tenant_id}:{mailbox}", provider_id)
     live = usable_copies(conn, item_id)
     if live and reason == "folder_removal":
         return "copy_removed"
@@ -556,6 +614,8 @@ def _withdraw(
     if reason in {"mandatory_erasure", "permission_loss"}:
         _forget_waiting(conn, [sid for sid, _ in _thread_versions(conn, item_id)])
     if reason == "mandatory_erasure":
+        if intake_bridge.available(conn):
+            intake_bridge.withdraw(conn, "mail", row[0])
         conn.execute(
             "UPDATE cmap.mail_occurrence SET removed_at = COALESCE(removed_at, now()), "
             "removal_reason = 'mandatory_erasure', allowed_employee_ids = '{}'::uuid[] "
@@ -997,6 +1057,15 @@ def record_failure(
     if written is None:
         return "denied"
     if state == "denied" and (current is None or current[0] != "denied"):
+        if intake_bridge.available(conn):
+            for item_id, external, provider_id in conn.execute(
+                "SELECT i.id, i.external_id, o.provider_id FROM cmap.mail_occurrence o "
+                "JOIN cmap.intake_item i ON i.id = o.intake_item_id "
+                "WHERE o.tenant_id = %s AND o.mailbox = %s AND o.removed_at IS NULL",
+                (tenant_id, mailbox),
+            ).fetchall():
+                _publish_survivors(conn, item_id)
+                intake_bridge.withdraw(conn, "mail", external, f"{tenant_id}:{mailbox}", provider_id)
         items = conn.execute(
             "SELECT DISTINCT intake_item_id::text FROM cmap.mail_occurrence "
             "WHERE tenant_id = %s AND mailbox = %s AND removed_at IS NULL",
@@ -1117,6 +1186,7 @@ def backfill_bodies(
     ).fetchone()
     after = (row and row[0]) or "00000000-0000-0000-0000-000000000000"
     while report["checked"] < limit:
+        started = datetime.now(UTC)
         rows = conn.execute(
             "SELECT i.id::text, o.mailbox, o.provider_id, i.body_text FROM cmap.intake_item i "
             "JOIN LATERAL (SELECT mailbox, provider_id FROM cmap.mail_occurrence "
@@ -1129,10 +1199,12 @@ def backfill_bodies(
         if not rows:
             report["done"] = 1
             break
-        for item_id, mailbox, provider_id, body_text in rows:
+        conn.commit()
+        reads = [(row, fetch(row[1], row[2])) for row in rows]
+        before = report["added"]
+        for (item_id, _mailbox, _provider_id, body_text), m in reads:
             report["checked"] += 1
             after = item_id
-            m = fetch(mailbox, provider_id)
             if not isinstance(m, dict):
                 report["unreadable"] += 1
                 continue
@@ -1146,6 +1218,14 @@ def backfill_bodies(
             strip_passwords([extra])
             if _recover_history(conn, item_id, extra):
                 report["added"] += 1
+                if intake_bridge.available(conn):
+                    _publish_survivors(conn, item_id)
+        if intake_bridge.available(conn):
+            collected = sum(isinstance(msg, dict) and "body" in msg for _, msg in reads)
+            intake_bridge.coverage(
+                conn, "mail_body_backfill", "batch", started,
+                intake_bridge.Coverage(len(rows), collected, report["added"] - before),
+            )
         conn.execute(
             "UPDATE cmap.connector_state SET cursor = cursor || jsonb_build_object(%s::text, %s::text) "
             "WHERE origin = 'email'",
