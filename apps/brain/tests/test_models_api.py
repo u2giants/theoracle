@@ -8,7 +8,9 @@ import pytest
 from conftest import TEST_TOKEN
 from fastapi.testclient import TestClient
 
+from brain.api import models as models_api
 from brain.config import get_settings
+from brain.seats import OPS_V4_STAGES
 
 SEAT_KEYS = (
     "vision",
@@ -38,6 +40,20 @@ def fresh_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 def test_models_requires_the_token(client: TestClient) -> None:
     assert client.get("/models").status_code == 401
     assert client.get("/models", headers={"x-brain-token": "wrong"}).status_code == 401
+
+
+@pytest.mark.parametrize("stage", OPS_V4_STAGES)
+def test_put_model_rejects_pop_admin_seats(
+    client: TestClient, admin_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    # Oracle v4 plan, step 7B.3: all v4 seats are owned by POP Admin AI Settings.
+    def unexpected_pool() -> None:
+        pytest.fail("Rejected seat edit tried to open the model database")
+
+    monkeypatch.setattr(models_api, "get_pool", unexpected_pool)
+    response = client.put(f"/models/{stage}", headers=admin_headers, json={"model": "openai/test"})
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Oracle v4 seats are managed in POP Admin AI Settings"}
 
 
 def test_models_need_admin_or_service(

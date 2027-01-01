@@ -3,11 +3,13 @@
 import json
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from test_answer import answer_env, fake_embeds  # noqa: F401
 from test_process_events import _clickup_version, _task
 
+from brain import chain
 from brain.chain import handle_ensure_chain, run_ensure_chain
 from brain.config import FROZEN_GRAPHRAG_JOB_KINDS, get_settings
 from brain.intake.clickup import header_text
@@ -22,6 +24,17 @@ def freeze(monkeypatch: pytest.MonkeyPatch):
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+def test_frozen_jobs_are_not_reported_overdue(
+    db: Any, freeze: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = Mock()
+    assert chain.steps_without_success(conn) == []
+    conn.execute.assert_not_called()
+
+    monkeypatch.setattr(chain, "GRAPH_STEPS", (*chain.GRAPH_STEPS, ("active_step", "resolve")))
+    assert chain.steps_without_success(db) == [{"stage": "active_step", "last_success_at": None}]
 
 
 def test_frozen_jobs_wait_while_healing_reads(db: Any, freeze: None) -> None:

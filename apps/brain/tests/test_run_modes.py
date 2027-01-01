@@ -51,6 +51,7 @@ def test_run_modes(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     assert serve.call_count == (mode != "worker")
     assert ("after-start-up" in threads) == (mode != "api")
     assert any(name.startswith("brain-worker-") for name in threads) == (mode != "api")
+    assert "brain-entity-vector" not in threads
     assert ("start-warm-up" in threads) == (mode != "worker")
     assert stop.wait.call_count == (mode == "worker")
     assert cancel_reads.call_count == flush.call_count == (mode == "worker")

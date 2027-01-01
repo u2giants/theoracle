@@ -146,10 +146,18 @@ def load_shared_rules() -> list[Expectation]:
 
 def read_clickup(source: psycopg.Connection[TupleRow]) -> Iterator[TaskChange]:
     """Read explicit task events, archive observations and dated reply metadata."""
+    status_types = {"open", "custom", "done", "closed"}
     for key, task, origin, field, after, at, action, parent, field_id, before_status, after_status in source.execute("""
         SELECT event_key, task_id, kind, field, "after", at, raw->>'event',
                raw #>> '{item,comment,parent}', raw #>> '{item,custom_field,id}',
-               "before"->>'type', "after"->>'type'
+               lower(CASE jsonb_typeof("before")
+                   WHEN 'object' THEN "before"->>'type'
+                   WHEN 'string' THEN "before" #>> '{}'
+               END),
+               lower(CASE jsonb_typeof("after")
+                   WHEN 'object' THEN "after"->>'type'
+                   WHEN 'string' THEN "after" #>> '{}'
+               END)
         FROM cmap.clickup_task_event
         """):
         change: Change
@@ -168,7 +176,6 @@ def read_clickup(source: psycopg.Connection[TupleRow]) -> Iterator[TaskChange]:
             change = "custom_field"
         else:
             continue
-        status_types = {"open", "custom", "done", "closed"}
         yield TaskChange(
             key, task, at, change, origin, field_id,
             before_status if change == "status" and before_status in status_types else None,

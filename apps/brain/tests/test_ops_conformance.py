@@ -73,6 +73,7 @@ def test_closed_and_open_stage_findings(ops_db: psycopg.Connection[TupleRow]) ->
     chunks_before = None
     if ops_db.execute("SELECT to_regclass('cmap.chunk')").fetchone() != (None,):
         chunks_before = ops_db.execute("SELECT count(*) FROM cmap.chunk").fetchone()
+    spans_before = ops_db.execute("SELECT count(*) FROM ops.evidence_span").fetchone()
 
     synced = sync_events(ops_db, "designflow", lambda: iter(batch))
     assert sync_events(ops_db, "designflow", batch) == synced
@@ -87,7 +88,7 @@ def test_closed_and_open_stage_findings(ops_db: psycopg.Connection[TupleRow]) ->
             "SELECT count(*) FROM pg_constraint WHERE conrelid = 'ops.event'::regclass "
             "AND confrelid = 'cmap.chunk'::regclass"
         ).fetchone() == (0,)
-    assert ops_db.execute("SELECT count(*) FROM ops.evidence_span").fetchone() == (0,)
+    assert ops_db.execute("SELECT count(*) FROM ops.evidence_span").fetchone() == spans_before
     run_id = run_conformance(ops_db, cutoff)
     repeat_id = run_conformance(ops_db, cutoff)
     assert len(set(ops_db.execute(

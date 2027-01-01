@@ -129,13 +129,15 @@ def keep_signatures_cached() -> None:
     runs with the periodic schedules, so it also reloads after a restart. The
     filter makes it read the table itself rather than its key index.
     """
-    if not get_settings().brain_passage_signature_search_enabled:
+    settings = get_settings()
+    if not settings.brain_passage_signature_search_enabled:
         return
     with get_pool().connection() as conn:
         conn.execute(
             "SELECT count(*) FROM cmap.passage_signature WHERE bit_count(bits) >= 0"
         ).fetchone()
-        entity_vector.keep_signatures_cached(conn)
+        if not settings.brain_legacy_graphrag_frozen:
+            entity_vector.keep_signatures_cached(conn)
 
 
 def ready(conn: Any) -> bool:

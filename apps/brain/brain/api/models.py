@@ -18,7 +18,14 @@ from brain.api.deps import User, admin_or_service, require_admin
 from brain.config import get_settings
 from brain.db import get_pool
 from brain.route_guard import clear_guard, list_guards
-from brain.seats import STAGES, clear_cache, seat_report, set_seat, stage_model
+from brain.seats import (
+    OPS_V4_STAGES,
+    STAGES,
+    clear_cache,
+    seat_report,
+    set_seat,
+    stage_model,
+)
 
 router = APIRouter()
 
@@ -88,6 +95,8 @@ def put_model(
     Changing the embeddings model re-embeds every stored vector (a queued
     ``reembed`` job): vectors from two models cannot be compared.
     """
+    if stage in OPS_V4_STAGES:
+        raise HTTPException(status_code=400, detail="Oracle v4 seats are managed in POP Admin AI Settings")
     if stage not in STAGES:
         raise HTTPException(status_code=404, detail=f"unknown stage {stage!r}")
     model = body.model.strip()
