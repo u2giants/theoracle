@@ -14,6 +14,7 @@ from fastapi import FastAPI
 
 from brain import ai_cost
 from brain.api.answer import router as answer_router
+from brain.api.auth_entra import router as auth_entra_router
 from brain.api.authority import router as authority_router
 from brain.api.colab import router as colab_router
 from brain.api.constitution import router as constitution_router
@@ -53,14 +54,18 @@ from brain.provider_registry import flush_observations, observation_stats
 from ops.api.routes import router as ops_router
 
 
+def flush_runtime_observations() -> None:
+    flush_observations()
+    # Not the jobs' connections: a stopping process gives them no new work.
+    with page_connections():
+        ai_cost.flush()
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
     # Not after uvicorn.run: uvicorn raises the stop signal again as it returns.
-    await asyncio.to_thread(flush_observations)
-    # Not the jobs' connections: a stopping process gives them no new work.
-    with page_connections():
-        await asyncio.to_thread(ai_cost.flush)
+    await asyncio.to_thread(flush_runtime_observations)
     _close_health_graph_clients()
 
 
@@ -75,6 +80,7 @@ app = FastAPI(
 # Owner ruling 2026-12-13 (#768 B1): no user reads raw mail on any route.
 app.add_middleware(MailPrivacyMiddleware)
 app.include_router(sources_router)
+app.include_router(auth_entra_router)
 app.include_router(structured_router)
 app.include_router(colab_router)
 app.include_router(flags_router)

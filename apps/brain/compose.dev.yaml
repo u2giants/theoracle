@@ -1,5 +1,60 @@
 # Local development stores for apps/brain (plan §12).
+x-brain-environment: &brain-environment
+  # The optional brain profile uses a connection URL supplied by the local developer.
+  DATABASE_URL: '${BRAIN_DEV_DATABASE_URL:-}'
+  FALKORDB_URL: redis://falkordb:6379
+  BRAIN_SHARED_TOKEN: '${BRAIN_SHARED_TOKEN:-}'
+  SUPABASE_URL: '${SUPABASE_URL:-}'
+  SUPABASE_SERVICE_ROLE_KEY: '${SUPABASE_SERVICE_ROLE_KEY:-}'
+  BRAIN_STORAGE_BACKEND: '${BRAIN_STORAGE_BACKEND:-supabase}'
+  SPACES_ENDPOINT: '${SPACES_ENDPOINT:-}'
+  SPACES_REGION: '${SPACES_REGION:-nyc3}'
+  SPACES_BUCKET: '${SPACES_BUCKET:-}'
+  SPACES_ACCESS_KEY_ID: '${SPACES_ACCESS_KEY_ID:-}'
+  SPACES_SECRET_ACCESS_KEY: '${SPACES_SECRET_ACCESS_KEY:-}'
+x-brain-service: &brain-service
+  build: .
+  profiles: [brain]
 services:
+  oracle-api:
+    <<: *brain-service
+    expose: ['8000']
+    ports: ['127.0.0.1:8000:8000']
+    environment:
+      <<: *brain-environment
+      BRAIN_RUN_MODE: api
+      BRAIN_DB_POOL_SIZE: '${BRAIN_API_DB_POOL_SIZE:-12}'
+    depends_on:
+      oracle-worker:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - '-c'
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+  oracle-worker:
+    <<: *brain-service
+    mem_limit: 4g
+    environment:
+      <<: *brain-environment
+      BRAIN_RUN_MODE: worker
+      BRAIN_DB_POOL_SIZE: '${BRAIN_WORKER_DB_POOL_SIZE:-8}'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      falkordb:
+        condition: service_started
+    healthcheck:
+      test: [CMD, python, -c, "from pathlib import Path; from tempfile import gettempdir; import sys; sys.exit(not (Path(gettempdir()) / 'oracle-worker-ready').exists())"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
   postgres:
     image: pgvector/pgvector:pg16
     environment:
@@ -8,6 +63,11 @@ services:
       POSTGRES_DB: brain_dev
     ports:
       - "5432:5432"
+    healthcheck:
+      test: [CMD, pg_isready, -U, oracle, -d, brain_dev]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   falkordb:
     image: falkordb/falkordb:v4.20.7@sha256:13996aa523f0dd283f6bd6df6620b094dcea525452417c4d6ef9bef15dc9998d
     ports:

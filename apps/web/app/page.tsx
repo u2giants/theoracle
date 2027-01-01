@@ -4,6 +4,7 @@
 // For everyone else, render the login form.
 
 import { redirect } from 'next/navigation';
+import { authProvider } from '@oracle/auth/server';
 import { getServerSupabase } from '@/lib/supabase/server';
 import { getEmployeeForAuthUser } from '@/lib/auth-guard';
 import { signInReturnPath } from '@/lib/sign-in-return';
@@ -44,7 +45,7 @@ export default async function HomePage({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <LoginForm returnPath={returnPath} />
+          <LoginForm returnPath={returnPath} provider={authProvider()} />
         </CardContent>
       </Card>
     </main>

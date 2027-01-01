@@ -2,6 +2,8 @@
 // Demonstrates Phase 1 acceptance gate #3 — admin can read ALL employees via
 // the privileged DIRECT_URL connection (service role bypasses RLS).
 
+import { authProvider } from '@oracle/auth/server';
+import { getEntraEmployeeRoster } from '@/lib/entra-brain-client';
 import { asc, eq, sql } from 'drizzle-orm';
 import { getDirectDb } from '@oracle/db/client';
 import {
@@ -28,9 +30,8 @@ import { M365InviteRow } from './_components/m365-invite-row';
 
 export default async function AdminEmployeesPage() {
   const me = await requireAdmin();
-  const db = getDirectDb();
-
-  const graphConfigured = getGraphConfigOrNull() !== null;
+  const entra = authProvider() === 'entra';
+  const graphConfigured = !entra && getGraphConfigOrNull() !== null;
   const m365UsersPromise: Promise<GraphTenantUser[] | { error: string }> =
     graphConfigured
       ? listTenantUsers().catch((err: unknown) => ({
@@ -38,49 +39,8 @@ export default async function AdminEmployeesPage() {
         }))
       : Promise.resolve([]);
 
-  const [rows, deptOptions, m365Result] = await Promise.all([
-    db
-      .select({
-        id: employees.id,
-        name: employees.name,
-        email: employees.email,
-        role: employees.role,
-        locale: employees.locale,
-        isAdmin: employees.isAdmin,
-        disabledAt: employees.disabledAt,
-        lastLoginAt: employees.lastLoginAt,
-        identityProviders: sql<string | null>`
-          string_agg(DISTINCT ${employeeIdentities.authProvider}::text, ', ')
-        `,
-        // DesignFlow role names mirrored by the brain directory_sync job.
-        designFlowRoles: sql<string | null>`
-          string_agg(DISTINCT ${employeeDirectoryRoles.roleName}, ', ' ORDER BY ${employeeDirectoryRoles.roleName})
-        `,
-        // Enum IDs from the new join table (authoritative for routing).
-        departmentIds: sql<string[]>`
-          coalesce(
-            array_remove(array_agg(DISTINCT ${employeeDepartments.departmentId}::text), NULL),
-            '{}'
-          )
-        `,
-        // Human-readable summary string for the collapsed view.
-        departmentLabels: sql<string | null>`
-          string_agg(DISTINCT ${departments.displayLabel}, ', ' ORDER BY ${departments.displayLabel})
-        `,
-        // Legacy text[] kept until retrieval-plan migrates off it.
-        legacyDepartments: employees.departments,
-      })
-      .from(employees)
-      .leftJoin(employeeIdentities, eq(employeeIdentities.employeeId, employees.id))
-      .leftJoin(employeeDirectoryRoles, eq(employeeDirectoryRoles.employeeId, employees.id))
-      .leftJoin(employeeDepartments, eq(employeeDepartments.employeeId, employees.id))
-      .leftJoin(departments, eq(departments.id, employeeDepartments.departmentId))
-      .groupBy(employees.id)
-      .orderBy(employees.createdAt),
-    db
-      .select({ id: departments.id, displayLabel: departments.displayLabel })
-      .from(departments)
-      .orderBy(asc(departments.displayLabel)),
+  const [{ employees: rows, departmentOptions: deptOptions }, m365Result] = await Promise.all([
+    entra ? getEntraEmployeeRoster() : getSupabaseEmployeeRoster(),
     m365UsersPromise,
   ]);
 
@@ -102,9 +62,10 @@ export default async function AdminEmployeesPage() {
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold">Employees</h1>
         <p className="text-sm text-muted-foreground">
-          Authorization roster. Adding a row here is what authorizes a person to
-          sign into Oracle (spec Part 4.3). Department membership is many-to-many
-          and drives clarification routing (see{' '}
+          {entra
+            ? 'Employees need a linked Microsoft identity to sign into Oracle. '
+            : 'Authorization roster. Adding a row here authorizes a person to sign into Oracle. '}
+          Department membership drives clarification routing (see{' '}
           <a href="/admin/departments" className="underline">
             Departments
           </a>
@@ -205,66 +166,117 @@ export default async function AdminEmployeesPage() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">
-            M365 users not yet in Oracle
-            {graphConfigured && !m365Error && (
-              <span className="ml-2 text-xs font-normal text-muted-foreground">
-                {m365UsersToInvite.length} found
-              </span>
-            )}
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          {!graphConfigured ? (
-            <p className="text-sm text-muted-foreground">
-              Microsoft Graph backend not configured. Set{' '}
-              <code>AZURE_TENANT_ID</code>, <code>AZURE_GRAPH_CLIENT_ID</code>,
-              and <code>AZURE_GRAPH_CLIENT_SECRET</code> in the environment to
-              enable the tenant directory pull.
-            </p>
-          ) : m365Error ? (
-            <p className="text-sm text-red-600">
-              Graph call failed: {m365Error}
-            </p>
-          ) : m365UsersToInvite.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              Every active M365 user is already in Oracle.
-            </p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="border-b text-left text-xs uppercase text-muted-foreground">
-                  <tr>
-                    <th className="py-2 pr-4">Name</th>
-                    <th className="py-2 pr-4">Email</th>
-                    <th className="py-2 pr-4">Job title</th>
-                    <th className="py-2 pr-4 w-48">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {m365UsersToInvite.map((u) => (
-                    <M365InviteRow
-                      key={u.id}
-                      email={u.email}
-                      displayName={u.displayName}
-                      jobTitle={u.jobTitle}
-                    />
-                  ))}
-                </tbody>
-              </table>
-              <p className="mt-3 text-[11px] text-muted-foreground">
-                Invite pre-provisions an Oracle employee row using the M365 name
-                + email and sends a Supabase invite email (Brevo). The user can
-                then sign in via Microsoft SSO or magic link — either way, the
-                identity linker merges them into this row. Department(s) can be
-                assigned via the inline editor above once the row appears.
+      {!entra && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">
+              M365 users not yet in Oracle
+              {graphConfigured && !m365Error && (
+                <span className="ml-2 text-xs font-normal text-muted-foreground">
+                  {m365UsersToInvite.length} found
+                </span>
+              )}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            {!graphConfigured ? (
+              <p className="text-sm text-muted-foreground">
+                Microsoft Graph backend not configured. Set{' '}
+                <code>AZURE_TENANT_ID</code>, <code>AZURE_GRAPH_CLIENT_ID</code>,
+                and <code>AZURE_GRAPH_CLIENT_SECRET</code> in the environment to
+                enable the tenant directory pull.
               </p>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+            ) : m365Error ? (
+              <p className="text-sm text-red-600">
+                Graph call failed: {m365Error}
+              </p>
+            ) : m365UsersToInvite.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                Every active M365 user is already in Oracle.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="border-b text-left text-xs uppercase text-muted-foreground">
+                    <tr>
+                      <th className="py-2 pr-4">Name</th>
+                      <th className="py-2 pr-4">Email</th>
+                      <th className="py-2 pr-4">Job title</th>
+                      <th className="py-2 pr-4 w-48">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {m365UsersToInvite.map((u) => (
+                      <M365InviteRow
+                        key={u.id}
+                        email={u.email}
+                        displayName={u.displayName}
+                        jobTitle={u.jobTitle}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+                <p className="mt-3 text-[11px] text-muted-foreground">
+                  Invite pre-provisions an Oracle employee row using the M365 name
+                  + email and sends a Supabase invite email (Brevo). The user can
+                  then sign in via Microsoft SSO or magic link — either way, the
+                  identity linker merges them into this row. Department(s) can be
+                  assigned via the inline editor above once the row appears.
+                </p>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
+}
+
+async function getSupabaseEmployeeRoster() {
+  const db = getDirectDb();
+  const [employeesRoster, departmentOptions] = await Promise.all([
+    db
+      .select({
+        id: employees.id,
+        name: employees.name,
+        email: employees.email,
+        role: employees.role,
+        locale: employees.locale,
+        isAdmin: employees.isAdmin,
+        disabledAt: employees.disabledAt,
+        lastLoginAt: employees.lastLoginAt,
+        identityProviders: sql<string | null>`
+          string_agg(DISTINCT ${employeeIdentities.authProvider}::text, ', ')
+        `,
+        // DesignFlow role names mirrored by the brain directory_sync job.
+        designFlowRoles: sql<string | null>`
+          string_agg(DISTINCT ${employeeDirectoryRoles.roleName}, ', ' ORDER BY ${employeeDirectoryRoles.roleName})
+        `,
+        // Enum IDs from the new join table (authoritative for routing).
+        departmentIds: sql<string[]>`
+          coalesce(
+            array_remove(array_agg(DISTINCT ${employeeDepartments.departmentId}::text), NULL),
+            '{}'
+          )
+        `,
+        // Human-readable summary string for the collapsed view.
+        departmentLabels: sql<string | null>`
+          string_agg(DISTINCT ${departments.displayLabel}, ', ' ORDER BY ${departments.displayLabel})
+        `,
+        // Legacy text[] kept until retrieval-plan migrates off it.
+        legacyDepartments: employees.departments,
+      })
+      .from(employees)
+      .leftJoin(employeeIdentities, eq(employeeIdentities.employeeId, employees.id))
+      .leftJoin(employeeDirectoryRoles, eq(employeeDirectoryRoles.employeeId, employees.id))
+      .leftJoin(employeeDepartments, eq(employeeDepartments.employeeId, employees.id))
+      .leftJoin(departments, eq(departments.id, employeeDepartments.departmentId))
+      .groupBy(employees.id)
+      .orderBy(employees.createdAt),
+    db
+      .select({ id: departments.id, displayLabel: departments.displayLabel })
+      .from(departments)
+      .orderBy(asc(departments.displayLabel)),
+  ]);
+  return { employees: employeesRoster, departmentOptions };
 }

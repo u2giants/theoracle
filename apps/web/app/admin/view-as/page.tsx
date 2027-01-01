@@ -1,3 +1,5 @@
+import { authProvider } from '@oracle/auth/server';
+import { listEntraViewAsEmployees } from '@/lib/entra-brain-client';
 import { asc, isNull, sql } from 'drizzle-orm';
 import { getPooledDb } from '@oracle/db/client';
 import { employees, employeeIdentities } from '@oracle/db/schema';
@@ -15,7 +17,7 @@ export default async function ViewAsPage({
   const { error } = await searchParams;
   // One query on the transaction pooler (same pool as the login lookup);
   // the session pool is often full with brain jobs.
-  const people = await getPooledDb()
+  const people = authProvider() === 'entra' ? await listEntraViewAsEmployees() : await getPooledDb()
     .select({
       id: employees.id,
       name: employees.name,

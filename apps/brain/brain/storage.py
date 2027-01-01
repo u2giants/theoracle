@@ -1,4 +1,4 @@
-"""Supabase Storage access for the brain service.
+"""Document storage access for the brain service.
 
 The storage bucket is ``company_documents`` (plan §2); intake stores every
 source under the ``cmap/<uuid>/<filename>`` key scheme so keys are always
@@ -7,7 +7,14 @@ uuid-based and never carry caller-controlled path segments.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import re
+import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
 from typing import Any, Protocol
+from urllib.parse import quote
+from uuid import UUID
 
 import httpx
 
@@ -156,9 +163,182 @@ class SupabaseStorage:
             offset += page_limit
 
 
+def _validate_object_key(key: str) -> None:
+    parts = key.split("/")
+    if (
+        len(parts) != 3
+        or parts[0] not in {"cmap", "ops"}
+        or ".." in key
+        or parts[2] == "."
+        or not re.fullmatch(r"[\w .()@+,!\-]+", parts[2])
+        or len(key.encode("utf-8")) > 1024
+    ):
+        raise StorageError("Spaces requires a namespace, UUID and safe filename")
+    try:
+        if str(UUID(parts[1])) != parts[1].lower():
+            raise ValueError
+    except ValueError:
+        raise StorageError("Spaces requires a canonical UUID in the object key") from None
+
+
+class SpacesStorage(StorageClient):
+    """S3-compatible document storage using AWS Signature Version 4."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        region: str,
+        bucket: str,
+        access_key_id: str,
+        secret_access_key: str,
+        *,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        try:
+            url = httpx.URL(endpoint)
+        except httpx.InvalidURL:
+            raise StorageError("Invalid SPACES_ENDPOINT") from None
+        if (
+            url.scheme != "https" or not url.host or url.userinfo
+            or url.raw_path != b"/" or url.fragment
+        ):
+            raise StorageError("SPACES_ENDPOINT must be an HTTPS origin")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket):
+            raise StorageError("Invalid SPACES_BUCKET")
+        self._endpoint = str(url).rstrip("/")
+        self._host = url.netloc.decode("ascii")
+        self._bucket = bucket
+        self._region = region
+        self._access_key_id = access_key_id
+        self._secret_access_key = secret_access_key
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(180.0, connect=30.0), transport=transport
+        )
+
+    def _request(
+        self,
+        method: str,
+        key: str | None = None,
+        *,
+        params: dict[str, str] | None = None,
+        data: bytes = b"",
+        content_type: str | None = None,
+    ) -> httpx.Response:
+        path = f"/{self._bucket}"
+        if key is not None:
+            _validate_object_key(key)
+            path += "/" + quote(key, safe="/")
+        query = "&".join(
+            f"{name}={value}"
+            for name, value in sorted(
+                (quote(name, safe=""), quote(value, safe=""))
+                for name, value in (params or {}).items()
+            )
+        )
+        now = datetime.now(UTC)
+        date = now.strftime("%Y%m%d")
+        timestamp = now.strftime("%Y%m%dT%H%M%SZ")
+        digest = hashlib.sha256(data).hexdigest()
+        headers = {
+            "host": self._host,
+            "x-amz-content-sha256": digest,
+            "x-amz-date": timestamp,
+        }
+        if content_type is not None:
+            headers["content-type"] = content_type
+        signed_headers = ";".join(sorted(headers))
+        canonical_headers = "".join(
+            f"{name}:{' '.join(headers[name].split())}\n" for name in sorted(headers)
+        )
+        canonical = "\n".join(
+            (method, path, query, canonical_headers, signed_headers, digest)
+        )
+        scope = f"{date}/{self._region}/s3/aws4_request"
+        to_sign = "\n".join(
+            ("AWS4-HMAC-SHA256", timestamp, scope,
+             hashlib.sha256(canonical.encode()).hexdigest())
+        )
+        signing_key = f"AWS4{self._secret_access_key}".encode()
+        for part in (date, self._region, "s3", "aws4_request"):
+            signing_key = hmac.digest(signing_key, part.encode(), "sha256")
+        signature = hmac.digest(signing_key, to_sign.encode(), "sha256").hex()
+        headers["authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={self._access_key_id}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+        url = f"{self._endpoint}{path}" + (f"?{query}" if query else "")
+        try:
+            response = self._client.request(method, url, headers=headers, content=data)
+        except httpx.RequestError as exc:
+            raise StorageError(f"Spaces {method} request failed ({type(exc).__name__})") from None
+        if response.is_success:
+            return response
+        try:
+            code = ET.fromstring(response.content).findtext("{*}Code")
+        except ET.ParseError:
+            code = None
+        status = response.status_code
+        if status == 413 or code == "EntityTooLarge":
+            raise StoragePayloadTooLargeError("Spaces payload is too large", 413)
+        if key is not None and code != "NoSuchBucket" and (status == 404 or code == "NoSuchKey"):
+            if method == "DELETE":
+                return response
+            raise StorageError("Spaces object not found", 404)
+        raise StorageError(f"Spaces {method} failed (HTTP {status})", status if status != 404 else None)
+
+    def upload(self, key: str, data: bytes, content_type: str) -> None:
+        self._request("PUT", key, data=data, content_type=content_type)
+
+    def download(self, key: str) -> bytes:
+        return self._request("GET", key).content
+
+    def delete(self, key: str) -> None:
+        self._request("DELETE", key)
+
+    def list(self, prefix: str) -> list[str]:
+        params = {"list-type": "2", "prefix": prefix}
+        keys: list[str] = []
+        seen_tokens: set[str] = set()
+        while True:
+            response = self._request("GET", params=params)
+            try:
+                page = ET.fromstring(response.content)
+            except ET.ParseError:
+                raise StorageError("Spaces returned an invalid object listing") from None
+            truncated = page.findtext("{*}IsTruncated")
+            page_keys = [entry.findtext("{*}Key", "") for entry in page.findall("{*}Contents")]
+            if (
+                page.tag.split("}")[-1] != "ListBucketResult"
+                or truncated not in {"true", "false"}
+                or any(not key or not key.startswith(prefix) for key in page_keys)
+            ):
+                raise StorageError("Spaces returned an invalid object listing")
+            keys.extend(page_keys)
+            if truncated == "false":
+                return keys
+            token = page.findtext("{*}NextContinuationToken")
+            if not token or token in seen_tokens:
+                raise StorageError("Spaces returned invalid listing pagination")
+            seen_tokens.add(token)
+            params["continuation-token"] = token
+
+
 def get_storage(settings: Settings | None = None) -> StorageClient:
     """Return the process storage client."""
     cfg = settings if settings is not None else get_settings()
+    if cfg.brain_storage_backend == "spaces":
+        if not (
+            cfg.spaces_endpoint and cfg.spaces_bucket
+            and cfg.spaces_access_key_id and cfg.spaces_secret_access_key
+        ):
+            raise StorageError(
+                "SPACES_ENDPOINT, SPACES_BUCKET, SPACES_ACCESS_KEY_ID and "
+                "SPACES_SECRET_ACCESS_KEY must be set"
+            )
+        return SpacesStorage(
+            cfg.spaces_endpoint, cfg.spaces_region, cfg.spaces_bucket,
+            cfg.spaces_access_key_id, cfg.spaces_secret_access_key,
+        )
     if cfg.supabase_url is None or cfg.supabase_service_role_key is None:
         raise StorageError("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set")
     return SupabaseStorage(

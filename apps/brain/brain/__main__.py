@@ -1,16 +1,19 @@
-"""Run the API and the worker loop in one process."""
+"""Run the API, the worker loops, or both."""
 
 from __future__ import annotations
 
 import logging
+import signal
 import sys
 import threading
+from pathlib import Path
+from tempfile import gettempdir
 from types import FrameType
 
 import uvicorn
 
 from brain import kept_log
-from brain.config import get_settings
+from brain.config import Settings, get_settings
 from brain.db import (
     INTAKE_BACKFILL_LANE,
     INTAKE_LANE,
@@ -37,6 +40,7 @@ from brain.worker import (
 
 HOST = "0.0.0.0"
 PORT = 8000
+WORKER_READY = Path(gettempdir()) / "oracle-worker-ready"
 
 
 def _reader_kinds(n: int) -> tuple[str, ...]:
@@ -77,33 +81,11 @@ def _serve(stop: threading.Event) -> None:
         sys.exit(3)  # as ``uvicorn.run`` does
 
 
-def main() -> None:
-    """Apply the schema, start the worker thread, then serve HTTP.
-
-    The schema files are idempotent and are applied before anything else, so
-    code never runs against a database that lacks what it needs (on
-    2026-11-11 a release went live ahead of its schema because this was a
-    separate manual step). A failure stops the start-up: the previous
-    container keeps serving.
-    """
-    logging.basicConfig(level=logging.INFO)
-    kept_log.start(get_settings().brain_log_dir)
-    migrate()
-    logging.getLogger(__name__).info("cmap schema applied")
-    # Whole-table work runs beside the API, never before it.
-    threading.Thread(
-        target=after_start_up, name="after-start-up", daemon=True
-    ).start()
-    # Also while background work is off, as at every release: the scheduled
-    # warm-up is skipped then. Beside the API, on a thread that never waits.
-    threading.Thread(target=_warm_searches, name="start-warm-up", daemon=True).start()
-    stop = threading.Event()
+def _worker_threads(settings: Settings, stop: threading.Event) -> list[threading.Thread]:
     # Read before any worker can claim a job (#1226).
     booted_at = wait_for_boot_time(stop)
-    # Two workers: the main lane, and the interview fast lane that processes
-    # one employee answer at a time without waiting behind rebuilds (#604).
-    # Continuous intake (#768) adds its delta and backfill lanes when enabled.
-    settings = get_settings()
+    if stop.is_set():
+        return []
     lanes = [MAIN_LANE]
     if settings.brain_interview_lane_enabled:
         lanes.append(INTERVIEW_LANE)
@@ -191,14 +173,56 @@ def main() -> None:
             daemon=True,
         )
     )
-    for worker in workers:
-        worker.start()
+    return workers
+
+
+def main() -> None:
+    settings = get_settings()
+    mode = settings.brain_run_mode
+    logging.basicConfig(level=logging.INFO)
+    kept_log.start(settings.brain_log_dir)
+    stop = threading.Event()
+
+    def stop_worker(_sig: int, _frame: FrameType | None) -> None:
+        stop.set()
+
+    if mode == "worker":
+        WORKER_READY.unlink(missing_ok=True)
+        signal.signal(signal.SIGTERM, stop_worker)
+        signal.signal(signal.SIGINT, stop_worker)
+
+    workers: list[threading.Thread] = []
     try:
-        _serve(stop)
+        if mode != "api":
+            migrate()
+            logging.getLogger(__name__).info("cmap schema applied")
+            if stop.is_set():
+                return
+            after_start = threading.Thread(
+                target=after_start_up, name="after-start-up", daemon=True
+            )
+            after_start.start()
+            workers = _worker_threads(settings, stop)
+            for worker in workers:
+                worker.start()
+        if mode == "worker":
+            if not stop.is_set():
+                WORKER_READY.touch()
+                stop.wait()
+        else:
+            threading.Thread(target=_warm_searches, name="start-warm-up", daemon=True).start()
+            _serve(stop)
     finally:
         stop.set()
+        if mode == "worker":
+            WORKER_READY.unlink(missing_ok=True)
+            end_job_reads()
         for worker in workers:
             worker.join(timeout=5)
+        if mode == "worker":
+            from brain.main import flush_runtime_observations
+
+            flush_runtime_observations()
 
 
 if __name__ == "__main__":

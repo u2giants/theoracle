@@ -15,7 +15,10 @@ function callbackUrl(returnPath: string | null) {
   return url.href;
 }
 
-export function LoginForm({ returnPath }: { returnPath: string | null }) {
+export function LoginForm({ returnPath, provider }: {
+  returnPath: string | null;
+  provider: 'supabase' | 'entra';
+}) {
   const [email, setEmail] = useState('');
   const [status, setStatus] = useState<Status>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -63,6 +66,20 @@ export function LoginForm({ returnPath }: { returnPath: string | null }) {
       setStatus('error');
       setErrorMsg(err instanceof Error ? err.message : 'Failed to send magic link.');
     }
+  }
+
+  if (provider === 'entra') {
+    return (
+      <form action="/auth/entra" method="get" onSubmit={(event) => {
+        const input = event.currentTarget.elements.namedItem('next');
+        if (input instanceof HTMLInputElement) {
+          input.value = withPageSection(returnPath, window.location.hash) ?? '';
+        }
+      }}>
+        <input type="hidden" name="next" defaultValue={returnPath ?? ''} />
+        <Button type="submit" className="w-full">Sign in with Microsoft</Button>
+      </form>
+    );
   }
 
   if (status === 'sent') {

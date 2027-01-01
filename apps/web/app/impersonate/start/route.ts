@@ -3,6 +3,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 import {
   auditImpersonation,
   authUserIdForEmployee,
+  employeeById,
   getViewContext,
   impersonationSecret,
 } from '@/lib/auth-guard';
@@ -11,9 +12,6 @@ import {
   IMPERSONATION_TTL_SECONDS,
   signClaim,
 } from '@/lib/impersonation-core';
-import { getPooledDb } from '@oracle/db/client';
-import { employees } from '@oracle/db/schema';
-import { eq } from 'drizzle-orm';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,8 +28,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   const form = await req.formData();
   const targetId = String(form.get('employeeId') ?? '');
-  const rows = await getPooledDb().select().from(employees).where(eq(employees.id, targetId)).limit(1);
-  const target = rows[0];
+  const target = await employeeById(targetId);
   if (!target || target.disabledAt) return back('That employee is not active.');
   if (target.id === ctx.real.id) return back('You are already yourself.');
   if (!(await authUserIdForEmployee(target.id))) {
