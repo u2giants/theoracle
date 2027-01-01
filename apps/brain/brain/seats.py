@@ -49,7 +49,7 @@ _shared_refresh_lock = threading.Lock()
 
 OPS_V4_STAGES = OPS_V4_SEAT_KEYS
 
-STAGES = (
+LOCAL_STAGES = (
     "vision",
     "embed",
     "flat",
@@ -73,8 +73,8 @@ STAGES = (
     "workflow_vision",
     "message_function",
     "private_talk",
-    *OPS_V4_STAGES,
 )
+STAGES = (*LOCAL_STAGES, *OPS_V4_STAGES)
 
 # Stages that may stay empty: the feature is off (or falls back) without a model.
 OPTIONAL_STAGES = frozenset(
@@ -697,7 +697,7 @@ def set_seat(
     With ``conn`` the write joins the caller's transaction (the caller commits
     and then calls ``clear_cache``); without it the seat commits on its own.
     """
-    if stage not in STAGES:
+    if stage not in LOCAL_STAGES:
         raise ValueError(f"unknown model stage {stage!r}")
     if conn is not None:
         _write_seat(conn, stage, model, updated_by)

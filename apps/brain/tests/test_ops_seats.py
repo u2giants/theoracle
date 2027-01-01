@@ -6,8 +6,10 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from fastapi import HTTPException
 
 from brain import seats
+from brain.api.models import SeatBody, put_model
 from brain.config import Settings
 from ops.seats import (
     OPS_V4_SEAT_KEYS,
@@ -56,6 +58,18 @@ def test_registry_matches_pop_admin() -> None:
     assert seats.OPS_V4_STAGES == OPS_V4_SEAT_KEYS == expected_keys
     assert tuple(key for key in seats.STAGES if key.startswith("ops_")) == expected_keys
     assert seats.OPTIONAL_STAGES.intersection(expected_keys) == {"ops_rerank"}
+
+
+@pytest.mark.parametrize("stage", OPS_V4_SEAT_KEYS)
+def test_pop_admin_seats_reject_local_writes(stage: str) -> None:
+    with pytest.raises(HTTPException) as exc:
+        put_model(stage, SeatBody(model="test/model"), Mock())
+    assert exc.value.status_code == 404
+
+    conn = Mock()
+    with pytest.raises(ValueError, match="unknown model stage"):
+        seats.set_seat(stage, "test/model", None, conn)
+    conn.execute.assert_not_called()
 
 
 def test_all_seats_resolve_pop_admin_assignments(
