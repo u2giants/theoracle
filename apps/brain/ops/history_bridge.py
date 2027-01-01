@@ -688,10 +688,25 @@ def _bridge_message_batch(
     """
     if not records:
         return 0, 0, 0, 0
-    items_added = spans_added = occ_added = skipped = 0
+    prepared: list[tuple[Message, str, list[Span], list[tuple[str, str]]]] = []
+    skipped = 0
+    for msg, copies in records:
+        safe_msg = _sanitize_message(msg)
+        digest = hashlib.sha256(safe_msg.body_text.encode("utf-8")).hexdigest()
+        spans = split_reply(
+            safe_msg.body_text, author=safe_msg.author, sent_at=safe_msg.sent_at
+        )
+        if not spans:
+            skipped += 1
+            continue
+        prepared.append((safe_msg, digest, spans, copies))
+    if not prepared:
+        return 0, 0, 0, skipped
+
+    items_added = spans_added = occ_added = 0
     with conn.transaction():
         lock_graph_writes(conn)
-        keys = [(msg.origin, msg.external_id) for msg, _ in records]
+        keys = [(msg.origin, msg.external_id) for msg, _, _, _ in prepared]
         existing_map: dict[tuple[str, str], tuple[int, bool]] = {}
         for origin, ext, eid, blocked in conn.execute(
             "SELECT origin, external_id, id, "
@@ -703,27 +718,19 @@ def _bridge_message_batch(
             existing_map[(str(origin), str(ext))] = (int(eid), bool(blocked))
 
         occ_rows: list[tuple[int, str, str, str]] = []
-        for msg, copies in records:
-            existing = existing_map.get((msg.origin, msg.external_id))
+        for safe_msg, digest, spans, copies in prepared:
+            existing = existing_map.get((safe_msg.origin, safe_msg.external_id))
             if existing is not None:
                 eid, blocked = existing
                 skipped += 1
                 if not blocked:
                     ind_key = compute_independence_key(
-                        msg.origin, msg.external_id, teams_message_key=msg.teams_message_key
+                        safe_msg.origin, safe_msg.external_id, teams_message_key=safe_msg.teams_message_key
                     )
                     for channel, copy_id in copies:
                         occ_rows.append((eid, channel, copy_id, ind_key))
                 continue
 
-            safe_msg = _sanitize_message(msg)
-            digest = hashlib.sha256(safe_msg.body_text.encode("utf-8")).hexdigest()
-            spans = split_reply(
-                safe_msg.body_text, author=safe_msg.author, sent_at=safe_msg.sent_at
-            )
-            if not spans:
-                skipped += 1
-                continue
             item_row = conn.execute(
                 "INSERT INTO ops.evidence_item "
                 "(origin, external_id, conversation_key, visibility_scope, allowed_employee_ids) "
@@ -964,6 +971,15 @@ def bridge_messages(
             total_spans += added_s
             total_occ += added_o
             total_skipped += added_skip
+            if (total_items + total_skipped) % 2500 < batch_size:
+                logger.info(
+                    "history_bridge messages[%s] progress: items=%d spans=%d occ=%d skipped=%d",
+                    intake_origin,
+                    total_items,
+                    total_spans,
+                    total_occ,
+                    total_skipped,
+                )
     return total_items, total_spans, total_occ, total_skipped
 
 
@@ -974,10 +990,14 @@ def run_bridge(
     batch_size: int = 50,
     dry_run: bool = False,
     limit: int | None = None,
+    message_origins: Sequence[str] = ("email", "teams_chat", "clickup"),
 ) -> BridgeCounts:
     """Run selected historical bridge stages idempotently at $0 AI cost."""
     counts = BridgeCounts()
     with connect(dsn) as conn:
+        # Ensure each batch's `with conn.transaction():` commits at top level
+        # instead of nesting inside an implicit psycopg3 SELECT transaction.
+        conn.autocommit = True
         if "rules" in stages:
             counts.rules_items, counts.rules_spans = bridge_business_rules(
                 conn, dry_run=dry_run, limit=limit
@@ -1013,7 +1033,13 @@ def run_bridge(
                 counts.messages_spans,
                 counts.messages_occurrences,
                 counts.messages_skipped,
-            ) = bridge_messages(conn, batch_size=batch_size, dry_run=dry_run, limit=limit)
+            ) = bridge_messages(
+                conn,
+                batch_size=batch_size,
+                dry_run=dry_run,
+                limit=limit,
+                origins=message_origins,
+            )
             logger.info(
                 "history_bridge messages: items=%d spans=%d occurrences=%d skipped=%d",
                 counts.messages_items,
@@ -1034,6 +1060,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--origins",
+        default="email,teams_chat,clickup",
+        help="Comma-separated message origins: email,teams_chat,clickup",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     selected = tuple(
@@ -1041,11 +1072,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         for stage in args.stages.split(",")
         if stage.strip() in ALL_STAGES
     )
+    selected_origins = tuple(
+        origin.strip()
+        for origin in args.origins.split(",")
+        if origin.strip() in ("email", "teams_chat", "clickup")
+    )
     counts = run_bridge(
         stages=selected or ALL_STAGES,
         batch_size=max(1, args.batch_size),
         dry_run=args.dry_run,
         limit=args.limit,
+        message_origins=selected_origins or ("email", "teams_chat", "clickup"),
     )
     print(counts)
 
