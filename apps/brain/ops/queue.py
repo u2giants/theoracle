@@ -1,10 +1,13 @@
 """ID-only work scheduling with fenced leases and durable paid-call reservations."""
 
+import logging
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from threading import Event
 from uuid import UUID, uuid4
 
 from psycopg import Connection
@@ -82,6 +85,10 @@ class _Attempt:
     configured_seat: str
     spend_day: date
     reserved_usd: Decimal
+
+
+class RightsWithdrawn(RuntimeError):
+    pass
 
 
 class LeaseLost(RuntimeError):
@@ -165,15 +172,21 @@ class Queue:
             ).fetchone()
             return int(row[0]) if row else None
 
-    def claim(self, *, lease_seconds: int = 900, colab: bool = False) -> JobLease | None:
+    def claim(
+        self, *, lease_seconds: int = 900, colab: bool = False, fresh_only: bool = False,
+        stages: Sequence[str] | None = None,
+    ) -> JobLease | None:
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 900:
             raise ValueError("lease_seconds must be between 1 and 900")
         token = uuid4()
+        allowed_stages = list(stages) if stages is not None else None
         with connect(self.dsn) as conn:
             row = conn.execute(
                 """WITH candidate AS (
                        SELECT j.id FROM ops.job j
                        WHERE (COALESCE(j.payload_json ->> 'mode', 'live') = ANY(%s)) = %s
+                         AND (NOT %s OR j.priority_tier < %s)
+                         AND (%s::text[] IS NULL OR j.stage = ANY(%s))
                          AND (j.status = 'leased' AND j.lease_expires_at <= clock_timestamp()
                            OR j.status = 'queued' AND NOT EXISTS (
                                SELECT FROM ops.job active WHERE active.status = 'leased'
@@ -187,9 +200,24 @@ class Queue:
                    FROM candidate, tick WHERE j.id = candidate.id
                    RETURNING j.id, j.work_piece_key, j.stage, j.input_fingerprint,
                              j.payload_json, j.lease_expires_at""",
-                (list(COLAB_MODES), colab, token, lease_seconds),
+                (list(COLAB_MODES), colab, fresh_only, BACKFILL_TIER, allowed_stages, allowed_stages, token, lease_seconds),
             ).fetchone()
             return JobLease(row[0], row[1], row[2], row[3], row[4], token, row[5]) if row else None
+
+    def release(self, lease: JobLease) -> None:
+        """Make interrupted work claimable immediately without colliding with a newer snapshot."""
+        with connect(self.dsn) as conn:
+            _check_lease(conn, lease)
+            conn.execute(
+                "UPDATE ops.job SET lease_expires_at = clock_timestamp() "
+                "WHERE id = %s AND leased_at < clock_timestamp()",
+                (lease.id,),
+            )
+
+    def fail(self, lease: JobLease) -> None:
+        with connect(self.dsn) as conn:
+            _check_lease(conn, lease)
+            _end(conn, lease, "failed")
 
     def complete(
         self, lease: JobLease, apply: Callable[[Connection[TupleRow]], None],
@@ -198,10 +226,13 @@ class Queue:
         with connect(self.dsn) as conn:
             _check_lease(conn, lease)
             if conn.execute(
-                "SELECT 1 FROM ops.job_provider_attempt WHERE job_id = %s", (lease.id,),
+                """SELECT 1 FROM ops.job_provider_attempt WHERE job_id = %s AND NOT EXISTS (
+                    SELECT 1 FROM ops.job_checkpoint WHERE job_id = %s)""", (lease.id, lease.id),
             ).fetchone() is not None:
                 raise ValueError("paid work must complete through run_paid")
             if self._record_completion(conn, lease, None):
+                if lease.stage == "observations":
+                    check_rights(conn, lease, lock=True)
                 apply(conn)
             _end(conn, lease)
 
@@ -223,7 +254,7 @@ class Queue:
         conn: Connection[TupleRow], lease: JobLease, seat: str, ceiling: Decimal, cost: Decimal,
     ) -> _Attempt:
         request_id = uuid4()
-        row = conn.execute("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date").fetchone()
+        row = conn.execute("SELECT (clock_timestamp() AT TIME ZONE 'America/New_York')::date").fetchone()
         assert row is not None
         spend_day: date = row[0]
         conn.execute(
@@ -246,6 +277,83 @@ class Queue:
         )
         return _Attempt(request_id, seat, spend_day, cost)
 
+    def begin_item(
+        self, lease: JobLease, span_id: int, seat: str, ceiling: Decimal, maximum: Decimal,
+    ) -> tuple[_Attempt, int] | None:
+        with connect(self.dsn) as conn:
+            _check_lease(conn, lease)
+            version = check_rights(conn, lease, lock=True, span_id=span_id)
+            state = conn.execute(
+                """SELECT c.outcome FROM ops.job_checkpoint c JOIN ops.job j ON j.id = c.job_id
+                   WHERE (j.work_piece_key, j.stage, j.input_fingerprint) = (%s, %s, %s)
+                     AND c.span_id = %s ORDER BY j.id LIMIT 1""",
+                (lease.work_piece_key, lease.stage, lease.input_fingerprint, span_id),
+            ).fetchone()
+            if state:
+                if state[0] == "dispatching":
+                    raise OutcomeUnknown("checkpoint has an unresolved paid request")
+                return None
+            attempt = self._reserve(conn, lease, f"{seat}:{span_id}", ceiling, maximum)
+            conn.execute(
+                "INSERT INTO ops.job_checkpoint (job_id, span_id, outcome) VALUES (%s, %s, 'dispatching')",
+                (lease.id, span_id),
+            )
+            return attempt, version
+
+    def record_interrupted_item(
+        self, lease: JobLease, span_id: int, attempt: _Attempt, cost: Decimal, *, rejected: bool,
+    ) -> None:
+        """Reconcile known billed replies. Release the reservation only on a definite rejection."""
+        _money(cost)
+        with connect(self.dsn) as conn:
+            _check_lease(conn, lease)
+            if rejected and cost == 0:
+                conn.execute(
+                    "DELETE FROM ops.job_checkpoint WHERE job_id = %s AND span_id = %s",
+                    (lease.id, span_id),
+                )
+                conn.execute("DELETE FROM ops.job_provider_attempt WHERE request_id = %s", (attempt.request_id,))
+                conn.execute(
+                    "UPDATE ops.daily_spend SET committed_usd = committed_usd - %s WHERE spend_day = %s",
+                    (attempt.reserved_usd, attempt.spend_day),
+                )
+            elif cost:
+                conn.execute(
+                    "UPDATE ops.job_provider_attempt SET actual_usd = %s WHERE request_id = %s",
+                    (cost, attempt.request_id),
+                )
+
+    def finish_item(
+        self, lease: JobLease, span_id: int, attempt: _Attempt, version: int,
+        cost: Decimal, model: ModelProvenance, apply: Callable[[Connection[TupleRow]], None],
+        *, keep_reservation: bool = False,
+    ) -> None:
+        _money(cost)
+        with connect(self.dsn) as conn:
+            _check_lease(conn, lease)
+            try:
+                valid = check_rights(conn, lease, lock=True, span_id=span_id) == version
+            except RightsWithdrawn:
+                valid = False
+            if valid:
+                apply(conn)
+            conn.execute(
+                """UPDATE ops.job_provider_attempt SET status = 'completed',
+                   model_seat = %s, host = %s, actual_usd = %s WHERE request_id = %s""",
+                (model.model_seat, model.host, cost, attempt.request_id),
+            )
+            if not keep_reservation:
+                conn.execute(
+                    """UPDATE ops.daily_spend
+                       SET committed_usd = LEAST(ceiling_usd, committed_usd - %s + %s)
+                       WHERE spend_day = %s""",
+                    (attempt.reserved_usd, cost, attempt.spend_day),
+                )
+            conn.execute(
+                "UPDATE ops.job_checkpoint SET outcome = %s WHERE job_id = %s AND span_id = %s",
+                ("done" if valid else "withdrawn", lease.id, span_id),
+            )
+
     def run_paid[T](
         self, lease: JobLease, *, seats: Sequence[str], ceiling_usd: Decimal,
         max_cost_usd: Callable[[str], Decimal],
@@ -265,6 +373,7 @@ class Queue:
         chain = tuple(dict.fromkeys(seats))
         if not chain or any(not seat.strip() for seat in chain):
             raise ValueError("at least one configured seat is required")
+        rights_version: int | None = None
         while True:
             with connect(self.dsn) as conn:
                 _check_lease(conn, lease)
@@ -289,10 +398,16 @@ class Queue:
                         return False
                     maximum = max_cost_usd(seat)
                     _money(maximum)
+                    if lease.stage == "observations":
+                        check_rights(conn, lease, lock=False)
                     attempt = self._reserve(conn, lease, seat, ceiling_usd, maximum)
                 else:
                     attempt = _Attempt(*pending[:4])
             result: PaidResult[T] | Rejected | None
+            if lease.stage == "observations":
+                with connect(self.dsn) as conn:
+                    _check_lease(conn, lease)
+                    rights_version = check_rights(conn, lease, lock=False)
             if pending is None:
                 result = dispatch(lease, attempt.configured_seat, attempt.request_id,
                                   attempt.reserved_usd)
@@ -308,10 +423,10 @@ class Queue:
             with connect(self.dsn) as conn:
                 _check_lease(conn, lease)
                 updated = conn.execute(
-                    """UPDATE ops.job_provider_attempt SET status = %s, model_seat = %s, host = %s
+                    """UPDATE ops.job_provider_attempt SET status = %s, model_seat = %s, host = %s, actual_usd = %s
                        WHERE request_id = %s AND status = 'pending' RETURNING request_id""",
                     ("completed" if success else "rejected", result.provenance.model_seat,
-                     result.provenance.host, attempt.request_id),
+                     result.provenance.host, cost, attempt.request_id),
                 ).fetchone()
                 if updated is None:
                     raise LeaseLost("provider attempt already settled")
@@ -321,7 +436,102 @@ class Queue:
                     (attempt.reserved_usd, cost, attempt.spend_day),
                 )
                 if isinstance(result, PaidResult):
+                    try:
+                        if (lease.stage == "observations"
+                                and check_rights(conn, lease, lock=True) != rights_version):
+                            raise RightsWithdrawn("rights changed during provider dispatch")
+                    except RightsWithdrawn:
+                        _end(conn, lease, "failed")
+                        return False
                     if self._record_completion(conn, lease, result.provenance):
                         apply(conn, result.value)
                     _end(conn, lease)
                     return True
+
+def check_rights(
+    conn: Connection[TupleRow], lease: JobLease, *, lock: bool, span_id: int | None = None,
+) -> int:
+    """Use the evidence predicate and fence commits against concurrent withdrawal."""
+    if lock:
+        conn.execute("SELECT rights_version FROM ops.privacy_state WHERE singleton FOR SHARE")
+    revision = lease.payload.get("revision_id")
+    revisions = [revision] if revision is not None else lease.payload.get("batch_ids", [])
+    evidence = lease.payload.get("evidence_id")
+    # Colab batch IDs belong to the offload adapter, rather than to evidence revisions.
+    if lease.payload.get("mode") in COLAB_MODES:
+        revisions = []
+    row = conn.execute(
+        """SELECT rights_version,
+               (%s::bigint IS NULL OR EXISTS (
+                    SELECT FROM ops.evidence_access(%s, NULL) WHERE usable_for_reasoning)),
+               NOT EXISTS (
+                   SELECT FROM unnest(%s::bigint[]) requested(id)
+                   LEFT JOIN ops.evidence_revision r USING (id)
+                   WHERE r.id IS NULL OR r.erased_at IS NOT NULL
+                      OR (%s::bigint IS NOT NULL AND r.evidence_id <> %s)
+                      OR NOT EXISTS (SELECT FROM ops.evidence_access(r.evidence_id, NULL)
+                                     WHERE usable_for_reasoning)
+               ),
+               (%s::bigint IS NULL OR EXISTS (
+                   SELECT FROM ops.readable_obligation_span WHERE id = %s))
+           FROM ops.privacy_state WHERE singleton""",
+        (evidence, evidence, revisions, evidence, evidence, span_id, span_id),
+    ).fetchone()
+    if row is None or not all(row[1:]):
+        raise RightsWithdrawn("job evidence is unavailable")
+    return int(row[0])
+
+
+def heartbeat(
+    conn: Connection[TupleRow], instance: UUID, lane: str,
+) -> None:
+    conn.execute(
+        """INSERT INTO ops.worker_heartbeat (instance, lane, image_sha) VALUES (%s, %s, %s)
+           ON CONFLICT (instance, lane) DO UPDATE SET checked_at = clock_timestamp()""",
+        (instance, lane, os.getenv('ORACLE_IMAGE_SHA', '')),
+    )
+
+
+def worker_ready(conn: Connection[TupleRow], instance: UUID) -> bool:
+    row = conn.execute(
+        """SELECT count(*) = 2 FROM ops.worker_heartbeat
+           WHERE instance = %s AND checked_at >= clock_timestamp() - interval '90 seconds'""",
+        (instance,),
+    ).fetchone()
+    return row is not None and bool(row[0])
+
+
+def consume(
+    queue: Queue, stop: Event, instance: UUID, lane: str,
+    run: Callable[[JobLease, Event, Callable[[], None]], bool],
+) -> None:
+    """A dedicated fresh lane never claims historical work."""
+    logger = logging.getLogger(__name__)
+
+    def tick() -> None:
+        with connect(queue.dsn) as conn:
+            heartbeat(conn, instance, lane)
+
+    while not stop.is_set():
+        lease = None
+        try:
+            lease = queue.claim(fresh_only=lane == "fresh", stages=("observations",))
+            tick()
+            if lease is None:
+                stop.wait(2)
+                continue
+            finished = run(lease, stop, tick)
+            if finished:
+                queue.complete(lease, lambda _conn: None)
+            else:
+                queue.release(lease)
+        except (RightsWithdrawn, OutcomeUnknown) as exc:
+            if lease is not None:
+                try:
+                    queue.fail(lease)
+                except LeaseLost:
+                    pass
+            logger.warning("Operational job stopped: %s", type(exc).__name__)
+        except Exception as exc:
+            logger.warning("Operational queue %s: %s", lane, type(exc).__name__)
+            stop.wait(5)

@@ -247,6 +247,10 @@ def _exists(conn: Any, regclass: str) -> bool:
     )
 
 
+def _graph_entities_exist(conn: Any) -> bool:
+    return all(_exists(conn, table) for table in ("cmap.entity", "cmap.mention"))
+
+
 def _queue_project(conn: Any, payload: dict[str, Any]) -> None:
     """One ``project`` rebuild in this transaction, unless one already waits."""
     from brain.config import get_settings  # noqa: PLC0415
@@ -369,20 +373,21 @@ def retract_or_delete_source_data(
     from brain.intake.mail_copies import drop_reports_for_sources, keep_replaced_reports
     from brain.intake.private_reports import hold
 
-    keep_replaced_reports(conn, kept)  # first: a refill must see the new copy
-    if hard_delete:  # erased text must not wait anywhere
-        conn.execute(
-            "DELETE FROM cmap.held_report "
-            "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
-            (ids, ids),
+    if _exists(conn, "cmap.held_report") and _exists(conn, "cmap.community"):
+        keep_replaced_reports(conn, kept)  # first: a refill must see the new copy
+        if hard_delete:  # erased text must not wait anywhere
+            conn.execute(
+                "DELETE FROM cmap.held_report "
+                "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
+                (ids, ids),
+            )
+        elif cut_by:
+            hold(conn, cut_by)
+        drop_reports_for_sources(
+            conn,
+            [i for i in ids if i not in kept],
+            reason="erased" if hard_delete else "withdrawn",
         )
-    elif cut_by:
-        hold(conn, cut_by)
-    drop_reports_for_sources(
-        conn,
-        [i for i in ids if i not in kept],
-        reason="erased" if hard_delete else "withdrawn",
-    )
     # Keep only the remote cleanup receipt for an attachment being read.
     conn.execute(
         "UPDATE cmap.job SET payload = payload #- '{attachment_vision_batch,results}', "
@@ -393,7 +398,7 @@ def retract_or_delete_source_data(
         "AND payload->>'source_id' = ANY(%(ids)s::text[])",
         p,
     )
-    if have_projection:
+    if have_projection and _graph_entities_exist(conn):
         from brain.intake.clickup_projection import prune_direct_actor_evidence
 
         prune_direct_actor_evidence(conn, ids)
@@ -416,17 +421,21 @@ def retract_or_delete_source_data(
     )
     # From the sources' relations to the two indexed columns. Asked the other way
     # round (does this contradiction touch these sources) every row is probed (#1920).
-    conn.execute(
-        "WITH gone AS MATERIALIZED (SELECT r.id FROM cmap.chunk ch "
-        "JOIN cmap.relation r ON r.chunk_id = ch.id "
-        "WHERE ch.source_id = ANY(%(ids)s::uuid[])) "
-        "DELETE FROM cmap.contradiction "
-        "WHERE relation_a = ANY(ARRAY(SELECT id FROM gone)) "
-        "OR relation_b = ANY(ARRAY(SELECT id FROM gone))",
-        p,
-    )
-    follow_flow_sources(conn, kept)
-    forget_flow_words(conn, gone, live_threads)
+    have_relations = _exists(conn, "cmap.relation")
+    if have_relations and _exists(conn, "cmap.contradiction"):
+        conn.execute(
+            "WITH gone AS MATERIALIZED (SELECT r.id FROM cmap.chunk ch "
+            "JOIN cmap.relation r ON r.chunk_id = ch.id "
+            "WHERE ch.source_id = ANY(%(ids)s::uuid[])) "
+            "DELETE FROM cmap.contradiction "
+            "WHERE relation_a = ANY(ARRAY(SELECT id FROM gone)) "
+            "OR relation_b = ANY(ARRAY(SELECT id FROM gone))",
+            p,
+        )
+    if (have_relations and _graph_entities_exist(conn) and _exists(conn, "cmap.process_flow")
+            and _exists(conn, "cmap.flow_step")):
+        follow_flow_sources(conn, kept)
+        forget_flow_words(conn, gone, live_threads)
     if _exists(conn, "cmap.standing_rule"):
         from brain.extract.standing_rules import settle as settle_rules
 
@@ -457,7 +466,7 @@ def retract_or_delete_source_data(
             p,
         ).fetchall()
         paths = [r[0] for r in rows if r[0]]
-    else:
+    elif have_relations:
         from brain.resolve.bitemporal import sync_relation_retraction
 
         sync_relation_retraction(conn, ids)
@@ -465,7 +474,8 @@ def retract_or_delete_source_data(
     payload: dict[str, Any] = {"retracted_source_ids": ids}
     if len(ids) == 1:
         payload["removed_source_id"] = ids[0]
-    _queue_project(conn, payload)
+    if have_relations:
+        _queue_project(conn, payload)
     if withdrawn:  # last: a running party sync may make this wait
         from brain.resolve.parties import forget_samples  # noqa: PLC0415
 
@@ -714,7 +724,7 @@ def preclear_descriptions(conn: Any, ids: list[str], *, keep_known: bool = False
     second connection could wait on for ever. ``keep_known`` as in
     ``_clear_orphan_entities``.
     """
-    if not ids or conn.execute(_WITHDRAWING_SQL).fetchone()[0]:
+    if not ids or not _graph_entities_exist(conn) or conn.execute(_WITHDRAWING_SQL).fetchone()[0]:
         return
     entities = [
         r[0]
@@ -785,6 +795,8 @@ def _clear_orphan_entities(
     the one statement that reads their mentions anyway: a deletion must not fail
     on a second reading.
     """
+    if not _graph_entities_exist(conn):
+        return
     kept = replaced_by or {}
     for old, new in kept.items():
         conn.execute(
@@ -853,6 +865,8 @@ def _name_as_open_documents_do(conn: Any, ids: list[str], *, erased: bool = Fals
     spelling from the staff list or an administrator stays. ``erased``: the
     documents that used it are deleted, so none is looked for.
     """
+    if not ids or not _graph_entities_exist(conn) or not _exists(conn, "cmap.entity_alias"):
+        return
     used = (
         "SELECT 1 FROM cmap.entity_alias a JOIN cmap.mention m ON m.entity_type = a.entity_type "
         "AND m.normalized_name = a.normalized_name "
@@ -906,17 +920,20 @@ def respell_names(conn: Any, source_ids: list[str]) -> bool:
     Of the others as many as fit in the time (the largest file holds 20,000
     passages). False when some may be left, for job ``entity_orphans``.
     """
-    _name_as_open_documents_do(
-        conn,
-        [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT DISTINCT process_entity_id FROM cmap.process_flow "
-                "WHERE sources && %s::uuid[]",
-                (source_ids,),
-            ).fetchall()
-        ],
-    )
+    if not _graph_entities_exist(conn) or not _exists(conn, "cmap.entity_alias"):
+        return True
+    if _exists(conn, "cmap.process_flow"):
+        _name_as_open_documents_do(
+            conn,
+            [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT process_entity_id FROM cmap.process_flow "
+                    "WHERE sources && %s::uuid[]",
+                    (source_ids,),
+                ).fetchall()
+            ],
+        )
     ids: list[str] = []
 
     def find() -> None:
@@ -952,6 +969,8 @@ def _names_as_spelled_in(conn: Any, passages: list[str]) -> list[str]:
 
     In slices: a file of 13,000 passages takes about a minute from disk.
     """
+    if not _graph_entities_exist(conn):
+        return []
     names: dict[str, None] = {}
     for start in range(0, len(passages), CHUNK_SLICE):
         rows = conn.execute(
@@ -969,6 +988,8 @@ def _names_as_spelled_in(conn: Any, passages: list[str]) -> list[str]:
 
 def _not_given_by_staff(conn: Any, ids: list[str]) -> list[str]:
     """Those whose shown name is not a spelling of the staff list or an administrator."""
+    if not _exists(conn, "cmap.entity") or not _exists(conn, "cmap.entity_alias"):
+        return []
     rows = conn.execute(
         "SELECT e.id::text, e.entity_type, e.canonical_name, ARRAY(SELECT a.normalized_name "
         "FROM cmap.entity_alias a WHERE a.entity_id = e.id AND a.entity_type = e.entity_type "
@@ -992,6 +1013,10 @@ def _finish_closed(conn: Any, source_id: str, *, roles: bool) -> None:
     ).fetchone():
         return  # open again
     if roles:
+        if not all(_exists(conn, table) for table in (
+            "cmap.relation", "cmap.mention", "cmap.flow_step", "cmap.process_flow",
+        )):
+            return
         forget_read_roles(conn, source_id)
         conn.commit()
         return
@@ -1013,6 +1038,8 @@ def handle_entity_orphans(job: dict[str, Any]) -> None:
     if not (sources or ids or names_of or roles_of or erased):
         return
     with get_pool().connection() as conn:
+        if not _graph_entities_exist(conn):
+            return
         if names_of:
             _finish_closed(conn, str(names_of), roles=False)
         if roles_of:

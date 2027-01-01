@@ -49,6 +49,11 @@ def _error_info(exc: BaseException) -> tuple[str, int | None, str | None, str]:
     return code or "", status, str(request_id)[:128] if request_id else None, str(exc)
 
 
+def is_host_list_miss(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in ("no endpoints found", "no eligible host"))
+
+
 def is_guardable_rejection(exc: BaseException) -> tuple[bool, str]:
     from brain.llm import _CONTENT_REFUSAL_RE, is_billing_refusal  # noqa: PLC0415
 
@@ -57,6 +62,9 @@ def is_guardable_rejection(exc: BaseException) -> tuple[bool, str]:
     if status == 413 or "invalid_attachment" in text or "larger than the 10 mb" in text:
         return False, ""
     if is_billing_refusal(exc):
+        return False, ""
+    # An OpenRouter host-list miss says nothing about the next request's eligible hosts.
+    if is_host_list_miss(exc):
         return False, ""
     if status == 429 or (status is not None and 500 <= status <= 599):
         return False, ""
@@ -261,7 +269,7 @@ def stopped_stages(provider: str, settings: Any) -> list[str]:
     def open_routes(model: str) -> list[str]:
         return [
             name for url, key in llm.provider_chain(model, settings)
-            if key and (name := llm.provider_name(url)) != provider and url not in llm._credit_out_until
+            if key and (name := llm.provider_name(url)) != provider and llm._account(url, key, settings) not in llm._credit_out_until
             and not (provider == MUSE_DAILY_STOP and name == "openrouter" and "muse-" in model.lower())
         ]
 

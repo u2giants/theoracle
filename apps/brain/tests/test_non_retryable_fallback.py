@@ -375,14 +375,15 @@ def test_repeated_rate_limits_fall_back_and_suspend_route(monkeypatch: pytest.Mo
     monkeypatch.setattr(llm.httpx, "post", post)
     monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
     settings = _settings()
-    body = llm.post_chat_with_rescue(
-        {"model": "meta-direct/muse-ember-1.1", "messages": []}, settings=settings,
-        timeout=1, error_cls=RuntimeError, label="test", stage="resolve",
-    )
+    body = _ask_ember(settings)
     assert body["model"] == "straitly-direct/openai/gpt-5-nano"
     assert calls[-1] == "gpt-5-nano"
     assert sum("muse-ember" in c for c in calls) == llm.RATE_LIMIT_RETRIES + 1
-    assert llm.model_route_breaker_open(llm.META_BASE_URL, "muse-ember-1.1")
+    account = llm._account(llm.META_BASE_URL, llm.meta_api_key(settings), settings)
+    assert llm.model_route_breaker_open(account, "muse-ember-1.1")
+    calls.clear()
+    assert llm.message_content(_ask_ember(settings)) == "ok"
+    assert calls == ["gpt-5-nano"]
 
 
 def test_rate_limit_is_never_non_retryable() -> None:
@@ -493,9 +494,9 @@ def _empty_then(monkeypatch: pytest.MonkeyPatch, fallback_reply: str | None) -> 
     return sent
 
 
-def _ask_ember() -> dict[str, Any]:
+def _ask_ember(settings: Settings | None = None) -> dict[str, Any]:
     return llm.post_chat_with_rescue(
-        {"model": "meta-direct/muse-ember-1.1", "messages": []}, settings=_settings(),
+        {"model": "meta-direct/muse-ember-1.1", "messages": []}, settings=settings or _settings(),
         timeout=1, error_cls=RuntimeError, label="test", stage="resolve",
     )
 
@@ -508,7 +509,9 @@ def test_second_empty_reply_goes_once_to_the_fallback_model(
     assert llm.message_content(_ask_ember()) == "ok"
     assert sent == ["muse-ember-1.1", "muse-ember-1.1", "gpt-5-nano"]
     # The next passage still tries its own model first: an empty reply is not an outage.
-    assert not llm.model_route_breaker_open(llm.META_BASE_URL, "muse-ember-1.1")
+    settings = _settings()
+    account = llm._account(llm.META_BASE_URL, llm.meta_api_key(settings), settings)
+    assert not llm.model_route_breaker_open(account, "muse-ember-1.1")
     record = json.loads(caplog.messages[0].split(" ", 1)[1])
     assert (record["finish_reason"], record["completion_tokens"], record["reasoning_tokens"]) == (
         "length", 900, 900,

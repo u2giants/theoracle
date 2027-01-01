@@ -51,6 +51,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import BoundedSemaphore
 from typing import Any
@@ -380,10 +381,19 @@ def provider_chain(
     return chain
 
 
+_meta_primary_account: str | None = None
+
+
 def _account(base_url: str, api_key: str | None, settings: Settings) -> str:
     """The name the credit breaker keeps an account under: its URL, or one per Meta key."""
-    if base_url == META_BASE_URL and api_key and api_key != meta_api_key(settings):
-        return f"{base_url}#backup"
+    if base_url == META_BASE_URL and api_key:
+        from brain.seats import meta_credential_generation
+
+        account = f"{base_url}#{meta_credential_generation(api_key)}"
+        if api_key == meta_api_key(settings):
+            global _meta_primary_account
+            _meta_primary_account = account
+        return account
     return base_url
 
 
@@ -465,7 +475,8 @@ def strip_provider_prefix(model: str, base_url: str | None = None) -> str:
 
 def provider_name(base_url: str) -> str:
     """Human-facing provider label for a resolved base URL."""
-    return _PROVIDER_NAMES.get(base_url, base_url)
+    endpoint = base_url.partition("#")[0]
+    return _PROVIDER_NAMES.get(endpoint, endpoint)
 
 
 def _is_openai_reasoning_model(model: str) -> bool:
@@ -596,10 +607,12 @@ def message_content(body: dict[str, Any]) -> str:
         return ""
     if isinstance(content, list):
         return "".join(
-            str(part.get("text", "")) for part in content if isinstance(part, dict)
-        )
+            part["text"] for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+            and part.get("type") in (None, "text", "output_text")
+        ).strip()
     if isinstance(content, str):
-        return content
+        return content.strip()
     return ""
 
 
@@ -779,6 +792,27 @@ def _empty_reply_facts(data: Any) -> dict[str, Any]:
     }
 
 
+@dataclass
+class OperationalUsage:
+    usd: float = 0.0
+    unknown: bool = False
+    model: str = ""
+    host: str = ""
+
+
+_OPS_USAGE: ContextVar[OperationalUsage | None] = ContextVar("ops_usage", default=None)
+
+
+@contextmanager
+def operational_usage() -> Iterator[OperationalUsage]:
+    usage = OperationalUsage()
+    token = _OPS_USAGE.set(usage)
+    try:
+        yield usage
+    finally:
+        _OPS_USAGE.reset(token)
+
+
 def log_openrouter_call(
     *,
     model: str,
@@ -801,7 +835,10 @@ def log_openrouter_call(
     ``base_url`` / ``request_url`` is known, and ``"unknown"`` otherwise.
     """
     http_status = _safe_http_status(response)
-    if isinstance(data, dict):
+    tracked = _OPS_USAGE.get()
+    if tracked is not None and (error_class == "invalid_json" or (http_status is None and data is None)):
+        tracked.unknown = True
+    if isinstance(data, dict) and tracked is None:
         # An answered call is billed even when its reply is empty or refused.
         ai_cost.record(
             stage=_CALL_STAGE.get() or caller,
@@ -817,6 +854,15 @@ def log_openrouter_call(
             base_url=base_url,
             request_url=request_url,
         )
+        if tracked is not None and isinstance(data, dict):
+            usage = data.get("usage")
+            known = ai_cost._provider_figure(usage, provider_name(base_url or "")) if isinstance(usage, dict) else None
+            cost = known if known is not None else ai_cost.reply_cost(data, model)
+            if cost is None:
+                tracked.unknown = True
+            else:
+                tracked.usd += cost
+            tracked.model, tracked.host = model, host
         record = {
             "event": "openrouter-call",
             "model": model,
@@ -892,11 +938,18 @@ _credit_out_model: dict[str, str] = {}  # what the idle probe asks for
 _credit_lock = threading.Lock()
 
 
+def _primary_account(base_url: str) -> str:
+    if base_url == META_BASE_URL and _meta_primary_account:
+        return _meta_primary_account
+    return base_url
+
+
 def trip_credit_breaker(base_url: str, model: str | None = None, *, billing: bool = True) -> None:
     """Mark ``base_url`` out of credit for ``CREDIT_BREAKER_SECONDS``.
 
     ``billing`` is False when it refused the key or the route instead.
     """
+    base_url = _primary_account(base_url)
     with _credit_lock:
         (_not_billing.discard if billing else _not_billing.add)(base_url)
         first = _credit_out_until.get(base_url, 0.0) <= time.monotonic()
@@ -914,6 +967,7 @@ def trip_credit_breaker(base_url: str, model: str | None = None, *, billing: boo
 
 def credit_breaker_open(base_url: str) -> bool:
     """True while ``base_url`` is known to be out of credit."""
+    base_url = _primary_account(base_url)
     with _credit_lock:
         return _credit_out_until.get(base_url, 0.0) > time.monotonic()
 
@@ -1019,6 +1073,7 @@ def kinds_waiting_for_money(settings: Settings) -> tuple[tuple[str, ...], dateti
 
 def credit_calls_blocked(base_url: str) -> bool:
     """Like ``credit_breaker_open``, but the first caller after the window may test."""
+    base_url = _primary_account(base_url)
     with _credit_lock:
         until = _credit_out_until.get(base_url)
         if until is None:
@@ -1217,6 +1272,8 @@ def model_now(settings: Settings, stage: str, model: str) -> str:
 
     for base_url, _key in provider_chain(model, settings):
         guard = route_guard.active_guard(stage, provider_name(base_url), model)
+        if base_url == META_BASE_URL and guard and guard.get("reason") == "route_disabled":
+            guard = None
         if guard is not None and (
             backup := _guard_backup(
                 guard, model, lambda: stage_fallback_model(settings, stage, primary_model=model)
@@ -1315,6 +1372,8 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
         from brain import route_guard  # noqa: PLC0415
 
         guard = route_guard.active_guard(stage or label, provider_name(base_url), model)
+        if base_url == META_BASE_URL and guard and guard.get("reason") == "route_disabled":
+            guard = None
         if guard is not None:
             if not _allow_model_fallback:
                 if not is_last:
@@ -1334,7 +1393,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 error_code=guard["reason"],
                 provider=provider_name(base_url),
             )
-        if model_route_breaker_open(base_url, model):
+        if model_route_breaker_open(account, model):
             if not last_for_rate_limits:
                 continue
             fb = _resolve_second_best()
@@ -1409,19 +1468,21 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
             if last_for_rate_limits and _is_rate_limited_error(exc):
                 # #768 C1: repeated 429s after backoff suspend the route briefly
                 # and move to the stage's 2nd-best seat (#1687 breaker pattern).
-                trip_model_route_breaker(base_url, model, seconds=RATE_LIMIT_BREAKER_SECONDS)
+                trip_model_route_breaker(account, model, seconds=RATE_LIMIT_BREAKER_SECONDS)
                 fb = _resolve_second_best()
                 if fb is not None:
                     fallback_target = (fb, "repeated rate limits", provider_name(base_url))
                     break
                 raise
             if is_non_retryable_exception(exc):
-                if _is_route_disabled_error(exc):
-                    trip_model_route_breaker(base_url, model)
+                if _is_route_disabled_error(exc) and not route_guard.is_host_list_miss(exc):
+                    trip_model_route_breaker(account, model)
                 if not _is_payload_too_large_error(exc):
                     fb = _resolve_second_best()
                     should_guard, guard_reason = route_guard.is_guardable_rejection(exc)
-                    if should_guard and fb is not None:
+                    if should_guard and fb is not None and (
+                        base_url != META_BASE_URL or guard_reason == "content_refusal"
+                    ):
                         route_guard.trip_rejection_guard(
                             stage=stage, label=label,
                             provider=getattr(exc, "provider", None) or provider_name(base_url),
@@ -1478,7 +1539,7 @@ def post_chat_with_rescue(  # noqa: C901 - over the limit before the check exist
                 provider_name(base_url),
                 model,
                 provider_name(chain[index + 1][0]),
-                str(exc)[:200],
+                type(exc).__name__ if _OPS_USAGE.get() else str(exc)[:200],
             )
     else:
         raise error_cls(f"{label}: no provider for model {model!r}")
@@ -1848,15 +1909,17 @@ def _post_chat_to(  # noqa: C901 - over the limit before the check existed
     def post(
         url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float
     ) -> httpx.Response:
-        if before_send is not None:
-            before_send(json)
         if base_url == STRAITLY_BASE_URL:
             if not _STRAITLY_SLOTS.acquire(timeout=max(0.0, timeout)):
                 raise httpx.PoolTimeout("Timed out waiting for a Straitly slot")
             try:
+                if before_send is not None:
+                    before_send(json)
                 return httpx.post(url, headers=headers, json=json, timeout=timeout)
             finally:
                 _STRAITLY_SLOTS.release()
+        if before_send is not None:
+            before_send(json)
         return httpx.post(url, headers=headers, json=json, timeout=timeout)
 
     if (
@@ -2008,12 +2071,14 @@ def _post_chat_to(  # noqa: C901 - over the limit before the check existed
                 task_scopes=task_scopes,
                 provider_options=body.get("provider"),
             )
-            raise error_cls(
+            malformed = error_cls(
                 f"{label} response is not JSON: provider {provider} returned "
                 f"HTTP {response.status_code} with a non-JSON body: "
                 f"{response.text[:200]}"
-            ) from exc
-        if native_effort:
+            )
+            malformed.empty_reply = True
+            raise malformed from exc
+        if native_effort and isinstance(data, dict):
             data = anthropic_batch._as_chat_completion(data, batch=False)
         has_content = bool(message_content(data))
         refusal_reason = _response_refusal_reason(data) if not has_content else None
@@ -2159,6 +2224,20 @@ def post_chat_json_body(
         parse(retry_content)
         return retry_body
     except error_cls as exc:
+        from brain.seats import stage_fallback_model
+
+        backup = fallback_model or stage_fallback_model(
+            settings, stage, primary_model=model, task_scopes=task_scopes,
+        )
+        if _allow_model_fallback and backup and bare_model_id(backup) != bare_model_id(model):
+            backup_payload = {**payload, "model": backup}
+            for option in ("provider", "reasoning", "reasoning_effort"):
+                backup_payload.pop(option, None)
+            return post_chat_json_body(
+                backup_payload, settings=settings, timeout=timeout, error_cls=error_cls,
+                label=label, parse=parse, task_scopes=task_scopes, before_send=before_send,
+                stage=stage, _allow_model_fallback=False,
+            )
         raise error_cls(
             f"{label} response is not JSON after one repair retry "
             f"(provider {provider}, model {model!r}): {retry_content[:300]!r}"

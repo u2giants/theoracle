@@ -74,6 +74,54 @@ def _day_start(day: date) -> datetime:
     return datetime.combine(day, datetime.min.time(), _NEW_YORK)
 
 
+def cost_by_purpose(conn: Any, first: date, last: date) -> list[tuple[date, str, float, float]]:
+    """Actual costs only. Queue reservations are tracked separately from billed spend."""
+    rows = list(conn.execute(
+        """SELECT day, stage, sum(usd), sum(calls) FROM cmap.ai_cost_daily
+           WHERE day BETWEEN %s AND %s GROUP BY 1, 2""", (first, last),
+    )) if conn.execute("SELECT to_regclass('cmap.ai_cost_daily') IS NOT NULL").fetchone()[0] else []
+    result = [(day, _WORK_OF.get(stage, OTHER), float(usd), float(calls))
+              for day, stage, usd, calls in rows]
+    if conn.execute(
+        "SELECT to_regclass('ops.job_checkpoint') IS NOT NULL"
+    ).fetchone()[0]:
+        result.extend(
+            (day, purpose, float(usd), float(calls))
+            for day, purpose, usd, calls in conn.execute(
+                """SELECT (recorded_at AT TIME ZONE 'America/New_York')::date AS day,
+                          'answering staff', sum(token_cost_usd), count(*)
+                   FROM ops.query_trace WHERE recorded_at >= %s AND recorded_at < %s GROUP BY 1
+                   UNION ALL
+                   SELECT a.spend_day, 'ops ' || j.stage, sum(a.actual_usd), count(*)
+                   FROM ops.job_provider_attempt a JOIN ops.job j ON j.id = a.job_id
+                   WHERE a.spend_day BETWEEN %s AND %s AND a.actual_usd IS NOT NULL
+                   GROUP BY 1, 2""",
+                (_day_start(first), _day_start(last + timedelta(days=1)), first, last),
+            )
+        )
+    return result
+
+
+def check_operational_spending(conn: Any, settings: Settings, limit: float) -> float:
+    """Send separate daily warning and hard-stop receipts for reconciled spend."""
+    from ops.fold_obligations import deliver_once
+
+    day = datetime.now(_NEW_YORK).date()
+    totals: dict[str, float] = {}
+    with conn.transaction():
+        for _, purpose, usd, _ in cost_by_purpose(conn, day, day):
+            totals[purpose] = totals.get(purpose, 0.0) + usd
+    spent = sum(totals.values())
+    level = "hard stop" if spent >= limit else "warning" if spent >= WARN_AT * limit else None
+    if level:
+        breakdown = ", ".join(f"{purpose} ${usd:.2f}" for purpose, usd in sorted(totals.items()))
+        message = f"Oracle AI spending {level}. Today ${spent:.2f} of ${limit:.2f}. {breakdown}."
+        deliver_once(
+            conn, f"spend:{day}:{level}", lambda: route_guard.send_to_owner(message, settings),
+        )
+    return spent
+
+
 def check_daily_spending() -> None:
     settings = get_settings()
     limit = settings.brain_old_work_daily_limit_usd
@@ -82,7 +130,9 @@ def check_daily_spending() -> None:
         return
     now = datetime.now(_NEW_YORK)
     day = now.date()
-    spent = ai_cost.all_ai_today()
+    with get_pool().connection() as conn:
+        spent = sum(row[2] for row in cost_by_purpose(conn, day, day))
+    spent = max(spent, ai_cost.all_ai_today())
     _readings.append((time.monotonic(), day, spent))
     if spent < limit:
         if spent >= WARN_AT * limit and _warned != [day]:
@@ -252,12 +302,8 @@ def _times(now: float, usual: float) -> str:
 def _work_of_day(conn: Any, day: date) -> tuple[Spent, Spent, float | None]:
     """Per work: of the day, and usual; and the dollars of a usual whole day, if known."""
     totals: dict[date, dict[str, list[float]]] = {}
-    for on, stage, usd, calls in conn.execute(
-        "SELECT day, stage, sum(usd), sum(calls) FROM cmap.ai_cost_daily "
-        "WHERE day BETWEEN %s AND %s GROUP BY 1, 2",
-        (day - timedelta(days=USUAL_DAYS), day),
-    ).fetchall():
-        work = totals.setdefault(on, {}).setdefault(_WORK_OF.get(stage, OTHER), [0.0, 0.0])
+    for on, purpose, usd, calls in cost_by_purpose(conn, day - timedelta(days=USUAL_DAYS), day):
+        work = totals.setdefault(on, {}).setdefault(purpose, [0.0, 0.0])
         work[0] += float(usd)
         work[1] += float(calls)
     today = {work: (usd, calls) for work, (usd, calls) in totals.pop(day, {}).items()}
@@ -358,8 +404,9 @@ def _one_file(conn: Any, day: date) -> list[str]:
         if found is None:
             continue
         noun = {"xlsx": "spreadsheet", "transcript": "conversation"}.get(found[0], f"{found[0]} file")
+        arrived = found[1].astimezone(_NEW_YORK)
         lines.append(
-            f"One {noun} (it arrived {found[1].astimezone(_NEW_YORK):%B %-d}, number "
+            f"One {noun} (it arrived {arrived:%B} {arrived.day}, number "
             f"{str(source)[:8]}) caused {100 * most / total:.0f}% of the {what}."
         )
     return lines
@@ -420,7 +467,7 @@ def write_report(now: datetime, spent: float, limit: float, *, last_hour: float 
 
     order = sorted(today, key=lambda work: -today[work][0])
     grown = [w for w in sorted(order, key=more, reverse=True) if more(w) > 0.1 * spent][:3]
-    first = f"Oracle has spent {_dollars(spent)} on AI today by {now:%-I:%M %p %Z}"
+    first = f"Oracle has spent {_dollars(spent)} on AI today by {now.hour % 12 or 12}{now::%M %p %Z}"
     if usual_day is not None:
         first += f"; a usual whole day costs {_dollars(usual_day)}"
     first += f". The main reason is {grown[0]}." if grown else ". No single kind of work stands out."

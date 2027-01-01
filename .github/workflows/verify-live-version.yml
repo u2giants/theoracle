@@ -1,4 +1,4 @@
-# Deploy proof for the Vercel web app (plan_ci-process-repair.md step 4.1).
+# Deploy proof for the serving Vercel web app and Coolify brain release.
 #
 # Vercel builds and deploys from GitHub directly, so this workflow is the
 # deploy gate GitHub can enforce: it reads the running version from the live
@@ -16,6 +16,7 @@ on:
     branches: [main]
     paths:
       - 'apps/web/**'
+      - 'apps/brain/**'
       - 'packages/**'
       - 'vercel.json'
       - 'package.json'
@@ -26,6 +27,7 @@ on:
   pull_request:
     paths:
       - 'apps/web/**'
+      - 'apps/brain/**'
       - 'packages/**'
       - 'vercel.json'
       - 'package.json'
@@ -43,17 +45,53 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 28
     steps:
       - uses: actions/checkout@v4
 
       - name: Prove the live-version check (matching passes, deliberately stale fails)
         run: bash scripts/test-verify-live-version.sh
 
+      - name: Report unavailable Coolify verification credentials
+        if: github.event_name == 'pull_request'
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          if [[ -z "$COOLIFY_TOKEN" ]]; then
+            echo "::notice::Coolify token unavailable for this pull request. Live checks run on main."
+          fi
+
       - name: Verify production serves this commit
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.repository == 'u2giants/theoracle'
         run: |
           bash scripts/verify-live-version.sh \
             --url "https://oracle.designflow.app/version.json" \
             --expected "${GITHUB_SHA}" \
             --attempts 90 --interval 10
+
+      - name: Verify the Coolify API and worker serve the compatible image
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.repository == 'u2giants/theoracle'
+        env:
+          ORACLE_API_URL: ${{ vars.ORACLE_API_URL }}
+          COMPATIBLE_SHA: ${{ vars.ORACLE_COMPATIBLE_BRAIN_SHA }}
+          COMPATIBLE_WEB_SHA: ${{ vars.ORACLE_COMPATIBLE_WEB_SHA }}
+        run: |
+          ORACLE_API_URL="${ORACLE_API_URL:-https://oracle-brain.designflow.app}"
+          expected="$GITHUB_SHA"
+          if [[ "$COMPATIBLE_WEB_SHA" == "$GITHUB_SHA" && -n "$COMPATIBLE_SHA" ]]; then
+            expected="$COMPATIBLE_SHA"
+          fi
+          [[ "$expected" =~ ^[0-9a-f]{40}$ ]]
+          for attempt in {1..20}; do
+            observed="$(curl --silent --show-error --fail --max-time 8 "${ORACLE_API_URL%/}/version" || true)"
+            web="$(curl --silent --show-error --fail --max-time 5 "https://oracle.designflow.app/version.json" || true)"
+            if jq -e --arg sha "$GITHUB_SHA" '.git_sha == $sha' >/dev/null <<<"$web" &&
+               jq -e --arg sha "$expected" '.sha == $sha and .worker_sha == $sha' >/dev/null <<<"$observed"; then
+              echo "Vercel $GITHUB_SHA and Coolify API/worker $expected match the release pair."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Coolify API and worker did not both serve the expected image $expected."
+          jq -c '{sha, worker_sha}' <<<"$observed" || true
+          exit 1

@@ -236,9 +236,9 @@ def test_decisions_leave_the_last_dollars_to_new_messages(monkeypatch: pytest.Mo
     spent: dict[str, Any] = {"usd": 30.0}
     monkeypatch.setattr(llm.ai_cost, "muse_openrouter_today", lambda: spent["usd"])
     assert not llm.decisions_wait_for_midnight(settings), "Meta may still answer"
-    llm.trip_credit_breaker(llm.META_BASE_URL)
+    llm.trip_credit_breaker(llm._account(llm.META_BASE_URL, "one", settings))
     assert not llm.decisions_wait_for_midnight(settings), "the second key may still answer"
-    llm.trip_credit_breaker(f"{llm.META_BASE_URL}#backup")
+    llm.trip_credit_breaker(llm._account(llm.META_BASE_URL, "two", settings))
     assert llm.decisions_wait_for_midnight(settings)
     spent["usd"] = 29.99
     assert not llm.decisions_wait_for_midnight(settings)

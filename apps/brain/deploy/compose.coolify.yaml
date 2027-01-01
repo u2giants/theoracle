@@ -4,6 +4,11 @@
 # 1Password vault vibe_coding; none are written here. FalkorDB has no
 # published port: only the brain reaches it on the compose network.
 x-brain-environment: &brain-environment
+  ORACLE_IMAGE_SHA: '${BRAIN_IMAGE_TAG:-latest}'
+  BRAIN_DRAIN_SECONDS: '55'
+  OPS_DAILY_LIMIT_USD: '${OPS_DAILY_LIMIT_USD:-}'
+  OPS_MAX_ITEM_USD: '${OPS_MAX_ITEM_USD:-0.25}'
+  OPS_ANALYTICS_EMPLOYEE_ID: '${OPS_ANALYTICS_EMPLOYEE_ID:-}'
   DATABASE_URL: '${DATABASE_URL}'
   DIRECT_URL: '${DIRECT_URL}'
   SUPABASE_URL: '${SUPABASE_URL}'
@@ -73,6 +78,7 @@ x-brain-environment: &brain-environment
 x-brain-service: &brain-service
   image: 'ghcr.io/u2giants/theoracle-brain:${BRAIN_IMAGE_TAG:-latest}'
   restart: unless-stopped
+  stop_grace_period: 60s
   volumes:
     - 'oracle-brain-import:/data/import'
     - 'oracle-brain-codex:/data/codex'
@@ -96,7 +102,7 @@ services:
         - CMD
         - python
         - '-c'
-        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5).status == 200 else 1)"
       interval: 30s
       timeout: 10s
       retries: 5
@@ -112,7 +118,7 @@ services:
     depends_on:
       - oracle-falkordb
     healthcheck:
-      test: [CMD, python, -c, "from pathlib import Path; from tempfile import gettempdir; import sys; sys.exit(not (Path(gettempdir()) / 'oracle-worker-ready').exists())"]
+      test: [CMD, python, -m, brain, --worker-ready]
       interval: 5s
       timeout: 3s
       retries: 3
