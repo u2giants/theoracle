@@ -210,7 +210,7 @@ def test_explicit_unknown_work_code_abstains_despite_matching_passage(ops_db: re
 @pytest.mark.parametrize(("question", "keys"), [
     ("Show the top 10 overdue obligations", []),
     ("对比15天预算", []),
-    ("Show 3 samples for PO-123 SO1234 ITEM-242 UNKNOWN-99999 SKU001 10042 001234",
+    ("Show 3 samples from 2026 for PO-123 SO1234 ITEM-242 UNKNOWN-99999 SKU001 order 10042 #001234",
      ["PO-123", "SO1234", "ITEM-242", "UNKNOWN-99999", "SKU001", "10042", "001234"]),
     ("追踪PO-502的状态", ["PO-502"]),
 ])
