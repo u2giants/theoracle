@@ -377,7 +377,13 @@ def test_a_sender_not_synced_yet_keeps_their_name(db):
         "VALUES ('teams_chat', 'r1-new-item', 'r1-new-thread', %s::jsonb)",
         (json.dumps(raw),),
     )
-    db.commit()
+    for user, restricted, reason in (("restricted", True, None), ("discarded", False, "secret")):
+        hidden = {"from": {"user": {"id": f"r1-{user}", "displayName": user}}}
+        db.execute(
+            "INSERT INTO cmap.intake_item (origin, external_id, thread_key, raw, restricted_review, drop_reason) "
+            "VALUES ('teams_chat', %s, 'r1-new-thread', %s::jsonb, %s, %s)",
+            (f"r1-new-{user}", json.dumps(hidden), restricted, reason),
+        )
     assert parties.people_context(db, "teams_chat", "r1-new-thread") == "- Nora New — teams:r1-new-user"
 
 
