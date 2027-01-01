@@ -218,7 +218,7 @@ def run_glossary_drift(settings: Settings | None = None) -> dict[str, Any]:
     stage, model = seat
     with get_pool(cfg).connection() as conn:
         passages = _load_passages(conn)
-        disagreements = _load_disagreements(conn)
+        disagreements = [] if cfg.brain_legacy_graphrag_frozen else _load_disagreements(conn)
         known = _known_terms(conn)
     if not passages and not disagreements:
         return {"model": model, "passages": 0, "inserted": 0, "updated": 0, "skipped": 0}

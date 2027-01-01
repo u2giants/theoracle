@@ -17,6 +17,7 @@ from typing import Any
 
 import psycopg
 
+from brain.config import get_settings
 from brain.db import get_pool
 
 logger = logging.getLogger(__name__)
@@ -145,8 +146,15 @@ def signature_batch(conn: psycopg.Connection, size: int = SIGNATURE_BATCH) -> bo
     return done
 
 
+def _table_exists(conn: Any, qualified_name: str) -> bool:
+    row = conn.execute("SELECT to_regclass(%s)", (qualified_name,)).fetchone()
+    return row is not None and row[0] is not None
+
+
 def signatures_ready(conn: Any) -> bool:
     """True once every entity with a vector has its signature."""
+    if not _table_exists(conn, "cmap.entity_signature_backfill"):
+        return False
     return (
         conn.execute(
             "SELECT 1 FROM cmap.entity_signature_backfill WHERE done_at IS NOT NULL"
@@ -160,24 +168,27 @@ def keep_signatures_cached(conn: Any) -> None:
 
     The filter makes it read the table itself rather than its key index.
     """
+    if not _table_exists(conn, "cmap.entity_signature"):
+        return
     conn.execute("SELECT count(*) FROM cmap.entity_signature WHERE bit_count(bits) >= 0")
 
 
 def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> None:
     """Fill the copy, then its signatures, then end; ``should_pause`` holds it.
 
-    It has its own thread, named ``brain-*`` so each batch also waits while a
-    question is answered. The position is saved, so it goes on after a restart.
-
-    One-time code: once ``done_at`` is set, delete this, ``backfill_batch``,
-    its thread in ``__main__`` and their tests.
+    The position is saved so a legacy backfill can resume after a restart.
     """
+    if get_settings().brain_legacy_graphrag_frozen:
+        return
     while not stop.is_set():
         try:
             if should_pause():
                 stop.wait(BACKFILL_WAIT_S)
                 continue
             with get_pool().connection() as conn:
+                if not _table_exists(conn, "cmap.entity_vector_backfill"):
+                    logger.info("entity vector backfill table is absent, ending fill")
+                    return
                 if not ready(conn):
                     table, step = "entity_vector", backfill_batch
                 elif not signatures_ready(conn):
@@ -199,6 +210,8 @@ def run_backfill(stop: threading.Event, should_pause: Callable[[], bool]) -> Non
 
 def ready(conn: Any) -> bool:
     """True once every entity with a vector has its copy."""
+    if not _table_exists(conn, "cmap.entity_vector_backfill"):
+        return False
     return (
         conn.execute(
             "SELECT 1 FROM cmap.entity_vector_backfill WHERE done_at IS NOT NULL"

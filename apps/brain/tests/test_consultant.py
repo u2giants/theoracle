@@ -3,10 +3,27 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from brain import consultant
+from brain.config import Settings
+
+
+def test_frozen_refresh_runs_only_active_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        consultant, "get_settings", lambda: Settings(brain_legacy_graphrag_frozen=True),
+    )
+    steps = {name: Mock() for name, _ in consultant.STEPS}
+    steps["custom"] = Mock()
+    monkeypatch.setattr(consultant, "STEPS", tuple(steps.items()))
+
+    consultant.handle_consultant_refresh({})
+
+    assert {name for name, step in steps.items() if step.called} == {
+        "late_samples", "follow_up", "custom",
+    }
 
 
 def test_failed_step_does_not_stop_the_others_and_fails_the_job(

@@ -20,6 +20,7 @@ from typing import Any
 
 from psycopg.types.json import Json
 
+from brain.config import get_settings
 from brain.conversations import refresh_unanswered
 from brain.db import get_pool
 from brain.gaps import refresh_coverage_scores, refresh_gaps
@@ -34,6 +35,7 @@ KIND = "consultant_refresh"
 INTERVAL_SECONDS = 24 * 3600
 NEXT_RUN_SECONDS = 300
 RUN_SECONDS = 480.0
+RETIRED_GRAPHRAG_STEPS = frozenset({"order_to_invoice", "insights", "patterns", "gaps", "unanswered", "coverage"})
 
 STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("late_samples", refresh_late_samples),
@@ -92,7 +94,8 @@ def _save_results(job: dict[str, Any], results: dict[str, Any]) -> None:
 
 
 def handle_consultant_refresh(job: dict[str, Any]) -> None:
-    """Run every step not done yet; record each result; fail when any failed."""
+    """Run unfinished, active steps and fail the job if any fails."""
+    frozen = get_settings().brain_legacy_graphrag_frozen
     earlier = (job.get("payload") or {}).get("stats") or {}
     results: dict[str, Any] = {
         name: result for name, result in earlier.items()
@@ -100,7 +103,7 @@ def handle_consultant_refresh(job: dict[str, Any]) -> None:
     }
     failed: list[str] = []
     for name, step in STEPS:
-        if name in results:
+        if name in results or (frozen and name in RETIRED_GRAPHRAG_STEPS):
             continue
         started = time.monotonic()
         try:
