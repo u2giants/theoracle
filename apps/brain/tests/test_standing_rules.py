@@ -58,6 +58,16 @@ def test_only_the_notice_itself_is_a_repeat(kind: str, quote: str, passage: str,
     assert rules.rule_of(kind, quote, passage, {}) is None
 
 
+@pytest.mark.parametrize("prefix", ["Never", "Do not", "Don't", "You must not"])
+def test_a_fragment_cannot_drop_a_negation(prefix: str) -> None:
+    order = "ship samples before receiving buyer approval"
+    prohibition = f"{prefix} {order}"
+    texts = {_folded(prohibition): "r1"}
+    assert rules.rule_of("decision", order, order, texts) is None
+    assert rules.rule_of("decision", prohibition, prohibition, texts) == "r1"
+    assert rules.rule_of("decision", order, prohibition, {order: "r2"}) is None
+
+
 def test_chinese_notices_are_known_by_their_characters() -> None:
     text = "所有花园样品出厂前必须贴绿色标签"
     texts = {_folded(text): "r1"}
@@ -146,6 +156,15 @@ def test_approving_makes_one_rule_and_leaves_the_copies(models, db) -> None:
         "SELECT count(*) FROM cmap.decision_record WHERE kind = 'decision' AND lifecycle_state = 'active' "
         "AND standing_rule_id IS NULL"
     ).fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("state", ["reverted", "superseded"])
+def test_retired_rules_stop_matching_until_reactivated(models, db, state) -> None:
+    rule_id, _ = _rule(db)
+    db.execute("UPDATE cmap.decision_record SET lifecycle_state = %s WHERE kind = 'rule'", (state,))
+    assert rules.rule_of("decision", LINE, NOTICE, rules.load(db)) is None
+    db.execute("UPDATE cmap.decision_record SET lifecycle_state = 'active' WHERE kind = 'rule'")
+    assert rules.rule_of("decision", LINE, NOTICE, rules.load(db)) == rule_id
 
 
 def test_the_same_job_twice_makes_one_rule(models, db) -> None:

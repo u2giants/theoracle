@@ -42,6 +42,8 @@ _CHANGES = re.compile(
     r"(?:do not|don['’]?t|not) need)\b|不再|取消|除非",
     re.I,
 )
+# Folding splits contractions such as "don't" into "don t".
+_NEGATION = re.compile(r"\b(?:never|not|no|cannot|dont|\w+n t|no longer)$")
 _CONVERSATION = "coalesce(s.external_ref, s.id::text)"
 _COPY = "d.kind = 'decision' AND d.lifecycle_state = 'active' AND d.retracted_at IS NULL"
 # An old copy that its rule stands for now (``replace_copies``). Lists leave it out.
@@ -54,10 +56,13 @@ CLEAN_PAGE = 200
 
 
 def load(conn: Any) -> dict[str, str]:
-    """The approved wordings and their rules."""
+    """Keep newly approved rules without a carrier, but skip retired rules."""
     return dict(
         conn.execute(
-            "SELECT words, rule_id::text FROM cmap.standing_rule_text WHERE rule_id IS NOT NULL"
+            "SELECT t.words, t.rule_id::text FROM cmap.standing_rule_text t "
+            "WHERE t.rule_id IS NOT NULL AND NOT EXISTS ("
+            "SELECT 1 FROM cmap.decision_record d WHERE d.standing_rule_id = t.rule_id "
+            "AND d.kind = 'rule' AND d.lifecycle_state IN ('reverted', 'superseded'))"
         ).fetchall()
     )
 
@@ -69,7 +74,11 @@ def _long_enough(words: str) -> bool:
 def _rule_of_words(words: str, texts: Mapping[str, str]) -> str | None:
     if not _long_enough(words):
         return None
-    holding = [t for t in texts if f" {words} " in f" {t} "]
+    holding = []
+    for text in texts:
+        before, match, _ = f" {text} ".partition(f" {words} ")
+        if match and not _NEGATION.search(before):
+            holding.append(text)
     # A wording can run over two lines of a notice; the closest one says which.
     return texts[min(holding, key=lambda t: (len(t), t))] if holding else None
 
@@ -86,6 +95,8 @@ def rule_of(kind: str, quote: str, passage: str, texts: Mapping[str, str]) -> st
         return None
     end = at + len(quote)
     beside = (passage[max(0, at - NEARBY) : at], passage[end : end + NEARBY])
+    if _NEGATION.search(_folded(beside[0])):
+        return None
     return None if any(map(_CHANGES.search, beside)) else rule_id
 
 
@@ -210,7 +221,7 @@ def propose(conn: Any) -> list[dict[str, Any]]:
     known = dict(
         conn.execute("SELECT words, rule_id::text FROM cmap.standing_rule_text").fetchall()
     )
-    rules = {w: r for w, r in known.items() if r}
+    rules = load(conn)
     conversations: dict[str, set[str]] = defaultdict(set)
     quotes: dict[str, list[str]] = defaultdict(list)
     for quote, seen in conn.execute(
