@@ -7068,7 +7068,7 @@ def _answer_core(
             _global_answer(text, turns, cfg, counters), cfg, counters
         )
     with _timed("scenario"):
-        subject = scenario_subject(text) if cfg.brain_answer_map_mode == "full" else None
+        subject = scenario_subject(text) if getattr(cfg, "brain_answer_map_mode", "full") == "full" else None
     if subject is not None:
         # The impact traversal is deterministic and does not use an advisor prompt.
         answer_md, citations, unknown = trace_impact(
