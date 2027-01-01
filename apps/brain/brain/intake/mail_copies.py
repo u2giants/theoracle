@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from psycopg.types.json import Json
 
+from brain.intake.graph_mail import snapshot_mail_copy
 from brain.intake.passwords import PASSWORD_REMOVED, strip_passwords
 from brain.intake.reopen import reopen_on_change
 from brain.intake.retract import (
@@ -34,7 +35,7 @@ from brain.intake.retract import (
     retract_intake_item,
     thread_source_ids,
 )
-from brain.intake.screen import contains_secret, safe_title, screen
+from brain.intake.screen import contains_secret, safe_title, screen_with_count
 
 ORIGIN = "email"
 TEMPORARY = {"throttled", "timeout", "provider_outage", "collector_credential_expired"}
@@ -162,10 +163,12 @@ def require_current_map_report_inputs(
         )
 
 
-def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
+def _recover_history(
+    conn: Any, item_id: str, extra: dict[str, Any], count: int = 0
+) -> bool:
     """Reconsider reply-only drops when the first screened history arrives."""
     captured = conn.execute(
-        "UPDATE cmap.intake_item SET raw = (raw - 'capture_gap') || %s::jsonb, "
+        "UPDATE cmap.intake_item SET updated_at = now(), raw = (raw - 'capture_gap') || %s::jsonb, "
         "drop_reason = CASE WHEN drop_reason IN ('empty', 'duplicate', 'reaction') "
         "THEN NULL ELSE drop_reason END "
         "WHERE id = %s AND NOT raw ? 'body' AND NOT restricted_review "
@@ -174,6 +177,7 @@ def _recover_history(conn: Any, item_id: str, extra: dict[str, Any]) -> bool:
         (Json(extra), item_id),
     ).fetchone()
     if captured:
+        snapshot_mail_copy(conn, item_id, count)
         reopen_on_change(conn, ORIGIN, captured[0])
     return bool(captured)
 
@@ -262,6 +266,7 @@ def _read_again(
     body_text: str,
     raw: dict[str, Any],
     digest: str,
+    count: int,
 ) -> None:
     """Take the later reading of one mailbox copy only when it adds text (#2271).
 
@@ -282,7 +287,7 @@ def _read_again(
     if fuller:
         texts = {k: raw[k] for k in ("uniqueBody", "body", "capture_gap") if k in raw}
         changed = conn.execute(
-            "UPDATE cmap.intake_item SET body_text = %s, content_hash = %s, "
+            "UPDATE cmap.intake_item SET updated_at = now(), body_text = %s, content_hash = %s, "
             "raw = (raw - 'uniqueBody' - 'body' - 'capture_gap') || %s::jsonb, "
             "drop_reason = NULL WHERE id = %s AND NOT restricted_review "
             "AND retracted_at IS NULL AND (drop_reason IS NULL "
@@ -291,6 +296,7 @@ def _read_again(
         ).fetchone()
         fuller = changed is not None
         if changed:
+            snapshot_mail_copy(conn, item_id, count)
             reopen_on_change(conn, ORIGIN, changed[0])
     log.info(
         "email %s read again from one mailbox: %s, %d then %d characters, %s kept",
@@ -323,7 +329,7 @@ def record_occurrence(
     lock_intake_source_changes(conn)
     external_id, basis = _identity(tenant_id, internet_id, mailbox, provider_id)
     # B2: screen credentials before anything is written.
-    body_text, raw, digest, drop = screen(
+    body_text, raw, digest, drop, count = screen_with_count(
         body_text,
         raw if raw is not None else {"subject": safe_title(subject)},
         hashlib.sha256(body_text.encode("utf-8")).hexdigest(),
@@ -429,15 +435,17 @@ def record_occurrence(
             "AND NOT restricted_review RETURNING thread_key",
             (item_id,),
         ).fetchone()
+    if not conflict:
+        snapshot_mail_copy(conn, item_id, count, initial=True)
     # Add missing history after restoration, keeping the first captured body
     # and the reply text used to compare mailbox copies.
     if changed and not conflict:
-        _read_again(conn, item_id, stored, body_text, raw, digest)
+        _read_again(conn, item_id, stored, body_text, raw, digest, count)
     elif not conflict and history is None and raw.get("body") is not None:
         extra = {"body": raw["body"]}
         if raw.get("capture_gap") is not None:
             extra["capture_gap"] = raw["capture_gap"]
-        _recover_history(conn, item_id, extra)
+        _recover_history(conn, item_id, extra, count)
     if restored:
         reopen_on_change(conn, ORIGIN, restored[0])
         queue_thread_reassembly(conn, ORIGIN, restored[0])

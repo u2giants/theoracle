@@ -645,6 +645,32 @@ def _revision_hash(body: str, raw: Any) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def snapshot_mail_copy(conn: Any, item_id: str, count: int, *, initial: bool = False) -> None:
+    """Snapshot the locked logical row, never a rejected mailbox variant."""
+    row = conn.execute(
+        "SELECT i.body_text, i.raw, r.revision_no, r.content_hash "
+        "FROM cmap.intake_item i LEFT JOIN LATERAL ("
+        "SELECT revision_no, content_hash FROM cmap.intake_item_revision "
+        "WHERE intake_item_id = i.id ORDER BY revision_no DESC LIMIT 1"
+        ") r ON true WHERE i.id = %s AND NOT i.restricted_review "
+        "AND NOT i.suppress_recollect AND i.retracted_at IS NULL "
+        "AND i.withdrawal_reason IS DISTINCT FROM 'mandatory_erasure' "
+        "AND (NOT %s OR r.revision_no IS NULL)",
+        (item_id, initial),
+    ).fetchone()
+    if row is None:
+        return
+    old_body, old_raw, revision, previous_hash = row
+    # A first snapshot may be a legacy row from before credential screening.
+    body, raw, _, _, removed = screen_with_count(old_body, old_raw, "")
+    digest = _revision_hash(body, raw)
+    if digest != previous_hash:
+        conn.execute(
+            _REVISION_SQL,
+            (item_id, (revision or 0) + 1, digest, body, Json(raw), count + removed),
+        )
+
+
 def _store_item(cur: Any, item: Item, key: str) -> None:
     body, raw, _, drop, count = screen_with_count(item.body_text, item.raw, item.content_hash)
     digest = _revision_hash(body, raw)

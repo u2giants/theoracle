@@ -165,6 +165,29 @@ def _copy(db: Any, name: str, box: str, text: str, history: str | None = None) -
     )
 
 
+def test_mail_copy_revisions_keep_only_accepted_screened_changes(db: Any) -> None:
+    db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread CASCADE")
+    item = _copy(db, "m", "a", "zebra")
+    _copy(db, "m", "a", "zebra", "zebra and all")
+    fuller = "zebra and all PO-98441202 password: synthetic,part;tail"
+    _copy(db, "m", "a", fuller)
+    _copy(db, "m", "a", fuller)
+    _copy(db, "m", "b", "contradiction")
+    rows = db.execute(
+        "SELECT revision_no, body_text, raw, redacted_credential_spans "
+        "FROM cmap.intake_item_revision WHERE intake_item_id = %s ORDER BY revision_no",
+        (item,),
+    ).fetchall()
+    assert [row[:2] for row in rows] == [
+        (1, "zebra"),
+        (2, "zebra"),
+        (3, "zebra and all PO-98441202 [credential redacted]"),
+    ]
+    assert "body" not in rows[0][2]
+    assert rows[1][2]["body"]["content"] == "zebra and all"
+    assert rows[2][3] == 2 and "tail" not in repr(rows)
+
+
 @pytest.mark.parametrize(
     ("first", "second", "held"),
     [
