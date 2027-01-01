@@ -1,11 +1,13 @@
 ---
-summary: "Full-slate Stage 7B.2 results for triage, attachment gate, private papers, meeting fluff and question routing across all 5 decision and 11 generative configs."
+summary: "Full-slate Stage 7B.2 decision-first seats (superseded by harder 45-48 case run)."
 kind: decision
-status: current
+status: stale
 read-when: choosing an Oracle v4 decision-first model (triage, attachment gate, private papers, meeting fluff, or question routing)
 ---
 
 # Oracle v4 full-slate decision-first seats (2027-01-01)
+
+> **Superseded (2027-01-01):** Superseded by the 45–48 case adversarial stress test and 2-step triage evaluation in [2027-01-01-oracle-v4-hard-gates-45.md](2027-01-01-oracle-v4-hard-gates-45.md): `liquid/d1.3-ultra` won `ops_attachment_gate` solo (100%/100%), led `ops_question_route`, `ops_private_papers`, `ops_meeting_fluff`, and `ops_triage` Step 1 privacy (100%/100%), while `google/gemini-decision-2` won `ops_triage` Step 2 (92.7% 3-field mean, 96.9% automated-alert accuracy), beating every generative LLM.
 
 Date (EST) · 2027-01-01. Re-run of the full owner-locked Decision (5 models) and Generative LLM (11 configs) slates in [Stage 7B.1](../../plan_oracle_greenfield_operational_brain.md) ([#3358](https://github.com/u2giants/theoracle/issues/3358), parent [#3324](https://github.com/u2giants/theoracle/issues/3324)), superseding [2026-12-31-oracle-v4-decision-first-seats.md](2026-12-31-oracle-v4-decision-first-seats.md).
 

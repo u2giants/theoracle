@@ -7,6 +7,8 @@ read-when: choosing an Oracle v4 verification, answer selection, grading, privac
 
 # Oracle v4 full-slate verification, answers, grading, privacy, and ScaleDown (2027-01-01)
 
+> **Update (2027-01-01):** The five core seats (`ops_blind_verify`, `ops_answer`, `ops_eval_grade`, `ops_private_cut`, `ops_credential_screen`) are superseded by the harder 32–44 case stress test in [2027-01-01-oracle-v4-hard-verify-answer-grade-priv-cred.md](2027-01-01-oracle-v4-hard-verify-answer-grade-priv-cred.md): `liquid/d1.3-ultra` won `ops_blind_verify` (100% sole #1) and `ops_answer` (0.925 F1, beating Haiku 5.5's 0.818); `nace/drex-max-v2.5` won `ops_eval_grade` (100% sole #1, also removing self-preference); `subq/subq-snap-1.3` rose to top backup across `ops_blind_verify`, `ops_answer`, `ops_private_cut`, and `ops_credential_screen`. The `scaledown/summarize` rejection below remains current.
+
 Date (EST) · 2027-01-01. Re-run of the full owner-locked Decision (5 models), Generative LLM (11 configs), ScaleDown Extract, and ScaleDown Summarize slates in [Stage 7B.1](../../plan_oracle_greenfield_operational_brain.md) ([#3358](https://github.com/u2giants/theoracle/issues/3358), parent [#3324](https://github.com/u2giants/theoracle/issues/3324)), superseding [2026-12-31-oracle-v4-verify-answer-grade-privacy.md](2026-12-31-oracle-v4-verify-answer-grade-privacy.md).
 
 ## Decision
