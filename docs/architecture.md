@@ -1,5 +1,5 @@
 ---
-summary: "Current system design of the Company Map: web app, brain service, database schemas, pipeline stages and data flow after the #398 removal."
+summary: "Architecture of the Oracle v4 Operational Brain, including web routes, service boundaries, storage, and evidence access."
 kind: living
 status: current
 read-when: changing system design, data flow or how the web app and brain interact
@@ -7,38 +7,16 @@ read-when: changing system design, data flow or how the web app and brain intera
 
 # Architecture
 
-System design for The Oracle Company Map. Current plan and status:
-`plan_oracle_company_map.md` (read STATUS first). Developer map: `AGENTS.md`.
-
-Oracle 2 and the old workers were removed in #398 (2026-11-04): the old chat,
-claims review, Trigger.dev workers, provider-adapter package, deterministic
-engines package and Oracle 2 Python foundation no longer exist. Older sections
-of this file describing them were deleted; see git history if needed.
+The Oracle v4 Operational Brain is tracked in the [greenfield plan](../plan_oracle_greenfield_operational_brain.md#status--read-this-first).
 
 ## Components
 
-- `apps/web` — Next.js on Vercel. Login (Supabase Auth), `/admin/employees`,
-  the Company Map pages under `/map/*`, the `/api/brain/*` proxy to the brain
-  service, the Teams bot endpoints `/api/teams/bot/*`, and the Recall endpoints
-  `/api/teams/live/start` and `/api/teams/live/recall`. Login lands on `/map`.
-- `apps/brain` — Python FastAPI service (the Company Map "brain"): source
-  reading and extraction, entity resolution, graph, answers, interviews,
-  recommendations, evals and model settings. Runs on Coolify; its Coolify
-  service is named `oracle-brain` and its image is
-  `ghcr.io/u2giants/theoracle-brain`.
-- `packages/auth` — Supabase session → employee linker.
-- `packages/db` — Drizzle schema and migrations for the Supabase Postgres database.
-- `packages/shared` — shared TypeScript types and helpers.
+- Vercel serves the Next.js app and signs employees in through direct Microsoft Entra OIDC.
+- Coolify runs `oracle-api` for HTTP requests and `oracle-worker` for background work. Each has a separate Postgres connection pool.
+- Dedicated Ashburn Postgres 18.7 stores the operational master spine, evidence ledger, obligations, and typed dependency graph in `ops`. DigitalOcean Spaces stores source files.
+- `/map` and `/map/ops` serve the same four operations screens. `/answer`, `/ops/answer`, and the public MCP route use the operational evidence checks. Private message text stays withheld.
 
-```
-Browser ──> apps/web (Vercel) ──/api/brain/*──> apps/brain (Coolify)
-                 │                                   │
-                 └──────── Supabase Postgres ────────┘
-Teams ──> Azure Bot ──> /api/teams/bot/messages ──> Recall bot
-Recall ──> /api/teams/live/recall ──> finished transcript recorded as a
-           Company Map `transcript` source (via the brain)
-Colab GPU (ephemeral) ──POST /colab/lease, /colab/submit──> apps/brain (Coolify)
-```
+The cutover removes the FalkorDB service and the legacy graph builders. The opt-in Stage 8.3 migration drops the retired derived `cmap` GraphRAG tables after a verified backup. Retained source, intake, and withdrawal records stay in Postgres.
 
 Oracle separates its core services and API boundaries according to docs/architecture.md.
 
@@ -51,6 +29,12 @@ The operational Master Spine writes nodes and events in batches of at most 1,000
 Evidence: apps/brain/tests/test_ops_master_spine.py
 
 <!-- kb-decision {"id":"oracle.ops-spine-sync-batch-limits-step-4-4-sync-batch-limits","kind":"incident","scope":"ops-spine-sync-batch-limits","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["Step 4.4","Master Spine","event reconciliation","batch limits"],"bindings":[],"includes":["The operational Master Spine writes nodes and events in batches of at most 1,000 distinct records per statement. Each sync keeps all batches in one transaction, and event reconciliation deactivates missing versions only after the complete replacement scope is written."],"excludes":[],"exception_to":[],"supersedes":[]} -->
+
+The default map and its operations URL render the same four screens. The answer alias and the operational endpoint use the same employee-scoped handler.
+
+Evidence: apps/brain/brain/api/answer.py
+
+<!-- kb-decision {"id":"oracle.operational-cutover-oracle-operational-route-defaults","kind":"incident","scope":"operational-cutover","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#components","terms":["operational brain","answer route","map"],"bindings":[],"includes":["The default map and its operations URL render the same four screens. The answer alias and the operational endpoint use the same employee-scoped handler."],"excludes":[],"exception_to":[],"supersedes":[]} -->
 
 ## Google Colab GPU batch offload (`#664`)
 
@@ -137,7 +121,7 @@ Evidence: docs/architecture.md
 One human → one `employees` row → many `employee_identities` rows.
 
 - `employees.email` is the **primary contact** for the human (used for display, admin contact, and first-login bootstrap).
-- `employee_identities` is the authoritative source for `(auth_provider, auth_user_id)`. Supabase Auth identifies the user; the linker maps that Supabase user to the employee row through this table.
+- `employee_identities` is the authoritative source for `(auth_provider, auth_user_id)`. Microsoft Entra OIDC identifies the user. The linker maps the Entra identity to the employee row through this table.
 - The linker resolves a session by `(auth_provider, auth_user_id)` first. On miss it bootstraps by matching the verified provider email against `employees.email` OR any existing `employee_identities.email` row, then creates a new identity. See `packages/auth/src/link.ts`.
 - The RLS helper `current_employee_id()` joins `employees` with `employee_identities` on `auth.uid()` — RLS does not read `employees.auth_user_id` directly.
 - `employee_identities` is the only identity source in the current schema and production database. Rerun-safe raw migration `98_drop_deprecated_employee_identity_columns.sql` removed the old `employees.auth_user_id`, `employees.auth_provider`, and `employees.auth_provider_subject` fields in release `30eed14` on 2026-07-29. A second full migration run and protected post-drop login both passed. The verifier supports both the all-present pre-drop state and the all-absent post-drop state, and fails loudly on partial state. See `DECISIONS.md` D2.multi-identity.

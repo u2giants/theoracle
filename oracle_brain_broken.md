@@ -63,7 +63,7 @@ No list says "to run licensing, Oracle must know these things". So no step can s
 **3. It reads passages, not situations. Proven in the code; the effect is my reading.**
 Work at POP happens in situations: a sample is late, a buyer wants a change, an approval is waiting. A situation runs across emails, chats, tasks and system records for weeks. Oracle reads about 400 words at a time and stores separate statements. A conversation is stored as one whole version, so one new reply makes Oracle read the whole thread again. The map has no single place for "this sample, what was asked, by whom, what it waits for, how it ended". Oracle can trace an item through the systems, but that runs beside the map and does not shape it.
 
-Processes show the same. Each document adds its steps to whatever process carries the same name, so the story of one job and the way the work is always done end up in one pile. One such process had grown to 122 steps, and a later step then judged it to be a single case. That later step ([flow_understanding.py](apps/brain/brain/flow_understanding.py)) has to work out from the pile what it was about; its own notes speak of one sample request that became a 500-step "process". (Chat "Task 9: process steps from documents (#520, #2263)", December 30.)
+Processes show the same. Each document adds its steps to whatever process carries the same name, so the story of one job and the way the work is always done end up in one pile. One such process had grown to 122 steps, and a later step then judged it to be a single case. That later step (`flow_understanding.py`, retired in Stage 8.3) has to work out from the pile what it was about; its own notes speak of one sample request that became a 500-step "process". (Chat "Task 9: process steps from documents (#520, #2263)", December 30.)
 
 Reading by passage also misses what matters. In a blind test on 99 passages, Oracle found 125 of 224 real decisions (56%), and 100 of the 153 it stored were fully right (65%). (Chat "Late samples and decisions, task 10", December 30, [results](https://github.com/u2giants/theoracle/pull/3003).)
 
@@ -122,7 +122,7 @@ It would explain the endless comparisons (problem 6) and the same step stored tw
 
 **6. It has no sense of how things move on. Partly proven.**
 An order that was "waiting" on Monday and "shipped" on Friday is normal life. Oracle stores two loose statements and compares them. Of 339,000 stored comparisons, 97% say "changed over time" and about 0.05% are true contradictions. The search compares each statement about a name with every other one and never ends ([#3004](https://github.com/u2giants/theoracle/issues/3004)).
-*Correction, same day:* the 97% is mostly a shortcut, not a finding. Two statements with different dates get this label without anyone judging the content ([code](apps/brain/brain/contradictions.py)), so the 0.05% is not a real rate either.
+*Correction, same day:* the 97% is mostly a shortcut, not a finding. Two statements with different dates get this label without anyone judging the content (`contradictions.py`, retired in Stage 8.3), so the 0.05% is not a real rate either.
 
 The exact count: of 338,698 stored comparisons, 330,230 are "changed over time" and 73 are open disagreements between statements. The first kind is set by date alone, without reading (see "It does not keep who said a thing, and when"), so a real disagreement between two dates is never noticed. (Chat "Task 8: name linking after the release (#768)", December 30.)
 
@@ -154,7 +154,7 @@ A report also cannot say what it rests on. Its source list holds everything its 
 The original messages are stored with their sender and time. The reading step does not use them as its unit: it cuts a conversation into passages, and a passage records only the sender and time of its first message. The conversation as a whole gets one date, the day it began ([ingest.py](apps/brain/brain/intake/ingest.py), `day=started`). Every statement found in it inherits that day.
 
 - In a sample of 467 email and ClickUp conversations, 34% ran longer than a week, and those held 71% of the messages. An answer given in week six counts as said in week one.
-- The step that compares statements calls a pair "changed over time" as soon as these two days differ, without weighing the words (only a rule against a practice is excepted; `_changed_over_time` in [contradictions.py](apps/brain/brain/contradictions.py)). So the 97% in problem 6 is mostly this rule at work, not something Oracle noticed. The order of the two statements can also be wrong.
+- The step that compares statements calls a pair "changed over time" as soon as these two days differ, without weighing the words (only a rule against a practice is excepted; `_changed_over_time` in `contradictions.py`, retired in Stage 8.3). So the 97% in problem 6 is mostly this rule at work, not something Oracle noticed. The order of the two statements can also be wrong.
 - Answers prefer recent sources by the same day, so a long conversation that is still active counts as old.
 - Emails repeat older emails, and some carry a log of dated notes for months. Before the repair, 54% of 237 traced decisions were dated more than a day too late, and 35% of 365 quotes had the wrong name stored with their passage ([#2764](https://github.com/u2giants/theoracle/issues/2764)).
 
@@ -401,7 +401,7 @@ Whatever Oracle meets must become a decision at once: this person or a new one, 
 - The step that matches names is told: "If unsure, return null". That is the same answer as "none of these" ([resolve_judge.md](apps/brain/brain/prompts/resolve_judge.md)). The model does say how sure it is. The code uses that once, as a cut-off, and drops it: `cmap.resolve_decision` stores yes or no, a reason and a time.
 - One bare first name has 49,472 mentions on one person. A careful rule that may say "undecided" leaves 95 of 170 sample documents of four such names undecided ([#520](https://github.com/u2giants/theoracle/issues/520)).
 - A name run once made an entry for "one person or the other", as if it were one person.
-- *A question that could not be asked can count as answered.* When the check of a report fails or its money is used up, the line is cut or the report blanked, as if it had been judged ([private_reports.py](apps/brain/brain/intake/private_reports.py), [#3285](https://github.com/u2giants/theoracle/issues/3285)). How often is not counted.
+- *A question that could not be asked can count as answered.* When the check of a report fails or its money is used up, the line is cut or the report blanked, as if it had been judged (`private_reports.py`, retired in Stage 8.3, [#3285](https://github.com/u2giants/theoracle/issues/3285)). How often is not counted.
 
 Problem 19 is about deciding too early, and problem 28 about the answer. Here a second look would not help either, because nothing says where to look. *Against:* links keep a certainty, an answer can say that it could not verify something, and for private text hiding is the safe choice on purpose. (Chats "Coordinate theoracle handoff tasks", "Fix Oracle blank reports (#1921)" and "Task 7: double names and misplaced first names", December 31.)
 
@@ -409,7 +409,7 @@ Problem 19 is about deciding too early, and problem 28 about the answer. Here a 
 Whoever wants to understand a company keeps a list of what they do not know yet, and works on it. Oracle throws its list away and thinks up a new one.
 
 - Since October 30 it wrote 166,879 questions of all kinds: 166,150 are dismissed, 701 open, 28 answered (December 31, 12:13 PM EST).
-- When the report of an area is written again, its waiting questions are dropped and the writer invents new ones ([communities.py](apps/brain/brain/graph/communities.py), `_refresh_open_questions`). The writer is not shown the old ones. In a sample of 24 new questions, 13 had been asked in the build before, in other words.
+- When the report of an area is written again, its waiting questions are dropped and the writer invents new ones (`communities.py`, retired in Stage 8.3, `_refresh_open_questions`). The writer is not shown the old ones. In a sample of 24 new questions, 13 had been asked in the build before, in other words.
 - No question keeps what was tried or found on the way to an answer, nor why it was dismissed.
 - One open matter becomes several questions, because a disagreement is stored as a pair of sentences. Three questions written within a minute on December 31 are about one point: which of two approvals comes first. Nothing stands for the point itself, so the proof for each side is never weighed together.
 

@@ -35,15 +35,6 @@ def _env(service: dict) -> dict[str, str]:
     return out
 
 
-def test_falkordb_pinned_like_dev_and_internal() -> None:
-    prod = _load(COMPOSE)["services"]["oracle-falkordb"]
-    dev = _load(DEV_COMPOSE)["services"]["falkordb"]
-    assert prod["image"] == dev["image"]
-    assert "@sha256:" in prod["image"]
-    assert "ports" not in prod
-    assert "--save 60 1" in _env(prod)["REDIS_ARGS"]
-    assert _env(prod)["FALKORDB_DATA_PATH"] == "/data"
-    assert any(v.endswith(":/data") for v in prod["volumes"])
 
 
 def test_brain_env_comes_from_variables_not_values() -> None:
@@ -52,7 +43,7 @@ def test_brain_env_comes_from_variables_not_values() -> None:
     for name in SETTINGS_FIELDS:
         assert name in env, name
         assert env[name].startswith("${"), name
-    assert env["FALKORDB_URL"] == "redis://oracle-falkordb:6379"
+    assert "FALKORDB_URL" not in env
     assert env["BRAIN_IMPORT_DIR"] == "/data/import"
     assert any(v.endswith(":/data/import") for v in brain["volumes"])
     assert brain["image"].startswith("ghcr.io/u2giants/theoracle-brain:")

@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from brain.api.deps import User, current_user
 from brain.db import get_pool
-from brain.flow_understanding import CURRENT_FLOW_SQL, load_main_flows
+from brain.flow_read import CURRENT_FLOW_SQL, load_main_flows
 from brain.item_journey import STAGES
 
 router = APIRouter()

@@ -27,11 +27,11 @@ from typing import Any
 
 import psycopg
 
+from brain.answer.context_fit import _cosine, _fit
 from brain.config import Settings, get_settings
 from brain.constitution import framing_block
 from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.embed import embed_texts
-from brain.graph.communities import _cosine, _fit
 from brain.metrics import load_metrics
 from brain.recommend.follow_up import card_shown_sql
 from brain.resolve.resolve import FrontierCapReached, _Frontier

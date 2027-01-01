@@ -9,10 +9,10 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from brain.answer.answer import _assemble_context, _select_chunks
+from brain.answer.context_fit import edge_rank
 from brain.config import get_settings
 from brain.embed import vector_literal
-from brain.graph.communities import edge_rank
-from brain.graph.project import _load_edges
+from brain.graph.sql_read import _load_edges
 from brain.scoring import (
     AUTHORITATIVE_MULTIPLIER,
     RECENCY_FLOOR,

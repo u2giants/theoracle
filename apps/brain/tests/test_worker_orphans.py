@@ -119,7 +119,7 @@ def test_successful_retry_clears_the_error(db: Any) -> None:
 
     db.execute("DELETE FROM cmap.job")
     job_id = db.execute(
-        "INSERT INTO cmap.job (kind, payload) VALUES ('project', '{}') RETURNING id"
+        "INSERT INTO cmap.job (kind, payload) VALUES ('read_source', '{}') RETURNING id"
     ).fetchone()[0]
     db.commit()
     claim_next_job()

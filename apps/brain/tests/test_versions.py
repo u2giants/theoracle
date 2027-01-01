@@ -24,9 +24,6 @@ from brain.answer import answer as answer_mod
 from brain.answer.answer import answer_question
 from brain.config import get_settings
 from brain.embed import vector_literal
-from brain.graph import project as graph_project
-from brain.graph.project import connect as connect_graph
-from brain.graph.project import run_project
 from brain.read.pipeline import handle_read_source
 from brain.versions import (
     ORIGIN_ADMIN,
@@ -283,88 +280,6 @@ def test_revised_policy_supersedes_old_rule(
     assert revised["read_state"] == "queued"
 
 
-def test_fact_also_in_live_source_stays_current(
-    client: TestClient,
-    admin_headers: dict[str, str],
-    storage: Any,
-    db: Any,
-) -> None:
-    """A fact also in a live source is current everywhere; only-source facts go."""
-    entities = _seed_entities(db)
-    old = _upload(
-        client,
-        admin_headers,
-        "widget-policy.txt",
-        OLD_RULE_SENTENCE.encode(),
-        title="Widget Policy",
-        effective_date="2025-01-15",
-    )
-    # The fact also stated by the live meeting below…
-    shared_rel = _seed_fact(
-        db,
-        old["id"],
-        entities["rule_old"],
-        entities["process"],
-        OLD_RULE_SENTENCE,
-        OLD_RULE_SENTENCE,
-    )
-    # …and the fact the old policy alone states.
-    only_old_rel = _seed_fact(
-        db,
-        old["id"],
-        entities["rule_new"],
-        entities["process"],
-        NEW_RULE_SENTENCE,
-        NEW_RULE_SENTENCE,
-    )
-
-    live = _upload(
-        client,
-        admin_headers,
-        "licensing-sync.txt",
-        LIVE_SENTENCE.encode(),
-        title="Licensing sync",
-        effective_date="2025-07-01",
-    )
-    live_rel = _seed_fact(
-        db,
-        live["id"],
-        entities["rule_old"],
-        entities["process"],
-        LIVE_SENTENCE,
-        LIVE_SENTENCE,
-    )
-
-    revised = _upload(
-        client,
-        admin_headers,
-        "widget-policy.txt",
-        NEW_RULE_SENTENCE.encode(),
-        title="Widget Policy",
-        effective_date="2025-06-01",
-    )
-    assert revised["versions"], "the revised policy should propose supersession"
-
-    # The fact shared with the live source keeps status 'current' on every row.
-    assert _relation_status(db, shared_rel) == "current"
-    assert _relation_status(db, live_rel) == "current"
-    # A fact whose only source is the old policy is superseded.
-    assert _relation_status(db, only_old_rel) == "superseded"
-
-    # Projection keeps the shared fact (both its rows count) and drops the
-    # superseded-only one, so its weight cannot reach the map.
-    run_project()
-    graph = connect_graph()
-    rows = graph.query(
-        "MATCH (a:Entity)-[r]->(b:Entity) RETURN type(r), r.weight"
-    ).result_set
-    assert len(rows) == 1
-    # The replaced source still has a current row, so a rebuild judges the rows
-    # again even right after a recompute: a re-read one must not enter the map.
-    assert graph_project._maybe_recompute_relation_status(db)
-    rel_type, weight = rows[0]
-    assert str(rel_type) == "APPLIES_TO"
-    assert int(weight) == 2
 
 
 def test_history_question_can_still_reach_old_version(

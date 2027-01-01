@@ -4,7 +4,7 @@ The Next.js ``/map`` pages read everything through the proxy route; these
 endpoints serve the company report, the communities, one entity, one source's
 chunks and a name search. Every logged-in employee may read; only the
 "Rebuild map" action needs the admin flag. Postgres is the source of truth,
-so none of these reads depend on FalkorDB being up.
+so these historical reads use Postgres.
 """
 
 from __future__ import annotations
@@ -20,17 +20,17 @@ from brain.api.deps import User, current_user, require_admin
 from brain.api.functions import _resolve as _function_by_ref
 from brain.api.functions import item_assignments
 from brain.config import get_settings
-from brain.contradictions import (
+from brain.db import PASSAGE_KIND_SQL, get_pool
+from brain.disagreement_read import (
     entity_contradictions,
     list_rows,
     question_shown_sql,
 )
-from brain.db import PASSAGE_KIND_SQL, get_pool
-from brain.flow_understanding import CURRENT_FLOW_SQL, load_main_flows
+from brain.flow_read import CURRENT_FLOW_SQL, load_main_flows
 from brain.function_assign import entity_counts
 from brain.gaps import load_coverage
-from brain.graph.communities import _split_report_md
-from brain.graph.project import _load_edges
+from brain.graph.report_text import _split_report_md
+from brain.graph.sql_read import _load_edges
 from brain.graph.version import current_graph_version
 from brain.mail_privacy import TITLE_SHOWN_SQL
 from brain.read.writer import certain_locators, messages_of

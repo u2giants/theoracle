@@ -20,7 +20,7 @@ from uuid import UUID
 from brain.api.mcp import Capability, CapabilityError, register
 from brain.db import LIVE_SOURCE_SQL, get_pool
 from brain.extract.standing_rules import REPLACED_SQL
-from brain.flow_understanding import closed_steps, flow_named_by_open
+from brain.flow_read import closed_steps, flow_named_by_open
 from brain.questions import answering
 from brain.relation_lookup import relation_ids_touching
 from brain.visibility import alias_visible_sql, shown_descriptions, visible_names
@@ -247,7 +247,7 @@ def list_business_functions(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def get_function_overview(args: dict[str, Any]) -> dict[str, Any]:
-    from brain.graph.communities import _split_report_md  # noqa: PLC0415
+    from brain.graph.report_text import _split_report_md  # noqa: PLC0415
 
     ref = _text(args, "function")
     limit = _limit(args)

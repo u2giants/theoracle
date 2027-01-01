@@ -291,7 +291,7 @@ def retract_or_delete_source_data(
 
     ``cut_by`` (old id -> new id) names versions that gave way only to the same
     conversation with private lines cut. Reports resting on them wait, off view,
-    until they are asked about those lines (``brain.intake.private_reports``).
+    until they are asked about those lines before rebuilding a report.
 
     ``live_threads`` (origin, thread key) are the conversations that keep other
     messages of these sources. A process step stays while one still says it.
@@ -375,7 +375,6 @@ def retract_or_delete_source_data(
             drop_reports_for_sources,
             keep_replaced_reports,
         )
-        from brain.intake.private_reports import hold
 
         keep_replaced_reports(conn, kept)  # first: a refill must see the new copy
         if hard_delete:  # erased text must not wait anywhere
@@ -384,8 +383,6 @@ def retract_or_delete_source_data(
                 "WHERE source_ids && %s::uuid[] OR rewrite_sources && %s::uuid[]",
                 (ids, ids),
             )
-        elif cut_by:
-            hold(conn, cut_by)
         drop_reports_for_sources(
             conn,
             [i for i in ids if i not in kept],

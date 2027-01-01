@@ -22,7 +22,6 @@ from psycopg.types.json import Json
 
 from brain.conversations import refresh_unanswered
 from brain.db import get_pool
-from brain.flow_understanding import RUN_SECONDS, understand_flows
 from brain.gaps import refresh_coverage_scores, refresh_gaps
 from brain.insights import refresh_insights, refresh_patterns
 from brain.late_samples import refresh_late_samples
@@ -34,9 +33,9 @@ logger = logging.getLogger(__name__)
 KIND = "consultant_refresh"
 INTERVAL_SECONDS = 24 * 3600
 NEXT_RUN_SECONDS = 300
+RUN_SECONDS = 480.0
 
 STEPS: tuple[tuple[str, Callable[[], Any]], ...] = (
-    ("flows", understand_flows),
     ("late_samples", refresh_late_samples),
     ("order_to_invoice", refresh_order_to_invoice),
     ("insights", refresh_insights),

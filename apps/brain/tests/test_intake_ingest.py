@@ -820,6 +820,7 @@ def test_handle_read_source_packs_message_threads_vs_speaker_run_transcripts(
 def test_ingest_gates_pending_threads_and_routes_rag_only(
     db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(get_settings(), "brain_legacy_graphrag_frozen", False)
     fake_embeddings(monkeypatch)
     _seed(
         db,
@@ -904,6 +905,7 @@ def test_rag_only_upgrade_to_full_on_unchanged_content_queues_classify_extract(
     db: Any, storage: Any, capped: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#700 finding 2: promoting an ingested rag_only thread to full queues extraction."""
+    monkeypatch.setattr(get_settings(), "brain_legacy_graphrag_frozen", False)
     fake_embeddings(monkeypatch)
     _seed(
         db,

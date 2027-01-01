@@ -1,28 +1,7 @@
-"""Chain healing: the hourly ``ensure_chain`` job (repair plan A2).
-
-The pipeline is a chain of jobs, each queued by the one before it. When a
-job is lost or fails for good the chain used to stop until another upload
-restarted it. This job looks for work left behind and queues the missing
-step:
-
-* a source still ``queued``/``reading`` with no ``read_source`` job;
-* a source still ``extracting`` with no extraction job — re-queued, or
-  marked ``failed`` with the error when its last job failed for good;
-* unresolved mentions with no ``resolve`` job;
-* a finished ``resolve`` newer than the last projection;
-* a finished ``resolve`` newer than the last function assignment (repair C2);
-* a finished ``resolve`` newer than the last process pass (repair E2);
-* a finished ``resolve`` newer than the last contradiction scan (repair D3);
-* a finished projection newer than the last summary build, once a full build
-  is due again (one a day, at night, #3070).
-
-A step whose job failed for good in the last few hours is left alone, so a
-permanent fault is retried a few times a day, not every hour.
-"""
+"""Recover stalled source ingestion and explicitly enabled legacy extraction."""
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -32,7 +11,6 @@ from brain.config import get_settings
 from brain.db import get_pool
 from brain.function_assign import function_assign_prompt_hash, queue_weekly_recount
 from brain.interview.conversation import awaits_reply
-from brain.process_pass import queue_next_sweep
 from brain.read.state import set_read_state
 from brain.relation_quality import queue_weekly_count
 from brain.resolve.waiting import names_are_due
@@ -54,28 +32,9 @@ _LINKING = "payload->>'mode' IS DISTINCT FROM 'count_repairs'"
 _GRAPH_CHANGE = f"({_LINKING} OR payload->>'step' IN ('join', 'move', 'undo'))"
 
 # Whole-company steps, each with the step whose result it needs.
-GRAPH_STEPS: tuple[tuple[str, str], ...] = (
-    ("project", "resolve"),
-    ("function_assign", "resolve"),
-    ("process_pass", "resolve"),
-    ("contradictions", "resolve"),
-    ("communities", "project"),
-)
+GRAPH_STEPS = (("function_assign", "resolve"),)
 OVERDUE_HOURS = 24
-# A full scan takes about an hour and read the map nine times a day for 0 to 6
-# conflicts a run (#3004).
-SCAN_EVERY_HOURS = 12
-# One full report build a day: five a day wrote 350 of 355 reports again (#3070).
-# A night (New York) takes it; after ``BUILD_LATE_HOURS`` any hour does.
-# Half a day: a build that ran into the morning is due the whole next night
-# (#3254), and none is due twice in one night.
-BUILD_EVERY_HOURS = 12
-BUILD_LATE_HOURS = 30
-NIGHT_STARTS, NIGHT_ENDS = 22, 4
-# A build and the advice that follows it run once a day, so a day is not late.
 DAILY_LATE_HOURS = 36
-# A repair run is a ``communities`` job that is no build.
-_REPAIR = "COALESCE(payload ? 'repair', false)"
 
 
 def maybe_queue_ensure_chain() -> bool:
@@ -119,7 +78,7 @@ def _rag_fa_probe(conn: Any, prompt_hash: str) -> Any:
 def _recently_failed(conn: Any, kind: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM cmap.job WHERE kind = %s AND state = 'failed' "
-        f"AND {_LINKING} AND NOT {_REPAIR} "
+        f"AND {_LINKING} AND NOT COALESCE(payload ? 'repair', false) "
         "AND finished_at > now() - make_interval(secs => %s) LIMIT 1",
         (kind, FAILED_COOLDOWN_SECONDS),
     ).fetchone()
@@ -283,7 +242,7 @@ def _overdue(conn: Any, kind: str, before: str) -> bool:
     The contradictions scan waits ``SCAN_EVERY_HOURS``: linking was busy at every
     hourly check of a day, so only this rule starts a scan (#3207).
     """
-    hours = SCAN_EVERY_HOURS if kind == "contradictions" else OVERDUE_HOURS
+    hours = OVERDUE_HOURS
     return bool(
         conn.execute(
             "SELECT min(b.finished_at) < now() - make_interval(hours => %s) FROM cmap.job b "
@@ -294,90 +253,6 @@ def _overdue(conn: Any, kind: str, before: str) -> bool:
             (hours, before, kind),
         ).fetchone()[0]
     )
-
-
-def _scanned_lately(conn: Any) -> bool:
-    """Whether a full contradictions scan started in the last ``SCAN_EVERY_HOURS``."""
-    return (
-        conn.execute(
-            "SELECT 1 FROM cmap.job WHERE kind = 'contradictions' AND state = 'done' "
-            f"AND {_WHOLE} AND started_at > now() - make_interval(hours => %s) LIMIT 1",
-            (SCAN_EVERY_HOURS,),
-        ).fetchone()
-        is not None
-    )
-
-
-# A build that finished and wrote texts; an older job row carries no counts.
-_WROTE = (
-    "state = 'done' AND COALESCE((payload#>>'{usage,l0_deferred}')::int, 0) = 0 "
-    "AND COALESCE((payload#>>'{usage,reports}')::int, 1) > 0"
-)
-
-
-def build_due(conn: Any) -> bool:
-    """Whether a new full report build may start now.
-
-    A build that failed, was left unfinished or wrote nothing goes on at once.
-    After one that finished with texts, the next waits for the following night.
-    """
-    row = conn.execute(
-        f"SELECT {_WROTE}, "
-        "extract(epoch FROM now() - finished_at) / 3600, "
-        "extract(hour FROM now() AT TIME ZONE 'America/New_York') "
-        "FROM cmap.job WHERE kind = 'communities' AND state IN ('done', 'failed') "
-        f"AND NOT {_REPAIR} ORDER BY finished_at DESC NULLS LAST LIMIT 1"
-    ).fetchone()
-    if row is None or not row[0] or row[1] is None:
-        return True
-    age, hour = float(row[1]), int(row[2])
-    if age >= BUILD_LATE_HOURS:
-        return True
-    return age >= BUILD_EVERY_HOURS and (hour >= NIGHT_STARTS or hour < NIGHT_ENDS)
-
-
-def _queue_build(conn: Any, stats: dict[str, int]) -> None:
-    """Queue the daily build, on its own so the other steps cannot crowd it out.
-
-    One worker runs it, the roll-up of functions and the contradiction scan one
-    at a time, so it waits for neither: the roll-up returns too often.
-    """
-    behind = conn.execute(
-        "SELECT (SELECT max(finished_at) FROM cmap.job WHERE kind = 'project' "
-        f"AND state = 'done' AND {_GRAPH_CHANGE}) "
-        "> COALESCE((SELECT max(started_at) FROM cmap.job "
-        f"            WHERE kind = 'communities' AND {_WROTE} "
-        f"            AND NOT {_REPAIR}), '-infinity'::timestamptz)"
-    ).fetchone()[0]
-    if (
-        behind
-        and not _active(conn, "communities")
-        and not _recently_failed(conn, "communities")
-        and build_due(conn)
-    ):
-        _queue(conn, "communities")
-        stats["communities"] += 1
-        conn.commit()
-
-
-def _queue_repair(conn: Any, stats: dict[str, int]) -> None:
-    """Queue a run that writes only the reports left without text (#3070).
-
-    A withdrawal or a failed check must not leave a gap until the night. How
-    often is limited: see ``repair_allowed``.
-    """
-    from brain.graph.communities import (  # noqa: PLC0415
-        blank_reports,
-        repair_allowed,
-    )
-
-    if _active(conn, "communities"):  # one run at a time
-        return
-    targets = blank_reports(conn)
-    if targets and repair_allowed(conn):
-        _queue(conn, "communities", json.dumps({"repair": True, "targets": targets}))
-        stats["report_repair"] += 1
-        conn.commit()
 
 
 def steps_without_success(conn: Any) -> list[dict[str, Any]]:
@@ -399,10 +274,8 @@ def steps_without_success(conn: Any) -> list[dict[str, Any]]:
 
 
 def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
-    # A step normally waits until the one before it is idle. Linking hardly ever
-    # is, so no process pass started for three days (#520): after a day (a scan:
-    # ``SCAN_EVERY_HOURS``) a step goes ahead with what is there.
-    steps = [step for step in GRAPH_STEPS if step[0] != "communities"]
+    """Recover optional legacy linking and function assignment jobs."""
+    steps = GRAPH_STEPS
     for kind, before in steps:
         if (
             _overdue(conn, kind, before)
@@ -411,15 +284,6 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         ):
             _queue(conn, kind)
             stats[kind] += 1
-    # A sweep can exhaust its daily budget without another resolve ever finishing.
-    if not _active(conn, "process_pass", whole=True) and not _recently_failed(conn, "process_pass"):
-        last = conn.execute(
-            "SELECT payload FROM cmap.job WHERE kind = 'process_pass' AND state = 'done' "
-            f"AND {_WHOLE} AND NOT payload ? 'limit' "
-            "ORDER BY finished_at DESC NULLS LAST LIMIT 1"
-        ).fetchone()
-        if last and queue_next_sweep(conn, last[0], last[0].get("stats") or {}):
-            stats["process_pass"] += 1
     conn.commit()
     if (
         names_are_due(conn)
@@ -441,8 +305,6 @@ def _heal_graph(conn: Any, stats: dict[str, int]) -> None:
         if not behind:
             continue
         if _active(conn, kind) or _active(conn, before) or _recently_failed(conn, kind):
-            continue
-        if kind == "contradictions" and _scanned_lately(conn):
             continue
         _queue(conn, kind)
         stats[kind] += 1
@@ -488,38 +350,16 @@ def run_ensure_chain() -> dict[str, int]:
         "classify_extract": 0,
         "marked_failed": 0,
         "resolve": 0,
-        "project": 0,
         "function_assign": 0,
-        "process_pass": 0,
-        "contradictions": 0,
-        "communities": 0,
-        "report_repair": 0,
         "decisions": 0,
     }
     with get_pool().connection() as conn:
         _heal_sources(conn, stats)
         if not get_settings().brain_legacy_graphrag_frozen:
             _heal_graph(conn, stats)
-            _queue_build(conn, stats)
-            _queue_repair(conn, stats)
             _heal_decisions(conn, stats)
         conn.commit()
     return stats
-
-
-def _drop_dead_report_text() -> None:
-    """Hourly, what each build also does first: no report keeps a retracted source.
-
-    A withdrawal blanks its reports itself. This is the backstop, which ran five
-    times a day while builds did (#3070).
-    """
-    from brain.graph.communities import _repair_reports  # noqa: PLC0415
-
-    try:
-        with get_pool().connection() as conn:
-            _repair_reports(conn)
-    except Exception as exc:  # noqa: BLE001 - the next hour tries again
-        logger.warning("ensure_chain: reports not checked: %s", type(exc).__name__)
 
 
 def handle_ensure_chain(job: dict[str, Any]) -> None:
@@ -528,7 +368,6 @@ def handle_ensure_chain(job: dict[str, Any]) -> None:
     stats = run_ensure_chain()
     if any(stats.values()):
         logger.warning("ensure_chain healed stalled work: %s", stats)
-    _drop_dead_report_text()
     if get_settings().brain_legacy_graphrag_frozen:
         return
     with get_pool().connection() as conn:

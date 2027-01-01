@@ -53,7 +53,6 @@ class Settings(BaseSettings):
     brain_run_mode: Literal["all", "api", "worker"] = "all"
     shared_ai_database_url: str | None = None
     ai_key_encryption_secret: str | None = None
-    falkordb_url: str = "redis://localhost:6379"
     openrouter_api_key: str | None = None
     # Dollars per New York day for Meta's Muse models through OpenRouter, which
     # stand in while Meta refuses our account (Q135). Twice the waiting jobs' cost.
@@ -162,8 +161,8 @@ class Settings(BaseSettings):
     brain_max_frontier_calls_per_job: int | None = None
     # Hard token ceiling for one answer's assembled context (repair C4).
     brain_answer_context_tokens: int = 12000
-    brain_legacy_graphrag_frozen: bool = False
-    brain_answer_map_mode: Literal["full", "off"] = "full"
+    brain_legacy_graphrag_frozen: bool = True
+    brain_answer_map_mode: Literal["full", "off"] = "off"
     # Delete reports superseded more than one build ago at the end of each
     # successful community build (repair plan A1). Off keeps every old report.
     brain_community_prune_enabled: bool = True

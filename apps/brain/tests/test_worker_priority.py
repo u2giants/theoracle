@@ -57,10 +57,6 @@ class DirectorySyncPriorityTest(unittest.TestCase):
         self.assertIn("party_sync", worker.PRIORITY_KINDS)
 
 
-class CommunitiesPriorityTest(unittest.TestCase):
-    def test_communities_is_a_priority_kind(self):
-        """#1165: the report build must not wait days behind the read backlog."""
-        self.assertIn("communities", worker.PRIORITY_KINDS)
 
 
 class RecommendPriorityTest(unittest.TestCase):
@@ -112,7 +108,7 @@ class BusyMainLaneSchedulingTest(unittest.TestCase):
 
         def claim(lane, *, respect_drain, kinds, prefer_priority, exclude_kinds=()):
             # Always return a priority job so the main lane is never idle.
-            return {"id": 1, "kind": "project"}
+            return {"id": 1, "kind": "function_assign"}
 
         with (
             patch.multiple(worker, **schedulers),

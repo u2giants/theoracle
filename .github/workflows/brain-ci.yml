@@ -1,7 +1,6 @@
 name: Brain CI
 
-# Step 0 of plan_oracle_company_map.md: apps/brain tests against real
-# Postgres (pgvector) and the pinned FalkorDB image.
+# Brain tests run against Postgres with pgvector.
 
 # "brain tests" is a required check on main (ruleset "Require brain tests"),
 # so it must report on every pull request: the path filter lives in the scope
@@ -73,7 +72,7 @@ jobs:
           files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[] | .filename, .previous_filename // empty')
           # Library upgrades and web settings run the map browser test too (#2082).
           brain=false
-          if grep -qE '^(apps/brain/|apps/web/app/map/|apps/web/app/api/brain/|apps/web/tests/map/|apps/web/tests/map\.spec\.ts$|apps/web/playwright\.map\.config\.ts$|\.github/workflows/brain-(ci|quality)\.yml$|apps/web/(package\.json|next\.config\.ts)$|pnpm-lock\.yaml$)' <<<"$files"; then
+          if grep -qE '^(apps/brain/|apps/web/app/map/|apps/web/app/api/brain/|apps/web/tests/map/|apps/web/tests/map(-ops)?\.spec\.ts$|apps/web/playwright\.map\.config\.ts$|\.github/workflows/brain-(ci|quality)\.yml$|apps/web/(package\.json|next\.config\.ts)$|pnpm-lock\.yaml$)' <<<"$files"; then
             brain=true
           fi
           echo "brain=$brain" | tee -a "$GITHUB_OUTPUT"
@@ -106,15 +105,6 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-      falkordb:
-        image: falkordb/falkordb:v4.20.7@sha256:13996aa523f0dd283f6bd6df6620b094dcea525452417c4d6ef9bef15dc9998d
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
 
     steps:
       - name: Checkout
@@ -141,7 +131,6 @@ jobs:
         run: uv run pytest
         env:
           DATABASE_URL: postgresql://oracle:oracle@localhost:5432/brain_test
-          FALKORDB_URL: redis://localhost:6379
           BRAIN_TEST_SHARE: ${{ strategy.job-index }}/${{ strategy.job-total }}
 
   # The required check. It always runs, because a skipped job counts as passed,
@@ -194,7 +183,7 @@ jobs:
     needs: scope
     if: ${{ !cancelled() && needs.scope.outputs.brain != 'false' }}
     # Step 10 of plan_oracle_company_map.md: the Company Map pages in a real
-    # browser against the brain on the projected fixture map.
+    # browser against the brain on the seeded fixture database.
     name: company map browser test
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -212,18 +201,8 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-      falkordb:
-        image: falkordb/falkordb:v4.20.7@sha256:13996aa523f0dd283f6bd6df6620b094dcea525452417c4d6ef9bef15dc9998d
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     env:
       BRAIN_E2E_DATABASE_URL: postgresql://oracle:oracle@localhost:5432/brain_e2e
-      BRAIN_E2E_FALKORDB_URL: redis://localhost:6379
 
     steps:
       - name: Checkout
@@ -255,7 +234,7 @@ jobs:
       - name: Install browser
         run: pnpm --filter @oracle/web exec playwright install --with-deps chromium
 
-      - name: Playwright map.spec.ts
+      - name: Playwright map and operations specs
         working-directory: apps/web
         run: pnpm exec playwright test --config playwright.map.config.ts --reporter=line
 

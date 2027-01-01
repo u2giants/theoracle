@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import logging
 import math
@@ -16,7 +15,6 @@ from time import monotonic
 from typing import Any
 
 import httpx
-from falkordb import FalkorDB
 from fastapi import FastAPI
 
 from brain import ai_cost, embed, stage_chat
@@ -240,7 +238,6 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(close_ops_pools)
         # Uvicorn raises the stop signal again as it returns.
         await asyncio.to_thread(flush_runtime_observations)
-        _close_health_graph_clients()
 
 
 _docs = get_settings().brain_api_docs
@@ -289,74 +286,19 @@ app.include_router(worker_router)
 app.include_router(ops_router)
 
 
-_health_graph_clients: dict[str, FalkorDB] = {}
-_health_graph_clients_lock = threading.Lock()
-
-
-@functools.lru_cache(maxsize=4)
-def _health_graph_client(url: str) -> FalkorDB:
-    """Return a cached bounded-timeout FalkorDB client for health probes."""
-    client = FalkorDB.from_url(
-        url,
-        socket_timeout=2.0,
-        socket_connect_timeout=2.0,
-        max_connections=8,
-    )
-    with _health_graph_clients_lock:
-        _health_graph_clients[url] = client
-    return client
-
-
-def _close_graph_client(client: Any) -> None:
-    """Best-effort disconnect of a cached FalkorDB health client's pool."""
-    try:
-        conn = getattr(client, "connection", None)
-        pool = getattr(conn, "connection_pool", None)
-        if pool is not None:
-            pool.disconnect()
-        elif hasattr(client, "close"):
-            client.close()
-    except Exception:
-        pass
-
-
-def _close_health_graph_clients() -> None:
-    """Disconnect cached FalkorDB health clients and clear the cache."""
-    with _health_graph_clients_lock:
-        clients = list(_health_graph_clients.values())
-        _health_graph_clients.clear()
-        _health_graph_client.cache_clear()
-    for client in clients:
-        _close_graph_client(client)
-
-
-def check_graph(settings: Settings | None = None) -> bool:
-    """Return True when FalkorDB answers a ping within a bounded timeout."""
-    cfg = settings if settings is not None else get_settings()
-    try:
-        client = _health_graph_client(cfg.falkordb_url)
-        client.execute_command("PING")
-    except Exception:
-        return False
-    return True
-
-
 @app.get("/health")
 def health() -> dict[str, Any]:
     """Report process and dependency reachability.
 
-    ``ok`` and ``db`` track the required Postgres store; ``graph`` is
-    advisory because FalkorDB is rebuildable from Postgres.
+    ``ok`` and ``db`` track the required Postgres store.
     ``provider_reports`` counts AI provider outcomes since start-up.
     ``private_talk`` appears when the month's money for that check is spent.
     """
     settings = get_settings()
     db_ok = check_database(settings)
-    graph_ok = check_graph(settings)
     body = {
         "ok": db_ok,
         "db": db_ok,
-        "graph": graph_ok,
         "provider_reports": observation_stats(),
     }
     if stopped := money_stop():

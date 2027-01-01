@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import math
-import random
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -18,22 +17,14 @@ from unittest.mock import Mock
 
 import pytest
 from conftest import (
-    fake_relations,
-    fake_scaledown,
-    fake_vision,
     load_recorded,
 )
-from test_flat import PDF_FIXTURE, TRANSCRIPT_FIXTURE, _seed_fixture, _seed_text
-from test_resolve import _fake as _fake_resolve
+from test_flat import _seed_text
 
 from brain.answer import answer as answer_mod
 from brain.answer.answer import answer_question
 from brain.config import get_settings
 from brain.embed import vector_literal
-from brain.extract.flat import handle_classify_extract
-from brain.extract.relations import handle_relations
-from brain.graph.project import run_project
-from brain.resolve.resolve import run_resolve
 from brain.visibility import source_visible_sql
 
 STALL_QUESTION = "Where does licensing approval stall and why?"
@@ -377,43 +368,6 @@ def _seed_minimal(db: Any) -> tuple[str, str, str]:
 # --------------------------------------------------------- the named gate
 
 
-def test_local_answer_cites_three_sources_for_stall_question(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """The stall question's citations cover the PDF, transcript and flowchart."""
-    fake_embeds(monkeypatch, {})
-    fake_scaledown(monkeypatch, "transcript.json", "pdf.json", "flowchart.json")
-    fake_relations(monkeypatch)
-    fake_vision(monkeypatch, "vision_flowchart.json")
-    transcript = _seed_fixture(db, TRANSCRIPT_FIXTURE, "transcript")
-    pdf = _seed_fixture(db, PDF_FIXTURE, "pdf")
-    flowchart = _seed_fixture(db, FLOWCHART_FIXTURE, "image")
-    for source_id in (transcript, pdf, flowchart):
-        handle_classify_extract({"payload": {"source_id": source_id}})
-        handle_relations({"payload": {"source_id": source_id}})
-    _fake_resolve(monkeypatch)
-    run_resolve()
-    run_project()
-    _point_embeddings(db)
-    fake = fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    result = answer_question(STALL_QUESTION, "local", [])
-    assert result["mode_used"] == "local"
-    cited = {item["source_id"] for item in result["citations"]}
-    assert cited == {transcript, pdf, flowchart}
-    for cite in result["citations"]:
-        assert cite["title"]
-        assert cite["chunk_id"]
-        assert cite["quote"]
-        assert cite["locator"] is not None
-    prompt = fake.prompts[0]
-    assert STALL_QUESTION in prompt
-    assert "ENTITIES AND EDGES" in prompt
-    assert "QUOTES (verbatim, each with its chunk_id)" in prompt
-    assert result["answer_md"].strip()
-    assert not result["unknowns"] or all(
-        isinstance(item, str) for item in result["unknowns"]
-    )
 
 
 def test_global_answer_ranks_licensing_delay_top(
@@ -535,35 +489,6 @@ def test_global_answer_ranks_licensing_delay_top(
     assert fake.calls == ["map", "global"]
 
 
-def test_invalid_citation_dropped(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """A fabricated quote and its sentence are dropped."""
-    fake_embeds(monkeypatch, {})
-    source_id, chunk_id, _entity_id = _seed_minimal(db)
-    run_project()
-    fake = fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    fake.support.verdicts = {"pretends evidence": "not"}  # nor does the source beside it
-    fake.override = {
-        "answer_md": (
-            "The sign-off stalls at the licensor review step [1]. "
-            "A fabricated sentence pretends evidence [2]."
-        ),
-        "unknowns": [],
-    }
-    fake.extra_citations = [
-        {"chunk_id": chunk_id, "quote": "these words appear in no chunk at all"}
-    ]
-    result = answer_question(STALL_QUESTION, "local", [])
-    assert [item["quote"] for item in result["citations"]] == [
-        "The sign-off stalls at the licensor review step."
-    ]
-    assert result["citations"][0]["source_id"] == source_id
-    assert "pretends evidence" not in result["answer_md"]
-    assert any("pretends evidence" in topic for topic in result["unknowns"])
-    assert "these words appear in no chunk at all" not in result["answer_md"]
-    assert "stalls at the licensor review step. [1]" in result["answer_md"]
 
 
 # ------------------------------------------------------- plan rules at unit level
@@ -660,90 +585,8 @@ def test_global_map_reduce_over_many_reports(
     assert not any("title" in item for item in items)
 
 
-def test_graph_timeout_degrades_local_answer(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """Live 2026-12-14: a graph-store timeout must not fail the answer (#768 C2)."""
-    from redis.exceptions import ResponseError
-
-    from brain.answer import answer as answer_mod
-
-    fake_embeds(monkeypatch, {})
-    _seed_minimal(db)
-    run_project()
-    fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-
-    def slow(*_a: Any, **_k: Any) -> Any:
-        raise ResponseError("Query timed out")
-
-    monkeypatch.setattr(answer_mod, "_graph_context", slow)
-    result = answer_question(STALL_QUESTION, "local", [])
-    assert result["mode_used"] == "local"
-    assert "skipped_graph_context" in result["strategies_fired"]
 
 
-def test_answer_endpoint_round_trip(
-    answer_env: None,
-    monkeypatch: pytest.MonkeyPatch,
-    db: Any,
-    client: Any,
-    user_headers: dict[str, str],
-) -> None:
-    """POST /answer returns the step-9 response shape for any employee."""
-    fake_embeds(monkeypatch, {})
-    source_id, _chunk_id, _entity_id = _seed_minimal(db)
-    run_project()
-    fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    response = client.post(
-        "/answer",
-        json={
-            "question": STALL_QUESTION,
-            "mode": "local",
-            "history": [{"role": "user", "content": "hello"}],
-        },
-        headers=user_headers,
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert set(body) == {
-        "answer_md",
-        "citations",
-        "calculations",
-        "mode_used",
-        "entities",
-        "communities",
-        "unknowns",
-        "supported_share",
-        "functions_consulted",
-        "context_tokens",
-        "trace_id",
-        "strategies_fired",
-        "records_freshness",
-        "answered",
-        "conversation_id",
-        "turn_id",
-    }
-    assert set(body["records_freshness"]) == {"checked_through", "behind", "behind_since"}
-    assert body["mode_used"] == "local"
-    assert body["citations"][0]["source_id"] == source_id
-    assert (
-        body["citations"][0]["quote"]
-        == "The sign-off stalls at the licensor review step."
-    )
-    rejected = client.post(
-        "/answer",
-        json={"question": "", "mode": "local"},
-        headers=user_headers,
-    )
-    assert rejected.status_code == 400
-    bad_mode = client.post(
-        "/answer",
-        json={"question": "hi", "mode": "magic"},
-        headers=user_headers,
-    )
-    assert bad_mode.status_code == 400
 
 
 def test_global_word_source_id_dropped(answer_env: None, db: Any) -> None:
@@ -817,87 +660,10 @@ def test_global_ignores_superseded_reports(
 # ------------------------------- H1: every sentence supported or marked
 
 
-def test_unsupported_sentence_omitted(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """A sentence that still fails after its rewrite moves to unknowns."""
-    fake_embeds(monkeypatch, {})
-    _seed_minimal(db)
-    run_project()
-    fake = fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    fake.support.verdicts = {"robot": "not"}
-    fake.support.rewrites = {"robot": "Robots cause every delay [1]."}
-    fake.override = {
-        "answer_md": (
-            "The sign-off stalls at the licensor review step [1]. "
-            "A robot army halts the sign-off step [1]."
-        ),
-        "unknowns": [],
-    }
-    result = answer_question(STALL_QUESTION, "local", [])
-    assert "robot army" not in result["answer_md"]
-    assert any("robot army" in topic for topic in result["unknowns"])
-    assert result["supported_share"] == pytest.approx(1.0)
-    assert len(fake.support.check_prompts) == 3  # two checks plus the re-check
-    assert len(fake.support.rewrite_prompts) == 1
-    assert result["answered"] is True
-    # #520 H2: one surviving statement out of three is not an answer.
-    fake.override["answer_md"] += " A robot king signs everything [1]."
-    result = answer_question(STALL_QUESTION, "local", [])
-    assert result["answered"] is False
-    assert result["answer_md"].startswith("I couldn't verify a complete answer.")
-    assert "licensor review step" in result["answer_md"]
 
 
-def test_unsupported_sentence_rewrite_adopted(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """H1 policy: a rewrite the re-check finds supported is adopted, unmarked."""
-    fake_embeds(monkeypatch, {})
-    _seed_minimal(db)
-    run_project()
-    fake = fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    fake.support.verdicts = {"robot": "not"}
-    fake.support.rewrites = {
-        "robot": "The sign-off stalls at the licensor review step [1]."
-    }
-    fake.override = {
-        "answer_md": (
-            "The sign-off stalls at the licensor review step [1]. "
-            "A robot army halts the sign-off step [1]."
-        ),
-        "unknowns": [],
-    }
-    result = answer_question(STALL_QUESTION, "local", [])
-    assert "A robot army" not in result["answer_md"]
-    assert "robot" not in result["answer_md"]
-    assert "(unsupported" not in result["answer_md"]
-    assert result["supported_share"] == pytest.approx(1.0)
 
 
-def test_uncited_sentence_omitted(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """A sentence with no citation moves to unknowns."""
-    fake_embeds(monkeypatch, {})
-    _seed_minimal(db)
-    run_project()
-    fake = fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    fake.support.verdicts = {"A bare claim": "not"}  # nor does the source beside it
-    fake.override = {
-        "answer_md": (
-            "The sign-off stalls at the licensor review step [1]. "
-            "A bare claim floats without any source at all."
-        ),
-        "unknowns": [],
-    }
-    result = answer_question(STALL_QUESTION, "local", [])
-    assert "A bare claim" not in result["answer_md"]
-    assert any("A bare claim" in topic for topic in result["unknowns"])
-    assert result["supported_share"] == pytest.approx(1.0)
 
 
 def test_global_cannot_cite_unseen_source(
@@ -951,30 +717,6 @@ def test_global_cannot_cite_unseen_source(
     assert result["supported_share"] == pytest.approx(1.0)
 
 
-def test_staged_check_omits_unchecked_claims(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """Past the support budget, unchecked sentences move to unknowns."""
-    fake_embeds(monkeypatch, {})
-    _seed_minimal(db)
-    run_project()
-    fake = fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    monkeypatch.setattr(answer_mod, "SUPPORT_PARALLEL_MAX", 1)
-    monkeypatch.setattr(answer_mod, "SUPPORT_BUDGET_S", 0.0)
-    fake.override = {
-        "answer_md": (
-            "The count reached 5 in 2026 [1]. "
-            "plain claim alpha [1]. "
-            "plain claim beta [1]."
-        ),
-        "unknowns": [],
-    }
-    result = answer_question(STALL_QUESTION, "local", [])
-    assert "The count reached 5 in 2026. [1]" in result["answer_md"]
-    assert "plain claim" not in result["answer_md"]
-    assert sum("plain claim" in topic for topic in result["unknowns"]) == 2
-    assert result["supported_share"] == pytest.approx(1.0)
 
 
 # ------------------------------- C4: function-scoped answering with a budget
@@ -1044,80 +786,6 @@ def test_scoped_answer_excludes_other_functions(
     assert all("logistics dispatch log" not in prompt for prompt in fake.prompts)
 
 
-def test_handoff_neighbour_included(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    """One hand-off hop across the function boundary is in scope; nothing else is."""
-    fake_embeds(monkeypatch, {})
-    ids = _seed_functions(db)
-    chunk_id = _seed_function_chunk(
-        db,
-        ids["licensing"],
-        "The licensor review hands the package to freight booking.",
-        "hand",
-    )
-    entities: dict[str, str] = {}
-    for key, name, function_key, theta in (
-        ("review", "Licensor review", "licensing", 0.0),
-        ("handoff", "Freight hand-off", "logistics", 0.05),
-        ("truck", "Truck booking", "logistics", 0.05),
-    ):
-        row = db.execute(
-            "INSERT INTO cmap.entity (entity_type, canonical_name, description, "
-            "mention_count, source_count) VALUES ('Step', %s, '', 1, 1) "
-            "RETURNING id::text",
-            (name,),
-        ).fetchone()
-        entity_id = str(row[0])
-        entities[key] = entity_id
-        db.execute(
-            "UPDATE cmap.entity SET embedding = %s::vector WHERE id = %s",
-            (vector_literal(_direction(theta)), entity_id),
-        )
-        db.execute(
-            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, "
-            "origin) VALUES (%s, %s, 0.9, 'auto')",
-            (entity_id, ids[function_key]),
-        )
-        db.execute(
-            "INSERT INTO cmap.mention (chunk_id, entity_type, surface_name, "
-            "normalized_name, quote, embedding, entity_id) "
-            "VALUES (%s, 'Step', %s, %s, %s, %s::vector, %s)",
-            (
-                chunk_id,
-                name,
-                name.lower(),
-                "the quoted hand-off step",
-                vector_literal(_direction(theta)),
-                entity_id,
-            ),
-        )
-    for from_key, to_key, rel_type in (
-        ("review", "handoff", "HANDS_OFF_TO"),
-        ("review", "truck", "DEPENDS_ON"),
-    ):
-        from_row = db.execute(
-            "SELECT id FROM cmap.mention WHERE entity_id = %s", (entities[from_key],)
-        ).fetchone()
-        to_row = db.execute(
-            "SELECT id FROM cmap.mention WHERE entity_id = %s", (entities[to_key],)
-        ).fetchone()
-        db.execute(
-            "INSERT INTO cmap.relation (chunk_id, from_mention_id, to_mention_id, "
-            "rel_type, description, stance, confidence, quote) "
-            "VALUES (%s, %s, %s, %s, '', 'practice', 1.0, '')",
-            (chunk_id, from_row[0], to_row[0], rel_type),
-        )
-    db.commit()
-    run_project()
-    fake = fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    fake.route_functions = [{"key": "licensing", "weight": 0.9}]
-    result = answer_question("How does the licensor review hand off work?", "auto", [])
-    prompt = fake.prompts[0]
-    assert "Freight hand-off" in prompt
-    assert "Truck booking" not in prompt
-    assert [item["key"] for item in result["functions_consulted"]] == ["licensing"]
 
 
 def test_similarity_floor_returns_dont_know(
@@ -1255,55 +923,6 @@ def _seed_search_entity(db: Any, chunk_id: str, name: str, theta: float) -> str:
     return entity_id
 
 
-def test_graph_scope_is_checked_per_candidate(answer_env: None, db: Any) -> None:
-    """#1920: the graph step asks only about what it reached, and the same rule
-    holds: the function's own entities and one hand-off or sequence step out."""
-    functions = _seed_functions(db)
-    names = ("own", "after", "before", "applies", "two_steps", "other", "weak")
-    ids = {
-        name: str(
-            db.execute(
-                "INSERT INTO cmap.entity (entity_type, canonical_name) "
-                "VALUES ('Step', %s) RETURNING id::text",
-                (f"scope {name}",),
-            ).fetchone()[0]
-        )
-        for name in names
-    }
-    for name, key, weight in (
-        ("own", "licensing", 0.9),
-        ("other", "logistics", 0.9),
-        ("weak", "licensing", 0.1),
-    ):
-        db.execute(
-            "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
-            "VALUES (%s, %s, %s, 'auto')",
-            (ids[name], functions[key], weight),
-        )
-    db.commit()
-    graph = answer_mod.connect_graph(get_settings())
-    for from_name, kind, to_name in (
-        ("own", "PRECEDES", "after"),
-        ("before", "HANDS_OFF_TO", "own"),
-        ("own", "APPLIES_TO", "applies"),
-        ("after", "PRECEDES", "two_steps"),
-    ):
-        graph.query(
-            "MERGE (a:Entity {id: $a}) MERGE (b:Entity {id: $b}) "
-            f"CREATE (a)-[:{kind}]->(b)",
-            {"a": ids[from_name], "b": ids[to_name]},
-        )
-    try:
-        allowed = answer_mod._in_functions(
-            graph, list(ids.values()), [functions["licensing"]]
-        )
-        assert allowed == {ids["own"], ids["after"], ids["before"]}
-        assert answer_mod._in_functions(graph, [], [functions["licensing"]]) == set()
-    finally:
-        graph.query(
-            "MATCH (a:Entity) WHERE a.id IN $ids DETACH DELETE a",
-            {"ids": list(ids.values())},
-        )
 
 
 def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> None:
@@ -1337,90 +956,6 @@ def test_entity_search_preserves_scope_and_floor(answer_env: None, db: Any) -> N
     assert [item["id"] for item in selected] == [outside]
 
 
-def test_entity_search_retains_eligible_evidence(
-    answer_env: None, monkeypatch: pytest.MonkeyPatch, db: Any
-) -> None:
-    licensing = _seed_functions(db)["licensing"]
-    passages = (
-        "Licensing approval requires a written sign-off.",
-        "Licensing approval used to require a stamp.",
-        "Licensing approval was reported to require no review.",
-    )
-    live_chunk, old_chunk, retracted_chunk = [
-        _seed_function_chunk(db, licensing, passage, f"search-evidence-{index}")
-        for index, passage in enumerate(passages)
-    ]
-    live_source, old_source, retracted_source = [
-        db.execute(
-            "SELECT source_id::text FROM cmap.chunk WHERE id = %s", (chunk,)
-        ).fetchone()[0]
-        for chunk in (live_chunk, old_chunk, retracted_chunk)
-    ]
-    db.execute(
-        "INSERT INTO cmap.source_version (source_id, supersedes_source_id, origin, decided_at) "
-        "VALUES (%s, %s, 'admin', now())",
-        (live_source, old_source),
-    )
-    db.execute(
-        "UPDATE cmap.source SET retracted_at = now() WHERE id = %s", (retracted_source,)
-    )
-    present = _seed_search_entity(db, live_chunk, "Approval checkpoint", 0.0)
-    historical = _seed_search_entity(db, old_chunk, "Former practice", 1.4)
-    retracted = _seed_search_entity(db, retracted_chunk, "Withdrawn practice", 1.4)
-    lexical = _seed_search_entity(db, live_chunk, "Lexicalbeacon", 1.4)
-    alias = _seed_search_entity(db, live_chunk, "Sign-off record", 1.4)
-    directory = _seed_search_entity(db, live_chunk, "Staff directory", 1.4)
-    scope = [present, historical, retracted, lexical, alias, directory]
-    db.execute(
-        "INSERT INTO cmap.entity_function (entity_id, function_id, weight, origin) "
-        "SELECT entity_id, %s, 0.9, 'auto' FROM unnest(%s::uuid[]) AS entity_id",
-        (licensing, scope),
-    )
-    for entity_id, name, source in (
-        (present, "currentwhistle", None),
-        (historical, "pastwhistle", None),
-        (retracted, "retractwhistle", None),
-        (alias, "aliaswhistle", None),
-        (alias, "aliasbell", None),
-        (alias, "xy", None),
-        (directory, "directorywhistle", "directory_employee_identity"),
-    ):
-        db.execute(
-            "INSERT INTO cmap.entity_alias (entity_id, entity_type, normalized_name, source) "
-            "VALUES (%s, 'Step', %s, %s)",
-            (entity_id, name, source),
-        )
-    db.commit()
-
-    question = (
-        "Who owns Lexicalbeacon, currentwhistle, aliaswhistle, aliasbell, "
-        "pastwhistle, retractwhistle and directorywhistle?"
-    )
-    strategies: list[str] = []
-    current = answer_mod._select_entities(
-        question, _direction(0.0), function_ids=[licensing], strategies=strategies
-    )
-    assert [item["id"] for item in current] == [present, lexical, alias]
-    assert strategies == ["entity_lexical"]
-    history = answer_mod._select_entities(
-        question, _direction(0.0), include_history=True, function_ids=[licensing]
-    )
-    assert [item["id"] for item in history[:2]] == [present, lexical]
-    assert {item["id"] for item in history[2:]} == {historical, alias}
-
-    fake_embeds(monkeypatch, {})
-    graph = Mock(**{"query.return_value.result_set": []})
-    monkeypatch.setattr(answer_mod, "connect_graph", lambda _settings: graph)
-    fake = fake_answer(monkeypatch)
-    fake_compress(monkeypatch)
-    fake.route_functions = [{"key": "licensing", "weight": 0.9}]
-    fake.override = {"answer_md": "Licensing approval requires a written sign-off. [1]"}
-    result = answer_question("How does licensing approval work?", "auto", [])
-    assert [item["id"] for item in result["entities"]] == [present]
-    assert [
-        (citation["source_id"], citation["quote"]) for citation in result["citations"]
-    ] == [(live_source, passages[0])]
-    assert all(passage not in "".join(fake.prompts) for passage in passages[1:])
 
 
 @pytest.mark.parametrize("scoped", [True, False])
@@ -1464,68 +999,6 @@ def test_entity_signatures_find_what_the_index_walk_finds(
         db.commit()
 
 
-def test_graph_step_scores_the_signature_pool_exactly(
-    answer_env: None, db: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#1920: choosing by signature first keeps the same nodes and links, and
-    reads the stored vectors of the chosen ones only."""
-    noise = random.Random(1920)
-    question = [noise.gauss(0, 1) for _ in range(_dims())]
-
-    def near(spread: float) -> str:
-        return vector_literal([v + spread * noise.gauss(0, 1) for v in question])
-
-    ids = [
-        db.execute(
-            "INSERT INTO cmap.entity (entity_type, canonical_name, embedding) "
-            "VALUES ('Step', %s, %s::vector) RETURNING id::text",
-            (f"pool {n}", near(0.3 + n * 0.2)),
-        ).fetchone()[0]
-        for n in range(40)
-    ]
-    bare = db.execute(
-        "INSERT INTO cmap.entity (entity_type, canonical_name) "
-        "VALUES ('Step', 'pool bare') RETURNING id::text"
-    ).fetchone()[0]
-    db.commit()
-    seed, others = ids[-1], [*ids[:-1], bare]
-    graph = answer_mod.connect_graph(get_settings())
-    graph.query("CREATE (:Entity {id: $id, type: 'Step', name: 'seed'})", {"id": seed})
-    for other in others:
-        graph.query(
-            "MATCH (a:Entity {id: $a}) "
-            "CREATE (a)-[:PRECEDES]->(:Entity {id: $b, type: 'Step', name: $b})",
-            {"a": seed, "b": other},
-        )
-    seeds = [{"id": seed, "type": "Step", "name": "seed", "description": ""}]
-    monkeypatch.setattr(answer_mod, "GRAPH_NODE_CAP", 5)
-    chosen: list[list[str]] = []
-    pick = answer_mod._nearest_by_signature
-
-    def spy(*args: Any) -> list[str]:
-        chosen.append(pick(*args))
-        return chosen[-1]
-
-    monkeypatch.setattr(answer_mod, "_nearest_by_signature", spy)
-    state = "UPDATE cmap.entity_signature_backfill SET done_at = "
-    try:
-        db.execute(state + "NULL")
-        db.commit()
-        exact = answer_mod._graph_context(seeds, get_settings(), question)
-        assert not chosen
-        db.execute(state + "now()")
-        db.commit()
-        monkeypatch.setattr(answer_mod, "GRAPH_EXACT_POOL", 15)
-        assert answer_mod._graph_context(seeds, get_settings(), question) == exact
-        assert len(chosen[0]) == 15
-        assert len(exact[0]) == 5
-    finally:
-        db.execute(state + "NULL")
-        db.commit()
-        graph.query(
-            "MATCH (a:Entity) WHERE a.id IN $ids DETACH DELETE a",
-            {"ids": [seed, *others]},
-        )
 
 
 def test_followup_inherits_function(

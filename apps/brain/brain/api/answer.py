@@ -1,10 +1,4 @@
-"""Question answering endpoint (plan step 9).
-
-``POST /answer`` answers one question in ``auto``, ``local`` or ``global``
-mode. Any logged-in employee may ask; there is no approval gate. The server
-keeps the conversation (#520 H4): a caller sends back ``conversation_id``, and
-``history`` on the request is used only to start a new one.
-"""
+"""Operational answer alias and access to historical feedback and traces."""
 
 from __future__ import annotations
 
@@ -12,111 +6,19 @@ import logging
 import uuid
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from brain.answer.answer import HISTORY_TURNS, AnswerError, answer_question
-from brain.answer.lenses import lens_keys
 from brain.api.deps import User, current_user, require_admin
-from brain.conversations import (
-    full_question,
-    history_of,
-    open_conversation,
-    record_turn,
-)
-from brain.db import enqueue_job, get_pool, question_connections
+from brain.db import enqueue_job, get_pool
 from brain.feedback import record_feedback
-from brain.intake.mail_copies import safe_mail_freshness
-from brain.mail_privacy import again_if_rights_moved
-from brain.questions import answering
+from ops.api.routes import ask as ask_ops
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-class HistoryTurn(BaseModel):
-    """One conversation turn sent with the question."""
-
-    role: str
-    content: str
-
-
-class AnswerBody(BaseModel):
-    """A question with its mode and the last conversation turns."""
-
-    question: str
-    mode: str = "auto"
-    history: list[HistoryTurn] = []
-    lens: str | None = None
-    conversation_id: str | None = None
-
-
-@router.post("/answer")
-def post_answer(
-    body: AnswerBody,
-    user: Annotated[User, Depends(current_user)],
-    x_viewing_as: Annotated[str, Header()] = "",
-) -> dict[str, Any]:
-    """Answer one question with citations back to sources.
-
-    An admin viewing as an employee is not that employee asking, so nothing is
-    added to the employee's conversations or unanswered questions.
-    """
-    question = (body.question or "").strip()
-    if not question:
-        raise HTTPException(status_code=400, detail="question is required")
-    if body.mode not in {"auto", "local", "global"}:
-        raise HTTPException(
-            status_code=400, detail="mode must be auto, local or global"
-        )
-    if body.lens is not None and body.lens not in lens_keys():
-        raise HTTPException(
-            status_code=400, detail="lens must be one of " + ", ".join(lens_keys())
-        )
-    history = [{"role": turn.role, "content": turn.content} for turn in body.history][
-        -HISTORY_TURNS:
-    ]
-    conversation_id = None
-    if not x_viewing_as:
-        conversation_id = open_conversation(body.conversation_id, user.employee_id)
-
-    def ask() -> tuple[str, dict[str, Any]]:
-        turns = history
-        if conversation_id is not None:
-            with question_connections(), get_pool().connection() as conn:
-                turns = history_of(conn, conversation_id, user.employee_id) or history
-        asked = full_question(question, turns)
-        try:
-            result = answer_question(
-                asked,
-                body.mode,
-                turns,
-                lens=body.lens,
-                surface="web",
-                employee_id=user.employee_id,
-            )
-        except AnswerError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001 — never a bare 500 to the user
-            logger.exception("answer failed with an unexpected error")
-            raise HTTPException(
-                status_code=502,
-                detail="The answer could not be completed right now; please try again.",
-            ) from exc
-        # C2/B1: every answer states how current the mail is (#768).
-        result["records_freshness"] = safe_mail_freshness()
-        return asked, result
-
-    with answering():
-        asked, result = again_if_rights_moved(ask)
-    if conversation_id is None:
-        return result
-    result["conversation_id"] = conversation_id
-    try:
-        result.update(record_turn(conversation_id, question, result, asked))
-    except Exception:  # noqa: BLE001 — a lost log line never costs the answer
-        logger.exception("question log failed")
-    return result
+router.add_api_route("/answer", ask_ops, methods=["POST"], include_in_schema=False)
 
 
 class FeedbackBody(BaseModel):

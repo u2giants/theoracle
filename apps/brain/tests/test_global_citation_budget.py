@@ -55,7 +55,7 @@ def test_global_citations_follow_trimmed_findings_points_and_disagreements(monke
     monkeypatch.setattr(answer, "_map_points", lambda *_: points)
     monkeypatch.setattr(answer, "_global_passages", lambda *_: ([], [], []))
     monkeypatch.setattr(answer, "_tokens", lambda text: len(text.split()))
-    monkeypatch.setattr("brain.contradictions.shown_titles", lambda _conn, titles: titles)
+    monkeypatch.setattr("brain.disagreement_read.shown_titles", lambda _conn, titles: titles)
     def draft(prompt, *_args):
         dispute = next(
             line.removeprefix("- ").rsplit(" (sources: ", 1)[0]

@@ -492,7 +492,7 @@ def _still_true(db: Any) -> list[str]:
 
 
 def test_stale_fact_marked_and_gap_created(db: Any) -> None:
-    from brain.flow_understanding import load_main_flows, main_flow_lines
+    from brain.flow_read import load_main_flows, main_flow_lines
 
     flow = _old_process(db)
     (loaded,) = load_main_flows(db, flow_id=flow["id"])
@@ -506,7 +506,7 @@ def test_confirmation_refreshes_date(db: Any) -> None:
 
     from flow_seed import entity, mention, source
 
-    from brain.flow_understanding import load_main_flows, main_flow_lines
+    from brain.flow_read import load_main_flows, main_flow_lines
 
     flow = _old_process(db)
     assert _still_true(db)
@@ -530,7 +530,7 @@ def test_confirmation_refreshes_date(db: Any) -> None:
 def test_one_recent_step_does_not_vouch_for_the_old_ones(db: Any) -> None:
     from flow_seed import make_flow, source
 
-    from brain.flow_understanding import load_main_flows, main_flow_lines
+    from brain.flow_read import load_main_flows, main_flow_lines
 
     recent = source(db, "This month", date=datetime.now(ZoneInfo("UTC")).date().isoformat())
     flow = make_flow(

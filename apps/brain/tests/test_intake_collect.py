@@ -10,7 +10,7 @@ import pytest
 
 from brain.answer.answer import drop_retracted_refs
 from brain.config import get_settings
-from brain.graph.project import _load_edges, _load_entities
+from brain.graph.sql_read import _load_edges, _load_entities
 from brain.intake import (
     clickup_projection,
     clickup_restore,
@@ -555,11 +555,11 @@ def test_retraction_suppresses_derived_answers_before_and_after_rebuild(
         ).fetchone()[0]
         is None
     )
-    # The rebuild was queued in the same transaction.
+    # Withdrawal does not enqueue a retired graph rebuild.
     payload = db.execute(
         "SELECT payload FROM cmap.job WHERE kind = 'project' AND state = 'queued'"
-    ).fetchone()[0]
-    assert payload["retracted_source_ids"] == [src]
+    ).fetchone()
+    assert payload is None
     # After the rebuild: the projection's own inputs exclude the retracted source.
     assert ent not in {n["id"] for n in _load_entities(db)}
     assert all(e.get("source_id") != src for e in _load_edges(db))

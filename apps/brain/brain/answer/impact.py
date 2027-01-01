@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections import defaultdict
 from typing import Any
 
 from brain.config import Settings
 from brain.db import get_pool
-from brain.flow_understanding import closed_steps, flow_named_by_open
-from brain.graph.query import impact_edges
+from brain.flow_read import closed_steps, flow_named_by_open
 from brain.text_util import fold_key
 from brain.visibility import alias_visible_sql, source_visible_sql, visible_names
 
@@ -200,56 +198,7 @@ def trace_impact(
                 "Please name one person, system, vendor, or approval step to trace.",
             )
         seed_id, name = matched
-        names = {seed_id: name}
-        frontier = [seed_id]
-        seen_edges = set()
-        for _ in range(MAX_HOPS):
-            next_frontier = []
-            # E2 can know a performer or system even where extraction did not
-            # project a PERFORMS/USES edge. Its grounded step can seed a handoff.
-            for row in _flow_rows(conn, frontier, employee_id):
-                _, _, step, _, _, _, evidence_ids, _, step_id, direct, _ = row
-                if (
-                    direct
-                    and step_id
-                    and step
-                    and step_id not in names
-                    and _live_quotes(conn, _flow_evidence(conn, evidence_ids), employee_id=employee_id)
-                ):
-                    names[step_id] = step
-                    frontier.append(step_id)
-            for source, target, target_name, kind, raw_refs in impact_edges(
-                frontier, settings
-            ):
-                key = (source, target, kind)
-                if key in seen_edges or len(lines) >= MAX_LINES // 2:
-                    continue
-                seen_edges.add(key)
-                refs = [
-                    (ref["chunk_id"], ref["quote"])
-                    for ref in json.loads(raw_refs or "[]")
-                    if ref.get("chunk_id") and ref.get("quote")
-                ]
-                evidence = _live_quotes(conn, refs, employee_id=employee_id)
-                if not evidence:
-                    continue
-                if kind == "EXCEPT_WHEN":
-                    add(
-                        f"Documented exception or possible workaround for {names[source]}: {target_name}",
-                        evidence[:1],
-                    )
-                    continue
-                add(
-                    f"{names[source]} {IMPACT_LABELS[kind]} {target_name}", evidence[:1]
-                )
-                if target not in names:
-                    names[target] = target_name
-                    next_frontier.append(target)
-            frontier = next_frontier
-            if not frontier:
-                break
-
-        flow_rows = _flow_rows(conn, list(names), employee_id)
+        flow_rows = _flow_rows(conn, [seed_id], employee_id)
         affected_steps: dict[Any, dict[int, dict[str, Any]]] = defaultdict(dict)
         # Direct hits need current evidence even when flow order is available.
         for (

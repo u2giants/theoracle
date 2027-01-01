@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from map_seed import _contradiction_source, seed_contradictions
 
-from brain import contradictions as cx
+from brain import disagreement_read as cx
 from brain import mail_privacy
 from brain.mail_privacy import redact_mail
 from brain.visibility import source_visible_sql

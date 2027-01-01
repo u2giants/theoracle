@@ -265,8 +265,8 @@ def test_burst_of_sources_runs_the_chain_once(
 
 def test_stalled_chain_is_healed(db: Any) -> None:
     """Repair A2: work left behind is picked up without another upload."""
+    from graph_sql_seed import _mention
     from test_flat import _seed_text
-    from test_project import _mention
 
     from brain.chain import maybe_queue_ensure_chain, run_ensure_chain
 

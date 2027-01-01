@@ -5,7 +5,6 @@ from test_flat import _seed_text
 
 from brain.answer import answer as answer_mod
 from brain.answer.answer import answer_question
-from brain.graph.project import run_project
 
 
 def _seed_impact(db):
@@ -111,7 +110,6 @@ def _seed_impact(db):
                 ),
             )
     db.commit()
-    run_project()
     return source_id, chunk_id
 
 
@@ -174,22 +172,6 @@ def test_impact_declines_missing_or_ambiguous_subject(db):
         assert result["citations"] == []
 
 
-def test_flow_performer_can_seed_graph_handoff_without_performs_edge(db, monkeypatch):
-    _seed_impact(db)
-    db.execute("DELETE FROM cmap.relation WHERE rel_type = 'PERFORMS'")
-    db.commit()
-    run_project()
-    monkeypatch.setattr(
-        answer_mod,
-        "_run_checks",
-        lambda rows, settings: (
-            {index: "supported" for index, _, _ in rows},
-            0,
-        ),
-    )
-    result = answer_question("What would break if Alice Chen is absent?")
-    assert "Artwork approval hands off to PO release" in result["answer_md"]
-    assert "Purchasing workflow: Send PO" in result["answer_md"]
 
 
 def test_impact_declines_superseded_evidence_even_before_graph_rebuild(db):

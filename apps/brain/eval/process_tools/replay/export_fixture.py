@@ -10,60 +10,57 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 
 from brain.config import get_settings
-from brain.extract.events import export_ocel
-from brain.extract.order_history import Order, ingest_order
+from brain.extract.events import export_ocel, upsert_event
 
 T0 = datetime(2026, 1, 5, tzinfo=UTC)
 
 
 def build(conn: psycopg.Connection) -> None:
     for i in range(6):
-        o = Order(key=f"F-{i}", customer="C1")  # one shared customer for all
-        o.lines.append(
-            {
-                "id": f"l{i}",
-                "line_no": 1,
-                "sku": "S1",
-                "po": "P1",
-                "created": T0 + timedelta(days=i),
-                "qty": 1,
-                "prod_ref": f"PO{i}" if i != 5 else "",
-            }
-        )
-        o.lines.append(
-            {
-                "id": f"m{i}",
-                "line_no": 2,
-                "sku": "S2",
-                "po": "P1",
-                "created": T0 + timedelta(days=i),
-                "qty": 1,
-                "prod_ref": "",
-            }
-        )
-        o.picks[f"l{i}"] += [f"A{i}", f"B{i}"]  # split delivery
-        if i != 4:  # F-4 has incomplete history (no invoice)
-            o.invoices[f"l{i}"].append((f"I{i}", date(2026, 3, 1) + timedelta(days=i)))
-        if i == 2:  # rework: a second invoice
-            o.invoices[f"l{i}"].append((f"R{i}", date(2026, 3, 9)))
-        if i == 3:  # tied: invoiced the same day the PO was sent
-            o.invoices[f"m{i}"].append((f"T{i}", date(2026, 2, 1)))
-        prod = {
-            f"PO{i}": {
-                "number": f"PO{i}",
-                "sent_po_date": date(2026, 2, 1),
-                "etd": date(2026, 2, 20),
-                "eta": None,
-                "warehouse_date": None,
-                "actual_ship_date": None,
-            }
-        }
-        ingest_order(conn, o, prod)
+        key = f"F-{i}"
+        title = f"Sales order {key}"
+        source = conn.execute(
+            "INSERT INTO cmap.source (kind, title, storage_path, sha256, bytes) "
+            "VALUES ('text', %s, %s, %s, %s) RETURNING id",
+            (title, f"test/{key}", key, len(title)),
+        ).fetchone()
+        assert source is not None
+        chunk = conn.execute(
+            "INSERT INTO cmap.chunk (source_id, ordinal, locator, text, token_count) "
+            "VALUES (%s, 0, '{}', %s, 1) RETURNING id",
+            (source[0], title),
+        ).fetchone()
+        assert chunk is not None
+
+        for line in (1, 2):
+            entered_at = T0 + timedelta(days=i)
+            milestones = [("Sales order line entered", entered_at)]
+            if line == 1 and i != 5:
+                milestones.extend([
+                    ("PO sent to factory", datetime(2026, 2, 1, tzinfo=UTC)),
+                    ("Left factory port (ETD)", datetime(2026, 2, 20, tzinfo=UTC)),
+                ])
+            if line == 1 and i != 4:
+                milestones.append(("Invoiced", datetime(2026, 3, 1, tzinfo=UTC) + timedelta(days=i)))
+            if line == 1 and i == 2:
+                milestones.append(("Invoiced", datetime(2026, 3, 9, tzinfo=UTC)))
+            if line == 2 and i == 3:
+                milestones.append(("Invoiced", datetime(2026, 2, 1, tzinfo=UTC)))
+            for j, (activity, at) in enumerate(milestones):
+                upsert_event(
+                    conn, origin="order_history", scope="order_history",
+                    external_event_key=f"{key}#{line}:{j}", activity=activity,
+                    occurred_at=at, source_id=str(source[0]), chunk_id=str(chunk[0]), quote=title,
+                    objects=[
+                        ("order", key, "subject"), ("order_line", f"{key}#{line}", "subject"),
+                        ("sku", f"S{line}", "requested"), ("customer", "C1", "customer"),
+                    ],
+                )
     conn.commit()
 
 

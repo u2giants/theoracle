@@ -1,54 +1,31 @@
-"""Project the Postgres map into FalkorDB (plan step 7).
-
-Full rebuild of the single graph named ``company`` on every run: Postgres is
-the durable store and the graph is rebuildable from it at any time (plan §8).
-Edge labels are relation types and node secondary labels are entity types;
-both come from the locked ontologies and are validated before they are
-interpolated into Cypher.
-"""
+"""Read historical relationships directly from Postgres."""
 
 from __future__ import annotations
 
-import functools
 import json
-import logging
-import re
-import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
 import psycopg
-from falkordb import FalkorDB
-from falkordb.graph import Graph
 
 from brain.authority import entity_scopes, load_active_rules, rules_for
-from brain.config import Settings, get_settings
-from brain.corrections import (
-    apply_edge_edit,
-    apply_entity_edits,
-    apply_renames,
-    entity_key_sets,
-    load_corrections,
-)
-from brain.db import EDGE_LOAD_TIMEOUT, bulk_read, get_pool  # noqa: F401 - imported from here elsewhere
+from brain.corrections import apply_edge_edit, entity_key_sets, load_corrections
+from brain.db import bulk_read
 from brain.questions import pause_job_thread
-from brain.resolve.bitemporal import expire_exclusive_relations
 from brain.scoring import (
     authority_multiplier,
     effective_authority_multiplier,
     effective_stance,
     source_weight,
 )
-from brain.versions import recompute_if_due, recompute_relation_status
 
-logger = logging.getLogger(__name__)
-
-GRAPH_NAME = "company"
-BATCH = 500
 MAX_DESCRIPTIONS = 5
+
+
 MAX_SOURCE_REFS = 20
+
 
 ENTITY_TYPES = frozenset(
     {
@@ -70,6 +47,7 @@ ENTITY_TYPES = frozenset(
         "Product",
     }
 )
+
 
 EDGE_TYPES = frozenset(
     {
@@ -95,52 +73,18 @@ class ProjectionError(RuntimeError):
     """Raised when the projection cannot complete."""
 
 
-def connect(settings: Settings | None = None) -> Graph:
-    """Return the ``company`` graph handle from ``FALKORDB_URL``."""
-    return _client(settings).select_graph(GRAPH_NAME)
-
-
-def _client(settings: Settings | None = None) -> FalkorDB:
-    """Return the shared FalkorDB client for ``FALKORDB_URL``.
-
-    One client per URL for the process: a client built per call can be
-    garbage-collected while its graph handle still needs the connection
-    (the label/property-key refresh during result parsing), which closes the
-    connection mid-query.
-    """
-    cfg = settings if settings is not None else get_settings()
-    return _client_for(cfg.falkordb_url)
-
-
-@functools.lru_cache(maxsize=4)
-def _client_for(url: str) -> FalkorDB:
-    return FalkorDB.from_url(
-        url,
-        socket_timeout=120.0,
-        socket_connect_timeout=10.0,
-    )
-
-
-def _drop(graph_client: FalkorDB) -> Graph:
-    """Delete the ``company`` graph if it exists and return its handle."""
-    if GRAPH_NAME in graph_client.list_graphs():
-        graph_client.select_graph(GRAPH_NAME).delete()
-    return graph_client.select_graph(GRAPH_NAME)
-
-
-# #1920: one statement over the whole corpus held the disk for over a minute
-# while a question waited. The big tables are first copied into temporary tables
-# a range at a time, pausing for questions between ranges; one snapshot covers
-# the copies and the join, so the rows are those of a single statement.
-# Ranges are table blocks: a range of ids reads a heap at random.
 LOAD_BLOCKS = 2_048  # 16 MB of heap per statement, so a question waits for little (#1920)
+
+
 LOAD_ID_RANGES = 16  # index ranges for the mention read of the node load
+
+
 LOAD_MAX_PAUSE_S = 180.0  # per load: an open snapshot holds up vacuum
-# The last join is split by a hash of the mention key, so it also leaves room
-# for a question; partitions of temporary tables cost no random reads.
+
+
 LOAD_PARTITIONS = 8
-# About 1.5 GB is expected on the live corpus. Above this the load stops, so a
-# runaway copy cannot fill the database disk.
+
+
 LOAD_MAX_TEMP_BYTES = 4 * 1024**3
 
 
@@ -177,10 +121,12 @@ class _Copier:
         self.paused += pause_job_thread(LOAD_MAX_PAUSE_S - self.paused)
 
     def check_space(self) -> None:
-        used = self.conn.execute(
+        usage = self.conn.execute(
             "SELECT coalesce(sum(pg_table_size(oid)), 0)::bigint FROM pg_class "
             "WHERE relnamespace = pg_my_temp_schema() AND relkind = 'r'"
-        ).fetchone()[0]
+        ).fetchone()
+        assert usage is not None
+        used = usage[0]
         if used > LOAD_MAX_TEMP_BYTES:
             raise ProjectionError(
                 f"the map load's temporary tables reached {used} bytes, "
@@ -190,12 +136,13 @@ class _Copier:
     def blocks(self, table: str, insert: str) -> None:
         """Run ``insert`` once per block range of ``table``. It ends in WHERE
         or AND, and names that table ``t``."""
-        count = self.conn.execute(
+        size = self.conn.execute(
             "SELECT pg_relation_size(%s::regclass) "
             "/ current_setting('block_size')::int",
             (table,),
-        ).fetchone()[0]
-        for first in range(0, int(count), self.step):
+        ).fetchone()
+        assert size is not None
+        for first in range(0, int(size[0]), self.step):
             self.pause()
             self.conn.execute(
                 f"{insert} t.ctid >= %s::tid AND t.ctid < %s::tid",
@@ -554,261 +501,3 @@ def _load_edges(
             apply_edge_edit(edge, edit.payload)
         edges.append(edge)
     return edges
-
-
-_CYPHER_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f]")
-
-
-def _sanitize_cypher_str(value: str) -> str:
-    """Strip ASCII control characters (keeping newline and tab) before upsert.
-
-    Context-layer Step 2.2: noisy PDF/CSV text can carry NULs and other
-    control bytes that break FalkorDB parsing. Values always travel as query
-    parameters, never spliced into Cypher text, so quotes and braces stay data.
-    """
-    return _CYPHER_CONTROL.sub("", value)
-
-
-def _sanitize_value(value: Any) -> Any:
-    if isinstance(value, str):
-        return _sanitize_cypher_str(value)
-    if isinstance(value, list):
-        return [_sanitize_value(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _sanitize_value(v) for k, v in value.items()}
-    return value
-
-
-def _sanitize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sanitize every string id and property of node/edge rows."""
-    return [{k: _sanitize_value(v) for k, v in row.items()} for row in rows]
-
-
-def _create_nodes(graph: Graph, nodes: list[dict[str, Any]]) -> None:
-    """MERGE every node on ``id``, then add the per-type secondary label."""
-    query = (
-        "UNWIND $rows AS row "
-        "MERGE (n:Entity {id: row.id}) "
-        "SET n.type = row.type, n.name = row.name, "
-        "n.description = row.description, "
-        "n.mention_count = row.mention_count, n.source_count = row.source_count"
-    )
-    for start in range(0, len(nodes), BATCH):
-        graph.query(query, {"rows": nodes[start : start + BATCH]})
-    by_type: dict[str, list[str]] = {}
-    for node in nodes:
-        by_type.setdefault(node["type"], []).append(node["id"])
-    for entity_type, ids in by_type.items():
-        label = entity_type
-        if label not in ENTITY_TYPES:
-            raise ProjectionError(f"unknown entity type {label!r}")
-        for start in range(0, len(ids), BATCH):
-            graph.query(
-                f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) SET n:{label}",
-                {"ids": ids[start : start + BATCH]},
-            )
-
-
-def _create_edges(graph: Graph, edges: list[dict[str, Any]]) -> None:
-    """CREATE one edge per projected triple; the rel_type is the edge label."""
-    by_type: dict[str, list[dict[str, Any]]] = {}
-    for edge in edges:
-        rows = by_type.setdefault(edge["rel_type"], [])
-        rows.append(edge)
-    for rel_type, rows in by_type.items():
-        if rel_type not in EDGE_TYPES:
-            raise ProjectionError(f"unknown relation type {rel_type!r}")
-        query = (
-            "UNWIND $rows AS row "
-            "MATCH (a:Entity {id: row.from}), (b:Entity {id: row.to}) "
-            f"CREATE (a)-[r:{rel_type}]->(b) "
-            "SET r.weight = row.weight, r.score = row.score, "
-            "r.authority_sources = row.authority_sources, "
-            "r.source_roles = row.source_roles, r.descriptions = row.descriptions, "
-            "r.stances = row.stances, r.confidence_max = row.confidence_max, "
-            "r.source_refs = row.source_refs"
-        )
-        for start in range(0, len(rows), BATCH):
-            graph.query(query, {"rows": rows[start : start + BATCH]})
-
-
-def _load_object_links(conn: psycopg.Connection) -> list[dict[str, Any]]:
-    """Accepted Step 2.3 object links, one edge per directed pair and qualifier.
-
-    Include live assertions from live, map-eligible sources.
-    Count independent corroborating rows and keep each quote separate.
-    """
-    rows = conn.execute(
-        "SELECT l.from_scope || '|' || l.from_type || '|' || l.from_key, l.from_type, "
-        "l.from_key, l.to_scope || '|' || l.to_type || '|' || l.to_key, l.to_type, "
-        "l.to_key, l.qualifier, count(*), "
-        "array_agg(DISTINCT l.source_id::text ORDER BY l.source_id::text) "
-        "FROM cmap.process_object_link l JOIN cmap.source s ON s.id = l.source_id "
-        "WHERE l.retracted_at IS NULL AND s.retracted_at IS NULL "
-        "AND s.visibility_scope = 'workspace' AND s.map_eligible = true "
-        "GROUP BY 1, 2, 3, 4, 5, 6, 7 ORDER BY 1, 4, 7"
-    ).fetchall()
-    return [
-        {
-            "from": r[0],
-            "from_type": r[1],
-            "from_key": r[2],
-            "to": r[3],
-            "to_type": r[4],
-            "to_key": r[5],
-            "qualifier": r[6],
-            "assertions": int(r[7]),
-            "source_refs": list(r[8]),
-        }
-        for r in rows
-    ]
-
-
-def _create_object_links(graph: Graph, links: list[dict[str, Any]]) -> None:
-    """``ProcessObject`` nodes joined by qualified ``OBJECT_LINK`` edges."""
-    node_query = (
-        "UNWIND $rows AS row MERGE (a:ProcessObject {id: row.from}) "
-        "SET a.type = row.from_type, a.key = row.from_key "
-        "MERGE (b:ProcessObject {id: row.to}) SET b.type = row.to_type, b.key = row.to_key "
-        "CREATE (a)-[r:OBJECT_LINK]->(b) SET r.qualifier = row.qualifier, "
-        "r.assertions = row.assertions, r.source_refs = row.source_refs"
-    )
-    for start in range(0, len(links), BATCH):
-        graph.query(node_query, {"rows": links[start : start + BATCH]})
-
-
-def _create_indexes(graph: Graph) -> None:
-    """Range indexes on the ``Entity`` label (plan step 7)."""
-    for prop in ("id", "name", "type"):
-        graph.query(f"CREATE INDEX FOR (n:Entity) ON (n.{prop})")
-
-
-def _record_version(conn: psycopg.Connection, nodes: int, edges: int) -> int:
-    """Insert the next ``cmap.graph_version`` row and return its version."""
-    row = conn.execute(
-        "INSERT INTO cmap.graph_version (version, node_count, edge_count, note) "
-        "VALUES ((SELECT COALESCE(MAX(version), 0) + 1 FROM cmap.graph_version), "
-        "%s, %s, %s) RETURNING version",
-        (nodes, edges, "full rebuild"),
-    ).fetchone()
-    conn.commit()
-    return int(row[0])
-
-
-# The whole-table relation status recompute read ~71M blocks at a 48 s mean
-# on every project run and starved answer queries during the backlog (#768).
-# Supersession decisions still recompute at once (versions.decide_supersession);
-# throttle routine refreshes only when no replaced source has current rows.
-STATUS_RECOMPUTE_INTERVAL_SECONDS = 3 * 3600
-
-
-def _maybe_recompute_relation_status(conn: Any) -> bool:
-    """Run :func:`recompute_relation_status` unless it ran recently here."""
-
-    def due(last: float | None) -> bool:
-        if last is None or time.monotonic() - last >= STATUS_RECOMPUTE_INTERVAL_SECONDS:
-            return True
-        # Re-extraction defaults to current even on a replaced source. Only
-        # the full recompute can tell whether a live source shares the fact.
-        return conn.execute(
-            "SELECT 1 FROM cmap.source_version v "
-            "JOIN cmap.chunk c ON c.source_id = v.supersedes_source_id "
-            "JOIN cmap.relation r ON r.chunk_id = c.id "
-            "WHERE v.decided_at IS NOT NULL AND r.status = 'current' LIMIT 1"
-        ).fetchone() is not None
-
-    def run() -> None:
-        with bulk_read(conn):
-            recompute_relation_status(conn)
-        conn.commit()
-
-    return recompute_if_due(due, run)
-
-
-def run_project(settings: Settings | None = None) -> dict[str, int]:
-    """Rebuild the ``company`` graph from Postgres; return node/edge counts.
-
-    D2: ``cmap.relation.status`` is recomputed first — projection is the
-    refresh point for the computed column (after resolve has assigned entity
-    ids, and after every supersession decision). G2: renames and entity-level
-    edits are applied first too, so a rebuild always shows the human's names,
-    types and aliases even before the next resolve run.
-    """
-    cfg = settings if settings is not None else get_settings()
-    # Local import: resolve imports the graph modules at load time.
-    from brain.resolve.resolve import refresh_marked_counts  # noqa: PLC0415
-
-    refresh_marked_counts(require_complete=True)  # retry before copying stale counts
-    with get_pool().connection() as conn:
-        _maybe_recompute_relation_status(conn)
-        corrections = load_corrections(conn)
-        apply_renames(conn, corrections)
-        apply_entity_edits(conn, corrections)
-        # #768 Step 3.3: expire replaced exclusive edges before projecting.
-        expire_exclusive_relations(conn)
-        conn.commit()
-        # #1920: each load reads the whole corpus. Between them nothing is
-        # held, so a question in flight goes first.
-        nodes = _load_entities(conn)
-        conn.commit()
-        pause_job_thread()
-        edges = _load_edges(conn)
-        conn.commit()
-        pause_job_thread()
-        object_links = _load_object_links(conn)
-    graph = _drop(_client(cfg))
-    _create_indexes(graph)
-    _create_nodes(graph, _sanitize_rows(nodes))
-    _create_edges(graph, _sanitize_rows(edges))
-    _create_object_links(graph, _sanitize_rows(object_links))
-    # Deleted with the graph, so a failed or partial rebuild stays unmarked.
-    graph.query("CREATE (:ProjectionReady)")
-    with get_pool().connection() as conn:
-        version = _record_version(conn, len(nodes), len(edges))
-    return {
-        "nodes": len(nodes),
-        "edges": len(edges),
-        "object_links": len(object_links),
-        "version": version,
-    }
-
-
-def handle_project(job: dict[str, Any]) -> None:
-    """Job ``project``: full graph rebuild, then queue ``communities``."""
-    stats = run_project()
-    job_id = job.get("id")
-    if job_id is not None:
-        with get_pool().connection() as conn:
-            conn.execute(
-                "UPDATE cmap.job SET payload = jsonb_set(payload, '{usage}', %s::jsonb) WHERE id = %s",
-                (json.dumps(stats), job_id),
-            )
-            conn.commit()
-    logger.info("project stats=%s", stats)
-    from brain.chain import build_due  # noqa: PLC0415 - chain imports the steps
-
-    with get_pool().connection() as conn:
-        # Read now, not from the claim: an admin may have asked since.
-        asked = conn.execute(
-            "SELECT 1 FROM cmap.job WHERE id = %s AND payload ? 'reports_now'",
-            (job.get("id"),),
-        ).fetchone()
-        due = bool(asked) or build_due(conn)
-    if due:  # one full build a day (#3070); the healer queues the night's
-        _enqueue_communities()
-
-
-def _enqueue_communities(payload: dict[str, Any] | None = None) -> None:
-    """Queue one ``communities`` job (step 8) unless one is waiting."""
-    with get_pool().connection() as conn:
-        conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('cmap.enqueue_communities'))"
-        )
-        conn.execute(
-            "INSERT INTO cmap.job (kind, payload) SELECT 'communities', %s::jsonb "
-            "WHERE NOT EXISTS (SELECT 1 FROM cmap.job WHERE kind = 'communities' "
-            "AND NOT COALESCE(payload ? 'repair', false) "
-            "AND (state = 'queued' OR payload->>'continuation_of' = %s))",
-            (json.dumps(payload or {}), (payload or {}).get("continuation_of")),
-        )
-        conn.commit()

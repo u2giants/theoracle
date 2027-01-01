@@ -558,41 +558,20 @@ def remove_occurrence(
     live = usable_copies(conn, item_id)
     if live and reason == "folder_removal":
         return "copy_removed"
-    # #1921: a message found in Junk or Deleted Items takes its conversation off
-    # before a version without it exists, so the reports wait for that version.
-    # Lost access and erasure never wait.
-    junked = reason == "folder_removal" and evidence.get("folder") == "junk_or_deleted"
-    shared: frozenset[str] = frozenset()
-    held_versions: frozenset[str] = frozenset()
-    versions: list[tuple[str, bool]] = []
-    hold_reports = False
-    if not live:
-        versions = _thread_versions(conn, item_id)
-        if junked:
-            shared = _shared_files(conn, item_id, [sid for sid, _ in versions])
-            hold_reports = _exists(conn, "cmap.held_report") and _exists(conn, "cmap.community")
-            if hold_reports:
-                from brain.intake.private_reports import hold_removed  # noqa: PLC0415
-
-                held_versions = frozenset(sid for sid, stands in versions if stands)
-                hold_removed(conn, sorted(held_versions))
-        else:
-            _forget_waiting(conn, [sid for sid, _ in versions])
+    shared = (
+        _shared_files(conn, item_id, [sid for sid, _ in _thread_versions(conn, item_id)])
+        if not live and reason == "folder_removal" and evidence.get("folder") == "junk_or_deleted"
+        else frozenset()
+    )
+    if not live and not shared:
+        _forget_waiting(conn, [sid for sid, _ in _thread_versions(conn, item_id)])
     _invalidate_item_sources(
-        conn,
-        item_id,
-        explicit_revocation=(reason != "folder_removal"),
-        keep_held=held_versions,
-        spare=shared,
+        conn, item_id, explicit_revocation=(reason != "folder_removal"), spare=shared,
     )
     if live and reason != "mandatory_erasure":
         return "copy_removed"
     final_reason = "mandatory_erasure" if reason == "mandatory_erasure" else "last_copy"
     _withdraw(conn, item_id, final_reason, f"{tenant_id}:{mailbox}", evidence)
-    if hold_reports and versions:
-        from brain.intake.private_reports import queue_check  # noqa: PLC0415
-
-        queue_check(conn, [sid for sid, _ in versions])
     return "last_copy_retracted"
 
 
@@ -759,11 +738,6 @@ def _clear_reports(
     return len(ids)
 
 
-def _refill_reports(conn: Any, withdrawn: Sequence[str] = ()) -> None:
-    """#1921: a withdrawal must not leave a department or the company empty."""
-    from brain.graph.communities import compose_fallbacks  # noqa: PLC0415
-
-    compose_fallbacks(conn, frozenset(str(sid) for sid in withdrawn))
 
 
 # A report rests on what it cites and, while it waits to be rewritten, on what
@@ -817,13 +791,7 @@ def keep_replaced_reports(
             "OR %(old_id)s IN (SELECT value FROM jsonb_each_text(replaced)))",
             {"old": old, "new": new, "old_id": old, "new_id": new},
         )
-    if _clear_reports(
-        conn,
-        " AND source_ids IS NULL",
-        reason="unknown_lineage",
-        sources=list(replaced_by),
-    ):
-        _refill_reports(conn, list(replaced_by))
+    _clear_reports(conn, " AND source_ids IS NULL", reason="unknown_lineage", sources=list(replaced_by))
 
 
 def drop_reports_for_sources(
@@ -844,8 +812,6 @@ def drop_reports_for_sources(
         reason=reason,
         sources=ids,
     )
-    if cleared:
-        _refill_reports(conn, ids)
     return cleared
 
 
@@ -916,8 +882,6 @@ def invalidate_reports(
                     conn, " AND source_ids IS NULL", reason="unknown_lineage"
                 )
             )
-    if cleared_communities:
-        _refill_reports(conn, scoped_ids)
 
     if scoped_ids:
         conn.execute(

@@ -19,11 +19,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException
 
 from brain.api.deps import User, current_user, require_admin
-from brain.contradictions import CONFLICT_KINDS, question_shown_sql
 from brain.db import get_pool
+from brain.disagreement_read import CONFLICT_KINDS, question_shown_sql
 from brain.extract.normalize import normalize_name
 from brain.function_assign import function_for_label
-from brain.graph.communities import _split_report_md
+from brain.graph.report_text import _split_report_md
 from brain.graph.version import current_graph_version
 from brain.visibility import source_visible_sql, visible_names
 

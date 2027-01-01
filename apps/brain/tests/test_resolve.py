@@ -28,7 +28,7 @@ from brain.db import get_pool
 from brain.embed import vector_literal
 from brain.extract.flat import handle_classify_extract
 from brain.extract.normalize import normalize_name
-from brain.graph.project import _load_entities
+from brain.graph.sql_read import _load_entities
 from brain.intake import retract
 from brain.intake.retract import handle_entity_orphans, retract_or_delete_source_data
 from brain.read.pipeline import _store_chunks

@@ -9,7 +9,7 @@ const authUrl = `http://localhost:${e2eEnv.authPort}`;
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: 'map.spec.ts',
+  testMatch: ['map.spec.ts', 'map-ops.spec.ts'],
   timeout: 120_000,
   retries: 0,
   workers: 1,
@@ -41,7 +41,6 @@ export default defineConfig({
       timeout: 120_000,
       env: {
         DATABASE_URL: e2eEnv.databaseUrl,
-        FALKORDB_URL: e2eEnv.falkordbUrl,
         BRAIN_SHARED_TOKEN: e2eEnv.brainToken,
         // #768 Step 9.2: the flows page reads process snapshots only when on.
         BRAIN_PROCESS_MINING_ENABLED: 'true',

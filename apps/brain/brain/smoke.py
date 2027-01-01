@@ -26,8 +26,6 @@ from brain.db import PASSAGE_KIND_SQL, get_pool
 from brain.embed import embed_and_store
 from brain.extract.flat import handle_classify_extract
 from brain.extract.relations import handle_relations
-from brain.graph.communities import run_communities
-from brain.graph.project import run_project
 from brain.migrate import migrate
 from brain.read.chunk import Chunk
 from brain.read.detect import detect_kind
@@ -348,10 +346,6 @@ def main() -> int:
     )
     print(f"resolve: {resolve_stats}")
     _print_entities()
-    project_stats = run_project(settings)
-    print(f"project: {project_stats}")
-    community_stats = run_communities(settings)
-    print(f"communities: {community_stats}")
     recommend_stats = run_recommend(settings)
     _merge(
         usage_total,

@@ -347,29 +347,6 @@ def test_the_daily_build_waits_for_no_other_step(db: Any) -> None:
     db.commit()
 
 
-@pytest.mark.parametrize("asked", [False, True])
-def test_a_rebuild_an_admin_presses_writes_reports_at_once(
-    monkeypatch: pytest.MonkeyPatch, db: Any, asked: bool
-) -> None:
-    from brain.graph import project
-    from brain.resolve import resolve
-
-    _job(db, "communities", 1, payload='{"usage": {"reports": 9}}')  # not due
-    resolve._enqueue_project()
-    if asked:
-        resolve._enqueue_project(True)  # joins the waiting projection
-    db.commit()
-    job_id, payload = db.execute(
-        "SELECT id, payload FROM cmap.job WHERE kind = 'project'"
-    ).fetchone()
-    monkeypatch.setattr(project, "run_project", lambda **_: {})
-
-    project.handle_project({"id": job_id, "payload": payload})
-
-    db.commit()
-    assert db.execute(
-        "SELECT count(*) FROM cmap.job WHERE kind = 'communities' AND state = 'queued'"
-    ).fetchone()[0] == int(asked)
 
 
 def _blank_topic(db: Any) -> str:
@@ -416,18 +393,6 @@ def test_one_repair_between_two_builds_and_one_after_a_failed_check(
     db.commit()
 
 
-def test_a_last_repair_names_the_report_it_leaves_blank(
-    monkeypatch: pytest.MonkeyPatch, db: Any, caplog: pytest.LogCaptureFixture
-) -> None:
-    from brain.graph import communities
-
-    blank = _blank_topic(db)
-    _job(db, "communities", 1, payload='{"repair": true}')
-    monkeypatch.setattr(communities, "run_communities", lambda **_: {})
-    communities.handle_communities(
-        {"id": None, "payload": {"repair": True, "targets": [blank]}}
-    )
-    assert f"report {blank} still has no text" in caplog.text
 
 
 def test_a_repair_run_is_no_build(db: Any) -> None:

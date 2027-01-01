@@ -6,8 +6,8 @@ from datetime import datetime
 from typing import Any
 
 import pytest
+from graph_sql_seed import _chunk_of, _entity, _mention, _relation
 from test_flat import _seed_text
-from test_project import _chunk_of, _entity, _mention, _relation
 
 from brain import chain, worker
 from brain import relation_quality as rq

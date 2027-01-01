@@ -431,7 +431,6 @@ def test_health_does_not_wait_on_the_rights_check(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(main, "get_settings", lambda: None)
     monkeypatch.setattr(main, "check_database", lambda settings: True)
-    monkeypatch.setattr(main, "check_graph", lambda settings: True)
 
     async def probe() -> None:
         current_default_thread_limiter().total_tokens = 1
@@ -453,7 +452,7 @@ def test_health_does_not_wait_on_the_rights_check(monkeypatch: pytest.MonkeyPatc
                 response = await asyncio.wait_for(client.get("/health"), timeout=2)
                 assert response.status_code == 200
                 body = response.json()
-                assert (body["ok"], body["db"], body["graph"]) == (True, True, True)
+                assert (body["ok"], body["db"]) == (True, True)
             finally:
                 release.set()
                 withheld = await pending

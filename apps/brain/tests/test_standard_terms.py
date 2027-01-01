@@ -8,9 +8,7 @@ from typing import Any
 import pytest
 
 from brain import constitution as con
-from brain import contradictions
 from brain import standard_terms as st
-from brain.graph import communities
 from brain.intake import business_rules as br
 
 PAGE = """---
@@ -210,36 +208,3 @@ def test_library_sync_mirrors_the_page_and_settles_duplicates(db: Any) -> None:
     # A page that cannot be read leaves the stored terms.
     assert st.sync_page(db, "# Moved")["terms"] == 0
     assert _rows(db)["DesignFlow"][0] == "canonical"
-
-
-def test_new_questions_are_written_in_pop_words(db: Any) -> None:
-    st.sync_page(db, PAGE)
-    db.commit()
-    con.clear_cache()
-
-    class Frontier:
-        prompt = ""
-
-        def ask(self, prompt: str) -> dict[str, Any]:
-            self.prompt = prompt
-            return {
-                "title": "Licensor concept go-ahead and sample photos",
-                "title_en": "The “QC sign-off” column",
-                "summary": "s",
-                "findings": [],
-                "open_questions": ["Who gives the licensor concept go-ahead?"],
-            }
-
-    frontier = Frontier()
-    report = communities._ask_report(frontier, "Licensing", "", "DATA")  # type: ignore[arg-type]
-    assert report["open_questions"] == ["Who gives the licensor concept approval?"]
-    assert report["title"] == "Licensor concept approval and sample photos"
-    assert report["title_en"] == "The “QC sign-off” column"
-    assert "- Concept approval; not:" in frontier.prompt
-    assert "{{" not in frontier.prompt
-    question = "Which is right: “go-ahead” or “no go-ahead”?"
-    contradictions._write_gap(db, question, "QC sign-off differs.", [], [])
-    assert db.execute("SELECT question, why FROM cmap.open_question").fetchone() == (
-        question,
-        f"{contradictions.GAP_WHY_PREFIX}QC approval differs.",
-    )

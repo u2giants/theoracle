@@ -34,8 +34,8 @@ import httpx
 import psycopg
 
 from brain.config import Settings, get_settings
-from brain.contradictions import question_shown_sql
 from brain.db import get_pool
+from brain.disagreement_read import question_shown_sql
 from brain.extract.normalize import normalize_name
 from brain.interview import conversation as conv_mod
 from brain.interview.inbound import QUESTION_WINDOW_DAYS
@@ -76,7 +76,7 @@ def in_quiet_hours(now: datetime | None = None) -> bool:
 
 # Summed edge weight between each Person entity and the question's entities.
 # Edge weight is the number of distinct sources asserting the relation, the
-# same rule step 7 projects into FalkorDB. A Person that is itself one of the
+# same rule applies to the stored relations. A Person that is itself one of the
 # question's entities gets a bonus so it ranks first.
 _PERSON_WEIGHT_SQL = """
 WITH rel AS (

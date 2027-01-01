@@ -2,7 +2,6 @@
 x-brain-environment: &brain-environment
   # The optional brain profile uses a connection URL supplied by the local developer.
   DATABASE_URL: '${BRAIN_DEV_DATABASE_URL:-}'
-  FALKORDB_URL: redis://falkordb:6379
   BRAIN_SHARED_TOKEN: '${BRAIN_SHARED_TOKEN:-}'
   SUPABASE_URL: '${SUPABASE_URL:-}'
   SUPABASE_SERVICE_ROLE_KEY: '${SUPABASE_SERVICE_ROLE_KEY:-}'
@@ -47,8 +46,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      falkordb:
-        condition: service_started
     healthcheck:
       test: [CMD, python, -c, "from pathlib import Path; from tempfile import gettempdir; import sys; sys.exit(not (Path(gettempdir()) / 'oracle-worker-ready').exists())"]
       interval: 5s
@@ -68,7 +65,3 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-  falkordb:
-    image: falkordb/falkordb:v4.20.7@sha256:13996aa523f0dd283f6bd6df6620b094dcea525452417c4d6ef9bef15dc9998d
-    ports:
-      - "6379:6379"

@@ -11,12 +11,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from redis.exceptions import RedisError
-
-from brain.flow_understanding import is_stale, load_main_flows
+from brain.flow_read import is_stale, load_main_flows
 from brain.gaps import load_gaps
-from brain.graph.project import ProjectionError
-from brain.graph.query import linked_things
 from brain.insights import _step_before, load_insights
 from brain.visibility import shown_descriptions, source_visible_sql, visible_names
 
@@ -186,20 +182,12 @@ def build_playbook(
             if step["performer"] and step["performer"]["id"] not in visible:
                 step["performer"] = None
     parts = {f["id"]: p for f in flows if (p := _part_in(f, me))}
-    processes = [f["process_entity_id"] for f in flows if f["id"] in parts]
-    try:
-        links = linked_things([*me, *processes], list(LINKS), list(SECTIONS))
-        links_missing = False
-    except (ProjectionError, RedisError, OSError) as exc:
-        # The steps are what people open the page for; the page says what is missing.
-        logger.warning("job page without its links, graph unavailable: %s", exc)
-        links, links_missing = [], True
     names = {job["name"], *(r["name"] for r in job["linked"] if job["type"] == "Person")}
     return {
         "job": job,
         "processes": list(parts.values()),
-        "links_missing": links_missing,
-        **_linked_things(conn, links, employee_id),
+        "links_missing": True,
+        **{section: [] for section in SECTIONS},
         "weak_points": [
             {k: i[k] for k in ("id", "title", "detail", "sources")}
             for i in load_insights(conn, employee_id)

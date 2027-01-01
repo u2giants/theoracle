@@ -39,20 +39,14 @@ from test_resolve import _fake as _fake_resolve  # noqa: E402
 from brain.config import get_settings  # noqa: E402
 from brain.extract.flat import handle_classify_extract  # noqa: E402
 from brain.extract.relations import handle_relations  # noqa: E402
-from brain.graph.communities import (  # noqa: E402
-    SCOPE_L0,
-    SCOPE_L1,
-    SCOPE_L2,
-    run_communities,  # noqa: E402
-)
-from brain.graph.project import run_project  # noqa: E402
-from brain.intake import report_check  # noqa: E402
-from brain.resolve import resolve as resolve_mod  # noqa: E402
 from brain.resolve.resolve import run_resolve  # noqa: E402
 
 FLOWCHART_FIXTURE = "licensing-approval-flowchart.png"
 LICENSING_TITLE = "Licensing approval"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SCOPE_L0 = "one area of how a company operates"
+SCOPE_L1 = "one part of the company"
+SCOPE_L2 = "the whole company"
 STANCES = ["policy", "practice", "report", "inference"]
 
 
@@ -147,7 +141,6 @@ def seed_map(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         handle_relations({"payload": {"source_id": source_id}})
     _fake_resolve(monkeypatch)
     run_resolve()
-    run_project()
     # Repair C3: level 1 is one report per function (row id = the function id,
     # title = the function name), so the fixture map needs a function to own
     # its licensing report. The corpus is one licensing-approval work stream,
@@ -174,10 +167,17 @@ def seed_map(db: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         (function_id,),
     )
     db.commit()
-    monkeypatch.setattr(resolve_mod, "_post_chat", MapReports())
-    # No private-talk model here; the check has its own tests.
-    monkeypatch.setattr(report_check, "private_texts", lambda texts, **kw: set())
-    run_communities()
+    version = db.execute(
+        "INSERT INTO cmap.graph_version (version, node_count, edge_count) VALUES (1, 0, 0) RETURNING version"
+    ).fetchone()[0]
+    db.execute(
+        "INSERT INTO cmap.community (id, graph_version, level, title, report_md, entity_ids, "
+        "source_ids, findings, function_id) VALUES (%s, %s, 1, %s, %s, "
+        "ARRAY(SELECT id FROM cmap.entity), %s::uuid[], '[]'::jsonb, %s)",
+        (function_id, version, LICENSING_TITLE, f"# {LICENSING_TITLE}\n\nLicensing work.",
+         [transcript, pdf, flowchart], function_id),
+    )
+    db.commit()
     jessica = db.execute(
         "SELECT id, canonical_name FROM cmap.entity WHERE canonical_name ILIKE '%%jessica%%' "
         "ORDER BY source_count DESC LIMIT 1"
