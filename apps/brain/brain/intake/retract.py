@@ -370,10 +370,13 @@ def retract_or_delete_source_data(
     gone += replaced_copies(conn, gone)
     _record_replacements(conn, ids, kept)
     # #1921: no report keeps text built from a retracted source, any origin.
-    from brain.intake.mail_copies import drop_reports_for_sources, keep_replaced_reports
-    from brain.intake.private_reports import hold
-
     if _exists(conn, "cmap.held_report") and _exists(conn, "cmap.community"):
+        from brain.intake.mail_copies import (
+            drop_reports_for_sources,
+            keep_replaced_reports,
+        )
+        from brain.intake.private_reports import hold
+
         keep_replaced_reports(conn, kept)  # first: a refill must see the new copy
         if hard_delete:  # erased text must not wait anywhere
             conn.execute(

@@ -78,6 +78,12 @@ Evidence: apps/brain/brain/intake/clickup_docs.py
 
 <!-- kb-decision {"id":"oracle.clickup-permission-inheritance-clickup-permission-inheritance","kind":"incident","scope":"clickup-permission-inheritance","authority":"application","date":"2026-12-24","status":"settled","source":"docs/architecture.md#project-manager-message-intake-607","terms":["ClickUp private flag","ClickUp list permission","folder and list inherit space"],"bindings":[],"includes":["ClickUp's API returns the private flag on spaces only, never on folders or lists, so folders and lists inherit their space's permission and a list missing from the listing is quarantined."],"excludes":[],"exception_to":[],"supersedes":[]} -->
 
+In the local Stage 8.3 rehearsal, the retained mail reader indexes passages after the derived GraphRAG tables are dropped. Evidence stays usable while another mailbox copy survives. Withdrawal of the last copy retracts the indexed source and blocks the in-flight result before it publishes new support.
+
+Evidence: apps/brain/tests/test_ops_post_drop_withdrawal.py
+
+<!-- kb-decision {"id":"oracle.ops-post-drop-mail-stage-8-3-local-mail-rehearsal","kind":"incident","scope":"ops-post-drop-mail","authority":"application","date":"2027-01-01","status":"settled","source":"docs/architecture.md#project-manager-message-intake-607","terms":["Stage 8.3","post-drop mail indexing","last-copy withdrawal"],"bindings":[],"includes":["Evidence with a surviving mailbox copy remains available for reasoning."],"excludes":["Evidence whose last mailbox copy was withdrawn cannot support new output."],"exception_to":[],"supersedes":[]} -->
+
 ## Teams live meetings (Recall.ai)
 
 An admin (`POST /api/teams/live/start`) or a Teams user (`@The Oracle join

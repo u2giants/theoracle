@@ -11,6 +11,7 @@ All model and tool bake-off results live here. Other docs link here instead of h
 
 | Date (EST) | Task | Compared | Winner / decision | Record |
 | --- | --- | --- | --- | --- |
+| 2026-12-31 | Stage 5.3 Oracle four-arm blind trial (#3329) | Legacy answers, stored observations, SQL and question-time retrieval, whole-piece reading | Arm C, 44/44. Stage 8.1 tracks obligations going forward. | [Record](2026-12-31-ops-four-arm-trial.md) |
 | 2026-12-31 | Oracle v4 triage, attachments, private papers, meeting fluff and routing (#3358) | Regex, Decision models and generative models | D1.3 Ultra first, Gemini Decision 2 backup. | [Record](2026-12-31-oracle-v4-decision-first-seats.md) |
 | 2026-12-31 | Oracle v4 extraction and reranking (#3109, #3329, #3331, #3358) | Specialized extractors, generative models and three ZDR rerankers | No unconstrained extraction pass. Cohere Rerank 4 Fast first. | [Record](2026-12-31-oracle-v4-extract-3109-and-rerank.md) |
 | 2026-12-31 | Oracle v4 blind verification, answers, grading, private cuts and credential screening (#3358) | Regex, Decision models and generative models | D1.3 Ultra leads the five fixture tests. | [Record](2026-12-31-oracle-v4-verify-answer-grade-privacy.md) |

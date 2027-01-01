@@ -58,6 +58,8 @@ from brain.intake.private_talk import (
     with_title,
 )
 from brain.intake.retract import (
+    _exists,
+    _graph_entities_exist,
     lock_intake_source_changes,
     retract_or_delete_source_data,
     thread_source_ids,
@@ -461,6 +463,10 @@ def _clean_names(conn: Any, source_ids: list[str], clean: Callable[[Any], Any]) 
     A name that was the secret leaves its entry, and the entry loses that spelling.
     The mark must not stand there as a name: it would join unrelated things.
     """
+    if not _graph_entities_exist(conn) or not all(
+        _exists(conn, table) for table in ("cmap.relation", "cmap.entity_alias")
+    ):
+        return
     from brain.extract.normalize import normalize_name
     from brain.read.cleanup import drop_orphaned
 
@@ -911,9 +917,10 @@ def _link_version(
         return
     if str(old_source) == source_id:
         return
-    from brain.intake.private_reports import arrived  # noqa: PLC0415
+    if _exists(conn, "cmap.held_report"):
+        from brain.intake.private_reports import arrived  # noqa: PLC0415
 
-    arrived(conn, str(old_source), source_id)
+        arrived(conn, str(old_source), source_id)
     if stored_before:
         conn.execute(
             "WITH RECURSIVE history(id) AS ("
