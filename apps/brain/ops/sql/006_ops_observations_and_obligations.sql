@@ -46,13 +46,22 @@ CREATE TABLE IF NOT EXISTS ops.observation (
     created_at timestamptz NOT NULL DEFAULT now(),
     FOREIGN KEY (evidence_id, revision_id) REFERENCES ops.evidence_revision(evidence_id, id)
         ON DELETE CASCADE,
-    UNIQUE (evidence_span_id, clause_index, kind, target_request_key),
     CHECK ((kind = 'request_opened') = (request_key IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS observation_conversation_idx
     ON ops.observation (conversation_key, said_at, id);
-CREATE UNIQUE INDEX IF NOT EXISTS observation_opening_key_idx ON ops.observation (request_key)
+-- Keep the old read for audit when a fresh read replaces revoked context.
+ALTER TABLE ops.observation ADD COLUMN IF NOT EXISTS previous_read_id bigint NOT NULL DEFAULT 0;
+ALTER TABLE ops.observation DROP CONSTRAINT IF EXISTS
+    observation_evidence_span_id_clause_index_kind_target_reque_key;
+DROP INDEX IF EXISTS ops.observation_opening_key_idx;
+CREATE UNIQUE INDEX IF NOT EXISTS observation_read_idx ON ops.observation
+    (evidence_span_id, clause_index, kind, target_request_key, previous_read_id);
+CREATE UNIQUE INDEX IF NOT EXISTS observation_opening_read_idx ON ops.observation
+    (request_key, previous_read_id)
     WHERE request_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS observation_previous_read_idx ON ops.observation (previous_read_id);
 
 CREATE TABLE IF NOT EXISTS ops.observation_subject (
     observation_id bigint NOT NULL REFERENCES ops.observation(id) ON DELETE CASCADE,
@@ -130,7 +139,8 @@ CREATE OR REPLACE VIEW ops.readable_observation WITH (security_invoker = true) A
     SELECT o.* FROM ops.observation o
     JOIN ops.readable_obligation_span s ON (s.id, s.evidence_id, s.revision_id) =
         (o.evidence_span_id, o.evidence_id, o.revision_id)
-    WHERE NOT EXISTS (
+    WHERE NOT EXISTS (SELECT FROM ops.observation newer WHERE newer.previous_read_id = o.id)
+      AND NOT EXISTS (
         SELECT 1 FROM unnest(o.context_span_ids) AS dependency(span_id)
         WHERE NOT EXISTS (
             SELECT 1 FROM ops.readable_obligation_span c WHERE c.id = dependency.span_id

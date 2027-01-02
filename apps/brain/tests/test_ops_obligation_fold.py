@@ -29,6 +29,7 @@ from ops.intake_adapter import (
     record_coverage_window,
     revoke_occurrence,
 )
+from ops.queue import enqueue_on_conn
 from ops.triage import ModelProvenance, TriageDecision, triage_revision
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -351,3 +352,106 @@ def test_erasure_cascades_and_excludes_observations_using_revoked_context(
     ).fetchone() == (0,)
     assert ops_db.execute("SELECT count(*) FROM ops.obligation_state").fetchone() == (0,)
     assert not rebuild_obligations(ops_db).obligations
+
+
+def test_extract_answer_before_opening(ops_db: Connection[TupleRow]) -> None:
+    _, answer, _ = _message(ops_db, "late ask", "Sent.", DUE)
+    _, opening, _ = _message(ops_db, "late ask", "Send the linesheet?")
+    key = f"{opening}:0"
+    reply, = extract_observations(ops_db, answer, model=MODEL, reader_fn=lambda *_: (
+        ObservationDraft(0, "request_answered", target_request_key=key),
+    ))
+    assert not rebuild_obligations(ops_db).obligations
+    extract_observations(ops_db, opening, model=MODEL, reader_fn=lambda *_: (
+        ObservationDraft(0, "request_opened"),
+    ))
+    assert rebuild_obligations(ops_db).obligations[key].closed_by_observation_id == reply
+
+
+def test_reprocess_after_context_erasure(ops_db: Connection[TupleRow]) -> None:
+    _, _, revision = _message(ops_db, "context", "Earlier context.")
+    _, span, _ = _message(ops_db, "context", "Send the linesheet?", DUE)
+
+    def read(_prompt: str, context: ReadInput) -> tuple[ObservationDraft, ...]:
+        return ObservationDraft(0, "request_opened", why_job_needs_it=(
+            "old" if context.thread_turns else "fresh"
+        )),
+
+    original = extract_observations(ops_db, span, model=MODEL, reader_fn=read)
+    ops_db.execute(
+        "UPDATE ops.evidence_revision SET body_text = NULL, erased_at = now() WHERE id = %s",
+        (revision,),
+    )
+    assert not rebuild_obligations(ops_db).obligations
+    fresh = extract_observations(ops_db, span, model=MODEL, reader_fn=read)
+    assert fresh != original
+    assert extract_observations(ops_db, span, model=MODEL, reader_fn=read) == fresh
+    assert ops_db.execute(
+        "SELECT id, why_job_needs_it, context_span_ids FROM ops.readable_observation"
+    ).fetchall() == [(fresh[0], "fresh", [])]
+    assert rebuild_obligations(ops_db).obligations[f"{span}:0"].opening.id == fresh[0]
+
+
+def test_unscreened_shared_code_blocks_alert(ops_db: Connection[TupleRow]) -> None:
+    _node(ops_db, "item", "Item X", "ITEM-X")
+    _, opening, _ = _message(ops_db, "ask", "Send ITEM-X?")
+    extract_observations(ops_db, opening, model=MODEL, reader_fn=lambda *_: (
+        ObservationDraft(0, "request_opened", promised_due_at=DUE),
+    ))
+    _message(ops_db, "other", "ITEM-X-OTHER sent.", DUE, scope="ask", screen=False)
+    _cover(ops_db, "ask", START, CUTOFF)
+    key = f"{opening}:0"
+    assert verify_before_alert(
+        ops_db, key, cutoff_at=CUTOFF, verifier_fn=lambda *_: BlindDecision("still_waiting"),
+    ).alert_allowed
+    _message(ops_db, "reply", "ITEM-X sent.", DUE, scope="ask", screen=False)
+    _cover(ops_db, "ask", START, CUTOFF, held=3, upstream=3)
+    result = verify_before_alert(
+        ops_db, key, cutoff_at=CUTOFF, verifier_fn=lambda *_: pytest.fail("unscreened turn"),
+    )
+    assert not result.alert_allowed and result.alert_suppressed_reason == "incomplete_coverage"
+
+
+def test_historical_replay_preserves_current_snapshots(ops_db: Connection[TupleRow]) -> None:
+    key, _ = _overdue_request(ops_db, "history")
+    _node(ops_db, "item", "Item X", "ITEM-X")
+    _, later, _ = _message(ops_db, "history", "Sent. Check ITEM-X?", DUE)
+    extract_observations(ops_db, later, model=MODEL, reader_fn=lambda *_: (
+        ObservationDraft(0, "request_answered", target_request_key=key),
+        ObservationDraft(1, "request_opened"),
+    ))
+    rebuild_obligations(ops_db)
+    past = rebuild_obligations(ops_db, cutoff_at=START)
+    assert list(past.obligations) == [key] and not past.work_cases
+    assert past.obligations[key].state == "open_in_held_evidence"
+    assert dict(ops_db.execute("SELECT request_key, state FROM ops.obligation_state")) == {
+        key: "answered", f"{later}:1": "open_in_held_evidence",
+    }
+    assert ops_db.execute("SELECT open_obligation_count FROM ops.work_case").fetchall() == [(1,)]
+
+
+def test_late_opening_requeues_only_unresolved_live_replies(ops_db: Connection[TupleRow]) -> None:
+    evidence, answer, revision = _message(ops_db, "thread", "ITEM-X sent.", DUE)
+    _node(ops_db, "item", "Item X", "ITEM-X")
+    enqueue_on_conn(ops_db, f"mail:{evidence}", "observations", "a" * 64, {
+        "mode": "live", "evidence_id": evidence, "revision_id": revision,
+    })
+    _, other, _ = _message(ops_db, "thread", "Other reply.", DUE)
+    for span in (answer, other):
+        extract_observations(ops_db, span, model=MODEL, reader_fn=lambda *_: (
+            ObservationDraft(0, "request_answered"),
+        ))
+    _, opening, _ = _message(ops_db, "thread", "Please send ITEM-X.")
+    extract_observations(ops_db, opening, model=MODEL, reader_fn=lambda *_: (
+        ObservationDraft(0, "request_opened"),
+    ))
+    assert ops_db.execute(
+        "SELECT work_piece_key FROM ops.job WHERE work_piece_key LIKE 'reply:%'"
+    ).fetchall() == [(f"reply:{revision}",)]
+    extract_observations(ops_db, answer, model=MODEL, reader_fn=lambda _, context: (
+        ObservationDraft(0, "request_answered", target_request_key=context.open_requests[0].key),
+    ))
+    result = rebuild_obligations(ops_db)
+    assert result.obligations[f"{opening}:0"].state == "answered"
+    case, = result.work_cases.values()
+    assert len(case.timeline) == 2
