@@ -126,9 +126,10 @@ _WORK_NUMBER = re.compile(
     r"订单|单号|款号|发票)[\s.:：#]*(?:(?:no|nr|num|number)\b|号码?)?[\s.:：#]*$",
     re.IGNORECASE,
 )
+# Chinese text can touch a private number. Only a separated label suggests a signature.
 _PHONE_LABEL = re.compile(
-    r"(?:\b(?:tel|telephone|phone|ph|cell|mobile|mob|fax|direct|office|main|[tfmocpdw])\b|"
-    r"电话|手机|传真)[\s.:：|#(+]*$",
+    r"(?:\b(?:tel|telephone|phone|ph|cell|mobile|mob|fax|direct|office|main|[tfmocpdw])\b[\s.:：|#(+]*|"
+    r"(?:电话|手机|传真)[\s.:：|#(+]+)$",
     re.IGNORECASE,
 )
 _FILE_NOTE = re.compile(r"\[[^\[\]\n]*attached file[^\[\]\n]*\]")
