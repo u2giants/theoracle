@@ -1743,7 +1743,8 @@ def _verify_support_inner(
         slices, calc_ok, calc_failed, verified_at
     )
     adopted = {index: text for index, text in adopted.items() if index not in reworked}
-    unknowns = list(result.get("unknowns") or [])
+    # Draft unknowns can repeat figures or advice from a withdrawn source.
+    unknowns = [] if reworked else list(result.get("unknowns") or [])
     if calc_failed:
         unknowns = ["Could not verify a calculation."]
     abstained = bool(result.pop("_abstained", False))
