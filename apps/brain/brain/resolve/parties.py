@@ -541,6 +541,24 @@ def _person_entity(conn: Any, employee_id: str | None) -> tuple[str | None, str]
     return pid, str(role[0]) if role else ""
 
 
+def _own_entries(
+    conn: Any,
+    merged: dict[str, PartyFacts],
+    aliases: dict[str, list[str]],
+    employees: dict[str, tuple],
+) -> dict[str, tuple[str | None, str]]:
+    """The Person entry of each party whose addresses are one person's own (#520)."""
+    from brain.resolve.own_entry import Mailbox, load_entries, own_entries
+
+    boxes = []
+    for key, f in merged.items():
+        keys = [f"email:{f.email}" if f.email else key, key, *aliases.get(key, ())]
+        emails = dict.fromkeys(k[6:] for k in keys if k.startswith("email:"))
+        staff = str(employees[key][2]) if key in employees else ""
+        boxes.append(Mailbox(key, tuple(emails), tuple(n for n in f.names if n), staff))
+    return own_entries(boxes, load_entries(conn))
+
+
 def collect_parties(conn: Any) -> dict[str, Any]:
     """Write every identity with counts, side and directory link; no model calls."""
     facts = gather(conn)
@@ -586,6 +604,7 @@ def collect_parties(conn: Any) -> dict[str, Any]:
         canonical = aliases[target][0] if target in aliases else target
         corrections[canonical][field_name] = value
 
+    own = _own_entries(conn, merged, aliases_by_canonical, emp_by_canonical)
     stats = Counter()
     for key, f in merged.items():
         name = f.names.most_common(1)[0][0] if f.names else ""
@@ -689,12 +708,21 @@ def collect_parties(conn: Any) -> dict[str, Any]:
             org_kind = edits.get("org_kind", org_kind)
             job_context = edits.get("job_context", job_context)
             basis, confidence, open_question = "corrected", 1.0, ""
+        # Only now is it known whether somebody marked this address as automated.
+        if side == "automated":
+            pid, profile["entry_reason"] = None, "automated"
+        elif pid:
+            profile["entry_reason"] = "directory"
+        else:
+            pid, profile["entry_reason"] = own[key]
+        stats["with_entry"] += pid is not None
         conn.execute(
             """
             INSERT INTO cmap.party (identity_key, display_name, email, employee_id, person_entity_id,
               side, role, job_context, role_basis, confidence, open_question, profile, evidence_item_ids,
               first_seen, last_seen, messages_sent, messages_received, organization, org_kind, profiled_at, updated_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::uuid[],%s,%s,%s,%s,%s,%s,%s, now())
+            VALUES (%s,%s,%s,%s,(SELECT id FROM cmap.entity WHERE id = %s),
+              %s,%s,%s,%s,%s,%s,%s,%s::uuid[],%s,%s,%s,%s,%s,%s,%s, now())
             ON CONFLICT (identity_key) DO UPDATE SET
               display_name = EXCLUDED.display_name, email = EXCLUDED.email,
               employee_id = EXCLUDED.employee_id, person_entity_id = EXCLUDED.person_entity_id,
