@@ -260,6 +260,25 @@ def test_one_copy_read_twice_is_not_held_and_the_fuller_text_stays(
     ).fetchone() == (False, None, None, after[0], *after, True)
 
 
+@pytest.mark.parametrize(
+    ("box", "reread"),
+    [("a", "invoice https://x.co/invoice/1 and more"), ("b", "invoice https://x.co/invoice/2")],
+)
+def test_changed_reread_of_one_of_two_matching_copies_is_held(
+    db: Any, box: str, reread: str
+) -> None:
+    original = "invoice https://x.co/invoice/1"
+    item = _copy(db, "m", "a", original, original)
+    assert _copy(db, "m", "b", original, original) == item
+    query = (
+        "SELECT restricted_review, body_text, raw->'body'->>'content' "
+        "FROM cmap.intake_item WHERE id = %s"
+    )
+    assert db.execute(query, (item,)).fetchone() == (False, original, original)
+    assert _copy(db, "m", box, reread, reread) == item
+    assert db.execute(query, (item,)).fetchone() == (True, original, original)
+
+
 @pytest.mark.parametrize("why", ["secret", "sender", "removed", "other mailbox"])
 def test_a_second_reading_is_still_held_for_a_real_contradiction(db: Any, why: str) -> None:
     db.execute("TRUNCATE cmap.mail_occurrence, cmap.intake_item, cmap.intake_thread CASCADE")

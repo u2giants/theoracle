@@ -426,9 +426,15 @@ def record_occurrence(
         and _differs(history.get("content"), raw["body"].get("content"))
     )
     changed = different_history or different_text
-    # One copy read twice is no contradiction between copies (#2271). A secret
-    # found now, or another sender, still is.
+    # Only a sole active copy can revise its own text (#2271). Once another
+    # copy shares the text, a changed reread can contradict it (#3265).
     same_copy = prior is not None and not prior[0] and prior[2] == item_id and not drop
+    if changed and same_copy:
+        same_copy = conn.execute(
+            "SELECT 1 FROM cmap.mail_occurrence WHERE intake_item_id = %s "
+            "AND removed_at IS NULL LIMIT 1 OFFSET 1",
+            (item_id,),
+        ).fetchone() is None
     conflict = (changed and not same_copy) or (
         sender and have_sender and have_sender != sender.lower()
     )
