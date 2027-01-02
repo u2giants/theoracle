@@ -99,6 +99,33 @@ def test_acl_rrf_zh_private_and_rule_status(ops_db: retrieve.DB) -> None:
     assert [row.evidence_ids for row in semantic] == [(private,)]
 
 
+def test_private_typo_without_embedding_keeps_text_and_revoked_copies_hidden(ops_db: retrieve.DB) -> None:
+    item = evidence(ops_db, "teams_chat", "Packaging details withheld.")
+    revoked = evidence(ops_db, "mail", "Packaging details withdrawn.")
+    ops_db.execute("UPDATE ops.evidence_occurrence SET usable = false WHERE evidence_id = %s", (revoked,))
+    ops_db.execute("SET LOCAL pg_trgm.word_similarity_threshold = 0.9")
+    ops_db.execute("SET LOCAL ROLE oracle_ops")
+    hit, = retrieve.private_matches(ops_db, uuid4(), "packagng", None)
+    assert hit.evidence_ids == (item,)
+    assert isinstance(hit.sentence.citations[0], PrivateReference)
+    assert "Packaging" not in hit.sentence.model_dump_json()
+    assert ops_db.execute("SHOW pg_trgm.word_similarity_threshold").fetchone() == ("0.9",)
+
+
+def test_private_rank_precedes_candidate_limit(ops_db: retrieve.DB) -> None:
+    weak = evidence(ops_db, "teams_chat", "dispatch tracking")
+    ops_db.execute("""
+        INSERT INTO ops.evidence_span (evidence_id, revision_id, span_index, byte_start, byte_end, span_text)
+        SELECT evidence_id, revision_id, n, byte_start, byte_end, span_text
+        FROM ops.evidence_span CROSS JOIN generate_series(1, 310) n WHERE evidence_id = %s
+    """, (weak,))
+    strong = evidence(ops_db, "mail", "dispatch tracking dispatch tracking dispatch tracking packaging")
+    hits = retrieve.private_matches(ops_db, uuid4(), "dispatch tracking", None)
+    assert hits[0].evidence_ids == (strong,)
+    keyed = retrieve.private_matches(ops_db, uuid4(), "dispatch tracking packagng", None, work_keys=["dispatch"])
+    assert keyed[0].evidence_ids == (strong,)
+
+
 def test_restricted_timeline_only_shows_visible_active_events(ops_db: retrieve.DB) -> None:
     employee, other = uuid4(), uuid4()
     work = node(ops_db, "item")

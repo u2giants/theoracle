@@ -187,7 +187,7 @@ FROM fused f JOIN eligible e USING (id) ORDER BY e.exact DESC, f.score DESC, f.i
 """
 
 # Indexed candidate narrowing for private-channel and unrestricted searches over large corpora.
-_HYBRID = """
+_HYBRID_QUERY = """
 WITH query AS (
     SELECT websearch_to_tsquery('pg_catalog.simple', %(q)s) AS ts,
            CASE WHEN %(work_keys_q)s::text IS NOT NULL
@@ -196,6 +196,9 @@ WITH query AS (
            lower(%(q)s) AS phrase,
            %(like_pattern)s::text AS like_pattern
 ), candidate_ids AS (
+"""
+
+_HYBRID_CANDIDATES = """
     (
         SELECT s.id
         FROM ops.evidence_span s
@@ -211,7 +214,7 @@ WITH query AS (
         WHERE %(file_id)s::bigint IS NULL AND s.span_text IS NOT NULL
           AND s.fts @@ q.ts
           AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
-        LIMIT 300
+        ORDER BY ts_rank_cd(s.fts, q.ts) DESC, s.id LIMIT 300
     )
     UNION
     (
@@ -220,7 +223,7 @@ WITH query AS (
         WHERE %(file_id)s::bigint IS NULL AND s.span_text IS NOT NULL
           AND q.key_ts IS NOT NULL AND s.fts @@ q.key_ts
           AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
-        LIMIT 300
+        ORDER BY ts_rank_cd(s.fts, q.key_ts) DESC, s.id LIMIT 300
     )
     UNION
     (
@@ -230,7 +233,7 @@ WITH query AS (
           AND length(q.phrase) >= 2 AND length(q.phrase) <= 48
           AND lower(s.span_text) LIKE q.like_pattern ESCAPE E'\\\\'
           AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
-        LIMIT 200
+        ORDER BY s.id LIMIT 200
     )
     UNION
     (
@@ -266,6 +269,21 @@ WITH query AS (
         ) sem
         WHERE sem.dist <= 0.65
     )
+"""
+
+# Only retry a miss. The commutator uses evidence_span_trgm_idx with the
+# indexed expression on the left (psycopg escapes the operator's percent).
+_FUZZY_CANDIDATES = """
+    SELECT s.id
+    FROM ops.evidence_span s CROSS JOIN query q
+    WHERE s.span_text IS NOT NULL
+      AND lower(s.span_text) OPERATOR(public.%%>) q.phrase
+      AND (%(after)s::bigint IS NULL OR s.id > %(after)s)
+      AND (%(scope)s::text IS NULL OR s.span_text ~* %(scope)s)
+    ORDER BY public.word_similarity(q.phrase, lower(s.span_text)) DESC, s.id LIMIT 200
+"""
+
+_HYBRID_RANK = """
 ), eligible AS MATERIALIZED (
     SELECT s.id, s.evidence_id, s.fts, s.embedding, s.span_text,
            i.origin, coalesce(s.said_at, r.recorded_at) AS said_at,
@@ -324,6 +342,10 @@ FROM fused f JOIN eligible e USING (id) ORDER BY e.exact DESC, f.score DESC, f.i
 """
 
 
+_HYBRID = _HYBRID_QUERY + _HYBRID_CANDIDATES + _HYBRID_RANK
+_FUZZY = _HYBRID_QUERY + _FUZZY_CANDIDATES + _HYBRID_RANK
+
+
 def _said(
     span_id: int, evidence_id: int, origin: str, said_at: datetime, raw: bool, quote: str | None,
     said_by: str | None,
@@ -361,13 +383,19 @@ def hybrid(
         question.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     )
     query_sql = _HYBRID_QUOTABLE if not private_only and is_restricted(conn) else _HYBRID
-    rows = conn.execute(query_sql, {
+    params = {
         "scope": scope,
         "work_keys_q": work_keys_q,
         "like_pattern": f"%{escaped_like}%",
         "q": question, "employee": employee, "vector": str(list(vector)) if vector is not None else None,
         "file_id": file_id, "after": after, "private_only": private_only,
-    })
+    }
+    rows = conn.execute(query_sql, params).fetchall()
+    if not rows and query_sql == _HYBRID and file_id is None and len(question.strip()) >= 3:
+        # Match the lexical cutoff without changing the caller's session settings.
+        with conn.transaction(force_rollback=True):
+            conn.execute("SET LOCAL pg_trgm.word_similarity_threshold = 0.45")
+            rows = conn.execute(_FUZZY, params).fetchall()
     results: list[Verified] = []
     for span, evidence, origin, date, raw, quote, certified, said_by in rows:
         citation = _said(span, evidence, origin, date, raw, quote, said_by)
