@@ -1600,7 +1600,7 @@ def _describe(  # noqa: C901 - over the limit before the check existed
                 "SELECT c.cid::text, q.surface_name, q.quote, q.source_id, q.id::text "
                 "FROM unnest(%s::uuid[]) AS c(cid) "
                 "CROSS JOIN LATERAL ("
-                "  SELECT DISTINCT ON (r.quote) r.* FROM ("
+                "  SELECT r.* FROM ("
                 "    SELECT m.id, m.surface_name, m.quote, "
                 "    ch.source_id::text AS source_id "
                 "    FROM cmap.mention m "
@@ -1618,8 +1618,8 @@ def _describe(  # noqa: C901 - over the limit before the check existed
         sources_by_eid: dict[str, set[str]] = {cid: set() for cid in chunk_ids}
         read_mentions: dict[str, set[str]] = {cid: set() for cid in chunk_ids}
         for cid, sname, quote, source_id, mention_id in quote_rows:
-            if len(by_eid[str(cid)]) < DESCRIBE_MAX_QUOTES:
-                read_mentions[str(cid)].add(mention_id)
+            # Every sampled mention contributes to the counts, even for repeated quotes.
+            read_mentions[str(cid)].add(mention_id)
             by_eid[str(cid)].append((str(sname), str(quote)))
             sources_by_eid[str(cid)].add(source_id)
         unquoted = [cid for cid in chunk_ids if not by_eid[cid]]
@@ -1638,7 +1638,8 @@ def _describe(  # noqa: C901 - over the limit before the check existed
             # full name", also one that a single document gave to one kind of it (#520).
             used = Counter(s for s, _ in mentions)
             names = dict(sorted(used.items(), key=lambda n: (-n[1], n[0])))
-            quotes = "\n".join(f"- {q}" for _, q in mentions[:DESCRIBE_MAX_QUOTES])
+            distinct_quotes = dict.fromkeys(q for _, q in mentions)
+            quotes = "\n".join(f"- {q}" for q in list(distinct_quotes)[:DESCRIBE_MAX_QUOTES])
             prompt = (
                 template.replace("{{entity_type}}", str(etype))
                 .replace("{{names_json}}", json.dumps(names, ensure_ascii=False))
