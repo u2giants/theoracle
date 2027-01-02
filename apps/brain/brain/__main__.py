@@ -36,6 +36,8 @@ from brain.db import (
     MAIN_LANE,
     end_job_reads,
 )
+from brain.intake.gate import _request_cost
+from brain.intake.spend import usd_per_token
 from brain.main import app
 from brain.migrate import after_start_up, migrate
 from brain.passage_index import keep_signatures_cached, run_backfill
@@ -54,7 +56,12 @@ from brain.worker import (
     wait_for_boot_time,
 )
 from ops.db import connect
-from ops.extract_observations import ObservationDraft, ReadInput, extract_observations
+from ops.extract_observations import (
+    ContextChanged,
+    ObservationDraft,
+    ReadInput,
+    extract_observations,
+)
 from ops.fold_obligations import (
     BlindDecision,
     BlindInput,
@@ -447,9 +454,7 @@ def _read_job(
                ORDER BY s.id""",
             (revisions, revisions, evidence, evidence),
         ).fetchall()
-    maximum = Decimal(os.getenv("OPS_MAX_ITEM_USD", "0.25"))
-    if not maximum.is_finite() or maximum <= 0:
-        raise ValueError("OPS_MAX_ITEM_USD must be positive and finite")
+    maximum = _item_limit()
     observation_list = TypeAdapter(list[ObservationDraft])
     for (span_id,) in spans:
         if stop.is_set():
@@ -477,15 +482,9 @@ def _read_item(
             context = captured
         else:
             return True
-        day = datetime.now(ZoneInfo("America/New_York")).date()
-        outside_queue = sum(
-            (Decimal(str(usd)) for _, purpose, usd, _ in cost_by_purpose(
-                conn, day, day,
-            ) if not purpose.startswith("ops ")),
-            Decimal(0),
-        )
+        available = _queue_limit(conn, ceiling)
     try:
-        item = queue.begin_item(lease, span_id, seat, max(Decimal(0), ceiling - outside_queue), maximum)
+        item = queue.begin_item(lease, span_id, seat, available, maximum)
     except BudgetExceeded:
         stop.wait(15)
         return False
@@ -498,13 +497,14 @@ def _read_item(
     send_deadline = time.monotonic() + 55
     sends = 0
 
-    def before_send(_payload: dict[str, object]) -> None:
+    def before_send(payload: dict[str, object]) -> None:
         nonlocal sends
+        _check_send(usage, payload, maximum)
         with connect(queue.dsn) as conn:
             _check_lease(conn, lease)
             if check_rights(conn, lease, lock=False, span_id=span_id) != version:
                 raise RightsWithdrawn("evidence rights changed before provider dispatch")
-        if time.monotonic() >= send_deadline or sends >= 6 or Decimal(str(usage.usd)) >= maximum:
+        if time.monotonic() >= send_deadline or sends >= 6:
             raise OutcomeUnknown("could not reserve another provider call")
         sends += 1
 
@@ -528,12 +528,14 @@ def _read_item(
             )
     except Exception as exc:
         rejected = not usage.unknown and not usage.host and (
-            isinstance(exc, RightsWithdrawn) or llm.is_billing_refusal(exc)
+            isinstance(exc, (RightsWithdrawn, BudgetExceeded)) or llm.is_billing_refusal(exc)
             or getattr(exc, "http_status", None) == 429
         )
         queue.record_interrupted_item(
             lease, span_id, attempt, Decimal(str(usage.usd)), rejected=rejected,
         )
+        if isinstance(exc, BudgetExceeded) and not rejected:
+            raise OutcomeUnknown("no budget left to retry a billed request") from exc
         if rejected and not isinstance(exc, RightsWithdrawn):
             stop.wait(5)
             return False
@@ -545,18 +547,49 @@ def _read_item(
         raise OutcomeUnknown("provider returned no price or provenance")
     provenance = ModelProvenance(usage.model, usage.host)
 
-    def apply(conn: Connection[TupleRow]) -> None:
-        # Re-run the existing screened reader with the already-paid result.
-        extract_observations(
-            conn, span_id, model=provenance,
-            reader_fn=lambda _prompt, current: tuple(drafts) if current == context.data else (),
-        )
+    def apply(conn: Connection[TupleRow]) -> bool:
+        try:
+            extract_observations(
+                conn, span_id, model=provenance, expected=context.data,
+                reader_fn=lambda _prompt, _current: tuple(drafts),
+            )
+        except ContextChanged:
+            return False
+        return True
 
-    queue.finish_item(
+    return queue.finish_item(
         lease, span_id, attempt, version, Decimal(str(usage.usd)), provenance, apply,
         keep_reservation=usage.unknown,
     )
-    return True
+
+
+def _check_send(usage: llm.OperationalUsage, payload: dict[str, object], maximum: Decimal) -> None:
+    """A charged retry must fit alongside all earlier replies in the reservation."""
+    if usage.unknown:
+        raise OutcomeUnknown("previous provider charge is unknown")
+    # For an unpriced route, allow only the full, untouched reservation.
+    prices = usd_per_token(str(payload.get("model", "")))
+    bound = Decimal(str(_request_cost(payload, prices))) if prices else maximum
+    if Decimal(str(usage.usd)) + bound > maximum:
+        raise BudgetExceeded("request would exceed the reserved item budget")
+
+
+def _queue_limit(conn: Connection[TupleRow], ceiling: Decimal) -> Decimal:
+    day = datetime.now(ZoneInfo("America/New_York")).date()
+    outside_queue = sum(
+        (Decimal(str(usd)) for _, purpose, usd, _ in cost_by_purpose(
+            conn, day, day,
+        ) if not purpose.startswith("ops ")),
+        Decimal(0),
+    )
+    return max(Decimal(0), ceiling - outside_queue)
+
+
+def _item_limit() -> Decimal:
+    maximum = Decimal(os.getenv("OPS_MAX_ITEM_USD", "0.25"))
+    if not maximum.is_finite() or maximum <= 0:
+        raise ValueError("OPS_MAX_ITEM_USD must be positive and finite")
+    return maximum
 
 
 def _spend_limit(settings: Settings) -> Decimal:
@@ -570,9 +603,21 @@ def _spend_limit(settings: Settings) -> Decimal:
 
 def _maintenance(settings: Settings, stop: threading.Event, dsn: str) -> None:
     from ops.analytics_igraph import refresh_workspace_analytics
+    from ops.conformance import run_conformance
+    from ops.spine.runner import refresh_spine
 
-    next_analytics = 0.0
+    next_analytics = next_refresh = 0.0
+    after_request = ""
     while not stop.is_set():
+        if time.monotonic() >= next_refresh:
+            try:
+                with connect(dsn) as conn:
+                    if os.getenv("OPS_SPINE_DESIGNFLOW_DATABASE_URL") or os.getenv("DFLOW_DIRECTORY_DATABASE_URL"):
+                        refresh_spine(conn)
+                    run_conformance(conn, datetime.now(UTC))
+                next_refresh = time.monotonic() + 1800
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Operational refresh: %s", type(exc).__name__)
         try:
             with connect(dsn) as conn:
                 with conn.transaction():
@@ -589,17 +634,17 @@ def _maintenance(settings: Settings, stop: threading.Event, dsn: str) -> None:
                 if spent < float(limit) and not stop.is_set():
                     _embed_fresh_ops_spans(settings, conn)
                 if spent < float(limit) and settings.brain_proactive_jobs_enabled and not stop.is_set():
-                    _check_overdue(settings, conn)
+                    after_request = _check_overdue(settings, conn, after_request)
         except Exception as exc:
             logging.getLogger(__name__).warning("Operational maintenance: %s", type(exc).__name__)
         stop.wait(60)
 
 
-def _check_overdue(settings: Settings, conn: Connection[TupleRow]) -> None:
+def _check_overdue(settings: Settings, conn: Connection[TupleRow], after_request: str = "") -> str:
     seat = "ops_blind_verify"
     model, backup = ops_seat(settings, seat)
     if not model or not settings.brain_shared_token or not settings.brain_web_base_url:
-        return
+        return ""
     now = datetime.now(UTC)
     with conn.transaction():
         pending = conn.execute(
@@ -609,10 +654,10 @@ def _check_overdue(settings: Settings, conn: Connection[TupleRow]) -> None:
                WHERE s.state = 'open_in_held_evidence' AND s.due_at < %s
                  AND NOT EXISTS (SELECT FROM ops.alert_outbox o WHERE o.alert_key =
                     'overdue:' || s.request_key || ':' || extract(epoch FROM s.due_at)::text)
-               ORDER BY s.due_at, s.request_key LIMIT 1""", (now,),
+               ORDER BY s.request_key <= %s, s.request_key LIMIT 1""", (now, after_request),
         ).fetchone()
     if pending is None:
-        return
+        return ""
     request, _, key = pending
     with conn.transaction():
         rights = conn.execute("SELECT rights_version FROM ops.privacy_state WHERE singleton").fetchone()
@@ -623,29 +668,52 @@ def _check_overdue(settings: Settings, conn: Connection[TupleRow]) -> None:
                 query += " FOR SHARE"
             return conn.execute(query).fetchone() == rights
 
-        def before_send(_payload: dict[str, object]) -> None:
+        def before_send(payload: dict[str, object]) -> None:
+            _check_send(usage, payload, maximum)
             if not check_version():
                 raise RightsWithdrawn("alert evidence rights changed")
 
         def verify(prompt: str, data: BlindInput) -> BlindDecision:
-            return _ask_ops(
-                settings, seat, model, backup, prompt + "\nReturn a JSON object with verdict and supporting_span_ids.",
-                asdict(data), TypeAdapter(BlindDecision), before_send,
-            )
+            with connect(settings.database_url) as ledger:
+                available = _queue_limit(ledger, _spend_limit(settings))
+                job_id, attempt = Queue.reserve_verification(ledger, seat, available, maximum)
+            success = False
+            try:
+                decision = _ask_ops(
+                    settings, seat, model, backup,
+                    prompt + "\nReturn a JSON object with verdict and supporting_span_ids.",
+                    asdict(data), TypeAdapter(BlindDecision), before_send,
+                )
+                success = True
+                return decision
+            finally:
+                with connect(settings.database_url) as ledger:
+                    Queue.settle(
+                        ledger, attempt, Decimal(str(usage.usd)),
+                        ModelProvenance(usage.model or model, usage.host or "unknown"),
+                        keep_reservation=usage.unknown,
+                    )
+                    if success:
+                        ledger.execute("UPDATE ops.job SET status = 'done' WHERE id = %s", (job_id,))
 
-        verified = verify_before_alert(conn, request, cutoff_at=now, verifier_fn=verify)
+        maximum = _item_limit()
+        with llm.operational_usage() as usage:
+            verified = verify_before_alert(conn, request, cutoff_at=now, verifier_fn=verify)
     if verified.alert_allowed:
         deliver_once(
             conn, key, lambda: route_guard.send_to_owner(
                 "Oracle verified an overdue request. Review open requests in the Oracle map.", settings,
             ), authorized=lambda: check_version(lock=True),
         )
-    else:
+    elif verified.alert_suppressed_reason not in {
+        "incomplete_coverage", "evidence_changed", "not_open_and_overdue",
+    }:
         with conn.transaction():
             conn.execute(
                 """INSERT INTO ops.alert_outbox (alert_key, outcome) VALUES (%s, 'suppressed')
                    ON CONFLICT DO NOTHING""", (key,),
             )
+    return str(request)
 
 
 def _start_ops(settings: Settings, stop: threading.Event, instance: UUID) -> list[threading.Thread]:
@@ -676,8 +744,19 @@ def _worker_probe() -> bool:
 
 
 @app.get("/health/ready", include_in_schema=False)
-def _api_ready() -> JSONResponse:
-    db_ready = workers_ready = False
+def _serving_ready() -> JSONResponse:
+    seat = getattr(app.state, "ops_answer_seat", None)
+    try:
+        available = bool(seat and seat.synthesize and seat.ready and seat.ready())
+    except Exception:
+        available = False
+    return _api_ready(answer_ready=available)
+
+
+def _api_ready(*, answer_ready: bool = True) -> JSONResponse:
+    from brain.proactive import STALL_HOURS
+
+    db_ready = workers_ready = connectors_ready = False
     try:
         with connect(get_settings().database_url) as conn:
             db_ready = conn.execute("SELECT to_regclass('ops.job') IS NOT NULL").fetchone() == (True,)
@@ -688,11 +767,21 @@ def _api_ready() -> JSONResponse:
                        GROUP BY instance HAVING count(*) = 2
                    )"""
             ).fetchone() == (True,)
+            connectors_ready = conn.execute(
+                """SELECT NOT EXISTS (
+                       SELECT FROM cmap.intake_roster r
+                       CROSS JOIN LATERAL unnest(r.origins) AS active(origin)
+                       LEFT JOIN cmap.connector_state c ON c.origin = active.origin
+                       WHERE r.active AND c.status IS DISTINCT FROM 'paused'
+                         AND (c.status IS DISTINCT FROM 'healthy' OR c.last_success_at IS NULL
+                              OR c.last_success_at < now() - make_interval(hours => %s))
+                   )""", (STALL_HOURS,),
+            ).fetchone() == (True,)
     except Exception:
         pass
     return JSONResponse(
-        {"db": db_ready, "worker": workers_ready},
-        status_code=200 if db_ready and workers_ready else 503,
+        {"db": db_ready, "worker": workers_ready, "connectors": connectors_ready, "answer": answer_ready},
+        status_code=200 if db_ready and workers_ready and connectors_ready and answer_ready else 503,
     )
 
 
