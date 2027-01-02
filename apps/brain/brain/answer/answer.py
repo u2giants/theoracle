@@ -3399,42 +3399,31 @@ def _code_spread(
     params: list[Any],
     *,
     deadline: float | None = None,
-) -> tuple[set[str], set[str]]:
-    """Which of the question's codes are very common, and which are rare.
+) -> tuple[dict[str, list[str]], set[str]]:
+    """Count only searchable passages, keeping bounded exact hits for common codes.
 
-    Common is a matter of cost: every passage counts, whoever may see it. Rare
-    needs one that passes the search's own filters (``where``), so a passage
-    the person may not see never takes a search away from them. A code with
-    neither is left out of both, as is one whose statement does not finish.
+    Reuse ids from the count so a miss among the closest texts never requires
+    ranking every holder of a common label. Unknown and timed-out codes are
+    neither common nor rare.
     """
-    common: set[str] = set()
+    common: dict[str, list[str]] = {}
     rare: set[str] = set()
     for code in codes:
         rows = _bounded_rows(
             conn,
             "code_count",
-            "SELECT count(*) FROM (SELECT 1 FROM cmap.chunk WHERE fts_simple @@ "
-            "plainto_tsquery('simple', %s) LIMIT %s) n",
-            [code, LEXICAL_COMMON_CODE + 1],
+            "SELECT count(*), (array_agg(id))[1:%s] FROM ("
+            "SELECT c.id FROM cmap.chunk c JOIN cmap.source s ON s.id = c.source_id "
+            "WHERE c.fts_simple @@ plainto_tsquery('simple', %s)"
+            + where
+            + " LIMIT %s) n",
+            [LEXICAL_CANDIDATE_POOL, code, *params, LEXICAL_COMMON_CODE + 1],
             deadline=deadline,
         )
         held = int(rows[0][0]) if rows else 0
         if held > LEXICAL_COMMON_CODE:
-            common.add(code)
-        elif held and _bounded_rows(
-            conn,
-            "code_seen",
-            # The holders first, by the word index: LIMIT 1 over the whole
-            # table could be planned as a scan of it.
-            "WITH holds AS MATERIALIZED (SELECT id FROM cmap.chunk WHERE "
-            "fts_simple @@ plainto_tsquery('simple', %s) LIMIT %s) "
-            "SELECT 1 FROM holds h JOIN cmap.chunk c ON c.id = h.id "
-            "JOIN cmap.source s ON s.id = c.source_id WHERE TRUE"
-            + where
-            + " LIMIT 1",
-            [code, LEXICAL_COMMON_CODE, *params],
-            deadline=deadline,
-        ):
+            common[code] = [str(value) for value in rows[0][1]]
+        elif held:
             rare.add(code)
     return common, rare
 
@@ -3478,7 +3467,7 @@ def _lexical_arms(
 
     A code in more than ``LEXICAL_COMMON_CODE`` passages is not searched on its
     own when the question also names a rarer one the person may see; alone, it
-    is looked for among the closest texts like a word (#1920).
+    is sought among the closest texts first, then in the count sample (#1920).
     """
     columns = _CHUNK_COLUMNS.format(superseded=superseded_sql)
     select_rest = columns.removeprefix("SELECT ")
@@ -3492,15 +3481,15 @@ def _lexical_arms(
     codes = lexical.code_tokens(question)
     # One code with no small index to turn to is searched as it stands.
     weigh = len(codes) > 1 or (bool(codes) and by_text is not None)
+    tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
     common, rare = _code_spread(
         # ``params`` fills ``extra_where`` as well as ``where``.
-        conn, codes if weigh else [], where + extra_where, params, deadline=deadline
+        conn, codes if weigh else [], where + tier_where, params, deadline=deadline
     )
     for query_sql, query_params in lexical.simple_queries(question):
         if rare and query_params[0] in common:
             continue
         arms.append(("lexical_simple", "c.fts_simple", query_sql, query_params))
-    tier_where = extra_where or " AND s.ingest_tier != 'rag_only'"
     for name, column, query_sql, query_params in arms:
         rank_sql = f"ts_rank_cd({column}, q.query, 1)"
         matched = (
@@ -3567,6 +3556,10 @@ def _lexical_arms(
                     every=not frequent,
                     records=records is not None,
                 )
+                if frequent and len(ids) < LEXICAL_CANDIDATE_POOL:
+                    # Keep nearest hits first and fill only unused slots.
+                    exact = common[query_params[0]]
+                    ids = list(dict.fromkeys([*ids, *exact]))[:LEXICAL_CANDIDATE_POOL]
                 sql = (
                     f"SELECT {rank_sql} AS lex_rank, {select_rest}"
                     f"CROSS JOIN (SELECT {query_sql} AS query) q "
