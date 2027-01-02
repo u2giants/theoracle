@@ -16,6 +16,7 @@ from brain.intake.screen import _NAMED, REDACTED_CREDENTIAL
 from brain.read.office import SheetValue, iter_delimited_rows, iter_xlsx_rows
 from ops.graph_store import lock_graph_writes
 from ops.intake_adapter import sanitize_text
+from ops.revocation import withdraw_sheet_support
 
 type RowStatus = Literal["proposed", "final", "unverified", "mismatch"]
 
@@ -66,6 +67,7 @@ def store_sheet_rows(
         ).fetchone()
         if item is None:
             raise ValueError("workbook evidence is missing or erased")
+        withdraw_sheet_support(conn, workbook_item_id, refresh=True)
         cursor.execute(
             "DELETE FROM ops.sheet_row WHERE workbook_item_id = %s", (workbook_item_id,)
         )

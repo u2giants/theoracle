@@ -4,15 +4,18 @@ from datetime import UTC, datetime
 
 import pytest
 from psycopg import Connection
+from psycopg.errors import CheckViolation
 from psycopg.rows import TupleRow
-from test_ops_bitemporal_beliefs import day, node, recorded
+from test_ops_bitemporal_beliefs import day, insert_id, node, recorded
 from test_ops_isolation import ops_db as ops_db
 from test_ops_isolation import ops_dsn as ops_dsn
 
 from ops.beliefs import SupportSet, query_beliefs_as_of, record_claim_version
 from ops.graph_store import Citation, Derivation, SupportRef, record_edge
-from ops.intake_adapter import Message, ingest_message
+from ops.intake_adapter import Message, ingest_message, revoke_occurrence
 from ops.revocation import revoke_evidence_item
+from ops.sheet_validate import validate_workbook
+from ops.sheets import store_sheet_rows
 
 
 def evidence(
@@ -134,3 +137,70 @@ def test_revocation_rejects_incomplete_occurrence_key(ops_db: Connection[TupleRo
     item, _ = evidence(ops_db, "incomplete")
     with pytest.raises(ValueError, match="both occurrence"):
         revoke_evidence_item(ops_db, item, mailbox_or_channel="fixture")
+
+
+def test_intake_already_revoked_last_copy(ops_db: Connection[TupleRow]) -> None:
+    item, source = evidence(ops_db, "already-revoked")
+    root = belief(ops_db, "root", (source,))
+    child = belief(
+        ops_db, "child", (recorded(ops_db),), derivation=Derivation("child", claim_version_ids=(root,)),
+    )
+    assert revoke_occurrence(ops_db, item, "fixture", "one")
+    assert not revoke_evidence_item(
+        ops_db, item, mailbox_or_channel="fixture", provider_copy_id="missing",
+    ).item_retracted
+    result = revoke_evidence_item(ops_db, item, mailbox_or_channel="fixture", provider_copy_id="one")
+    assert result.item_retracted and result.blocked_claim_versions == (root, child)
+
+
+@pytest.mark.parametrize("status", ["proposed", "mismatch"])
+def test_reject_untrusted_sheet_support(ops_db: Connection[TupleRow], status: str) -> None:
+    item = insert_id(
+        ops_db, "INSERT INTO ops.evidence_item (origin, external_id) VALUES ('upload', 'bad') RETURNING id",
+    )
+    row = insert_id(
+        ops_db, """INSERT INTO ops.sheet_row
+                   (workbook_item_id, sheet_name, row_num, headers_json, typed_cells_json, row_status)
+                   VALUES (%s, 'test', 1, '{}', '{}', %s) RETURNING id""", item, status,
+    )
+    ref = SupportRef("sheet", Citation(sheet_row_id=row))
+    with pytest.raises(CheckViolation, match="usable source evidence"):
+        belief(ops_db, "bad", (ref,))
+    with pytest.raises(CheckViolation, match="usable source evidence"):
+        record_edge(
+            ops_db, node(ops_db, "vendor_factory"), "SUPPLIES", node(ops_db, "production_po"), supports=[ref],
+        )
+
+
+@pytest.mark.parametrize("refresh", [True, False])
+def test_sheet_support_loss_reopens_dependent_question(ops_db: Connection[TupleRow], refresh: bool) -> None:
+    item = insert_id(
+        ops_db, "INSERT INTO ops.evidence_item (origin, external_id) VALUES ('upload', 'sheet') RETURNING id",
+    )
+    store_sheet_rows(ops_db, item, b"Item,Final decision\nFixture,pending\n", kind="csv")
+    row = insert_id(ops_db, "SELECT id FROM ops.sheet_row WHERE workbook_item_id = %s", item)
+    ref = SupportRef("sheet", Citation(sheet_row_id=row))
+    control = recorded(ops_db)
+    root = belief(ops_db, "root", (ref,))
+    child = belief(ops_db, "child", (control,), derivation=Derivation("child", claim_version_ids=(root,)))
+    safe = belief(ops_db, "safe", (ref,), (control,))
+    factory, production = node(ops_db, "vendor_factory"), node(ops_db, "production_po")
+    lost_edge = record_edge(ops_db, factory, "SUPPLIES", production, supports=[ref])
+    safe_edge = record_edge(ops_db, factory, "SUPPLIES", production, supports=[ref, control])
+    question = insert_id(
+        ops_db, """INSERT INTO ops.open_question (question_text, status, resolved_by_claim_version_id)
+                   VALUES ('Resolved?', 'resolved', %s) RETURNING id""", child,
+    )
+    if refresh:
+        store_sheet_rows(ops_db, item, b"Item\nReplacement\n", kind="csv")
+    else:
+        validate_workbook(ops_db, item)
+    assert ops_db.execute(
+        "SELECT status FROM ops.claim_version WHERE id = ANY(%s) ORDER BY id", ([root, child, safe],),
+    ).fetchall() == [("blocked",), ("blocked",), ("current",)]
+    assert ops_db.execute(
+        "SELECT status FROM ops.edge WHERE id = ANY(%s) ORDER BY id", ([lost_edge, safe_edge],),
+    ).fetchall() == [("blocked",), ("current",)]
+    assert ops_db.execute(
+        "SELECT status, resolved_by_claim_version_id FROM ops.open_question WHERE id = %s", (question,),
+    ).fetchone() == ("open", None)

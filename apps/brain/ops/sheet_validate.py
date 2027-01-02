@@ -11,6 +11,8 @@ from psycopg import Connection
 from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
+from ops.graph_store import lock_graph_writes
+from ops.revocation import withdraw_sheet_support
 from ops.sheets import RowStatus
 from ops.spine.sync_designflow import ITEM_SKU
 
@@ -69,6 +71,7 @@ def _has_decision(value: object) -> bool:
 def validate_workbook(conn: Connection[TupleRow], workbook_item_id: int) -> ValidationReport:
     """Validate an entire workbook atomically. The owning connection sees private sheets."""
     with conn.transaction():
+        lock_graph_writes(conn)
         evidence = conn.execute(
             "SELECT id FROM ops.evidence_item WHERE id = %s AND erased_at IS NULL FOR UPDATE",
             (workbook_item_id,),
@@ -153,6 +156,7 @@ def validate_workbook(conn: Connection[TupleRow], workbook_item_id: int) -> Vali
             statuses.append((status, row_id))
         with conn.cursor() as cursor:
             cursor.executemany("UPDATE ops.sheet_row SET row_status = %s WHERE id = %s", statuses)
+        withdraw_sheet_support(conn, workbook_item_id, refresh=False)
         digest = sha256(json.dumps(
             [rows, lookups, matches], default=str, sort_keys=True, separators=(",", ":"),
         ).encode()).hexdigest()
