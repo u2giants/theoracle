@@ -1802,22 +1802,17 @@ def run_clickup_content(  # noqa: C901 - over the limit before the check existed
                     )
                     conn.commit()
 
+                unread: dict[str, Exception] = {}
+                list_errors = None
                 media_links: list[dict[str, Any]] = []
                 if include_docs:
                     assert cu_cli is not None and wid is not None
                     doc_stats = clickup_docs.sync_workspace_docs(
-                        conn, cu_cli, wid, enqueue_reads=enqueue_reads
+                        conn, cu_cli, wid, enqueue_reads=enqueue_reads, unread=unread
                     )
                     media_links = list(doc_stats.pop("media_links", []))
-                    doc_stats.pop("list_meta", None)
+                    list_errors = doc_stats.pop("list_meta").get("error_details")
                     report["docs"] = doc_stats
-                    conn.execute(
-                        "UPDATE cmap.connector_state SET cursor = cursor || "
-                        "jsonb_build_object('clickup_content_docs_at', %s::text), updated_at = now() "
-                        "WHERE origin = 'clickup'",
-                        (_iso(datetime.now(UTC)),),
-                    )
-                    conn.commit()
 
                 if include_files:
                     assert (
@@ -1885,6 +1880,19 @@ def run_clickup_content(  # noqa: C901 - over the limit before the check existed
                             )
                             conn.commit()
                             count_file(res)
+
+                    # Only a complete Docs and media pass can postpone the daily run.
+                    if (
+                        include_docs and not target_task_ids and not files_cursor
+                        and not unread and not list_errors
+                    ):
+                        conn.execute(
+                            "UPDATE cmap.connector_state SET cursor = cursor || "
+                            "jsonb_build_object('clickup_content_docs_at', %s::text), updated_at = now() "
+                            "WHERE origin = 'clickup'",
+                            (_iso(datetime.now(UTC)),),
+                        )
+                        conn.commit()
 
                     task_files = 0
                     reached_end = max_tasks is None or len(task_rows) < max_tasks
@@ -2107,7 +2115,16 @@ def run_clickup_content(  # noqa: C901 - over the limit before the check existed
                     if not unassigned_ids:
                         report["functions_assigned"] = {"classified": 0, "sources": 0}
 
-                if needs_clickup_api:
+                # Report incomplete Docs without backing off unrelated tasks.
+                if unread or list_errors:
+                    error = "ClickUp refused part of the list of Docs"
+                    if unread:
+                        exc = next(iter(unread.values()))
+                        status, error = classify_error(exc)
+                        if status in ("auth_expired", "rate_limited"):
+                            raise exc
+                    report.update(interrupted=True, status="degraded", error=error)
+                elif needs_clickup_api:
                     _record_success(conn, "clickup")
             except Exception as exc:  # noqa: BLE001 - preserve committed progress and cursor
                 conn.rollback()

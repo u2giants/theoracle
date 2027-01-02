@@ -889,6 +889,9 @@ def _sync_doc(  # noqa: C901 - moved unchanged out of sync_workspace_docs
 
     started = datetime.now(UTC)
     tree = collect_doc_tree(client, workspace_id, doc)
+    if tree.listing_error == tree.pages_error == 404:
+        # Still listed as a Doc. Keep its pages, narrow access and retry.
+        raise RuntimeError("ClickUp returned 404 for both Doc page requests")
     ops_on = intake_bridge.available(conn)
     outcomes = tree.outcomes()
     if (tree.listing_error == 403 and tree.pages_error in (403, None)) or (
@@ -1248,6 +1251,7 @@ def sync_workspace_docs(
         if only is not None and str(doc["id"]) not in only:
             continue
         visibility = acl.resolve_doc_visibility(doc)
+        doc_media: list[dict[str, Any]] = []
         try:
             _sync_doc(
                 conn,
@@ -1256,7 +1260,7 @@ def sync_workspace_docs(
                 doc,
                 visibility,
                 stats=stats,
-                discovered_media=discovered_media,
+                discovered_media=doc_media,
                 enqueue_reads=enqueue_reads,
             )
         except Exception as exc:  # noqa: BLE001 - raised again after the last Doc
@@ -1269,6 +1273,8 @@ def sync_workspace_docs(
             if visibility[0] != "workspace":
                 _narrow_unread_doc(conn, workspace_id, str(doc["id"]), visibility)
                 conn.commit()
+        else:
+            discovered_media.extend(doc_media)
 
     if only is None and not list_meta.get("error_details"):
         stats["docs_withdrawn"] = _withdraw_missing_docs(

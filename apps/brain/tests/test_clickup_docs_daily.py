@@ -327,3 +327,63 @@ def test_health_page_names_a_reading_that_stopped(
     assert {"stage": "clickup_docs", "last_success_at": None} in late()
     site.run()
     assert "clickup_docs" not in [row["stage"] for row in late()]
+
+
+def test_both_page_requests_missing_narrows_and_retries(site: _Site, db: Any) -> None:
+    site.run()
+    _forget_success(db)
+    site.space(1)
+    for path in ("page_listing", "pages"):
+        site.routes[f"{BASE}/D1/{path}"] = (404, {})
+    with pytest.raises(RuntimeError, match="404"):
+        site.run()
+    assert _pages(db) == {"D1:P1": ("restricted", 1)}
+    assert _late(db)
+    site.page("D1", "Synthetic guidance")
+    site.run()
+    assert not _late(db)
+
+
+def test_content_collects_sibling_files_before_reporting_failure(
+    site: _Site, db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain.intake import collect
+
+    site.routes[BASE] = _open_only(
+        "docs", [{"id": d, "parent": {"type": 4, "id": "S"}} for d in ("D1", "D2")]
+    )
+    site.routes[f"{BASE}/D1/pages"] = (500, {})
+    site.page("D2", "See https://example.invalid/guide.pdf")
+    saved: list[str] = []
+
+    def save(conn: Any, client: Any, cand: Any, **kwargs: Any) -> dict[str, str]:
+        saved.append(cand.parent_id)
+        return {"status": "created"}
+
+    monkeypatch.setattr("brain.intake.clickup_files.ingest_attachment_candidate", save)
+    with _client(site.routes) as cli:
+        result = collect.run_clickup_content(
+            get_settings(), client=cli, include_fields_refresh=False
+        )
+    assert saved == ["D2:P1"]
+    assert result["interrupted"]
+    assert _late(db)
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_partial_content_cannot_postpone_daily_run(
+    site: _Site, db: Any, refused: bool
+) -> None:
+    from brain.intake import collect
+
+    listing = _open_only("docs", [{"id": "D1", "parent": {"type": 4, "id": "S"}}])
+    site.routes[BASE] = lambda r: (
+        (403, {}) if refused and r.url.params.get("archived") == "true" else listing(r)
+    )
+    with _client(site.routes) as cli:
+        result = collect.run_clickup_content(
+            get_settings(), client=cli, include_files=refused, include_fields_refresh=False
+        )
+    assert result["docs"]["pages_created"] == 1
+    assert bool(result.get("interrupted")) == refused
+    assert _late(db)
