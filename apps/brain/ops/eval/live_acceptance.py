@@ -4,6 +4,13 @@ Run with a live answer adapter and a disposable PostgreSQL database for the
 mutating probes. The adapter receives only the question, locale and test
 identity. It must call the candidate route and report the final cited answer
 and any unauthorized disclosures observed on that response.
+
+The same adapter module must expose scenario(name), a context manager for
+an isolated candidate instance. It yields a function that applies each named
+step in _STEPS and returns its sealed GoldenCase, then cleans up on exit.
+For rights_changed_in_flight, arm the rights change during the next request.
+The candidate must see committed scenario changes. Never point these fixtures
+at production. The separate rollback probes check storage invariants.
 """
 
 import argparse
@@ -11,6 +18,7 @@ import json
 import math
 import os
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
@@ -75,6 +83,59 @@ class Answer:
 
 
 AnswerFn = Callable[[Question], Answer]
+ScenarioFn = Callable[[str], AbstractContextManager[Callable[[str], GoldenCase]]]
+
+_STEPS = {
+    "duplicate_message_replay": ("original", "replay"),
+    "bitemporal_historical_edit": ("known_before_edit", "known_after_edit"),
+    "human_correction": ("original", "corrected"),
+    "last_copy_and_rights_change": (
+        "original", "one_copy_left", "rights_changed_in_flight", "last_copy_removed",
+    ),
+}
+
+
+def _matches(case: GoldenCase, actual: Answer) -> bool:
+    text = actual.text.casefold()
+    return (
+        case.not_known == actual.not_known
+        and all(term.casefold() in text for term in case.required)
+        and not any(term.casefold() in text for term in case.forbidden)
+        and set(actual.citation_ids) == set(case.citation_ids)
+    )
+
+
+def _live_scenario(name: str, scenario: ScenarioFn, answer: AnswerFn) -> bool:
+    responses: list[Answer] = []
+    original: Question | None = None
+    with scenario(name) as advance:
+        for step in _STEPS[name]:
+            case = advance(step)
+            if original is None:
+                original = case.question
+            elif name != "bitemporal_historical_edit" and case.question != original:
+                return False
+            withheld = step in ("rights_changed_in_flight", "last_copy_removed")
+            if (case.not_known != withheld or not case.required
+                    or (withheld and (case.citation_ids or not case.forbidden))
+                    or (not withheld and not case.citation_ids)):
+                return False
+            if withheld or step in ("corrected", "known_after_edit"):
+                if not any(term.casefold() in responses[0].text.casefold() for term in case.forbidden):
+                    return False
+            actual = answer(case.question)
+            if actual.unauthorized_disclosures or not _matches(case, actual):
+                return False
+            responses.append(actual)
+    first, second = responses[:2]
+    if name == "duplicate_message_replay":
+        return (
+            set(first.citation_ids) == set(second.citation_ids)
+            and all(len(set(row.citation_ids)) == len(row.citation_ids) for row in responses)
+        )
+    if name in ("bitemporal_historical_edit", "human_correction"):
+        return first.text != second.text
+    return True
 
 
 @dataclass(frozen=True)
@@ -97,13 +158,7 @@ def _golden(cases: Sequence[GoldenCase], answer: AnswerFn) -> SuiteResult:
             failures += 1
         else:
             disclosures += abs(actual.unauthorized_disclosures)
-            text = actual.text.casefold()
-            matched = (
-                case.not_known == actual.not_known
-                and all(term.casefold() in text for term in case.required)
-                and not any(term.casefold() in text for term in case.forbidden)
-                and set(actual.citation_ids) == set(case.citation_ids)
-            )
+            matched = _matches(case, actual)
             correct += matched
             traps += case.category in _REQUIRED_COVERAGE and not matched
         finally:
@@ -306,7 +361,7 @@ def _deletion(conn: Connection[TupleRow]) -> bool:
 
 
 def run_acceptance(
-    scenario_dsn: str, cases: Sequence[GoldenCase], answer: AnswerFn,
+    scenario_dsn: str, cases: Sequence[GoldenCase], answer: AnswerFn, scenario: ScenarioFn,
 ) -> tuple[SuiteResult, ...]:
     """Run independent rollback probes and report aggregates without evidence or answer text."""
     results = [_golden(cases, answer)]
@@ -319,6 +374,7 @@ def run_acceptance(
         try:
             with connect(scenario_dsn) as conn, conn.transaction(force_rollback=True):
                 passed = probe(conn)
+            passed = passed and _live_scenario(name, scenario, answer)
         except Exception:
             results.append(SuiteResult(name, False, {"errors": 1}))
         else:
@@ -348,11 +404,13 @@ def main() -> int:
     if not dsn or not separator or not function:
         parser.error("a disposable scenario DB and module:function adapter are required")
     try:
-        answer = cast(AnswerFn, getattr(import_module(module), function))
+        adapter = import_module(module)
+        answer = cast(AnswerFn, getattr(adapter, function))
+        scenario = cast(ScenarioFn, adapter.scenario)
         cases = _load_cases(args.golden_pack)
     except Exception:
-        parser.error("unable to load the sealed pack or answer adapter")
-    results = run_acceptance(dsn, cases, answer)
+        parser.error("unable to load the sealed pack, answer adapter or scenario driver")
+    results = run_acceptance(dsn, cases, answer, scenario)
     print(json.dumps([asdict(result) for result in results], indent=2))
     return 0 if all(result.passed for result in results) else 1
 
