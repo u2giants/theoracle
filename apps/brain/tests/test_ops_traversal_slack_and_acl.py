@@ -20,10 +20,11 @@ from ops.traversal import blast_radius_bfs
 
 
 def restricted_sheet(conn: Connection[TupleRow], employee: UUID) -> SupportRef:
-    item = insert_id(
-        conn, """INSERT INTO ops.evidence_item (origin, external_id, allowed_employee_ids)
-                 VALUES ('clickup_doc_restricted', 'fixture-private', ARRAY[%s]::uuid[]) RETURNING id""",
-        employee,
+    item = ingest_message(
+        conn, Message(
+            "clickup_doc_restricted", "fixture-private", "Synthetic sheet", "test", "copy",
+            allowed_employee_ids=(employee,),
+        ),
     )
     row = insert_id(
         conn, """INSERT INTO ops.sheet_row

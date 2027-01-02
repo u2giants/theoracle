@@ -25,11 +25,7 @@ FORBIDDEN = {
 
 @pytest.fixture(scope="session")
 def ops_dsn() -> str:
-    dsn = (
-        os.getenv("BRAIN_TEST_DATABASE_URL")
-        or os.getenv("TEST_DATABASE_URL")
-        or os.getenv("DATABASE_URL")
-    )
+    dsn = os.getenv("BRAIN_TEST_DATABASE_URL") or os.getenv("TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("no test PostgreSQL DSN configured")
     migrate(dsn)
@@ -79,3 +75,12 @@ def test_ops_sql_replays(ops_dsn: str, ops_db: Any) -> None:
     migrate(ops_dsn, replay_all=True)
     expected = len(list(SQL_DIR.glob("*.sql")))
     assert ops_db.execute("SELECT count(*) FROM ops.schema_file").fetchone() == (expected,)
+
+
+def test_ops_dsn_ignores_application_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BRAIN_TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://app.invalid/main")
+    monkeypatch.setitem(globals(), "migrate", lambda _: pytest.fail("unexpected migration"))
+    with pytest.raises(pytest.skip.Exception):
+        ops_dsn.__wrapped__()

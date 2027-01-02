@@ -118,8 +118,22 @@ class FakeStorage:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _brain_env() -> None:
+def _brain_env(request: pytest.FixtureRequest) -> None:
     """Set the shared token, apply migrations and install employee stubs."""
+    # Guard the shared migrations and cleanup before any ops fixture can run.
+    if any("ops_dsn" in item.fixturenames or item.path.name == "test_ops_isolation.py"
+           for item in request.session.items):
+        dsn = os.getenv("BRAIN_TEST_DATABASE_URL") or os.getenv("TEST_DATABASE_URL")
+        if not dsn and os.getenv("GITHUB_ACTIONS") == "true":
+            # brain-ci supplies only DATABASE_URL for its local disposable service.
+            ci_url = os.getenv("DATABASE_URL", "")
+            params = psycopg.conninfo.conninfo_to_dict(ci_url)
+            if (params.get("host") == "localhost" and params.get("dbname") == "brain_test"
+                    and not params.keys() - {"host", "port", "dbname", "user", "password"}):
+                dsn = ci_url
+        if not dsn or not dsn.strip():
+            pytest.fail("Set BRAIN_TEST_DATABASE_URL or TEST_DATABASE_URL to a disposable database")
+        os.environ["DATABASE_URL"] = os.environ["BRAIN_TEST_DATABASE_URL"] = dsn
     os.environ["BRAIN_SHARED_TOKEN"] = TEST_TOKEN
     # Exercise retained legacy readers and jobs. The Off and freeze tests
     # explicitly select their production settings.
