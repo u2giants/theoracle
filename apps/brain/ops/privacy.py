@@ -230,7 +230,19 @@ def _screen(node: Json, access: dict[Reference, Access]) -> tuple[Json, bool]:
             if key in _COLLECTIONS or (key in _DERIVED_FIELDS and isinstance(value, str))
         }
     elif private:
-        out = {key: value for key, value in out.items() if key not in _RAW_FIELDS}
+        # Outer wrappers can carry provider metadata beside a nested reference.
+        # Keep screened evidence branches, empty result lists and paging IDs.
+        out = {
+            key: value for key, value in out.items()
+            if key not in _RAW_FIELDS and (
+                not isinstance(value, (dict, list)) or not value
+                or contains_ops_evidence(value)
+                or (key == "continuation" and isinstance(value, dict)
+                    and value.keys() == {"file_id", "after_span_id"}
+                    and all(isinstance(v, str) and v.isascii() and v.isdecimal()
+                            for v in value.values()))
+            )
+        }
     return out, private
 
 

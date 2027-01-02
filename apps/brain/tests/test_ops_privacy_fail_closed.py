@@ -159,3 +159,43 @@ def test_private_evidence_usable_but_title_never_displayed(
 def test_malformed_citation_is_withheld(ops_db: Any, reference: Any) -> None:
     with pytest.raises(EvidenceWithheld):
         redact_mail(ops_db, {"answer": "derived", "ops_citations": [reference]})
+
+
+@pytest.mark.parametrize("origin", ["clickup_doc_restricted", "uploaded_file_restricted"])
+def test_restricted_copy_revocation_and_repeat_intake(ops_db: Any, origin: str) -> None:
+    old, current = uuid4(), uuid4()
+    external = uuid4().hex
+    item = ingest_message(
+        ops_db, Message(origin, external, "First", "scope", "a", allowed_employee_ids=(old,))
+    )
+    for copy in ("a", "b"):
+        assert ingest_message(
+            ops_db, Message(origin, external, "Second", "scope", copy, allowed_employee_ids=(current,))
+        ) == item
+    payload = {"evidence_id": item, "quote": "Second"}
+    with pytest.raises(EvidenceWithheld):
+        redact_mail(ops_db, payload, employee_id=old)
+    assert revoke_occurrence(ops_db, item, "scope", "a")
+    assert redact_mail(ops_db, payload, employee_id=current) == payload
+    assert revoke_occurrence(ops_db, item, "scope", "b")
+    assert ops_db.execute(
+        "SELECT usable_for_reasoning, raw_display_allowed FROM ops.evidence_access(%s, %s)",
+        (item, current),
+    ).fetchone() == (False, False)
+
+
+def test_nested_private_reference_drops_provider_metadata() -> None:
+    from ops.privacy import Access, _screen
+
+    screened, private = _screen(
+        {
+            "result": {"finding": "Derived", "citations": [{"evidence_id": 1}]},
+            "provider_payload": {"sender_email": "sender@example.invalid"},
+            "extra": [{"body_text": "private body"}],
+        },
+        {(False, 1): Access(1, False)},
+    )
+    assert private
+    assert screened == {
+        "result": {"finding": "Derived", "citations": [{"evidence_id": 1, "raw_withheld": True}]}
+    }

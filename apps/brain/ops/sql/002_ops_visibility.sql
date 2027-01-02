@@ -59,7 +59,11 @@ AS $$
                        'clickup_private_file') AS private_origin,
             origin IN ('workspace_doc', 'business_rule', 'clickup_public_task', 'system_record')
                 OR (origin IN ('clickup_doc_restricted', 'uploaded_file_restricted')
-                    AND p_employee_id = ANY(allowed_employee_ids)) AS display_allowed
+                    AND p_employee_id = ANY(allowed_employee_ids)
+                    AND EXISTS (
+                        SELECT 1 FROM ops.evidence_occurrence o
+                        WHERE o.evidence_id = p_evidence_id AND o.usable AND o.revoked_at IS NULL
+                    )) AS display_allowed
         FROM eligible
     )
     SELECT CASE WHEN d.private_origin THEN EXISTS (
