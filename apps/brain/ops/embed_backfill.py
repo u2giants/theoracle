@@ -104,12 +104,33 @@ def _extract_cost(body: dict[str, Any]) -> Decimal:
     return Decimal("0")
 
 
+class _PartialBatchError(Exception):
+    """Splits run left to right, so completed vectors always cover a prefix."""
+
+    def __init__(self, vectors: list[list[float]], usd: Decimal, error: Exception) -> None:
+        super().__init__(str(error))
+        self.vectors = vectors
+        self.usd = usd
+        self.error = error
+
+
 def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
     """Create a thread-safe OpenRouter batch embedder with retries and cost logging."""
     api_key = openrouter_api_key(settings)
     if not api_key:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
     request_url = f"{embed.OPENROUTER_BASE_URL}/embeddings"
+
+    def split_batch(texts: list[str]) -> tuple[list[list[float]], Decimal]:
+        mid = len(texts) // 2
+        left_v, left_usd = embed_batch(texts[:mid])
+        try:
+            right_v, right_usd = embed_batch(texts[mid:])
+        except _PartialBatchError as exc:
+            raise _PartialBatchError(left_v + exc.vectors, left_usd + exc.usd, exc.error) from exc
+        except Exception as exc:
+            raise _PartialBatchError(left_v, left_usd, exc) from exc
+        return left_v + right_v, left_usd + right_usd
 
     def embed_batch(texts: list[str]) -> tuple[list[list[float]], Decimal]:
         payload = embed._embeddings_payload(texts, settings, model, input_type="document")
@@ -139,10 +160,7 @@ def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
                 )
                 last_exc = exc
                 if isinstance(exc, httpx.TimeoutException) and len(texts) > 1 and attempt >= 1:
-                    mid = len(texts) // 2
-                    left_v, left_usd = embed_batch(texts[:mid])
-                    right_v, right_usd = embed_batch(texts[mid:])
-                    return left_v + right_v, left_usd + right_usd
+                    return split_batch(texts)
                 continue
             if response.status_code != 200:
                 log_openrouter_call(
@@ -166,10 +184,7 @@ def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
                     raise err
                 last_exc = err
                 if transient and len(texts) > 1 and attempt >= 1:
-                    mid = len(texts) // 2
-                    left_v, left_usd = embed_batch(texts[:mid])
-                    right_v, right_usd = embed_batch(texts[mid:])
-                    return left_v + right_v, left_usd + right_usd
+                    return split_batch(texts)
                 continue
             body = response.json()
             vectors, _ = embed._parse_embeddings(body, texts)
@@ -359,6 +374,7 @@ def run_embed_backfill(
             while (
                 idx < len(batches)
                 and len(in_flight) < max(1, concurrency)
+                and result.stopped_reason == "done"
                 and result.total_usd < max_usd
             ):
                 batch = batches[idx]
@@ -373,12 +389,16 @@ def run_embed_backfill(
                 try:
                     vectors, usd = fut.result()
                 except Exception as exc:
-                    if is_non_retryable_exception(exc) or is_billing_refusal(exc):
-                        result.stopped_reason = f"fatal:{type(exc).__name__}"
-                        logger.error("ops_embed_backfill fatal error: %s", exc)
-                        return result
-                    logger.warning("ops_embed_backfill batch failed (skipping): %s", exc)
-                    continue
+                    error = exc.error if isinstance(exc, _PartialBatchError) else exc
+                    if is_non_retryable_exception(error) or is_billing_refusal(error):
+                        result.stopped_reason = f"fatal:{type(error).__name__}"
+                        logger.error("ops_embed_backfill fatal error: %s", error)
+                    else:
+                        logger.warning("ops_embed_backfill skipping failed texts: %s", error)
+                    if not isinstance(exc, _PartialBatchError):
+                        continue
+                    vectors, usd = exc.vectors, exc.usd
+                    batch = batch[:len(vectors)]
                 written = _write_vectors(conn, batch, vectors, dims)
                 result.batches_sent += 1
                 result.unique_embedded += len(batch)
@@ -397,10 +417,10 @@ def run_embed_backfill(
                         result.total_usd,
                         result.spans_updated / elapsed,
                     )
-            if result.total_usd >= max_usd and idx < len(batches):
+            # Stop submitting, but drain paid work already in flight.
+            if result.stopped_reason == "done" and result.total_usd >= max_usd and idx < len(batches):
                 result.stopped_reason = "budget_cap"
                 logger.warning("ops_embed_backfill reached budget cap $%s", max_usd)
-                break
     return result
 
 
