@@ -502,8 +502,11 @@ def _wanted(ids: set[str], payload: dict[str, Any]) -> bool:
 def _join_step(conn: Any, job_id: str, payload: dict[str, Any], report: Any) -> dict[str, Any]:
     if "pairs" in payload:
         pairs = [(str(old), str(new)) for old, new in payload["pairs"]]
-        if {old for old, _ in pairs} & {new for _, new in pairs}:
+        sources = {old for old, _ in pairs}
+        if sources & {new for _, new in pairs}:
             raise ValueError("an entry cannot both go and stay")
+        if len(set(pairs)) > len(sources):
+            raise ValueError("an entry cannot have two destinations")
     else:
         pairs = [
             (entry["id"], group["entries"][0]["id"])

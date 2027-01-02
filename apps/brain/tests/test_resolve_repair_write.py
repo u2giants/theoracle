@@ -606,6 +606,15 @@ def test_a_named_entry_cannot_both_go_and_stay(db: Any) -> None:
     assert db.execute("SELECT count(*) FROM cmap.entity").fetchone()[0] == 3
 
 
+def test_a_named_entry_cannot_have_two_destinations(db: Any) -> None:
+    one, two, three = (_person(db, name) for name in ("Ann", "Anna", "Annie"))
+    before = _state(db)
+    job_id = _job(db, step="join", pairs=[[one, two], [one, three]], limit=1)
+    with pytest.raises(ValueError, match="two destinations"):
+        _run(db, job_id)
+    assert _state(db) == before
+
+
 def _two_products(db: Any) -> str:
     """One Product that wrongly holds two SKUs."""
     both = str(_admin_entity(db, "Product", "AAW62NBCK01 / MFW62NBCK01", _unit("AAW62NBCK01")))
