@@ -218,12 +218,8 @@ def sync_once(
     return counts
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--interval-seconds", type=int, default=0, help="0 runs once")
-    interval = parser.parse_args().interval_seconds
-    if not 0 <= interval <= 1800:
-        parser.error("interval must be between 0 and 1800 seconds")
+def refresh_spine(target: psycopg.Connection[TupleRow]) -> dict[str, int]:
+    """Run the configured source readers against the worker's target."""
     designflow_dsn = os.environ.get("OPS_SPINE_DESIGNFLOW_DATABASE_URL") or os.environ["DFLOW_DIRECTORY_DATABASE_URL"]
     oracle_dsn = os.environ.get("OPS_SPINE_ORACLE_SOURCE_DATABASE_URL") or os.environ["DATABASE_URL"]
     coldlion_dsn = (
@@ -231,14 +227,23 @@ def main() -> None:
         or os.environ.get("ORDER_HISTORY_DATABASE_URL")
         or designflow_dsn
     )
+    rules = load_shared_rules()
+    with ExitStack() as stack:
+        designflow = stack.enter_context(read_source(designflow_dsn))
+        coldlion = designflow if coldlion_dsn == designflow_dsn else stack.enter_context(read_source(coldlion_dsn))
+        oracle_source = stack.enter_context(read_source(oracle_dsn))
+        return sync_once(target, designflow, coldlion, oracle_source, rules)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--interval-seconds", type=int, default=0, help="0 runs once")
+    interval = parser.parse_args().interval_seconds
+    if not 0 <= interval <= 1800:
+        parser.error("interval must be between 0 and 1800 seconds")
     while True:
-        rules = load_shared_rules()
-        with ExitStack() as stack:
-            designflow = stack.enter_context(read_source(designflow_dsn))
-            coldlion = designflow if coldlion_dsn == designflow_dsn else stack.enter_context(read_source(coldlion_dsn))
-            oracle_source = stack.enter_context(read_source(oracle_dsn))
-            target = stack.enter_context(connect())
-            counts = sync_once(target, designflow, coldlion, oracle_source, rules)
+        with connect() as target:
+            counts = refresh_spine(target)
         print(json.dumps(counts, sort_keys=True), flush=True)
         if interval == 0:
             return

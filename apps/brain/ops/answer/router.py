@@ -75,6 +75,7 @@ class Seat:
     embed: Embedder | None = None
     rerank: Selector | None = None
     synthesize: Selector | None = None
+    ready: Callable[[], bool] | None = None
 
     def __post_init__(self) -> None:
         if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", self.name) is None:

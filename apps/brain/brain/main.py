@@ -226,7 +226,20 @@ def _live_ops_seat(settings: Settings) -> Seat:
             return fallback
         return choose
 
-    return Seat("ops_answer", embed=embedding, rerank=selector("ops_rerank"), synthesize=selector("ops_answer"))
+    def ready() -> bool:
+        from brain import llm
+
+        for model in assignment("ops_answer") or ():
+            if model:
+                for url, key in llm.provider_chain(model, settings):
+                    if key:
+                        account = llm._account(url, key, settings)
+                        if not llm.credit_breaker_open(account) and not llm.model_route_breaker_open(account, model):
+                            return True
+        return False
+
+    return Seat("ops_answer", embed=embedding, rerank=selector("ops_rerank"),
+                synthesize=selector("ops_answer"), ready=ready)
 
 
 @asynccontextmanager

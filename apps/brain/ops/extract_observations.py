@@ -365,12 +365,17 @@ def _persist(
     return observation_id
 
 
+class ContextChanged(Exception):
+    """The paid drafts no longer describe the screened input."""
+
+
 def extract_observations(
     conn: Connection[TupleRow],
     span_id: int,
     *,
     model: ModelProvenance,
     reader_fn: ObservationReader,
+    expected: ReadInput | None = None,
     participant_node_ids: tuple[int, ...] = (),
     candidate_node_ids: tuple[int, ...] = (),
 ) -> tuple[int, ...]:
@@ -378,6 +383,8 @@ def extract_observations(
     with conn.transaction():
         focal = _focal_span(conn, span_id)
         if focal is None:
+            if expected is not None:
+                raise ContextChanged
             return ()
         _, _, text, said_at, said_by, conversation = focal
         turn = EvidenceTurn(span_id, text, said_at, said_by, conversation)
@@ -389,11 +396,15 @@ def extract_observations(
             conn, turn, clauses, participant_node_ids, confirmed_nodes, candidate_node_ids
         )
         prompt = PROMPT_PATH.read_text(encoding="utf-8")
+        if expected is not None and context != expected:
+            raise ContextChanged
         drafts = reader_fn(prompt, context)
         conn.execute("SELECT rights_version FROM ops.privacy_state WHERE singleton FOR SHARE")
         if _focal_span(conn, span_id) != focal or _reader_input(
             conn, turn, clauses, participant_node_ids, confirmed_nodes, candidate_node_ids
         ) != context:
+            if expected is not None:
+                raise ContextChanged
             return ()
         provenance = model.model_seat, model.host, hashlib.sha256(prompt.encode()).hexdigest()
         return tuple(dict.fromkeys(

@@ -273,7 +273,7 @@ class Queue:
 
     @staticmethod
     def _reserve(
-        conn: Connection[TupleRow], lease: JobLease, seat: str, ceiling: Decimal, cost: Decimal,
+        conn: Connection[TupleRow], job_id: int, seat: str, ceiling: Decimal, cost: Decimal,
     ) -> _Attempt:
         request_id = uuid4()
         row = conn.execute("SELECT (clock_timestamp() AT TIME ZONE 'America/New_York')::date").fetchone()
@@ -295,9 +295,25 @@ class Queue:
             """INSERT INTO ops.job_provider_attempt
                    (request_id, job_id, configured_seat, spend_day, reserved_usd)
                VALUES (%s, %s, %s, %s, %s)""",
-            (request_id, lease.id, seat, spend_day, cost),
+            (request_id, job_id, seat, spend_day, cost),
         )
         return _Attempt(request_id, seat, spend_day, cost)
+
+    @staticmethod
+    def reserve_verification(
+        conn: Connection[TupleRow], seat: str, ceiling: Decimal, maximum: Decimal,
+    ) -> tuple[int, _Attempt]:
+        # A synchronous check is never claimable by a consumer. Only a known
+        # result promotes it to done. A crash leaves its reservation intact.
+        key = uuid4().hex
+        row = conn.execute(
+            """INSERT INTO ops.job (work_piece_key, stage, input_fingerprint,
+                                    priority_tier, deadline_urgency_score, status)
+               VALUES (%s, %s, %s, 0, 0, 'failed') RETURNING id""",
+            (key, seat, key + uuid4().hex),
+        ).fetchone()
+        assert row is not None
+        return row[0], Queue._reserve(conn, row[0], seat, ceiling, maximum)
 
     def begin_item(
         self, lease: JobLease, span_id: int, seat: str, ceiling: Decimal, maximum: Decimal,
@@ -315,7 +331,7 @@ class Queue:
                 if state[0] == "dispatching":
                     raise OutcomeUnknown("checkpoint has an unresolved paid request")
                 return None
-            attempt = self._reserve(conn, lease, f"{seat}:{span_id}", ceiling, maximum)
+            attempt = self._reserve(conn, lease.id, f"{seat}:{span_id}:{uuid4().hex}", ceiling, maximum)
             conn.execute(
                 "INSERT INTO ops.job_checkpoint (job_id, span_id, outcome) VALUES (%s, %s, 'dispatching')",
                 (lease.id, span_id),
@@ -347,9 +363,9 @@ class Queue:
 
     def finish_item(
         self, lease: JobLease, span_id: int, attempt: _Attempt, version: int,
-        cost: Decimal, model: ModelProvenance, apply: Callable[[Connection[TupleRow]], None],
+        cost: Decimal, model: ModelProvenance, apply: Callable[[Connection[TupleRow]], bool],
         *, keep_reservation: bool = False,
-    ) -> None:
+    ) -> bool:
         _money(cost)
         with connect(self.dsn) as conn:
             _check_lease(conn, lease)
@@ -357,23 +373,39 @@ class Queue:
                 valid = check_rights(conn, lease, lock=True, span_id=span_id) == version
             except RightsWithdrawn:
                 valid = False
-            if valid:
-                apply(conn)
-            conn.execute(
-                """UPDATE ops.job_provider_attempt SET status = 'completed',
-                   model_seat = %s, host = %s, actual_usd = %s WHERE request_id = %s""",
-                (model.model_seat, model.host, cost, attempt.request_id),
-            )
-            if not keep_reservation:
+            retry = valid and not apply(conn)
+            self.settle(conn, attempt, cost, model, keep_reservation=keep_reservation)
+            if retry:
+                # Retain the charge, but allow a new read of the changed input.
                 conn.execute(
-                    """UPDATE ops.daily_spend
-                       SET committed_usd = LEAST(ceiling_usd, committed_usd - %s + %s)
-                       WHERE spend_day = %s""",
-                    (attempt.reserved_usd, cost, attempt.spend_day),
+                    "DELETE FROM ops.job_checkpoint WHERE job_id = %s AND span_id = %s",
+                    (lease.id, span_id),
                 )
+                return False
             conn.execute(
                 "UPDATE ops.job_checkpoint SET outcome = %s WHERE job_id = %s AND span_id = %s",
                 ("done" if valid else "withdrawn", lease.id, span_id),
+            )
+
+            return True
+
+    @staticmethod
+    def settle(
+        conn: Connection[TupleRow], attempt: _Attempt, cost: Decimal, model: ModelProvenance,
+        *, keep_reservation: bool,
+    ) -> None:
+        _money(cost)
+        conn.execute(
+            """UPDATE ops.job_provider_attempt SET status = 'completed',
+               model_seat = %s, host = %s, actual_usd = %s WHERE request_id = %s""",
+            (model.model_seat, model.host, cost, attempt.request_id),
+        )
+        if not keep_reservation:
+            conn.execute(
+                """UPDATE ops.daily_spend
+                   SET committed_usd = LEAST(ceiling_usd, committed_usd - %s + %s)
+                   WHERE spend_day = %s""",
+                (attempt.reserved_usd, cost, attempt.spend_day),
             )
 
     def run_paid[T](
@@ -422,7 +454,7 @@ class Queue:
                     _money(maximum)
                     if lease.stage == "observations":
                         check_rights(conn, lease, lock=False)
-                    attempt = self._reserve(conn, lease, seat, ceiling_usd, maximum)
+                    attempt = self._reserve(conn, lease.id, seat, ceiling_usd, maximum)
                 else:
                     attempt = _Attempt(*pending[:4])
             result: PaidResult[T] | Rejected | None
