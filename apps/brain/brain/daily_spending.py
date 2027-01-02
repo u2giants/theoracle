@@ -58,6 +58,7 @@ OTHER = "other work"
 _WORK_OF = {stage: work for work, stages in _WORK.items() for stage in stages}
 # Which work the waiting jobs of a kind will cost.
 _JOB_WORK = {
+    "read_source": "preparing files for reading",
     "classify_extract": "reading files and messages",
     "relations": "finding facts",
     "decisions": "finding decisions",
@@ -160,6 +161,28 @@ _NEWEST_MESSAGE = (
     "WHERE i.origin = s.origin AND i.thread_key = s.external_ref) END"
 )
 
+_OLD_READING = (
+    "j.kind = ANY(%s) AND EXISTS (SELECT 1 FROM cmap.source s "
+    "WHERE s.id = CASE WHEN j.payload->>'source_id' ~ '^[0-9a-fA-F-]{36}$' "
+    "THEN (j.payload->>'source_id')::uuid END "
+    f"AND LEAST(s.created_at, {_NEWEST_MESSAGE}) < now() - make_interval(days => %s))"
+)
+
+
+def reading_claim_filter(lane: str) -> tuple[str, tuple[Any, ...]]:
+    """After today's analysis, skip old arrivals between the minute sweeps."""
+    limit = get_settings().brain_old_work_daily_limit_usd
+    if lane == INTERVIEW_LANE or limit is None or ai_cost.all_ai_today() < max(
+        limit, ai_cost.allowed_today()
+    ):
+        return "", ()
+    return (
+        "AND NOT (EXISTS (SELECT 1 FROM cmap.spending_report "
+        "WHERE day = (now() AT TIME ZONE 'America/New_York')::date AND body IS NOT NULL) "
+        f"AND {_OLD_READING}) ",
+        (list(READING_KINDS), OLD_AFTER_DAYS),
+    )
+
 
 def _in_batches(query: str, params: tuple[Any, ...]) -> int:
     """Run an update of at most ``BATCH`` jobs until none is left.
@@ -185,11 +208,9 @@ def _hold(until: datetime) -> int:
     in a conversation is stored as a new version with its own job, so it never waits here.
     """
     held = _in_batches(
-        "WITH old AS (SELECT j.id FROM cmap.job j JOIN cmap.source s "
-        "ON s.id = CASE WHEN j.payload->>'source_id' ~ '^[0-9a-fA-F-]{36}$' "
-        "THEN (j.payload->>'source_id')::uuid END "
-        "WHERE j.state = 'queued' AND j.run_after <= now() AND j.lane <> %s AND j.kind = ANY(%s) "
-        f"AND LEAST(s.created_at, {_NEWEST_MESSAGE}) < now() - make_interval(days => %s) "
+        "WITH old AS (SELECT j.id FROM cmap.job j "
+        "WHERE j.state = 'queued' AND j.run_after <= now() AND j.lane <> %s "
+        f"AND {_OLD_READING} "
         "LIMIT %s FOR UPDATE OF j SKIP LOCKED) "
         "UPDATE cmap.job j SET run_after = %s, "
         "payload = j.payload || jsonb_build_object(%s::text, j.run_after) "
@@ -412,7 +433,7 @@ def _one_file(conn: Any, day: date) -> list[str]:
     return lines
 
 
-def _waiting(conn: Any, day: date, today: Spent) -> tuple[list[str], float]:
+def _waiting(conn: Any, day: date, today: Spent) -> tuple[list[str], float | None]:
     """What still wants to run today, and about what it costs."""
     end = _day_start(day + timedelta(days=1))
     done = dict(
@@ -422,22 +443,32 @@ def _waiting(conn: Any, day: date, today: Spent) -> tuple[list[str], float]:
             (list(_JOB_WORK), _day_start(day), end),
         ).fetchall()
     )
+    unpriced = {
+        _WORK_OF.get(stage, OTHER)
+        for (stage,) in conn.execute(
+            "SELECT DISTINCT stage FROM cmap.ai_cost_daily WHERE day = %s AND unpriced_calls > 0",
+            (day,),
+        ).fetchall()
+    }
     lines, total = [], 0.0
+    complete = True
     for kind, count in conn.execute(
         "SELECT kind, count(*) FROM cmap.job WHERE state = 'queued' AND kind = ANY(%s) "
         "AND run_after <= %s GROUP BY 1 ORDER BY 1",
         (list(_JOB_WORK), end),
     ).fetchall():
         work = _JOB_WORK[kind]
-        if not done.get(kind) or work not in today:
+        if not done.get(kind) or work not in today or work in unpriced:
+            complete = False
             lines.append(f"{work}: {count:,} files or conversations; the cost is not known.")
             continue
         usd = count * today[work][0] / done[kind]
         total += usd
         lines.append(f"{work}: {count:,} files or conversations, about {_dollars(usd)}.")
     if today.get("matching and describing names", (0.0, 0.0))[0] > 1:
+        complete = False
         lines.append("matching and describing names: what is left of it is not known in dollars.")
-    return lines, total
+    return lines, total if complete else None
 
 
 def _part(name: str, read: Callable[[Any], Any], empty: Any) -> Any:
@@ -460,7 +491,7 @@ def write_report(now: datetime, spent: float, limit: float, *, last_hour: float 
     today, usual, usual_day = _part("costs", lambda conn: _work_of_day(conn, day), ({}, {}, None))
     jobs, failures = _part("jobs", lambda conn: _finished_jobs(conn, day), ([], False))
     files = _part("files", lambda conn: _one_file(conn, day), [])
-    waiting, rest = _part("waiting", lambda conn: _waiting(conn, day, today), ([], 0.0))
+    waiting, rest = _part("waiting", lambda conn: _waiting(conn, day, today), ([], None))
 
     def more(work: str) -> float:
         return today[work][0] - usual.get(work, (0.0, 0.0))[0]
@@ -478,8 +509,15 @@ def write_report(now: datetime, spent: float, limit: float, *, last_hour: float 
         reasons = [_why(work, today[work], usual.get(work, (0.0, 0.0))) for work in grown]
     hours = max((now - _day_start(day)).total_seconds() / 3600, 1.0)
     pace = last_hour if last_hour is not None else spent / hours
+    estimate = (
+        "The total cost of waiting work is unknown."
+        if rest is None
+        else f"All the waiting work costs about {_dollars(rest)}."
+    )
     if files or failures:
         advice = "leave it waiting until someone has looked at the cause above."
+    elif rest is None:
+        advice = "leave it waiting until the remaining cost is known."
     elif rest <= limit:
         advice = f"let it go on today. The waiting work costs about {_dollars(rest)} more."
     else:
@@ -492,8 +530,7 @@ def write_report(now: datetime, spent: float, limit: float, *, last_hour: float 
         _list("Why", [*reasons, *files, *jobs]),
         _list("What still waits", [
             *waiting,
-            f"one more hour at the present pace costs about {_dollars(pace)}; "
-            f"all the waiting work with a known cost about {_dollars(rest)}.",
+            f"one more hour at the present pace costs about {_dollars(pace)}. {estimate}",
         ]),
         f"Recommendation: {advice}",
         "Until then old files, old messages and other old work wait. "

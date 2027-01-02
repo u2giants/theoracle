@@ -19,7 +19,7 @@ from brain.chain import handle_ensure_chain, maybe_queue_ensure_chain
 from brain.config import FROZEN_GRAPHRAG_JOB_KINDS, get_settings
 from brain.consultant import handle_consultant_refresh, maybe_queue_consultant_refresh
 from brain.correction_triage import handle_triage_correction_note
-from brain.daily_spending import check_daily_spending
+from brain.daily_spending import check_daily_spending, reading_claim_filter
 from brain.db import (
     INTAKE_LANE,
     MAIN_LANE,
@@ -355,6 +355,7 @@ def claim_next_job(
         )
         # On every turn: after a single job, older ones must not go first.
         priority_order += f"({GENERAL_INTAKE_SQL}) DESC, "
+    spending_clause, spending_params = reading_claim_filter(lane)
     kind_clause = "AND kind = ANY(%s) " if kinds else ""
     exclude_clause = "AND NOT (kind = ANY(%s)) " if exclude_kinds else ""
     drain_clause = (
@@ -366,9 +367,9 @@ def claim_next_job(
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, kind, payload, attempts FROM cmap.job "
+                "SELECT id, kind, payload, attempts FROM cmap.job j "
                 "WHERE state = 'queued' AND run_after <= now() AND lane = %s "
-                f"{kind_clause}{exclude_clause}{drain_clause}{turn_clause}"
+                f"{kind_clause}{exclude_clause}{drain_clause}{turn_clause}{spending_clause}"
                 f"ORDER BY {priority_order}created_at, id "
                 "FOR UPDATE SKIP LOCKED "
                 "LIMIT 1",
@@ -376,6 +377,7 @@ def claim_next_job(
                     lane,
                     *([list(kinds)] if kinds else []),
                     *([list(exclude_kinds)] if exclude_kinds else []),
+                    *spending_params,
                     *([list(priority_kinds)] if prefer_priority else []),
                 ),
             )

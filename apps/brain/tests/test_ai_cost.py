@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Event
 from typing import Any
 from unittest.mock import MagicMock
@@ -269,3 +270,22 @@ def test_the_day_counts_muse_over_both_routes_and_all_ai(db: Any, monkeypatch: p
     assert ai_cost.all_ai_today() == 66.0
     today = ai_cost.day_total(db)
     assert (today["usd"], today["muse_usd"]) == (66.0, 61.0)
+
+
+@pytest.mark.parametrize("first_read", [(0.5, 1.0, 0.0), RuntimeError("offline")])
+def test_spending_cache_expires_at_new_york_midnight(
+    monkeypatch: pytest.MonkeyPatch, first_read: Any
+) -> None:
+    clock = MagicMock()
+    clock.now.return_value = datetime(2026, 12, 31, 23, 59, 59, tzinfo=ai_cost._NEW_YORK)
+    pool = MagicMock()
+    fetch = pool.connection.return_value.__enter__.return_value.execute.return_value.fetchone
+    fetch.side_effect = [(36.0, 80.0, 90.0), first_read]
+    monkeypatch.setattr(ai_cost, "datetime", clock)
+    monkeypatch.setattr(ai_cost, "get_pool", lambda: pool)
+    monkeypatch.setattr(ai_cost, "_spent", None)
+    assert ai_cost.all_ai_today() == 80.0
+    clock.now.return_value = datetime(2027, 1, 1, tzinfo=ai_cost._NEW_YORK)
+    assert ai_cost._spent_today() == (first_read if isinstance(first_read, tuple) else (0, 0, 0))
+    clock.now.assert_called_with(ai_cost._NEW_YORK)
+    assert fetch.call_count == 2

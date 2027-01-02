@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Any
+from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -300,3 +301,55 @@ def test_the_report_names_the_cause(db: Any, day: dict[str, Any]) -> None:
     assert "finding decisions" not in text.lower(), "held on purpose until another day"
     assert "one more hour at the present pace costs about $12" in text.lower()
     assert "person" not in text
+
+
+@pytest.mark.parametrize("kind", daily_spending.READING_KINDS)
+def test_claim_between_sweeps_skips_only_old_reading(
+    db: Any, day: dict[str, Any], kind: str
+) -> None:
+    daily_spending.check_daily_spending()
+    old = _job(db, "late import", arrived=5, written=5, kind=kind)
+    fresh = _job(db, "fresh", arrived=0, written=0, kind=kind)
+    claimed = claim_next_job(kinds=(kind,))
+    assert claimed is not None and str(claimed["id"]) == fresh
+    assert claim_next_job(kinds=(kind,)) is None
+    assert _due(db) == {old}
+    day["spent"] = 1.0
+    claimed = claim_next_job(kinds=(kind,))
+    assert claimed is not None and str(claimed["id"]) == old
+
+
+@pytest.mark.parametrize("unknown", [True, False])
+def test_recommendation_requires_a_complete_estimate(
+    monkeypatch: pytest.MonkeyPatch, unknown: bool
+) -> None:
+    pool = MagicMock()
+    conn = pool.connection.return_value.__enter__.return_value
+    monkeypatch.setattr(daily_spending, "get_pool", lambda: pool)
+    today = {"finding facts": (5.0, 10.0)}
+    monkeypatch.setattr(daily_spending, "_work_of_day", lambda *_: (today, {}, None))
+    monkeypatch.setattr(daily_spending, "_finished_jobs", lambda *_: ([], False))
+    monkeypatch.setattr(daily_spending, "_one_file", lambda *_: [])
+    queued = [("relations", 2)]
+    if unknown:
+        queued.append(("classify_extract", 5000))
+    conn.execute.return_value.fetchall.side_effect = [[("relations", 10)], [], queued]
+    text = daily_spending.write_report(datetime.now(NEW_YORK), 80, 75, last_hour=2)
+    assert "2 files or conversations, about $1.00" in text
+    assert ("Recommendation: let it go on today" in text) is not unknown
+    assert ("total cost of waiting work is unknown" in text) is unknown
+
+
+def test_claim_filter_respects_the_daily_allowance_and_interviews(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        daily_spending, "get_settings", lambda: Settings(brain_old_work_daily_limit_usd=75)
+    )
+    monkeypatch.setattr(ai_cost, "all_ai_today", lambda: 80)
+    monkeypatch.setattr(ai_cost, "allowed_today", lambda: 90)
+    assert daily_spending.reading_claim_filter(INTAKE_BACKFILL_LANE) == ("", ())
+    monkeypatch.setattr(ai_cost, "all_ai_today", lambda: 90)
+    assert daily_spending.reading_claim_filter(INTERVIEW_LANE) == ("", ())
+    clause, params = daily_spending.reading_claim_filter(INTAKE_BACKFILL_LANE)
+    assert clause and params == (list(daily_spending.READING_KINDS), 2)
