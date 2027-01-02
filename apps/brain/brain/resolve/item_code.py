@@ -67,10 +67,22 @@ def item_codes() -> frozenset[str]:
         return _codes
 
 
+def codes_in_name(name: str, known: Set[str]) -> set[str]:
+    """Normalization removes punctuation, so a code can sit inside a longer word."""
+    if not known:
+        return set()
+    return {
+        code
+        for word in name.split()
+        for start in range(len(word) - CODE_LENGTH + 1)
+        if (code := word[start : start + CODE_LENGTH]) in known
+    }
+
+
 def another_item(name: str, entity_names: Iterable[str], known: Set[str]) -> bool:
     """True when the name and the entry have real item codes, and none in common."""
-    codes = known & set(name.split())
+    codes = codes_in_name(name, known)
     if not codes:
         return False
-    own = known & {word for other in entity_names for word in other.split()}
+    own = {code for other in entity_names for code in codes_in_name(other, known)}
     return bool(own) and not codes & own

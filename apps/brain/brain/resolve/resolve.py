@@ -86,7 +86,7 @@ from brain.resolve.index import (
     fetch_mention_vectors,
     get_entity_vector_cache,
 )
-from brain.resolve.item_code import another_item, item_codes
+from brain.resolve.item_code import another_item, codes_in_name, item_codes
 from brain.resolve.match_decision import MatchQuestion, decide, is_match_decision_model
 from brain.resolve.waiting import (
     MENTION_DUE,
@@ -1828,7 +1828,7 @@ def _blocker_for(
     name, _, etype = name_key.rpartition("|")
     numbered = etype == "Customer" and bool(customer_numbers([name], known))
     codes = index.item_codes
-    coded = etype == "Product" and not codes.isdisjoint(name.split())
+    coded = etype == "Product" and bool(codes_in_name(name, codes))
     if not (numbered or coded) and not corrections.has_blocking_pair(name_key):
         return lambda _eid: False
     cache: dict[str, bool] = {}

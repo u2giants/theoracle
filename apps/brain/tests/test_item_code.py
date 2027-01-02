@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import Mock
 
 import psycopg
 import pytest
@@ -65,6 +66,26 @@ def test_matching_refuses_the_entry_of_another_item() -> None:
     assert _refused("ABC12DYZZ02") == {"mat"}
     assert _refused("ABC12DYZZ01") == {"chest"}
     assert _refused("SET99DYZZ01") == {"mat", "chest"}
+
+
+def test_punctuation_on_both_matching_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("brain.resolve.resolve.item_codes", lambda: KNOWN)
+    index = ResolveIndex()
+    index.item_codes = KNOWN
+    canonical = "Mat:ABC12DYZZ01"
+    index.add_entity("mat", "Product", canonical, "")
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = (canonical, "Product")
+    for surface, refused in (
+        ("ABC12DYZZ02-Toy", True),
+        ("Toy(ABC12DYZZ02)Chest", True),
+        ("ABC12DYZZ02/ABC12DYZZ01", False),
+        ("ABC12DYZZO2-Toy", False),
+    ):
+        key = f"{normalize_name(surface, 'Product')}|Product"
+        conn.execute.return_value.fetchall.side_effect = [[("mat", canonical, "Product")], []]
+        assert _blocker(conn, Corrections(), key)("mat") is refused
+        assert _blocker_for(Corrections(), key, index)("mat") is refused
 
 
 def test_matching_keeps_every_other_name() -> None:
