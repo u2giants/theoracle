@@ -14,6 +14,7 @@ from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
 from ops.privacy import Json
+from ops.queue import enqueue_on_conn
 from ops.triage import ModelProvenance
 
 ObservationKind = Literal[
@@ -243,6 +244,14 @@ def _persist(
         for request in context.open_requests
     ):
         target_key = draft.target_request_key
+    elif draft.kind == "request_answered" and any(
+        draft.target_request_key == f"{prior.span_id}:{index}"
+        for prior in context.thread_turns
+        for index in range(len(split_clauses(prior.text)))
+    ):
+        # The earlier turn may have been screened but not extracted yet.
+        # Only an actual opening can consume this key in the chronological fold.
+        target_key = draft.target_request_key
     request_key = (
         f"{turn.span_id}:{draft.clause_index}" if draft.kind == "request_opened" else None
     )
@@ -250,15 +259,29 @@ def _persist(
                               | {request.span_id for request in context.open_requests})
     participant_ids = {node for node, _ in context.participants}
     key = (turn.span_id, draft.clause_index, draft.kind, target_key)
+    prior = conn.execute(
+        """
+        SELECT o.id, readable.id, o.target_request_key FROM ops.observation o
+        LEFT JOIN ops.readable_observation readable ON readable.id = o.id
+        WHERE (o.evidence_span_id, o.clause_index, o.kind) = (%s, %s, %s)
+          AND (o.target_request_key = %s OR
+               (o.kind = 'request_answered' AND o.target_request_key = 'unclear'))
+        ORDER BY (o.target_request_key = %s) DESC, o.id DESC LIMIT 1
+        """,
+        (*key, target_key),
+    ).fetchone()
+    # A resolved answer replaces the tentative read in the timeline.
+    if prior is not None and prior[1] is not None and prior[2] == target_key:
+        return int(prior[0])
     inserted = conn.execute(
         """
         INSERT INTO ops.observation (
             evidence_span_id, clause_index, kind, target_request_key, evidence_id, revision_id,
             conversation_key, request_key, asker_node_id, asked_node_id, expected_role_node_id,
             why_job_needs_it, promised_due_at, said_at, condition_json, context_span_ids,
-            model_seat, host, prompt_hash
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (evidence_span_id, clause_index, kind, target_request_key) DO NOTHING
+            model_seat, host, prompt_hash, previous_read_id
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT DO NOTHING
         RETURNING id
         """,
         (
@@ -270,13 +293,13 @@ def _persist(
             ) else None,
             draft.why_job_needs_it, draft.promised_due_at, turn.said_at,
             Jsonb({**draft.conditions, "contested": draft.contested, "supersedes": draft.supersedes}),
-            context_span_ids, *provenance,
+            context_span_ids, *provenance, prior[0] if prior else 0,
         ),
     ).fetchone()
     if inserted is None:
         original = conn.execute(
             """
-            SELECT id FROM ops.observation
+            SELECT id FROM ops.readable_observation
             WHERE (evidence_span_id, clause_index, kind, target_request_key) = (%s, %s, %s, %s)
             """,
             key,
@@ -309,6 +332,36 @@ def _persist(
                 and candidate.status in ("candidate", "undecided")
             ],
         )
+    if request_key is not None:
+        # A reader with no request ID cannot guess which ask the reply answered.
+        # Re-read only already processed, unresolved replies through the normal worker.
+        for evidence, revision in conn.execute(
+            """
+            SELECT DISTINCT a.evidence_id, a.revision_id FROM ops.readable_observation a
+            JOIN ops.evidence_item item ON item.id = a.evidence_id
+            JOIN ops.job j ON j.work_piece_key = item.origin || ':' || item.id
+              AND j.stage = 'observations' AND j.payload_json->>'mode' = 'live'
+              AND j.payload_json->>'revision_id' = a.revision_id::text
+            WHERE a.kind = 'request_answered' AND a.target_request_key = 'unclear'
+              AND (a.said_at, a.evidence_span_id) > (%s, %s)
+              AND (a.conversation_key = %s OR EXISTS (
+                  SELECT FROM ops.observation_subject sub
+                  WHERE sub.observation_id = a.id AND sub.node_id = ANY(%s)
+              ))
+              AND NOT EXISTS (
+                  SELECT FROM ops.readable_observation linked
+                  WHERE linked.evidence_span_id = a.evidence_span_id
+                    AND linked.clause_index = a.clause_index AND linked.kind = a.kind
+                    AND linked.target_request_key <> 'unclear'
+              )
+            """,
+            (turn.said_at, turn.span_id, turn.conversation_key, sorted(confirmed)),
+        ):
+            enqueue_on_conn(
+                conn, f"reply:{revision}", "observations",
+                hashlib.sha256(f"{revision}:{observation_id}".encode()).hexdigest(),
+                {"evidence_id": evidence, "revision_id": revision, "mode": "live"},
+            )
     return observation_id
 
 

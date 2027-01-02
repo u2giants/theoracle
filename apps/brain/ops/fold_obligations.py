@@ -110,7 +110,7 @@ def fold(
     timelines: dict[int, list[TimelineEntry]] = defaultdict(list)
     excluded_by_subject: dict[int, int] = defaultdict(int)
     excluded_total = 0
-    for observation in sorted(observations, key=lambda row: (row.said_at, row.id)):
+    for observation in sorted(observations, key=lambda row: (row.said_at, row.span_id, row.id)):
         for subject in observation.subjects:
             timelines[subject].append(TimelineEntry(
                 observation.said_at, "observation", observation.id, observation.kind
@@ -401,12 +401,18 @@ def _blind_input(
     ).fetchone() == (True,):
         return None
 
-    spans = tuple(BlindSpan(*row) for row in conn.execute(
+    # Match codes on the latest revision even before triage. Only the screened
+    # view may supply text to the verifier. A missing match there is a gap.
+    rows = conn.execute(
         """
-        SELECT s.id, s.span_text, s.said_at, s.said_by,
+        SELECT held.id, held.span_text, held.said_at, held.said_by,
                coalesce(e.conversation_key, 'evidence:' || e.id)
-        FROM ops.readable_obligation_span s JOIN ops.evidence_item e ON e.id = s.evidence_id
-        WHERE s.said_at BETWEEN %s AND %s AND (
+        FROM ops.evidence_span s JOIN ops.evidence_item e ON e.id = s.evidence_id
+        LEFT JOIN ops.readable_obligation_span held ON held.id = s.id
+        WHERE s.said_at BETWEEN %s AND %s AND s.revision_id = (
+            SELECT r.id FROM ops.evidence_revision r WHERE r.evidence_id = e.id
+            ORDER BY r.revision_no DESC LIMIT 1
+        ) AND (
             coalesce(e.conversation_key, 'evidence:' || e.id) = %s OR (
                 EXISTS (
                     SELECT 1 FROM ops.evidence_occurrence occurrence
@@ -435,7 +441,10 @@ def _blind_input(
         """,
         (opening.said_at, cutoff_at, opening.conversation_key, [scope[0] for scope in scopes],
          [scope[1] for scope in scopes], sorted(opening.subjects)),
-    ))
+    ).fetchall()
+    if any(row[0] is None for row in rows):
+        return None
+    spans = tuple(BlindSpan(*row) for row in rows)
     source = conn.execute(
         """
         SELECT s.span_text, o.clause_index FROM ops.readable_observation o
@@ -472,7 +481,7 @@ def rebuild_obligations(
     conn: Connection[TupleRow], *, cutoff_at: datetime | None = None,
     verifier_fn: Verifier | None = None,
 ) -> FoldResult:
-    """Atomically replace the current snapshots. Reverify any contested closure."""
+    """Publish only a complete timeline. Earlier cutoffs are read-only replays."""
     if verifier_fn is not None and cutoff_at is None:
         raise ValueError("contested verification requires an evidence cutoff")
     with conn.transaction():
@@ -493,17 +502,24 @@ def rebuild_obligations(
                     proofs.append((obligation, evidence))
 
         _lock_rights(conn)
-        observations = _observations(conn, cutoff_at)
+        observations = _observations(conn, None)
+        events = list(_events(conn))
+        historical = False
+        if cutoff_at is not None:
+            historical = any(o.said_at > cutoff_at for o in observations) or any(
+                event.occurred_at > cutoff_at for event in events
+            )
+            observations = [o for o in observations if o.said_at <= cutoff_at]
+            events = [event for event in events if event.occurred_at <= cutoff_at]
         current = fold(observations)
         verified: set[int] = set()
         for prior, evidence in proofs:
             if (prior.contested_by is not None and current.obligations.get(prior.request_key) == prior
                     and _blind_input(conn, prior, evidence.cutoff_at) == evidence):
                 verified.add(prior.contested_by.id)
-        events = (event for event in _events(conn)
-                  if cutoff_at is None or event.occurred_at <= cutoff_at)
         result = fold(observations, events, verified_closures=frozenset(verified))
-        _write_snapshots(conn, result)
+        if not historical:
+            _write_snapshots(conn, result)
         return result
 
 
