@@ -203,9 +203,10 @@ def _late_claims(question: str, employee_id: str | None) -> list[_LateClaim]:
     if level == "totals":
         patterns = [p for p in patterns if p["by"] == "all"]
     asked = question.casefold()
+    kinds = re.sub(r"\bfactories\b", "factory", asked)
     # What the question names comes first, then the kind it asks about ("which factory").
     patterns.sort(key=lambda p: (
-        p["name"].casefold() not in asked, p["by"].replace("_", " ") not in asked
+        p["name"].casefold() not in asked, p["by"].replace("_", " ") not in kinds
     ))
     for p in patterns[:LATE_PATTERNS]:
         # A full stop or semicolon ("Co.") would end the sentence that is checked.

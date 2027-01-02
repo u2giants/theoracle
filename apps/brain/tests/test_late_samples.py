@@ -568,6 +568,24 @@ def test_chat_counts_are_checked_again_and_only_for_late_samples(
     assert calc.check_computed_claim(claims[0], known[0], lambda ids: ids) is not None
 
 
+def test_factories_rank_ahead_of_four_other_patterns() -> None:
+    from unittest.mock import patch
+
+    from brain.answer import numbers
+
+    counts = dict(step_words="making the sample", over=5, batches=6, days_over=2, suggestion="")
+    patterns = [dict(counts, by="licensor", name=name) for name in ("Apex", "Elm", "Oak", "Pine")]
+    patterns.append(dict(counts, by="factory", name="Acme"))
+    with (
+        patch.object(numbers, "get_pool"),
+        patch.object(ls, "load_batch_causes", return_value={"factory": 20}),
+        patch.object(ls, "load_patterns", return_value=patterns),
+    ):
+        claims = numbers._late_claims("Which factories are slow at sampling?", ADMIN)
+    assert len(claims[2:]) == 4
+    assert claims[2].said.startswith("For Acme, ")
+
+
 def test_the_causes_are_named_with_their_counts_and_not_known_last() -> None:
     from brain.answer.numbers import _causes_sentence
 
