@@ -88,3 +88,28 @@ def test_the_link_reading_stores_no_code_and_no_link_to_one(
     relations, mentions, drops = validate_response([("c1", text)], known, payload)
     assert (len(mentions), len(relations)) == (kept, kept)
     assert not any(drops.values())
+
+
+@pytest.mark.parametrize(("name", "kept"), [("image001.png", 0), ("BG113DYLS01.png", 1)])
+def test_links_to_stored_mentions_exclude_picture_codes(name: str, kept: int) -> None:
+    text = f"Emma sent {name} to the factory."
+    known = {
+        "m1": KnownMention("m1", "1", "Person", "Emma", "emma"),
+        "m2": KnownMention("m2", "2", "Artifact", name, name.casefold()),
+    }
+    payload = {
+        "relations": [
+            {
+                "from": "m1",
+                "to": "m2",
+                "type": "PRODUCES",
+                "stance": "practice",
+                "quote": text,
+                "description": "Emma sent it.",
+                "confidence": 0.9,
+            }
+        ]
+    }
+    relations, _, drops = validate_response([("c1", text)], known, payload)
+    assert len(relations) == kept
+    assert not any(drops.values())
