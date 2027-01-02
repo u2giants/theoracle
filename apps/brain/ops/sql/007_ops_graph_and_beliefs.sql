@@ -218,7 +218,8 @@ BEGIN
     IF source_span IS NOT NULL THEN
         source_item := ops.span_evidence_id(source_span);
     ELSIF NEW.sheet_row_id IS NOT NULL THEN
-        SELECT workbook_item_id INTO source_item FROM ops.sheet_row WHERE id = NEW.sheet_row_id;
+        SELECT workbook_item_id INTO source_item FROM ops.sheet_row
+        WHERE id = NEW.sheet_row_id AND row_status NOT IN ('mismatch', 'proposed') FOR SHARE;
     ELSIF recorded_event IS TRUE THEN
         NEW.evidence_item_id := NULL;
         RETURN NEW;
@@ -288,6 +289,9 @@ RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT s.status = 'active' AND s.witness_count = (
         SELECT count(DISTINCT m.independence_key) FROM ops.support_set_member m
         WHERE m.support_set_id = s.id
+          AND (m.sheet_row_id IS NULL OR EXISTS (
+              SELECT FROM ops.sheet_row WHERE id = m.sheet_row_id AND row_status NOT IN ('mismatch', 'proposed')
+          ))
           AND ops.live_graph_source(m.evidence_item_id, m.evidence_span_id, m.event_id)
     ) FROM ops.support_set s WHERE s.id = p_set
 $$;
@@ -342,6 +346,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
     JOIN ops.edge e ON e.id = s.edge_id AND e.status <> 'blocked'
     LEFT JOIN ops.event ev ON ev.id = s.event_id
     WHERE s.edge_id = p_edge_id
+      AND (s.sheet_row_id IS NULL OR EXISTS (
+          SELECT FROM ops.sheet_row WHERE id = s.sheet_row_id AND row_status NOT IN ('mismatch', 'proposed')
+      ))
       AND p_employee_id IS NOT NULL
       AND (session_user <> 'oracle_ops' AND current_setting('role') <> 'oracle_ops'
            OR p_employee_id IS NOT DISTINCT FROM nullif(current_setting('ops.employee_id', true), '')::uuid)

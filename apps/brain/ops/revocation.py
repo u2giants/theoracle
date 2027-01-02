@@ -134,7 +134,13 @@ def revoke_evidence_item(
         if item is None or item[0] is not None:
             return Revocation(False)
         if mailbox_or_channel is not None and provider_copy_id is not None:
-            if not revoke_occurrence(conn, evidence_item_id, mailbox_or_channel, provider_copy_id):
+            # Intake may have already withdrawn this exact copy.
+            changed = revoke_occurrence(conn, evidence_item_id, mailbox_or_channel, provider_copy_id)
+            if not changed and not conn.execute(
+                """SELECT 1 FROM ops.evidence_occurrence WHERE evidence_id = %s
+                   AND mailbox_or_channel = %s AND provider_copy_id = %s AND revoked_at IS NOT NULL""",
+                (evidence_item_id, mailbox_or_channel, provider_copy_id),
+            ).fetchone():
                 return Revocation(False)
             if conn.execute(
                 """SELECT 1 FROM ops.evidence_occurrence
@@ -152,44 +158,72 @@ def revoke_evidence_item(
             "UPDATE ops.evidence_item SET retracted_at = clock_timestamp() WHERE id = %s",
             (evidence_item_id,),
         )
-        # Each independence key is one required witness. Multiple physical
-        # references for the same witness are alternatives within the set.
-        claims = conn.execute(
-            """WITH affected_sets AS (
-                   SELECT DISTINCT support_set_id FROM ops.support_set_member
-                   WHERE evidence_item_id = %s
-               )
-               UPDATE ops.support_set s SET status = 'revoked'
-               FROM affected_sets a
-               WHERE s.id = a.support_set_id AND s.status = 'active' AND NOT ops.live_support_set(s.id)
-               RETURNING s.claim_version_id""",
+        sets = conn.execute(
+            "SELECT DISTINCT support_set_id FROM ops.support_set_member WHERE evidence_item_id = %s",
             (evidence_item_id,),
         ).fetchall()
-        lost_claims = conn.execute(
-            """SELECT id FROM ops.claim_version v WHERE id = ANY(%s) AND status <> 'blocked'
-               AND NOT EXISTS (
-                   SELECT FROM ops.support_set s WHERE s.claim_version_id = v.id
-                   AND s.status = 'active' AND ops.live_support_set(s.id)
-               )""",
-            ([row[0] for row in claims],),
+        edges = conn.execute(
+            "SELECT DISTINCT edge_id FROM ops.edge_support WHERE evidence_item_id = %s",
+            (evidence_item_id,),
         ).fetchall()
-        lost_edges = conn.execute(
-            """SELECT DISTINCT removed.edge_id FROM ops.edge_support removed
-               JOIN ops.edge edge ON edge.id = removed.edge_id AND edge.status <> 'blocked'
-               WHERE removed.evidence_item_id = %s AND NOT EXISTS (
-                   SELECT FROM ops.edge_support other
-                   WHERE other.edge_id = removed.edge_id
-                     AND other.evidence_item_id IS DISTINCT FROM %s
-                     AND ops.live_graph_source(
-                         other.evidence_item_id, other.evidence_span_id, other.event_id
-                     )
-               )""",
-            (evidence_item_id, evidence_item_id),
-        ).fetchall()
-        versions, edges = invalidate_derivations(
-            conn,
-            claim_ids=[int(row[0]) for row in lost_claims],
-            edge_ids=[int(row[0]) for row in lost_edges],
-            evidence_item_id=evidence_item_id,
-        )
-        return Revocation(True, versions, edges)
+        versions, blocked_edges = _recheck_support(conn, sets, edges, evidence_item_id)
+        return Revocation(True, versions, blocked_edges)
+
+
+def withdraw_sheet_support(
+    conn: Connection[TupleRow], workbook_item_id: int, *, refresh: bool,
+) -> None:
+    """Collect affected outputs before a refresh cascades away the citation links."""
+    sets = conn.execute(
+        """DELETE FROM ops.support_set_member m USING ops.sheet_row r
+           WHERE m.sheet_row_id = r.id AND r.workbook_item_id = %s
+           AND (%s OR r.row_status IN ('proposed', 'mismatch')) RETURNING m.support_set_id""",
+        (workbook_item_id, refresh),
+    ).fetchall()
+    edges = conn.execute(
+        """DELETE FROM ops.edge_support e USING ops.sheet_row r
+           WHERE e.sheet_row_id = r.id AND r.workbook_item_id = %s
+           AND (%s OR r.row_status IN ('proposed', 'mismatch')) RETURNING e.edge_id""",
+        (workbook_item_id, refresh),
+    ).fetchall()
+    if sets or edges:
+        _recheck_support(conn, sets, edges)
+
+
+def _recheck_support(
+    conn: Connection[TupleRow], sets: list[TupleRow], edges: list[TupleRow],
+    evidence_item_id: int | None = None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    # Multiple references for the same witness are alternatives within a set.
+    claims = conn.execute(
+        """UPDATE ops.support_set s SET status = 'revoked'
+           WHERE s.id = ANY(%s) AND s.status = 'active' AND NOT ops.live_support_set(s.id)
+           RETURNING s.claim_version_id""",
+        ([row[0] for row in sets],),
+    ).fetchall()
+    lost_claims = conn.execute(
+        """SELECT id FROM ops.claim_version v WHERE id = ANY(%s) AND status <> 'blocked'
+           AND NOT EXISTS (
+               SELECT FROM ops.support_set s WHERE s.claim_version_id = v.id
+               AND s.status = 'active' AND ops.live_support_set(s.id)
+           )""",
+        ([row[0] for row in claims],),
+    ).fetchall()
+    lost_edges = conn.execute(
+        """SELECT id FROM ops.edge e WHERE id = ANY(%s) AND status <> 'blocked'
+           AND NOT EXISTS (
+               SELECT FROM ops.edge_support other WHERE other.edge_id = e.id
+                 AND (other.sheet_row_id IS NULL OR EXISTS (
+                     SELECT FROM ops.sheet_row WHERE id = other.sheet_row_id
+                       AND row_status NOT IN ('mismatch', 'proposed')
+                 ))
+                 AND ops.live_graph_source(other.evidence_item_id, other.evidence_span_id, other.event_id)
+           )""",
+        ([row[0] for row in edges],),
+    ).fetchall()
+    return invalidate_derivations(
+        conn,
+        claim_ids=[int(row[0]) for row in lost_claims],
+        edge_ids=[int(row[0]) for row in lost_edges],
+        evidence_item_id=evidence_item_id,
+    )
