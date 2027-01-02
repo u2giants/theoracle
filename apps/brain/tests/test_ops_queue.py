@@ -1,15 +1,18 @@
 """Stage 8 queue invariants against disposable PostgreSQL."""
 
+import os
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from uuid import UUID
+from unittest.mock import Mock, patch
+from uuid import UUID, uuid4
 
+import psycopg
 import pytest
-from psycopg import Connection, errors
+from psycopg import Connection, errors, sql
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
-from test_ops_isolation import ops_dsn as ops_dsn
 
 from ops.backfill import Backfill, BlindTrial, HistoricalSnapshot
 from ops.db import connect
@@ -27,14 +30,57 @@ from ops.queue import (
 from ops.triage import ModelProvenance
 
 
+# Override the legacy autouse fixtures here. They migrate and truncate the
+# application DSN before a queue test could isolate its own connections.
+@pytest.fixture(scope="session", autouse=True)
+def _brain_env() -> None:
+    pass
+
+
+@pytest.fixture(autouse=True)
+def _clean_cmap() -> None:
+    pass
+
+
 @pytest.fixture
-def queue(ops_dsn: str) -> Iterator[Queue]:
-    yield Queue(ops_dsn)
-    with connect(ops_dsn) as conn:
-        conn.execute("DELETE FROM ops.job_provider_attempt")
-        conn.execute("DELETE FROM ops.job_completion_receipt")
-        conn.execute("DELETE FROM ops.job")
-        conn.execute("DELETE FROM ops.daily_spend")
+def ops_dsn() -> Iterator[str]:
+    base = os.getenv("BRAIN_TEST_DATABASE_URL") or os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
+    if not base:
+        pytest.skip("no PostgreSQL server configured")
+    yield from _disposable_database(base)
+
+
+def _disposable_database(base: str) -> Iterator[str]:
+    name = f"oracle_queue_{uuid4().hex}"
+    dsn = make_conninfo(base, dbname=name)
+    with psycopg.connect(base, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            with connect(dsn) as conn:
+                if conn.execute("SELECT current_database()").fetchone() != (name,):
+                    pytest.fail("queue connections must target the disposable database")
+            migrate(dsn)
+            yield dsn
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+def test_queue_refuses_redirected_database() -> None:
+    with (
+        patch("psycopg.connect") as connect_db,
+        patch(f"{__name__}.migrate") as migrate_db,
+    ):
+        conn = connect_db.return_value.__enter__.return_value
+        conn.execute.return_value.fetchone.return_value = ("application",)
+        with pytest.raises(pytest.fail.Exception, match="disposable database"):
+            next(_disposable_database("dbname=application"))
+        migrate_db.assert_not_called()
+        assert connect_db.call_args.args[0].startswith("dbname=oracle_queue_")
+
+
+@pytest.fixture
+def queue(ops_dsn: str) -> Queue:
+    return Queue(ops_dsn)
 
 
 def test_burst_priority_skip_locked_and_followup(queue: Queue, ops_dsn: str) -> None:
@@ -192,7 +238,16 @@ def test_roi_requires_all_thresholds(trial: BlindTrial) -> None:
     assert trial.decide() == "arm_c_forward_only"
 
 
-def test_backfill_scope_and_opt_in_colab(queue: Queue) -> None:
+def test_requested_backfill_cannot_override_recorded_trial() -> None:
+    queue = Mock(spec=Queue)
+    now = datetime.now(UTC)
+    backfill = Backfill(queue, "arm_b_full_backfill", now, prepaid_colab=True)
+    assert backfill.enqueue([HistoricalSnapshot("recent", 1, (1,), "a" * 64, now, True)]) == []
+    assert backfill.emit_colab("batch", "embedding", (1,), input_fingerprint="a", approved=True) is None
+    queue.enqueue.assert_not_called()
+
+
+def test_backfill_scope_and_opt_in_colab(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> None:
     cutoff = datetime.now(UTC) - timedelta(days=30)
     old = cutoff - timedelta(days=1)
     candidates = [
@@ -204,6 +259,7 @@ def test_backfill_scope_and_opt_in_colab(queue: Queue) -> None:
     assert Backfill(queue, "arm_c_forward_only", cutoff).enqueue(candidates) == []
     decision = BlindTrial(15, 10, .85, .80, 0, 0).decide()
     assert decision == "arm_b_full_backfill"
+    monkeypatch.setattr("ops.backfill.RECORDED_DECISION", decision)
     backfill = Backfill(queue, decision, cutoff, prepaid_colab=True)
     assert len(backfill.enqueue(candidates)) == 2
     assert backfill.emit_colab("test-batch", "embedding", (1,), input_fingerprint="a", approved=False) is None

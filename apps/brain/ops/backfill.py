@@ -11,6 +11,10 @@ from ops.queue import BACKFILL_TIER, Queue
 BackfillDecision = Literal["arm_b_full_backfill", "arm_c_forward_only"]
 ColabTask = Literal["embedding", "reranking"]
 
+# evals/bakeoffs/2026-12-31-ops-four-arm-trial.md: C 44/44, B 43/44.
+# Q49 keeps extraction forward-only. Q51 embeddings run separately.
+RECORDED_DECISION: BackfillDecision = "arm_c_forward_only"
+
 
 @dataclass(frozen=True)
 class BlindTrial:
@@ -58,9 +62,12 @@ class Backfill:
         if self.recent_since.utcoffset() is None:
             raise ValueError("the recent-activity cutoff needs a time zone")
 
+    def _authorized(self) -> bool:
+        return self.decision == "arm_b_full_backfill" and RECORDED_DECISION == "arm_b_full_backfill"
+
     def enqueue(self, snapshots: Iterable[HistoricalSnapshot]) -> list[int]:
         """Only complete operational snapshots within the approved active/recent scope."""
-        if self.decision != "arm_b_full_backfill":
+        if not self._authorized():
             return []
         job_ids = []
         for snapshot in snapshots:
@@ -86,7 +93,7 @@ class Backfill:
     ) -> int | None:
         """Emit ID-only work for the separate Colab claim lane."""
         if (
-            self.decision != "arm_b_full_backfill" or not self.prepaid_colab
+            not self._authorized() or not self.prepaid_colab
             or not approved or not batch_ids
         ):
             return None

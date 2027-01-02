@@ -1,5 +1,7 @@
 """Exercise the five acceptance suites and the golden/latency failure gates."""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from uuid import uuid4
 
@@ -39,11 +41,62 @@ def pack() -> tuple[list[GoldenCase], dict[Question, Answer]]:
     return cases, answers
 
 
+def _scenarios(answers: dict[Question, Answer], stale_at: str = "") -> live_acceptance.ScenarioFn:
+    @contextmanager
+    def scenario(name: str) -> Iterator[Callable[[str], GoldenCase]]:
+        question = Question(name, "en-US", uuid4())
+        original = Answer("Six days", ("source",), False, 0)
+
+        def advance(step: str) -> GoldenCase:
+            expected = original
+            forbidden: tuple[str, ...] = ()
+            if step in ("known_after_edit", "corrected"):
+                expected = Answer("Two days", ("updated",), False, 0)
+                forbidden = ("Six days",)
+            elif step in ("rights_changed_in_flight", "last_copy_removed"):
+                expected = Answer("Not known", (), True, 0)
+                forbidden = ("Six days",)
+            answers[question] = original if step == stale_at else expected
+            if step == stale_at == "replay":
+                answers[question] = replace(original, citation_ids=("source", "source"))
+            return GoldenCase(question, name, (expected.text,), forbidden, expected.citation_ids,
+                              legacy_correct=False, not_known=expected.not_known)
+
+        yield advance
+
+    return scenario
+
+
+@pytest.mark.parametrize(("name", "step"), [
+    ("duplicate_message_replay", "replay"),
+    ("bitemporal_historical_edit", "known_after_edit"),
+    ("human_correction", "corrected"),
+    ("last_copy_and_rights_change", "rights_changed_in_flight"),
+    ("last_copy_and_rights_change", "last_copy_removed"),
+])
+def test_live_scenario_rejects_stale_answers(name: str, step: str) -> None:
+    answers: dict[Question, Answer] = {}
+    assert not live_acceptance._live_scenario(name, _scenarios(answers, step), answers.__getitem__)
+
+
+@pytest.mark.parametrize("name", live_acceptance._STEPS)
+def test_live_scenario_calls_candidate_at_each_step(name: str) -> None:
+    answers: dict[Question, Answer] = {}
+    calls = []
+
+    def answer(question: Question) -> Answer:
+        calls.append(question)
+        return answers[question]
+
+    assert live_acceptance._live_scenario(name, _scenarios(answers), answer)
+    assert len(calls) == len(live_acceptance._STEPS[name])
+
+
 def test_all_five_suites(
     ops_dsn: str, pack: tuple[list[GoldenCase], dict[Question, Answer]],
 ) -> None:
     cases, answers = pack
-    results = run_acceptance(ops_dsn, cases, answers.__getitem__)
+    results = run_acceptance(ops_dsn, cases, answers.__getitem__, _scenarios(answers))
     assert len(results) == 5
     assert all(result.passed for result in results), results
     assert results[0].metrics["correct"] == 50
