@@ -668,6 +668,8 @@ def validate_response(
             )
         )
 
+    # Reserve all known keys above, but never link to a previously stored picture code.
+    keys.difference_update(k for k, m in known.items() if is_picture_code(m.name))
     relations: list[Relation] = []
     for item in payload.get("relations") or []:
         if not isinstance(item, dict):
