@@ -1004,3 +1004,27 @@ def test_forwarded_history_counts_toward_spend(monkeypatch: pytest.MonkeyPatch) 
         conn, "email", "thread", None, NOW, can_afford=lambda n: n <= 1
     )
     assert outcome == "capped" and passages > 1
+
+
+@pytest.mark.parametrize("tier", ["indexed_unextracted", "rag_only"])
+def test_repeat_intake_defers_extraction_during_freeze(
+    monkeypatch: pytest.MonkeyPatch, tier: str
+) -> None:
+    monkeypatch.setattr(get_settings(), "brain_legacy_graphrag_frozen", True)
+    monkeypatch.setattr(ingest, "_lost_its_text", lambda *_: False)
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = (
+        "source", tier, tier != "rag_only", "read", None
+    )
+    result = ingest._write_ingested(
+        conn, "teams_chat", "thread", None, NOW, old_source="source", rows=[],
+        turns=[{"text": "Check the sample."}], check_private=False, checked=[],
+        cut_lines=0, tier="knowledge", can_afford=None, visibility_scope="workspace",
+        allowed_employee_ids=[], quarantine_reason=None,
+    )
+    assert result == ("unchanged", 0)
+    writes = [call.args for call in conn.execute.call_args_list]
+    assert not any("INSERT INTO cmap.job" in sql for sql, _ in writes)
+    assert next(args[:2] for sql, args in writes if sql.startswith("UPDATE cmap.source ")) == (
+        "indexed_unextracted", True
+    )

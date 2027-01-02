@@ -1060,3 +1060,28 @@ def test_word_search_ranks_a_bounded_pool_inside_the_scope() -> None:
     assert "ORDER BY c.embedding <=> %s::vector LIMIT %s" in pool
     assert answer.LEXICAL_CANDIDATE_POOL in params
     assert sql.count("%s") == len(params)
+
+
+@pytest.mark.parametrize("build", [answer._local_answer, answer._global_answer])
+def test_off_mode_keeps_employee_dispute_warnings(monkeypatch: pytest.MonkeyPatch, build: Any) -> None:
+    text = "The warehouse lead checks every sample."
+    chunks = [{"id": "c", "source_id": "s", "title": "Procedure", "text": text}]
+    quotes = [{"chunk_id": "c", "quote": text}]
+    ask = Mock(return_value={"answer_md": "", "citations": []})
+    for name, stub in {
+        "get_pool": lambda: SimpleNamespace(connection=lambda: nullcontext(None)),
+        "embed_texts": lambda *_: [[1.0]],
+        "_select_chunks": lambda *a, **kw: chunks,
+        "_expand_parent_threads": lambda *_: [],
+        "_quotes_for": lambda *a, **kw: quotes,
+        "_global_passages": lambda *_: (chunks, quotes, []),
+        "_measured_items": lambda *_: ([], []),
+        "_exception_rollup_lines": lambda *_: [],
+        "disputed_statements": lambda conn, ids: {"c": [text]},
+        "_ask": ask,
+    }.items():
+        monkeypatch.setattr(answer, name, stub)
+
+    build("Who checks the sample?", [], Settings(brain_answer_map_mode="off"), {})
+    assert answer.DISPUTED_NOTE in ask.call_args.args[0]
+    assert quotes[0]["note"] == answer.DISPUTED_NOTE

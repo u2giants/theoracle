@@ -1050,6 +1050,14 @@ def _write_ingested(
             and map_eligible
         )
         needs_extract = promoting_to_full and existing_read_state == "read"
+        if (
+            (needs_extract or existing_tier == "indexed_unextracted")
+            and ingest_tier == "full"
+            and get_settings().brain_legacy_graphrag_frozen
+        ):
+            # Leave the indexed source for the post-freeze healer.
+            ingest_tier = "indexed_unextracted"
+            needs_extract = False
         passages = 0
         if needs_extract:
             text_tokens = sum(count_tokens(turn["text"] or "") for turn in turns)
