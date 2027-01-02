@@ -14,6 +14,7 @@ from test_ops_isolation import ops_dsn as ops_dsn
 from brain import embed
 from brain.config import Settings
 from ops.embed_backfill import (
+    _extract_cost,
     _is_transient_provider_error,
     _pack_batches,
     make_openrouter_embedder,
@@ -91,13 +92,18 @@ def test_embed_backfill_deduplicates_skips_withheld_and_caps_budget(ops_db: Any)
     unique_text = f"Unique operational clause {uuid4().hex}"
     meeting_text = f"Withheld meeting clause {uuid4().hex}"
 
+    # Mirror the revision provenance written by history_bridge (Q49/Q51).
+    mail = {"bridged_from": "cmap.intake_item"}
+    doc = {"bridged_from": "cmap.source"}
     ids = [
-        ingest_message(ops_db, Message("mail", uuid4().hex, shared_text, "box1", "p1")),
-        ingest_message(ops_db, Message("mail", uuid4().hex, shared_text, "box2", "p2")),
-        ingest_message(ops_db, Message("workspace_doc", uuid4().hex, unique_text, "doc", "d1")),
-        ingest_message(ops_db, Message("teams_meeting", uuid4().hex, meeting_text, "mtg", "m1")),
+        ingest_message(ops_db, Message("mail", uuid4().hex, shared_text, "box1", "p1", raw_meta=mail)),
+        ingest_message(ops_db, Message("mail", uuid4().hex, shared_text, "box2", "p2", raw_meta=mail)),
+        ingest_message(ops_db, Message("workspace_doc", uuid4().hex, unique_text, "doc", "d1", raw_meta=doc)),
+        ingest_message(ops_db, Message("teams_meeting", uuid4().hex, meeting_text, "mtg", "m1", raw_meta=mail)),
     ]
 
+    live_text = f"Unreviewed incoming message {uuid4().hex}"
+    live_id = ingest_message(ops_db, Message("mail", uuid4().hex, live_text, "box", "new"))
     calls: list[list[str]] = []
 
     def fake_embed(texts: list[str]) -> tuple[list[list[float]], Decimal]:
@@ -118,6 +124,10 @@ def test_embed_backfill_deduplicates_skips_withheld_and_caps_budget(ops_db: Any)
     assert seen_texts.count(shared_text) == 1
     assert seen_texts.count(unique_text) == 1
     assert meeting_text not in seen_texts
+    assert live_text not in seen_texts
+    assert ops_db.execute(
+        "SELECT embedding IS NULL FROM ops.evidence_span WHERE evidence_id = %s", (live_id,)
+    ).fetchone() == (True,)
 
     for eid in ids[:3]:
         assert ops_db.execute(
@@ -130,6 +140,73 @@ def test_embed_backfill_deduplicates_skips_withheld_and_caps_budget(ops_db: Any)
     ).fetchone() == (True,)
 
     # Second run is a complete no-op (zero API calls)
+    duplicate = ingest_message(ops_db, Message("mail", uuid4().hex, shared_text, "box", "new2"))
     calls.clear()
     res2 = run_embed_backfill(ops_db, embed_fn=fake_embed, dims=1024, max_usd=Decimal("1.00"), concurrency=1)
     assert res2.spans_updated == 0 and not calls
+    assert ops_db.execute(
+        "SELECT embedding IS NULL FROM ops.evidence_span WHERE evidence_id = %s", (duplicate,)
+    ).fetchone() == (True,)
+
+
+@pytest.mark.parametrize("cost", [None, "bad", "-1", "NaN", "Infinity"])
+def test_unknown_charge_is_not_free(cost: Any) -> None:
+    assert _extract_cost({"usage": {"cost": cost}}) is None
+    assert _extract_cost({"usage": {"cost": 0}}) == Decimal("0")
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason", "written"),
+    [
+        (([[1.0]], None), "unknown_cost", 1),
+        (([[1.0, 2.0]], Decimal("1")), "failed:EmbedError", 0),
+        (RuntimeError("retries exhausted"), "failed:RuntimeError", 0),
+    ],
+)
+def test_incomplete_batches_stop_dispatch(reply: Any, reason: str, written: int) -> None:
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value.rowcount = 1
+    fn = MagicMock(side_effect=[reply])
+    with (
+        patch("ops.embed_backfill._copy_matching_existing_vectors", return_value=0),
+        patch("ops.embed_backfill._collect_dedup_groups", return_value=[("a", [1]), ("b", [2])]),
+    ):
+        result = run_embed_backfill(conn, embed_fn=fn, dims=1, batch_texts=1, concurrency=1)
+    assert result.stopped_reason == reason
+    assert result.spans_updated == result.unique_embedded == written
+    assert fn.call_count == 1
+    if reason == "failed:EmbedError":
+        assert result.total_usd == 1
+
+
+def test_drain_paid_work_after_failure() -> None:
+    def embed_one(texts: list[str]) -> tuple[list[list[float]], Decimal]:
+        if texts == ["a"]:
+            raise RuntimeError("failed")
+        return [[1.0]], Decimal("0.01")
+
+    with (
+        patch("ops.embed_backfill._copy_matching_existing_vectors", return_value=0),
+        patch("ops.embed_backfill._collect_dedup_groups", return_value=[("a", [1]), ("b", [2])]),
+        patch("ops.embed_backfill.usd_per_token", return_value=(0.002, 0)),
+        patch("ops.embed_backfill._write_vectors", return_value=1) as write,
+    ):
+        result = run_embed_backfill(MagicMock(), embed_fn=embed_one, model="seat", batch_texts=1, concurrency=2)
+    assert result.stopped_reason == "failed:RuntimeError"
+    assert result.total_usd == Decimal("0.01")
+    assert result.spans_updated == write.call_count == 1
+
+
+def test_default_budget_reserves_pending_charges() -> None:
+    # Two quoted batches fit the Q51 budget. A third would exceed it.
+    fn = MagicMock(return_value=([[1.0]], Decimal("7.50")))
+    with (
+        patch("ops.embed_backfill._copy_matching_existing_vectors", return_value=0),
+        patch("ops.embed_backfill._collect_dedup_groups", return_value=[("aa", [1]), ("bb", [2]), ("cc", [3])]),
+        patch("ops.embed_backfill.usd_per_token", return_value=(0.75, 0)),
+        patch("ops.embed_backfill._write_vectors", return_value=1),
+    ):
+        result = run_embed_backfill(MagicMock(), embed_fn=fn, model="seat", batch_texts=1)
+    assert result.stopped_reason == "budget_cap"
+    assert result.total_usd == Decimal("15")
+    assert result.spans_updated == fn.call_count == 2

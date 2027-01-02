@@ -28,10 +28,10 @@ from psycopg.rows import TupleRow
 
 from brain import embed
 from brain.config import Settings, get_settings, openrouter_api_key
+from brain.intake.spend import usd_per_token
 from brain.llm import (
     classify_call_error,
     is_billing_refusal,
-    is_non_retryable_exception,
     log_openrouter_call,
 )
 from brain.seats import ops_seat
@@ -39,6 +39,7 @@ from ops.db import connect
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_USD = Decimal("15.00")
 MAX_SPAN_CHARS = 12_000
 MAX_BATCH_TEXTS = 64
 MAX_BATCH_CHARS = 40_000
@@ -63,7 +64,18 @@ def _is_transient_provider_error(status_code: int, body_text: str) -> bool:
     lower = body_text.lower()
     return any(marker in lower for marker in _TRANSIENT_400_MARKERS)
 
-EmbedBatchFn = Callable[[list[str]], tuple[list[list[float]], Decimal]]
+
+BatchResult = tuple[list[list[float]], Decimal | None]
+EmbedBatchFn = Callable[[list[str]], BatchResult]
+
+# Q49/Q51: only revisions copied by history_bridge, with a surviving copy.
+_HISTORY_SQL = """
+    r.raw_meta->>'bridged_from' IN ('cmap.source', 'cmap.intake_item')
+    AND EXISTS (
+        SELECT 1 FROM ops.evidence_occurrence o
+        WHERE o.evidence_id = i.id AND o.usable AND o.revoked_at IS NULL
+    )
+"""
 
 _ORIGIN_PRIORITY_SQL = """
 CASE i.origin
@@ -92,7 +104,7 @@ class EmbedBackfillResult:
     stopped_reason: str = "done"
 
 
-def _extract_cost(body: dict[str, Any]) -> Decimal:
+def _extract_cost(body: dict[str, Any]) -> Decimal | None:
     usage = body.get("usage")
     if isinstance(usage, dict) and usage.get("cost") is not None:
         try:
@@ -101,7 +113,7 @@ def _extract_cost(body: dict[str, Any]) -> Decimal:
                 return cost
         except InvalidOperation:
             pass
-    return Decimal("0")
+    return None
 
 
 def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
@@ -111,7 +123,14 @@ def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
     request_url = f"{embed.OPENROUTER_BASE_URL}/embeddings"
 
-    def embed_batch(texts: list[str]) -> tuple[list[list[float]], Decimal]:
+    def split_batch(texts: list[str]) -> BatchResult:
+        mid = len(texts) // 2
+        left_v, left_usd = embed_batch(texts[:mid])
+        right_v, right_usd = embed_batch(texts[mid:])
+        usd = None if left_usd is None or right_usd is None else left_usd + right_usd
+        return left_v + right_v, usd
+
+    def embed_batch(texts: list[str]) -> BatchResult:
         payload = embed._embeddings_payload(texts, settings, model, input_type="document")
         provider_options = payload.get("provider")
         last_exc: Exception | None = None
@@ -139,10 +158,7 @@ def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
                 )
                 last_exc = exc
                 if isinstance(exc, httpx.TimeoutException) and len(texts) > 1 and attempt >= 1:
-                    mid = len(texts) // 2
-                    left_v, left_usd = embed_batch(texts[:mid])
-                    right_v, right_usd = embed_batch(texts[mid:])
-                    return left_v + right_v, left_usd + right_usd
+                    return split_batch(texts)
                 continue
             if response.status_code != 200:
                 log_openrouter_call(
@@ -166,13 +182,9 @@ def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
                     raise err
                 last_exc = err
                 if transient and len(texts) > 1 and attempt >= 1:
-                    mid = len(texts) // 2
-                    left_v, left_usd = embed_batch(texts[:mid])
-                    right_v, right_usd = embed_batch(texts[mid:])
-                    return left_v + right_v, left_usd + right_usd
+                    return split_batch(texts)
                 continue
             body = response.json()
-            vectors, _ = embed._parse_embeddings(body, texts)
             log_openrouter_call(
                 model=model,
                 caller="ops_embed_backfill",
@@ -185,6 +197,7 @@ def make_openrouter_embedder(settings: Settings, model: str) -> EmbedBatchFn:
                 task_scopes=embed.EMBED_SCOPES,
                 provider_options=provider_options,
             )
+            vectors, _ = embed._parse_embeddings(body, texts)
             return vectors, _extract_cost(body)
         raise RuntimeError(f"ops_embed_backfill failed after {RETRY_ATTEMPTS} retries") from last_exc
 
@@ -205,9 +218,11 @@ def _copy_matching_existing_vectors(conn: Connection[TupleRow]) -> int:
         )
         UPDATE ops.evidence_span s
         SET embedding = e.embedding
-        FROM existing e, ops.evidence_item i
+        FROM existing e, ops.evidence_item i, ops.evidence_revision r
         WHERE s.embedding IS NULL
           AND s.evidence_id = i.id
+          AND r.id = s.revision_id AND r.erased_at IS NULL
+          AND {_HISTORY_SQL}
           AND i.retracted_at IS NULL AND NOT i.quarantined AND i.erased_at IS NULL
           AND i.origin <> 'teams_meeting'
           AND s.span_text IS NOT NULL AND length(btrim(s.span_text)) > 0
@@ -239,6 +254,7 @@ def _collect_dedup_groups(
               AND s.span_text IS NOT NULL AND length(btrim(s.span_text)) > 0
               AND i.retracted_at IS NULL AND NOT i.quarantined AND i.erased_at IS NULL
               AND i.origin <> 'teams_meeting'
+              AND {_HISTORY_SQL}
               AND r.revision_no = (
                   SELECT max(v.revision_no) FROM ops.evidence_revision v
                   WHERE v.evidence_id = i.id
@@ -290,7 +306,7 @@ def _write_vectors(
     updates: list[tuple[str, int]] = []
     for (_, span_ids), vec in zip(batch, vectors, strict=True):
         if len(vec) != dims:
-            continue
+            raise embed.EmbedError(f"expected {dims} dimensions, received {len(vec)}")
         lit = embed.vector_literal(vec)
         for sid in span_ids:
             updates.append((lit, sid))
@@ -321,13 +337,16 @@ def run_embed_backfill(
     *,
     embed_fn: EmbedBatchFn,
     dims: int = 1024,
-    max_usd: Decimal = Decimal("25.00"),
+    max_usd: Decimal = DEFAULT_MAX_USD,
     concurrency: int = 8,
+    model: str | None = None,
     limit: int | None = None,
     batch_texts: int = MAX_BATCH_TEXTS,
     batch_chars: int = MAX_BATCH_CHARS,
 ) -> EmbedBackfillResult:
     """Backfill embeddings for eligible unembedded spans with deduplication and budget cap."""
+    if not max_usd.is_finite() or max_usd < 0:
+        raise ValueError("max_usd must be finite and nonnegative")
     result = EmbedBackfillResult()
     result.copied_existing = _copy_matching_existing_vectors(conn)
     if result.copied_existing:
@@ -351,39 +370,61 @@ def run_embed_backfill(
         concurrency,
     )
 
+    # Reserve at the highest listed prompt rate before dispatch. One token
+    # per UTF-8 byte plus per-input overhead conservatively bounds text cost.
+    rate = None
+    if model is not None:
+        prices = usd_per_token(model)
+        if prices is None:
+            result.stopped_reason = "unknown_cost"
+            return result
+        rate = Decimal(str(prices[0]))
     started = time.monotonic()
     idx = 0
-    in_flight: dict[Future[tuple[list[list[float]], Decimal]], list[tuple[str, list[int]]]] = {}
+    in_flight: dict[Future[BatchResult], tuple[int, Decimal]] = {}
+    reserved = Decimal("0")
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         while idx < len(batches) or in_flight:
             while (
                 idx < len(batches)
                 and len(in_flight) < max(1, concurrency)
-                and result.total_usd < max_usd
+                and result.stopped_reason == "done"
             ):
-                batch = batches[idx]
+                texts = [text for text, _ in batches[idx]]
+                available = max_usd - result.total_usd - reserved
+                # An injected embedder without a quote gets one call at a time.
+                hold = available if rate is None else rate * sum(len(t.encode()) + 8 for t in texts)
+                if available <= 0 or hold > available:
+                    if not in_flight:
+                        result.stopped_reason = "budget_cap"
+                    break
+                fut = pool.submit(embed_fn, texts)
+                in_flight[fut] = (idx, hold)
+                reserved += hold
                 idx += 1
-                fut = pool.submit(embed_fn, [text for text, _ in batch])
-                in_flight[fut] = batch
+                result.batches_sent += 1
             if not in_flight:
                 break
-            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
             for fut in done:
-                batch = in_flight.pop(fut)
+                index, hold = in_flight.pop(fut)
+                reserved -= hold
+                batch = batches[index]
                 try:
                     vectors, usd = fut.result()
+                    if usd is None or not usd.is_finite() or usd < 0:
+                        result.stopped_reason = "unknown_cost"
+                    else:
+                        result.total_usd += usd
+                        if result.total_usd > max_usd and result.stopped_reason == "done":
+                            result.stopped_reason = "budget_cap"
+                    written = _write_vectors(conn, batch, vectors, dims)
                 except Exception as exc:
-                    if is_non_retryable_exception(exc) or is_billing_refusal(exc):
-                        result.stopped_reason = f"fatal:{type(exc).__name__}"
-                        logger.error("ops_embed_backfill fatal error: %s", exc)
-                        return result
-                    logger.warning("ops_embed_backfill batch failed (skipping): %s", exc)
+                    result.stopped_reason = f"failed:{type(exc).__name__}"
+                    logger.error("ops_embed_backfill batch failed: %s", exc)
                     continue
-                written = _write_vectors(conn, batch, vectors, dims)
-                result.batches_sent += 1
                 result.unique_embedded += len(batch)
                 result.spans_updated += written
-                result.total_usd += usd
                 if result.batches_sent % 50 == 0 or result.unique_embedded == total_unique:
                     elapsed = max(0.1, time.monotonic() - started)
                     logger.info(
@@ -397,16 +438,12 @@ def run_embed_backfill(
                         result.total_usd,
                         result.spans_updated / elapsed,
                     )
-            if result.total_usd >= max_usd and idx < len(batches):
-                result.stopped_reason = "budget_cap"
-                logger.warning("ops_embed_backfill reached budget cap $%s", max_usd)
-                break
     return result
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Deduplicated Perplexity embedding backfill for ops.evidence_span.")
-    parser.add_argument("--max-usd", type=Decimal, default=Decimal("25.00"))
+    parser.add_argument("--max-usd", type=Decimal, default=DEFAULT_MAX_USD)
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--rebuild-hnsw", action="store_true")
@@ -435,9 +472,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 dims=settings.brain_embed_dims,
                 max_usd=args.max_usd,
                 concurrency=args.concurrency,
+                model=model,
                 limit=args.limit,
             )
             print(res, flush=True)
+            if res.stopped_reason != "done":
+                raise SystemExit(1)
         finally:
             if dropped:
                 logger.info("ops_embed_backfill rebuilding ops.evidence_span_embedding_idx CONCURRENTLY (4GB work mem)")
