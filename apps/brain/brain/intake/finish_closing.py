@@ -204,7 +204,7 @@ def count(
 def finish(conn: Any, source_id: str, *, names_only: bool = False) -> str:
     """Finish one document in the caller's transaction, which the caller commits."""
     look = (
-        "SELECT s.retracted_at IS NOT NULL, s.origin, s.external_ref "
+        "SELECT s.retracted_at IS NOT NULL "
         f"FROM cmap.source s WHERE s.id = %s AND {_TO_FINISH}"
     )
     row = conn.execute(look, (source_id,)).fetchone()
@@ -215,19 +215,13 @@ def finish(conn: Any, source_id: str, *, names_only: bool = False) -> str:
     row = conn.execute(look + " FOR UPDATE OF s", (source_id,)).fetchone()
     if row is None:
         return "open"
-    withdrawn, origin, ref = row
+    withdrawn = row[0]
     if names_only:
         _clear_orphan_entities(conn, [source_id], keep_known=True)
     elif withdrawn:
-        # A step stays while a live message of its conversation still says it.
-        threads = conn.execute(
-            "SELECT t.origin, t.thread_key FROM cmap.intake_thread t "
-            "JOIN cmap.source l ON l.id = t.source_id AND l.retracted_at IS NULL "
-            "AND l.visibility_scope = 'workspace' "
-            "WHERE t.origin = %s AND t.thread_key = %s AND t.verdict = 'kept'",
-            (origin, ref),
-        ).fetchall()
-        forget_flow_words(conn, [source_id], threads)
+        # Matching evidence has moved to the cleaned conversation. Original
+        # messages can still contain private lines removed from it (Q126).
+        forget_flow_words(conn, [source_id])
     else:
         forget_closed(conn, source_id, keep_known=True)
     conn.execute(
@@ -286,14 +280,14 @@ def handle_finish_closing(job: dict[str, Any]) -> None:
         with get_pool().connection() as conn:
             _save_report(conn, job["id"], _write_again(conn, int(payload["most_mentioned"]), act))
         return
-    if act and payload.get("withdrawn_since"):
-        # First, as in the process pass: steps that the rebuilt conversation still
-        # says move to it, word for word and without a model, and are kept.
-        while follow_rebuilt_conversations():
-            pass
     with get_pool().connection() as conn:
         found = _find(conn, payload)
-        taken = found[:PER_RUN] if act else found
+    taken = found[:PER_RUN] if act else found
+    withdrawn_ids = [sid for sid, withdrawn in taken if withdrawn]
+    if act and withdrawn_ids and not names_only:
+        while follow_rebuilt_conversations(source_ids=withdrawn_ids):
+            pass
+    with get_pool().connection() as conn:
         rows = count(conn, taken, names_only=names_only)
         report: dict[str, Any] = {"documents": len(found), "rows": rows}
         conn.commit()

@@ -15,6 +15,7 @@ from brain.flow_words import (
     forget_flow_words,
     still_shared,
 )
+from brain.intake.finish_closing import handle_finish_closing
 from brain.intake.graph_mail import exchange_conversation_key
 from brain.intake.retract import retract_or_delete_source_data
 from brain.visibility import _set_visibility
@@ -259,6 +260,29 @@ def _stored(db: Any) -> tuple[list[Any], list[Any]]:
         "LEFT JOIN cmap.chunk c ON c.id = m.chunk_id ORDER BY 1"
     ).fetchall()
     return words, held_by
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+def test_finish_closing_uses_only_the_cleaned_conversation(db: Any, by_id: bool) -> None:
+    flow = _conversation(db)
+    # Q126: m1 still holds QUOTE, but the published conversation lost that line.
+    _rebuild(db, "thread-a", "Another synthetic message.")
+    group = {"source_ids": [flow["source"]]} if by_id else {"withdrawn_since": "2000-01-01"}
+    handle_finish_closing({"id": None, "payload": {**group, "act": True}})
+    assert _steps(db, flow["id"]) == {}
+
+
+def test_finish_closing_moves_only_selected_evidence(db: Any) -> None:
+    _conversation(db)
+    new = _rebuild(db, "thread-a", QUOTE)
+    before = _stored(db)
+    with pytest.raises(ValueError):
+        handle_finish_closing({"id": None, "payload": {"withdrawn_since": "bad", "act": True}})
+    assert _stored(db) == before
+    handle_finish_closing({"id": None, "payload": {"withdrawn_since": "9999-01-01", "act": True}})
+    assert _stored(db) == before
+    handle_finish_closing({"id": None, "payload": {"withdrawn_since": "2000-01-01", "act": True}})
+    assert _stored(db)[1][0][2] == new
 
 
 def _mailbox_key(conversation: bytes) -> str:

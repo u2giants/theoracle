@@ -322,7 +322,9 @@ def _live_conversations(
     }
 
 
-def follow_rebuilt_conversations(limit: int = REPOINT_LIMIT) -> int:
+def follow_rebuilt_conversations(
+    limit: int = REPOINT_LIMIT, *, source_ids: list[str] | None = None
+) -> int:
     """Point steps at the live version of a conversation that was rebuilt.
 
     Only where that version still holds the step's quote, word for word; no
@@ -344,9 +346,11 @@ def follow_rebuilt_conversations(limit: int = REPOINT_LIMIT) -> int:
             "JOIN cmap.source o ON o.id = c.source_id "
             "WHERE o.retracted_at IS NOT NULL AND (o.visibility_scope = 'workspace' "
             # Closed only because no mailbox copy was on record (#768 B1).
-            "  OR o.quarantine_reason LIKE 'b1\\_no\\_mailbox\\_copy%') "
+            "  OR o.quarantine_reason LIKE 'b1\\_no\\_mailbox\\_copy%%') "
             "AND o.origin IN ('email', 'teams_chat') AND o.external_ref IS NOT NULL "
-            "ORDER BY 1, 2"
+            "AND (%(ids)s::uuid[] IS NULL OR o.id = ANY(%(ids)s::uuid[])) "
+            "ORDER BY 1, 2",
+            {"ids": source_ids},
         ).fetchall()
         live = _live_conversations(conn, {(r[3], r[4]) for r in rows})
         conn.commit()
@@ -368,7 +372,9 @@ def follow_rebuilt_conversations(limit: int = REPOINT_LIMIT) -> int:
                     (target,),
                 ).fetchall()
                 swap = {}
-                for old, quote in evidence[: limit - moved]:
+                for old, quote in evidence:
+                    if moved + len(swap) >= limit:
+                        break
                     chunk_id = find_quote(window, quote)
                     if chunk_id and (new := _same_evidence(conn, old, chunk_id)):
                         swap[old] = new
