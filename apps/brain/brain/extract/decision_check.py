@@ -14,7 +14,6 @@ never name a decider.
 from __future__ import annotations
 
 import re
-from collections import Counter
 from collections.abc import Collection
 
 from brain.extract.relations import _QUOTE_FOLD
@@ -34,7 +33,7 @@ _LABELS = frozenset(
     {
         "action", "attachments", "cc", "comments", "date", "deadline", "details", "email",
         "fw", "hi all", "important", "importance", "items", "lic status", "note", "notes",
-        "order", "packaging", "please note", "price", "pricing", "priority", "question",
+        "order", "packaging", "payment term", "please note", "price", "pricing", "priority", "question",
         "quantity", "re", "sample", "samples", "sent", "size", "sku", "status", "subject",
         "tel", "testing", "timeline", "timing", "title", "to", "update",
         "主题", "主旨", "发送时间", "日期", "收件人", "抄送", "备注", "附件", "重要性",
@@ -55,6 +54,10 @@ _OWN = re.compile(
 _DECIDES = (
     r"(?:said|says|mentioned|suggested|confirmed|confirms|decided|approved|issued|wants|"
     r"agreed|asked (?:for|to|that|us|me)|has (?:made|decided|approved|confirmed))"
+)
+# A named attribution introduces the decision even when the quote starts just after it.
+_ATTRIBUTION = re.compile(
+    rf"\b(?:[Pp]er {_NAME}|(?!(?:I|We|You|They|He|She|It)\b){_NAME} {_DECIDES})\b"
 )
 _GENERAL = frozenset(
     {
@@ -99,9 +102,6 @@ def speaker_of(passage: str, quote: str, decider: str = "") -> str | None:
         return None
     end = passage.find("\n", at)
     lines = passage[: end if end >= 0 else None].split("\n")
-    turns = Counter(
-        _folded(m["n"]) for line in passage.split("\n") if (m := _TURN.match(line))
-    )
     for row in range(len(lines) - 1, -1, -1):
         line = lines[row]
         for match in (_NOTE.match(line), _MAIL.match(line), _WROTE.search(line)):
@@ -113,13 +113,7 @@ def speaker_of(passage: str, quote: str, decider: str = "") -> str | None:
         # "Forwarder: 9.16.2026 Writer - text": the writer says it.
         if inner := _NOTE.match(line[turn.end():]):
             return str(inner["n"])
-        # Inside a mail "Payment Term:" looks like a name; a chat repeats its names.
-        if (
-            row == 0
-            or turns[_folded(turn["n"])] > 1
-            or _same_person(turn["n"], decider)
-        ):
-            return str(turn["n"])
+        return str(turn["n"])
     return None
 
 
@@ -133,14 +127,12 @@ def wording(quote: str) -> str:
     return _folded(quote)[:60]
 
 
-def _told_by_name(decider: str, passage: str, quote: str) -> bool:
+def _told_by_name(decider: str, before: str, quote: str) -> bool:
     """ "Per Pat, ..." or "Pat said ...", in the quote or in the words before it."""
     names_ = [w for w in _words(decider) if len(w) > 2 or re.search(rf"[{_CJK}]", w)]
     if not names_:
         return False
     name = "|".join(map(re.escape, names_))
-    at = _locate(passage, quote)
-    before = passage[max(0, at - 60) : at].rsplit("\n", 1)[-1] if at >= 0 else ""
     return bool(
         re.search(
             rf"\bper (?:{name})\b|\b(?:{name}) (?:\w+ )?{_DECIDES}\b",
@@ -155,8 +147,14 @@ def decider_borne_out(
     """The passage shows this person deciding, not sending or relaying."""
     if not _words(decider) or wording(quote) in notices:
         return False
-    if _told_by_name(decider, passage, quote):
+    at = _locate(passage, quote)
+    before = passage[max(0, at - 60) : at].rsplit("\n", 1)[-1] if at >= 0 else ""
+    # A speaker label or a previous sentence is not part of the attribution.
+    before = re.split(r"[.!?。！？]", _TURN.sub("", before))[-1]
+    if _told_by_name(decider, before, quote):
         return True
+    if _ATTRIBUTION.search(before) or _ATTRIBUTION.search(quote):
+        return False
     if _RELAY.search(quote) and not _OWN.search(quote.translate(_QUOTE_FOLD)):
         return False
     speaker = speaker_of(passage, quote, decider)
